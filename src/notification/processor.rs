@@ -428,8 +428,11 @@ impl InformResponse {
             &inbound.global_data,
             self.limits.receive().advertised(),
             usm,
-            &inbound.scoped_pdu,
-            &inbound.derived_keys,
+            (
+                &inbound.scoped_pdu.context_engine_id,
+                &inbound.scoped_pdu.context_name,
+            ),
+            Some(&inbound.derived_keys),
             self.info.peer_addr(),
         )
     }
@@ -460,7 +463,10 @@ impl InformResponse {
             inbound.scoped_pdu.context_name.clone(),
             Some(&inbound.derived_keys),
             self.engine.salt_counter().as_deref(),
-            self.engine.des_salt_state().as_ref(),
+            self.engine
+                .des_salt_state()
+                .as_ref()
+                .map(crate::v3::encode::DesResponseSalt::State),
             self.info.peer_addr(),
         )?;
         crate::message_size::enforce_outbound_size(bytes.len(), self.limit())?;

@@ -393,7 +393,7 @@ impl DesSaltState {
     }
 
     #[cfg(test)]
-    fn with_last_salt_for_test(engine_boots: u32, last_salt: u32) -> Self {
+    pub(crate) fn with_last_salt_for_test(engine_boots: u32, last_salt: u32) -> Self {
         Self {
             inner: Arc::new(DesSaltStateInner {
                 engine_boots,

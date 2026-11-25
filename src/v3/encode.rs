@@ -16,7 +16,8 @@ use crate::oid::Oid;
 use crate::pdu::{Pdu, ResponsePdu};
 use crate::v3::auth::authenticate_message;
 use crate::v3::{
-    DesSaltState, LocalizedKey, PrivProtocol, PrivacyEncryptContext, SaltCounter, UsmSecurityParams,
+    DesSaltReservation, DesSaltState, LocalizedKey, PrivProtocol, PrivacyEncryptContext,
+    SaltCounter, UsmSecurityParams,
 };
 use crate::value::Value;
 use crate::varbind::VarBind;
@@ -273,8 +274,8 @@ pub(crate) fn v3_response_encoded_size(
     incoming: &MsgGlobalData,
     msg_max_size: MessageSize,
     usm: &UsmSecurityParams,
-    scoped: &ScopedPdu,
-    derived_keys: &DerivedKeys,
+    (context_engine_id, context_name): (&[u8], &[u8]),
+    derived_keys: Option<&DerivedKeys>,
     target: SocketAddr,
 ) -> Result<usize> {
     use crate::ber::{integer_content_len, tlv_encoded_len, unsigned32_content_len};
@@ -283,19 +284,16 @@ pub(crate) fn v3_response_encoded_size(
     let unsigned_size = |value| tlv_encoded_len(unsigned32_content_len(value));
     let level = incoming.msg_flags.security_level;
     let auth_len = if level.requires_auth() {
-        require_auth_key(Some(derived_keys), target)?.1.mac_len()
+        require_auth_key(derived_keys, target)?.1.mac_len()
     } else {
         0
     };
     let scoped_size = tlv_encoded_len(
-        tlv_encoded_len(scoped.context_engine_id.len())
-            + tlv_encoded_len(scoped.context_name.len())
-            + pdu_size,
+        tlv_encoded_len(context_engine_id.len()) + tlv_encoded_len(context_name.len()) + pdu_size,
     );
     let (data_size, priv_len) = if level.requires_priv() {
         let privacy = derived_keys
-            .priv_key
-            .as_ref()
+            .and_then(|keys| keys.priv_key.as_ref())
             .ok_or_else(|| Error::Auth { target }.boxed())?
             .protocol();
         let ciphertext_size = if privacy.is_des_family() {
@@ -326,6 +324,27 @@ pub(crate) fn v3_response_encoded_size(
     ))
 }
 
+pub(crate) enum DesResponseSalt<'a> {
+    State(&'a DesSaltState),
+    #[cfg(feature = "agent")]
+    Reserved(DesSaltReservation),
+}
+
+pub(crate) fn reserve_des_response_salt(
+    state: Option<&DesSaltState>,
+    engine_boots: u32,
+) -> Result<DesSaltReservation> {
+    let state = state.ok_or_else(|| {
+        Error::Config("durable DES sender state is required for DES/3DES privacy".into()).boxed()
+    })?;
+    state
+        .validate_generating_engine_boots(engine_boots)
+        .map_err(|error| Error::Privacy(error).boxed())?;
+    state
+        .reserve()
+        .map_err(|error| Error::Privacy(error).boxed())
+}
+
 /// Build and encode a V3 Response message at the incoming security level.
 ///
 /// Shared by the agent and the notification receiver (Inform acks). `usm`
@@ -345,7 +364,7 @@ pub(crate) fn encode_v3_response(
     context_name: Bytes,
     derived_keys: Option<&DerivedKeys>,
     salt_counter: Option<&SaltCounter>,
-    des_salt_state: Option<&DesSaltState>,
+    des_salt: Option<DesResponseSalt<'_>>,
     target: SocketAddr,
 ) -> Result<Bytes> {
     response_pdu.validate_outbound(crate::Version::V3, crate::pdu::PduDirection::Response)?;
@@ -371,20 +390,15 @@ pub(crate) fn encode_v3_response(
             })?;
             let privacy_context = match priv_key.protocol() {
                 PrivProtocol::Des | PrivProtocol::Des3 => {
-                    let state = des_salt_state.ok_or_else(|| {
-                        Error::Config(
-                            "durable DES sender state is required for DES/3DES privacy".into(),
-                        )
-                        .boxed()
-                    })?;
-                    state
-                        .validate_generating_engine_boots(usm.engine_boots)
-                        .map_err(|error| Error::Privacy(error).boxed())?;
-                    PrivacyEncryptContext::Des(
-                        state
-                            .reserve()
-                            .map_err(|error| Error::Privacy(error).boxed())?,
-                    )
+                    let reservation = match des_salt {
+                        #[cfg(feature = "agent")]
+                        Some(DesResponseSalt::Reserved(reservation)) => reservation,
+                        Some(DesResponseSalt::State(state)) => {
+                            reserve_des_response_salt(Some(state), usm.engine_boots)?
+                        }
+                        None => reserve_des_response_salt(None, usm.engine_boots)?,
+                    };
+                    PrivacyEncryptContext::Des(reservation)
                 }
                 _ => PrivacyEncryptContext::Aes {
                     engine_boots: usm.engine_boots,
@@ -655,7 +669,7 @@ mod tests {
             Bytes::new(),
             Some(&keys),
             None,
-            Some(&state),
+            Some(DesResponseSalt::State(&state)),
             "127.0.0.1:161".parse().unwrap(),
         )
         .unwrap_err();

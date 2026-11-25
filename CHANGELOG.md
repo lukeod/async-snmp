@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- SNMPv2c and SNMPv3 agents check that SET replies have room for the largest
+  legal error fields before invoking any handlers. SNMPv3 also reserves room
+  for the widest USM clock fields. A SET near the size limit can receive
+  `tooBig` even when the reply would fit at the current clock values.
+  Successful SNMPv3 SET replies use the authoritative clock after SET
+  processing completes.
+
 ## [0.19.0] - 2026-11-25
 
 To upgrade from v0.18, see the [v0.19 migration guide].

@@ -75,6 +75,18 @@ pub(crate) fn finalize_response(
         return Ok(FinalizedResponse::Candidate(candidate));
     }
 
+    finalize_too_big(version, request, limit, silent_drops, encode)
+}
+
+/// Encode the version-specific alternate for a response already known to be too large.
+#[cfg(any(test, feature = "agent"))]
+pub(crate) fn finalize_too_big(
+    version: Version,
+    request: &Pdu,
+    limit: usize,
+    silent_drops: &AtomicU32,
+    mut encode: impl FnMut(Pdu) -> Result<Bytes>,
+) -> Result<FinalizedResponse> {
     let varbinds = if version == Version::V1 {
         request.varbinds.clone()
     } else {

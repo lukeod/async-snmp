@@ -58,15 +58,12 @@ impl AgentProcessor {
     /// commit, rollback, free, and finalization remain protected. Panic or an
     /// out-of-band task abort can only invoke the synchronous `Drop` fallback.
     ///
-    /// Per RFC 3416 Section 4.2.5 step (1), the size of the Response (which
-    /// echoes the request varbinds) is checked up front: if it would exceed the
-    /// message-size limit the operation terminates immediately with a `tooBig`
-    /// Response, before the test or commit phases run, so an oversized SET is
-    /// never applied.
+    /// The message-envelope path checks the echoed Response size before
+    /// dispatch. For SNMPv2c and SNMPv3, the check accounts for the largest
+    /// possible error fields (RFC 3416 §4.2.5). SNMPv3 also budgets for USM
+    /// clock growth during callbacks. An oversized response ends the operation
+    /// before the test or commit phase.
     pub(super) async fn handle_set(&self, ctx: &RequestContext, pdu: &Pdu) -> Result<Pdu> {
-        // The message-envelope path performs an exact preflight encoding before
-        // dispatch, so an oversized SET never reaches the test/commit phases.
-
         // One Agent owns one complete mutation lifecycle at a time. Keep this
         // guard through test, commit, rollback/free, and success finalization so
         // rollback from an older request cannot erase a newer SET.
