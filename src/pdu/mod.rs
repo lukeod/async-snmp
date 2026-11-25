@@ -773,9 +773,27 @@ impl Pdu {
 
     /// Size of the standard PDU fields, including received error fields.
     pub(crate) fn standard_encoded_size(&self) -> usize {
+        let (status, index) = self.error_fields().expect("standard PDU layout");
+        self.standard_encoded_size_with_error_fields(status, index)
+    }
+
+    /// Size of the largest possible echoed SET response PDU (RFC 3416 §4.2.5).
+    #[cfg(feature = "agent")]
+    pub(crate) fn max_set_response_pdu_size(&self) -> Result<usize> {
+        // All defined statuses fit in one octet. A nonzero index identifies a
+        // binding in this request (RFC 3416 §4.2.4), so its size depends on the
+        // number of bindings.
+        let max_index = i32::try_from(self.varbinds.len())
+            .map_err(|_| invalid_outbound("SET variable binding count exceeds i32::MAX"))?;
+        Ok(self.standard_encoded_size_with_error_fields(
+            ErrorStatus::InconsistentName.as_i32(),
+            max_index,
+        ))
+    }
+
+    fn standard_encoded_size_with_error_fields(&self, status: i32, index: i32) -> usize {
         use crate::ber::{integer_content_len, tlv_encoded_len};
 
-        let (status, index) = self.error_fields().expect("standard PDU layout");
         let varbinds = self.varbinds.iter().map(VarBind::encoded_size).sum();
         tlv_encoded_len(
             tlv_encoded_len(integer_content_len(self.request_id))

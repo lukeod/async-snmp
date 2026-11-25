@@ -113,7 +113,7 @@ pub use privacy::{
 #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
 pub use privacy::{DesSaltReservation, PrivKey, SaltCounter};
 #[cfg(not(any(feature = "crypto-rustcrypto", feature = "crypto-fips")))]
-pub(crate) use privacy::{PrivKey, SaltCounter};
+pub(crate) use privacy::{DesSaltReservation, PrivKey, SaltCounter};
 pub use report::{MalformedReport, ReportStatus, classify_report};
 pub use usm::UsmSecurityParams;
 

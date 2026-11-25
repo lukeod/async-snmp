@@ -3,83 +3,193 @@
 use crate::error::Result;
 use crate::message::MsgGlobalData;
 use crate::pdu::Pdu;
-use crate::v3::DerivedKeys;
-use crate::v3::encode::encode_v3_response;
-use crate::v3::{MAX_ENGINE_TIME, UsmSecurityParams};
+use crate::response_finalizer::{
+    FinalizedResponse, effective_limit, finalize_response, finalize_too_big,
+};
+use crate::v3::encode::{
+    DesResponseSalt, encode_v3_response, reserve_des_response_salt, v3_response_encoded_size,
+};
+use crate::v3::{DerivedKeys, DesSaltReservation, LocalEngine, MAX_ENGINE_TIME, UsmSecurityParams};
+use crate::version::Version;
 use bytes::Bytes;
+use std::net::SocketAddr;
 
 use super::AgentProcessor;
 
-impl AgentProcessor {
-    /// Build a V3 response message with appropriate security.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn finalize_v3_response(
-        &self,
-        limits: crate::transport::ProcessingLimits,
-        source: std::net::SocketAddr,
-        incoming: &MsgGlobalData,
-        incoming_usm: &UsmSecurityParams,
-        request_pdu: &Pdu,
-        response_pdu: Pdu,
-        context_engine_id: Bytes,
-        context_name: Bytes,
-        derived_keys: Option<&DerivedKeys>,
-    ) -> Result<crate::response_finalizer::FinalizedResponse> {
-        let state = &self.inner.state;
-        let engine = &state.local_engine;
-        let security_level = incoming.msg_flags.security_level;
-        // Handlers are asynchronous and may run for an arbitrary duration.
-        // Derive both fields from one sample at response generation so the
-        // authoritative tuple is current and cannot straddle a rollover.
-        let (engine_boots, engine_time) = engine.current_boots_time()?;
+pub(super) enum V3SetPreflight {
+    Ready(Option<DesSaltReservation>),
+    Rejected(Option<Bytes>),
+}
 
-        // RFC 3414 Section 2.3: refuse authenticated messages when boots latched
-        if security_level.requires_auth() && engine_boots == MAX_ENGINE_TIME {
-            tracing::warn!(target: "async_snmp::agent", "engine boots at maximum, refusing authenticated response");
-            return Ok(crate::response_finalizer::FinalizedResponse::Dropped);
+pub(super) struct V3Response<'a> {
+    engine: &'a LocalEngine,
+    source: SocketAddr,
+    incoming: &'a MsgGlobalData,
+    incoming_usm: &'a UsmSecurityParams,
+    context: (&'a Bytes, &'a Bytes),
+    derived_keys: Option<&'a DerivedKeys>,
+    receive_capacity: crate::MessageSize,
+    limit: usize,
+}
+
+impl V3Response<'_> {
+    pub(super) fn preflight_set(&self, request: &Pdu) -> Result<V3SetPreflight> {
+        // Check that the echoed bindings can be encoded before invoking handlers.
+        request.to_response(Version::V3)?;
+        let Some(usm) = self.current_usm()? else {
+            return Ok(V3SetPreflight::Rejected(None));
+        };
+
+        // Sample the clock again when the completed SET's response is generated.
+        // The widest clock fields allow either outcome to use that later tuple.
+        let mut maximum_usm = usm.clone();
+        maximum_usm.engine_boots = MAX_ENGINE_TIME;
+        maximum_usm.engine_time = MAX_ENGINE_TIME;
+        let size = v3_response_encoded_size(
+            request.max_set_response_pdu_size()?,
+            self.incoming,
+            self.receive_capacity,
+            &maximum_usm,
+            (self.context.0, self.context.1),
+            self.derived_keys,
+            self.source,
+        )?;
+        if size > self.limit {
+            let response = finalize_too_big(
+                Version::V3,
+                request,
+                self.limit,
+                &self.engine.inner.snmp_silent_drops,
+                |pdu| self.encode(pdu, &usm, None),
+            )?;
+            return Ok(V3SetPreflight::Rejected(response.into_bytes()));
         }
 
-        let response_usm = UsmSecurityParams::new(
-            engine.inner.engine_id.clone(),
+        // Initialize AES or reserve a DES salt before callbacks can mutate the
+        // MIB. The DES reservation can serve either outcome in this boots epoch.
+        self.ensure_aes_salt()?;
+        let des_salt = if self.incoming.msg_flags.security_level.requires_priv() && self.uses_des()
+        {
+            Some(reserve_des_response_salt(
+                self.engine.des_salt_state().as_ref(),
+                usm.engine_boots,
+            )?)
+        } else {
+            None
+        };
+        Ok(V3SetPreflight::Ready(des_salt))
+    }
+
+    pub(super) fn finalize(
+        &self,
+        request: &Pdu,
+        response: Pdu,
+        mut reserved_des_salt: Option<DesSaltReservation>,
+    ) -> Result<FinalizedResponse> {
+        let Some(usm) = self.current_usm()? else {
+            return Ok(FinalizedResponse::Dropped);
+        };
+        finalize_response(
+            Version::V3,
+            request,
+            response,
+            self.limit,
+            None,
+            &self.engine.inner.snmp_silent_drops,
+            |pdu| self.encode(pdu, &usm, reserved_des_salt.take()),
+        )
+    }
+
+    fn current_usm(&self) -> Result<Option<UsmSecurityParams>> {
+        let (engine_boots, engine_time) = self.engine.current_boots_time()?;
+        if self.incoming.msg_flags.security_level.requires_auth() && engine_boots == MAX_ENGINE_TIME
+        {
+            tracing::warn!(target: "async_snmp::agent", "engine boots at maximum, refusing authenticated response");
+            return Ok(None);
+        }
+
+        UsmSecurityParams::new(
+            self.engine.inner.engine_id.clone(),
             engine_boots,
             engine_time,
-            incoming_usm.username.clone(),
-        )?;
+            self.incoming_usm.username.clone(),
+        )
+        .map(Some)
+    }
 
-        if security_level.requires_priv()
-            && derived_keys
+    fn uses_des(&self) -> bool {
+        self.derived_keys
+            .and_then(|keys| keys.priv_key.as_ref())
+            .is_some_and(|key| key.protocol().is_des_family())
+    }
+
+    fn ensure_aes_salt(&self) -> Result<()> {
+        if self.incoming.msg_flags.security_level.requires_priv()
+            && self
+                .derived_keys
                 .and_then(|keys| keys.priv_key.as_ref())
                 .is_some_and(|key| !key.protocol().is_des_family())
         {
-            engine.ensure_salt_counter(crate::v3::SaltCounter::new)?;
+            self.engine
+                .ensure_salt_counter(crate::v3::SaltCounter::new)?;
         }
+        Ok(())
+    }
 
-        // RFC 3412 Section 6.3: msgMaxSize advertises this agent's own receive
-        // capacity, not the requester's echoed value or the outbound response
-        // size limit.
-        crate::response_finalizer::finalize_response(
-            crate::Version::V3,
-            request_pdu,
-            response_pdu,
-            state.max_message_size.min(limits.send),
-            Some(incoming.msg_max_size.as_usize()),
-            &engine.inner.snmp_silent_drops,
-            |response_pdu| {
-                encode_v3_response(
-                    response_pdu,
-                    incoming.msg_id,
-                    limits.receive.advertised(),
-                    security_level,
-                    response_usm.clone(),
-                    context_engine_id.clone(),
-                    context_name.clone(),
-                    derived_keys,
-                    engine.salt_counter().as_deref(),
-                    engine.des_salt_state().as_ref(),
-                    source,
-                )
-            },
+    fn encode(
+        &self,
+        pdu: Pdu,
+        usm: &UsmSecurityParams,
+        reserved_des_salt: Option<DesSaltReservation>,
+    ) -> Result<Bytes> {
+        self.ensure_aes_salt()?;
+        let des_state = self.engine.des_salt_state();
+        // A SET can span a rollover. In that case, reserve from the allocator
+        // for the new epoch when encoding the reply.
+        let des_salt = reserved_des_salt
+            .filter(|reserved| reserved.engine_boots() == usm.engine_boots)
+            .map(DesResponseSalt::Reserved)
+            .or_else(|| des_state.as_ref().map(DesResponseSalt::State));
+        encode_v3_response(
+            pdu,
+            self.incoming.msg_id,
+            self.receive_capacity,
+            self.incoming.msg_flags.security_level,
+            usm.clone(),
+            self.context.0.clone(),
+            self.context.1.clone(),
+            self.derived_keys,
+            self.engine.salt_counter().as_deref(),
+            des_salt,
+            self.source,
         )
+    }
+}
+
+impl AgentProcessor {
+    pub(super) fn v3_response<'a>(
+        &'a self,
+        limits: crate::transport::ProcessingLimits,
+        source: SocketAddr,
+        incoming: &'a MsgGlobalData,
+        incoming_usm: &'a UsmSecurityParams,
+        context: (&'a Bytes, &'a Bytes),
+        derived_keys: Option<&'a DerivedKeys>,
+    ) -> V3Response<'a> {
+        V3Response {
+            engine: &self.inner.state.local_engine,
+            source,
+            incoming,
+            incoming_usm,
+            context,
+            derived_keys,
+            // RFC 3412 §6.3 advertises the local receive capacity.
+            receive_capacity: limits.receive.advertised(),
+            limit: effective_limit(
+                self.inner.state.max_message_size.min(limits.send),
+                Some(incoming.msg_max_size.as_usize()),
+            ),
+        }
     }
 
     #[cfg(test)]
@@ -91,7 +201,7 @@ impl AgentProcessor {
         context_engine_id: Bytes,
         context_name: Bytes,
         derived_keys: Option<&DerivedKeys>,
-    ) -> Result<crate::response_finalizer::FinalizedResponse> {
+    ) -> Result<FinalizedResponse> {
         let request = Pdu::standard(
             crate::pdu::StandardPduType::GetRequest,
             response_pdu.request_id,
@@ -99,17 +209,15 @@ impl AgentProcessor {
             0,
             Vec::new(),
         );
-        self.finalize_v3_response(
+        self.v3_response(
             crate::transport::ProcessingLimits::UDP,
             "127.0.0.1:161".parse().unwrap(),
             incoming,
             incoming_usm,
-            &request,
-            response_pdu,
-            context_engine_id,
-            context_name,
+            (&context_engine_id, &context_name),
             derived_keys,
         )
+        .finalize(&request, response_pdu, None)
     }
 }
 
@@ -449,17 +557,15 @@ mod tests {
         };
         let result = agent
             .processor()
-            .finalize_v3_response(
+            .v3_response(
                 limits,
                 "127.0.0.1:161".parse().unwrap(),
                 &msg,
                 &usm,
-                &request,
-                dummy_response_pdu(),
-                Bytes::from_static(b"engine"),
-                Bytes::new(),
+                (&Bytes::from_static(b"engine"), &Bytes::new()),
                 None,
             )
+            .finalize(&request, dummy_response_pdu(), None)
             .unwrap()
             .expect("route response fits");
         assert!(result.len() <= limits.send);
@@ -475,17 +581,15 @@ mod tests {
         let limits = crate::transport::ProcessingLimits { send: 1, ..limits };
         let result = agent
             .processor()
-            .finalize_v3_response(
+            .v3_response(
                 limits,
                 "127.0.0.1:161".parse().unwrap(),
                 &msg,
                 &usm,
-                &request,
-                dummy_response_pdu(),
-                Bytes::from_static(b"engine"),
-                Bytes::new(),
+                (&Bytes::from_static(b"engine"), &Bytes::new()),
                 None,
             )
+            .finalize(&request, dummy_response_pdu(), None)
             .unwrap();
         assert!(matches!(
             result,

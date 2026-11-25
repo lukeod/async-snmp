@@ -9,6 +9,7 @@ use crate::error::Result;
 use crate::handler::{RequestContext, RequestLifecycle};
 use crate::message::CommunityMessage;
 use crate::pdu::{PduType, ResponsePdu};
+use crate::response_finalizer::{FinalizedResponse, finalize_response, finalize_too_big};
 use crate::v3::process::{
     MpdCounters, V3Inbound, V3LocalContext, V3Role, process_prepared_v3_inbound,
 };
@@ -19,6 +20,7 @@ use std::sync::atomic::Ordering;
 use super::AgentProcessor;
 #[cfg(test)]
 use super::RESPONSE_OVERHEAD;
+use super::response::V3SetPreflight;
 
 impl AgentProcessor {
     /// Handle `SNMPv1` request.
@@ -128,20 +130,34 @@ impl AgentProcessor {
             response_msg.encode()
         };
 
-        // SET processing must not commit a change whose echoed Response cannot
-        // fit. Run the same exact finalizer before dispatch; a fitting candidate
-        // permits the transaction, while an alternate/drop terminates it.
+        let local_limit = state.max_message_size.min(limits.send);
+        // RFC 3416 §4.2.5 requires the largest possible echoed response to
+        // fit before any binding is processed. SNMPv1 checks the exact echo.
         if pdu.pdu_type() == PduType::SetRequest {
-            match crate::response_finalizer::finalize_response(
-                version,
-                pdu,
-                pdu.to_response(version)?,
-                state.max_message_size.min(limits.send),
-                None,
-                silent_drops,
-                encode,
-            )? {
-                crate::response_finalizer::FinalizedResponse::Candidate(_) => {}
+            use crate::ber::{integer_content_len, tlv_encoded_len};
+
+            let success = pdu.to_response(version)?;
+            let preflight = if version == Version::V2c
+                && tlv_encoded_len(
+                    tlv_encoded_len(integer_content_len(version.as_i32()))
+                        + tlv_encoded_len(msg.community().as_bytes().len())
+                        + pdu.max_set_response_pdu_size()?,
+                ) > local_limit
+            {
+                finalize_too_big(version, pdu, local_limit, silent_drops, encode)?
+            } else {
+                finalize_response(
+                    version,
+                    pdu,
+                    success,
+                    local_limit,
+                    None,
+                    silent_drops,
+                    encode,
+                )?
+            };
+            match preflight {
+                FinalizedResponse::Candidate(_) => {}
                 finalized => return Ok(finalized.into_bytes()),
             }
         }
@@ -162,11 +178,11 @@ impl AgentProcessor {
             };
             pdu.to_error_response(version, status, error_index)?
         };
-        let finalized = crate::response_finalizer::finalize_response(
+        let finalized = finalize_response(
             version,
             pdu,
             response_pdu,
-            state.max_message_size.min(limits.send),
+            local_limit,
             None,
             silent_drops,
             encode,
@@ -273,18 +289,16 @@ impl AgentProcessor {
             // local engine ID as its contextEngineID rather than echoing the
             // rejected value.
             return self
-                .finalize_v3_response(
+                .v3_response(
                     limits,
                     source,
                     global_data,
                     usm_params,
-                    pdu,
-                    report_pdu,
-                    engine.engine_id.clone(),
-                    scoped_pdu.context_name.clone(),
+                    (&engine.engine_id, &scoped_pdu.context_name),
                     Some(&inbound.derived_keys),
                 )
-                .map(crate::response_finalizer::FinalizedResponse::into_bytes);
+                .finalize(pdu, report_pdu, None)
+                .map(FinalizedResponse::into_bytes);
         }
 
         // Build request context
@@ -300,27 +314,18 @@ impl AgentProcessor {
             lifecycle,
         );
 
-        // A successful SET echoes the request varbinds. Preserve the exact
-        // preflight bytes so the authoritative boots/time tuple (and authPriv
-        // salt) cannot be sampled independently after commit and cross a BER
-        // length boundary after side effects have occurred.
-        let preflight_success = if pdu.pdu_type() == PduType::SetRequest {
-            let success_pdu = pdu.to_response(Version::V3)?;
-            match self.finalize_v3_response(
-                limits,
-                source,
-                global_data,
-                usm_params,
-                pdu,
-                success_pdu.clone(),
-                scoped_pdu.context_engine_id.clone(),
-                scoped_pdu.context_name.clone(),
-                Some(&inbound.derived_keys),
-            )? {
-                crate::response_finalizer::FinalizedResponse::Candidate(bytes) => {
-                    Some((success_pdu, bytes))
-                }
-                finalized => return Ok(finalized.into_bytes()),
+        let response = self.v3_response(
+            limits,
+            source,
+            global_data,
+            usm_params,
+            (&scoped_pdu.context_engine_id, &scoped_pdu.context_name),
+            Some(&inbound.derived_keys),
+        );
+        let reserved_des_salt = if pdu.pdu_type() == PduType::SetRequest {
+            match response.preflight_set(pdu)? {
+                V3SetPreflight::Ready(salt) => salt,
+                V3SetPreflight::Rejected(bytes) => return Ok(bytes),
             }
         } else {
             None
@@ -338,25 +343,9 @@ impl AgentProcessor {
                 0,
             )?
         };
-        if let Some((success_pdu, bytes)) = preflight_success
-            && response_pdu == success_pdu
-        {
-            return Ok(Some(bytes));
-        }
-
-        // Build and exactly finalize non-SET responses and SET error responses.
-        self.finalize_v3_response(
-            limits,
-            source,
-            global_data,
-            usm_params,
-            pdu,
-            response_pdu,
-            scoped_pdu.context_engine_id.clone(),
-            scoped_pdu.context_name.clone(),
-            Some(&inbound.derived_keys),
-        )
-        .map(crate::response_finalizer::FinalizedResponse::into_bytes)
+        response
+            .finalize(pdu, response_pdu, reserved_des_salt)
+            .map(FinalizedResponse::into_bytes)
     }
 
     /// Populate VACM group and view fields on a request context.
@@ -436,7 +425,8 @@ mod tests {
     use crate::agent::PreparedAgent;
     use crate::handler::{
         BoxFuture, GetNextResult, GetResult, HandlerResult, MibHandler, PreparedSet,
-        RequestContext, SecurityModel, SetCommitResult, SetTestResult, SetUndoResult,
+        RequestContext, SecurityModel, SetCommitError, SetCommitResult, SetTestResult,
+        SetUndoResult,
     };
     use crate::message::{MsgFlags, MsgGlobalData, ScopedPdu, SecurityLevel, V3Message};
     use crate::oid;
@@ -1537,11 +1527,353 @@ mod tests {
     struct BoundarySetHandler {
         state: Mutex<Option<Arc<crate::agent::AgentState>>>,
         commits: Arc<AtomicU32>,
+        test_calls: AtomicU32,
+        fail_commit: bool,
+    }
+
+    #[tokio::test]
+    async fn set_preflight_checks_maximum_error_index_width_before_handlers() {
+        use crate::error::ErrorStatus;
+        use crate::v3::encode::encode_v3_response;
+
+        let source: SocketAddr = "127.0.0.1:9999".parse().unwrap();
+        let engine_id = Bytes::from_static(b"\x80\x00\x00\x00\x01setwidth");
+        let username = Bytes::from_static(b"setuser");
+        // An echoed response can have a two-octet error-index when the 128th
+        // binding fails. A success response uses one octet for index zero.
+        let set = Pdu::set_request(
+            91,
+            (1..=128)
+                .map(|index| {
+                    let oid = Oid::from(&[1, 3, 6, 1, 4, 1, 99999, index, 0][..]);
+                    VarBind::new(oid, Value::Integer(1))
+                })
+                .collect(),
+        );
+
+        for version in [Version::V2c, Version::V3] {
+            let reply_size = |reply| {
+                match version {
+                    Version::V2c => CommunityMessage::v2c("public", reply).unwrap().encode(),
+                    Version::V3 => encode_v3_response(
+                        reply,
+                        1,
+                        crate::UDP_RECEIVE_LIMITS.advertised(),
+                        SecurityLevel::NoAuthNoPriv,
+                        UsmSecurityParams::new(
+                            engine_id.clone(),
+                            MAX_ENGINE_TIME,
+                            MAX_ENGINE_TIME,
+                            username.clone(),
+                        )
+                        .unwrap(),
+                        engine_id.clone(),
+                        Bytes::new(),
+                        None,
+                        None,
+                        None,
+                        source,
+                    ),
+                    Version::V1 => unreachable!(),
+                }
+                .unwrap()
+                .len()
+            };
+            let success_size = reply_size(set.to_response(version).unwrap());
+            let max_size = reply_size(
+                set.to_error_response(version, ErrorStatus::InconsistentName, 128)
+                    .unwrap(),
+            );
+            assert_eq!(max_size, success_size + 1, "{version:?}");
+
+            for (limit, status, calls) in [
+                (success_size, ErrorStatus::TooBig, 0),
+                (max_size, ErrorStatus::NoError, 128),
+            ] {
+                let callbacks = Arc::new(CallbackCounts::default());
+                let (agent, _runner, _) = Agent::builder()
+                    .bind("127.0.0.1:0")
+                    .community(b"public")
+                    .engine_id(engine_id.to_vec())
+                    .usm_user(username.clone(), Ok)
+                    .unwrap()
+                    .max_message_size(limit)
+                    .handler(oid!(1, 3, 6, 1, 4, 1, 99999), callbacks.clone())
+                    .without_builtin_handlers()
+                    .allow_all_access()
+                    .prepare()
+                    .await
+                    .unwrap()
+                    .into_parts();
+                agent.inner.state.set_authoritative_elapsed_for_test(0);
+                let request = match version {
+                    Version::V2c => CommunityMessage::v2c("public", set.clone())
+                        .unwrap()
+                        .encode()
+                        .unwrap(),
+                    Version::V3 => build_noauth_pdu(
+                        &engine_id,
+                        &username,
+                        &engine_id,
+                        1,
+                        0,
+                        set.clone(),
+                        i32::try_from(limit).unwrap(),
+                    ),
+                    Version::V1 => unreachable!(),
+                };
+
+                let reply = agent
+                    .processor()
+                    .handle_request(request, source)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(reply.len() <= limit, "{version:?}");
+                let decoded =
+                    crate::message::Message::decode(reply, crate::DecodeConfig::default())
+                        .unwrap()
+                        .value;
+                let reply = decoded.pdu().unwrap();
+                assert_eq!(
+                    reply.error_fields(),
+                    Some((status.as_i32(), 0)),
+                    "{version:?}"
+                );
+                if status == ErrorStatus::TooBig {
+                    assert!(reply.varbinds.is_empty(), "{version:?}");
+                }
+                assert_eq!(
+                    callbacks.test_set.load(Ordering::Relaxed),
+                    calls,
+                    "{version:?}"
+                );
+                assert_eq!(
+                    callbacks.commit_set.load(Ordering::Relaxed),
+                    calls,
+                    "{version:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "crypto-rustcrypto")]
+    #[tokio::test]
+    async fn v3_des_set_preflight_accounts_for_padding_and_reserves_the_reply_salt() {
+        use crate::message::{V3MessageData, decode_scoped_pdu};
+        use crate::v3::auth::verify_message;
+        use crate::v3::encode::{DesResponseSalt, encode_v3_message, encode_v3_response};
+        use crate::v3::{AuthProtocol, DesSaltState, PrivProtocol, PrivacyError, UsmConfig};
+        use crate::{DecodeConfig, Error, ErrorStatus, MessageSize};
+
+        let source = "127.0.0.1:9999".parse().unwrap();
+        let engine_id = Bytes::from_static(b"\x80\x00\x00\x00\x01setdes");
+        let username = Bytes::from_static(b"setuser");
+        let boots = MAX_ENGINE_TIME - 1;
+        let time = 127;
+        let auth = AuthProtocol::Sha256;
+        let auth_password = b"long-auth-password";
+        let priv_password = b"long-priv-password";
+        let config = UsmConfig::new(username.clone())
+            .auth_priv(auth, auth_password, PrivProtocol::Des, priv_password)
+            .unwrap();
+        let keys = config.derive_keys(&engine_id).unwrap();
+        let mut set = Pdu::set_request(
+            91,
+            (1..=128)
+                .map(|index| {
+                    VarBind::new(
+                        Oid::from(&[1, 3, 6, 1, 4, 1, 99999, index, 0][..]),
+                        Value::OctetString(Bytes::new()),
+                    )
+                })
+                .collect(),
+        );
+        let scoped_len = |reply| {
+            ScopedPdu::new(engine_id.clone(), Bytes::new(), reply)
+                .encode_to_bytes()
+                .unwrap()
+                .len()
+        };
+        // Land the success reply on a block boundary so the wider error-index
+        // forces an additional DES block, even though the PDU grows by one byte.
+        let padding = (8 - scoped_len(set.to_response(Version::V3).unwrap()) % 8) % 8;
+        set.varbinds[127].value = Value::OctetString(Bytes::from(vec![0x5a; padding]));
+        let success = set.to_response(Version::V3).unwrap();
+        let error = set
+            .to_error_response(Version::V3, ErrorStatus::CommitFailed, 128)
+            .unwrap();
+        let success_scoped_len = scoped_len(success.clone());
+        assert_eq!(success_scoped_len % 8, 0);
+        assert_eq!(scoped_len(error.clone()), success_scoped_len + 1);
+
+        let sizing_state = DesSaltState::with_last_salt_for_test(boots, 0);
+        let reply_size = |reply| {
+            encode_v3_response(
+                reply,
+                1,
+                crate::UDP_RECEIVE_LIMITS.advertised(),
+                SecurityLevel::AuthPriv,
+                UsmSecurityParams::new(engine_id.clone(), boots, MAX_ENGINE_TIME, username.clone())
+                    .unwrap(),
+                engine_id.clone(),
+                Bytes::new(),
+                Some(&keys),
+                None,
+                Some(DesResponseSalt::State(&sizing_state)),
+                source,
+            )
+            .unwrap()
+            .len()
+        };
+        let success_size = reply_size(success);
+        let max_size = reply_size(error);
+        assert_eq!(max_size, success_size + 8);
+
+        let request_salts = DesSaltState::with_last_salt_for_test(1, 0);
+        for (local_limit, peer_limit, last_salt, expected_status) in [
+            (
+                max_size - 1,
+                max_size + 1,
+                u32::MAX - 1,
+                Some(ErrorStatus::TooBig),
+            ),
+            (
+                max_size + 1,
+                max_size - 1,
+                u32::MAX - 1,
+                Some(ErrorStatus::TooBig),
+            ),
+            (
+                max_size,
+                max_size + 1,
+                u32::MAX - 1,
+                Some(ErrorStatus::NoError),
+            ),
+            (
+                max_size + 1,
+                max_size,
+                u32::MAX - 1,
+                Some(ErrorStatus::NoError),
+            ),
+            (max_size, max_size, u32::MAX, None),
+        ] {
+            let handler = Arc::new(BoundarySetHandler {
+                state: Mutex::new(None),
+                commits: Arc::new(AtomicU32::new(0)),
+                test_calls: AtomicU32::new(0),
+                fail_commit: false,
+            });
+            let (agent, _runner, _) = Agent::builder()
+                .bind("127.0.0.1:0")
+                .engine_id(engine_id.to_vec())
+                .engine_boots(boots)
+                .des_salt_state(DesSaltState::with_last_salt_for_test(boots, last_salt))
+                .usm_user(username.clone(), |user| {
+                    user.auth_priv(auth, auth_password, PrivProtocol::Des, priv_password)
+                })
+                .unwrap()
+                .max_message_size(local_limit)
+                .handler(oid!(1, 3, 6, 1, 4, 1, 99999), handler.clone())
+                .without_builtin_handlers()
+                .allow_all_access()
+                .prepare()
+                .await
+                .unwrap()
+                .into_parts();
+            *handler.state.lock().unwrap() = Some(agent.inner.state.clone());
+            agent
+                .inner
+                .state
+                .set_authoritative_elapsed_for_test(u64::from(time));
+
+            let request = encode_v3_message(
+                &set,
+                1,
+                &engine_id,
+                boots,
+                time,
+                &config,
+                Some(&keys),
+                None,
+                Some(&request_salts),
+                Some(1),
+                true,
+                MessageSize::new(peer_limit).unwrap(),
+            )
+            .unwrap();
+            let result = agent
+                .processor()
+                .handle_request(Bytes::from(request), source)
+                .await;
+            let calls = if expected_status == Some(ErrorStatus::NoError) {
+                128
+            } else {
+                0
+            };
+            assert_eq!(handler.test_calls.load(Ordering::Relaxed), calls);
+            assert_eq!(handler.commits.load(Ordering::Relaxed), calls);
+
+            let Some(status) = expected_status else {
+                assert!(matches!(
+                    *result.unwrap_err(),
+                    Error::Privacy(PrivacyError::DesSaltExhausted { engine_boots }) if engine_boots == boots
+                ));
+                continue;
+            };
+            let reply = result.unwrap().unwrap();
+            assert!(reply.len() <= local_limit.min(peer_limit));
+            let (offset, len) = UsmSecurityParams::find_auth_params_offset(&reply).unwrap();
+            assert!(verify_message(keys.auth_key.as_ref().unwrap(), &reply, offset, len).unwrap());
+            let decoded = V3Message::decode(reply, DecodeConfig::default())
+                .unwrap()
+                .value;
+            let usm = UsmSecurityParams::decode(
+                decoded.security_params().clone(),
+                DecodeConfig::default(),
+            )
+            .unwrap()
+            .value;
+            assert_eq!(
+                usm.engine_time(),
+                if status == ErrorStatus::NoError {
+                    128
+                } else {
+                    time
+                }
+            );
+            assert_eq!(&usm.priv_params()[4..], &u32::MAX.to_be_bytes());
+            let V3MessageData::Encrypted(ciphertext) = decoded.data() else {
+                panic!("expected encrypted reply");
+            };
+            let plaintext = keys
+                .priv_key
+                .as_ref()
+                .unwrap()
+                .decrypt(
+                    ciphertext,
+                    usm.engine_boots(),
+                    usm.engine_time(),
+                    usm.priv_params(),
+                )
+                .unwrap();
+            let scoped = decode_scoped_pdu(
+                plaintext,
+                0,
+                source,
+                Some(PrivProtocol::Des),
+                DecodeConfig::default(),
+            )
+            .unwrap()
+            .value;
+            assert_eq!(scoped.pdu.error_fields(), Some((status.as_i32(), 0)));
+        }
     }
 
     struct BoundaryPreparedSet {
         state: Arc<crate::agent::AgentState>,
         commits: Arc<AtomicU32>,
+        fail_commit: bool,
     }
 
     impl PreparedSet for BoundaryPreparedSet {
@@ -1554,7 +1886,11 @@ mod tests {
             self.commits.fetch_add(1, Ordering::Relaxed);
             Box::pin(async move {
                 self.state.set_authoritative_elapsed_for_test(128);
-                Ok(())
+                if self.fail_commit {
+                    Err(SetCommitError::Failed)
+                } else {
+                    Ok(())
+                }
             })
         }
 
@@ -1591,6 +1927,7 @@ mod tests {
             _oid: &'a Oid,
             _value: &'a Value,
         ) -> BoxFuture<'a, SetTestResult> {
+            self.test_calls.fetch_add(1, Ordering::Relaxed);
             let state = self
                 .state
                 .lock()
@@ -1602,93 +1939,104 @@ mod tests {
                 Ok(Box::new(BoundaryPreparedSet {
                     state,
                     commits: self.commits.clone(),
+                    fail_commit: self.fail_commit,
                 }) as Box<dyn PreparedSet>)
             })
         }
     }
 
     #[tokio::test]
-    async fn v3_set_reuses_exact_preflight_across_engine_time_127_to_128_boundary() {
-        use crate::v3::SaltCounter;
+    async fn v3_set_reserves_reply_space_across_engine_time_width_boundary() {
+        use crate::ErrorStatus;
         use crate::v3::encode::encode_v3_response;
 
+        let source = "127.0.0.1:9999".parse().unwrap();
         let engine_id = Bytes::from_static(b"\x80\x00\x00\x00\x01setclock");
         let username = Bytes::from_static(b"setuser");
-        let set_pdu = Pdu::standard(
-            crate::pdu::StandardPduType::SetRequest,
+        let set_pdu = Pdu::set_request(
             91,
-            0,
-            0,
             vec![VarBind::new(
                 oid!(1, 3, 6, 1, 4, 1, 99999, 1, 0),
                 Value::OctetString(Bytes::from(vec![0x5a; 400])),
             )],
         );
-        let expected = encode_v3_response(
-            set_pdu.to_response(Version::V3).unwrap(),
-            1,
-            crate::UDP_RECEIVE_LIMITS.advertised(),
-            SecurityLevel::NoAuthNoPriv,
-            UsmSecurityParams::new(engine_id.clone(), 1, 127, username.clone()).unwrap(),
-            engine_id.clone(),
-            Bytes::new(),
-            None,
-            Some(&SaltCounter::new().unwrap()),
-            None,
-            "127.0.0.1:9999".parse().unwrap(),
-        )
-        .unwrap();
-        let exact_limit = expected.len();
+        let encode_reply = |reply, boots, time| {
+            encode_v3_response(
+                reply,
+                1,
+                crate::UDP_RECEIVE_LIMITS.advertised(),
+                SecurityLevel::NoAuthNoPriv,
+                UsmSecurityParams::new(engine_id.clone(), boots, time, username.clone()).unwrap(),
+                engine_id.clone(),
+                Bytes::new(),
+                None,
+                None,
+                None,
+                source,
+            )
+            .unwrap()
+        };
+        let success = set_pdu.to_response(Version::V3).unwrap();
+        let commit_failed = set_pdu
+            .to_error_response(Version::V3, ErrorStatus::CommitFailed, 1)
+            .unwrap();
+        let too_big = ResponsePdu::too_big(Version::V3, set_pdu.request_id(), Vec::new())
+            .unwrap()
+            .into_raw();
 
-        let handler = Arc::new(BoundarySetHandler {
-            state: Mutex::new(None),
-            commits: Arc::new(AtomicU32::new(0)),
-        });
-        let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
-            .engine_id(engine_id.to_vec())
-            .usm_user(username.clone(), Ok)
-            .unwrap()
-            .max_message_size(exact_limit)
-            .handler(oid!(1, 3, 6, 1, 4, 1, 99999), handler.clone())
-            .without_builtin_handlers()
-            .allow_all_access()
-            .prepare()
-            .await
-            .unwrap()
-            .into_parts();
-        *handler.state.lock().unwrap() = Some(agent.inner.state.clone());
-        agent.inner.state.set_authoritative_elapsed_for_test(127);
+        let initial_size = encode_reply(commit_failed.clone(), 1, 127).len();
+        let max_size = encode_reply(commit_failed.clone(), MAX_ENGINE_TIME, MAX_ENGINE_TIME).len();
+        let error_reply = encode_reply(commit_failed, 1, 128);
+        assert_eq!(error_reply.len(), initial_size + 1);
 
-        let request = build_noauth_pdu(
-            &engine_id,
-            &username,
-            &engine_id,
-            1,
-            127,
-            set_pdu,
-            i32::try_from(exact_limit).unwrap(),
-        );
-        let response = agent
-            .processor()
-            .handle_v3(request, "127.0.0.1:9999".parse().unwrap())
-            .await
-            .unwrap()
-            .expect("the preflight success response must remain sendable after commit");
-
-        assert_eq!(handler.commits.load(Ordering::Relaxed), 1);
-        assert_eq!(response.len(), exact_limit);
-        assert_eq!(response, expected);
-        let decoded = V3Message::decode(response, crate::DecodeConfig::default())
-            .unwrap()
-            .value;
-        assert_eq!(decoded.pdu().unwrap().error_fields(), Some((0, 0)));
-        let usm =
-            UsmSecurityParams::decode(decoded.security_params, crate::DecodeConfig::default())
+        for (limit, fail_commit, callbacks, expected) in [
+            (initial_size, true, 0, encode_reply(too_big, 1, 127)),
+            (max_size, true, 1, error_reply),
+            (max_size, false, 1, encode_reply(success, 1, 128)),
+        ] {
+            let handler = Arc::new(BoundarySetHandler {
+                state: Mutex::new(None),
+                commits: Arc::new(AtomicU32::new(0)),
+                test_calls: AtomicU32::new(0),
+                fail_commit,
+            });
+            let (agent, _runner, _) = Agent::builder()
+                .bind("127.0.0.1:0")
+                .engine_id(engine_id.to_vec())
+                .usm_user(username.clone(), Ok)
                 .unwrap()
-                .value;
-        assert_eq!(usm.engine_time, 127);
-        assert_eq!(agent.snmp_silent_drops(), 0);
+                .max_message_size(limit)
+                .handler(oid!(1, 3, 6, 1, 4, 1, 99999), handler.clone())
+                .without_builtin_handlers()
+                .allow_all_access()
+                .prepare()
+                .await
+                .unwrap()
+                .into_parts();
+            *handler.state.lock().unwrap() = Some(agent.inner.state.clone());
+            agent.inner.state.set_authoritative_elapsed_for_test(127);
+
+            let request = build_noauth_pdu(
+                &engine_id,
+                &username,
+                &engine_id,
+                1,
+                127,
+                set_pdu.clone(),
+                i32::try_from(limit).unwrap(),
+            );
+            let response = agent
+                .processor()
+                .handle_v3(request, source)
+                .await
+                .unwrap()
+                .unwrap();
+
+            assert_eq!(handler.test_calls.load(Ordering::Relaxed), callbacks);
+            assert_eq!(handler.commits.load(Ordering::Relaxed), callbacks);
+            assert_eq!(response, expected);
+            assert_eq!(agent.snmp_silent_drops(), 0);
+        }
     }
 
     /// An empty scopedPDU contextEngineID selects the default (local) context
