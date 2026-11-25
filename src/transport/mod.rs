@@ -1200,6 +1200,7 @@ pub(crate) struct CorrelationEnvelope {
 }
 
 impl CorrelationEnvelope {
+    #[cfg_attr(all(test, async_snmp_no_panic), inline(always))]
     pub(crate) fn parse(data: &[u8]) -> Option<Self> {
         if data.first().copied()? != 0x30 {
             return None;
@@ -1232,6 +1233,7 @@ impl CorrelationEnvelope {
         })
     }
 
+    #[cfg_attr(all(test, async_snmp_no_panic), inline(always))]
     fn community_identity(self, data: &[u8]) -> Option<(Version, &[u8])> {
         if !matches!(self.version, Version::V1 | Version::V2c) {
             return None;
@@ -1249,6 +1251,7 @@ impl CorrelationEnvelope {
         Some((self.version, data.get(pos..community_end)?))
     }
 
+    #[cfg_attr(all(test, async_snmp_no_panic), inline(always))]
     pub(crate) fn request_id(self, data: &[u8]) -> Option<i32> {
         let data = data.get(..self.content_end)?;
         match self.version {
@@ -1293,6 +1296,7 @@ pub(crate) fn extract_request_id(data: &[u8]) -> Option<i32> {
 }
 
 /// Extract msgID from V3 message starting at msgGlobalData position.
+#[cfg_attr(all(test, async_snmp_no_panic), inline(always))]
 fn extract_v3_msg_id(data: &[u8], mut pos: usize) -> Option<i32> {
     // msgGlobalData SEQUENCE
     if *data.get(pos)? != 0x30 {
@@ -1322,6 +1326,7 @@ fn extract_v3_msg_id(data: &[u8], mut pos: usize) -> Option<i32> {
 }
 
 /// Extract `request_id` from V1/V2c message starting at community position.
+#[cfg_attr(all(test, async_snmp_no_panic), inline(always))]
 fn extract_v1v2c_request_id(data: &[u8], mut pos: usize) -> Option<i32> {
     // Community (OCTET STRING)
     if *data.get(pos)? != 0x04 {
@@ -1362,13 +1367,14 @@ fn extract_v1v2c_request_id(data: &[u8], mut pos: usize) -> Option<i32> {
 }
 
 /// Decode a BER-encoded signed integer.
+#[cfg_attr(all(test, async_snmp_no_panic), inline(always))]
 fn decode_ber_signed_integer(bytes: &[u8]) -> i32 {
-    if bytes.is_empty() {
+    let Some(&first) = bytes.first() else {
         return 0;
-    }
+    };
 
     // Sign extend for negative numbers
-    let mut value: i32 = if bytes[0] & 0x80 != 0 { -1 } else { 0 };
+    let mut value: i32 = if first & 0x80 != 0 { -1 } else { 0 };
 
     for &byte in bytes {
         value = (value << 8) | i32::from(byte);
@@ -1381,6 +1387,31 @@ fn decode_ber_signed_integer(bytes: &[u8]) -> i32 {
 mod request_id_tests {
     use super::*;
     use std::sync::atomic::AtomicI32;
+
+    #[cfg(async_snmp_no_panic)]
+    #[test]
+    fn no_panic_wire_parsers() {
+        use std::hint::black_box;
+
+        #[no_panic::no_panic]
+        fn check_ber_length(data: &[u8]) -> Option<(usize, usize)> {
+            parse_ber_length(data)
+        }
+
+        type Correlation<'a> = (Option<(Version, &'a [u8])>, Option<i32>);
+
+        #[no_panic::no_panic]
+        fn check_correlation(data: &[u8]) -> Option<Correlation<'_>> {
+            let envelope = CorrelationEnvelope::parse(data)?;
+            Some((envelope.community_identity(data), envelope.request_id(data)))
+        }
+
+        // The file is just a source of runtime bytes. Its contents are immaterial.
+        let input = std::fs::read("Cargo.toml").expect("read runtime proof input");
+        let data = black_box(input.as_slice());
+        let _ = black_box(check_ber_length(data));
+        let _ = black_box(check_correlation(data));
+    }
 
     /// RFC 1157 and RFC 3412 define request-id/msgID as INTEGER (0..2_147_483_647).
     #[test]

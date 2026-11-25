@@ -166,44 +166,30 @@ pub fn encode_length(len: usize) -> Result<([u8; 5], usize)> {
 /// Returns `None` if the data is empty, uses indefinite form, or contains an
 /// invalid or unsupported encoding. This is the infallible variant for contexts
 /// that use `Option`-based error handling rather than `Result`.
+#[cfg_attr(all(test, async_snmp_no_panic), inline(always))]
 pub(crate) fn parse_ber_length(data: &[u8]) -> Option<(usize, usize)> {
-    if data.is_empty() {
-        return None;
-    }
-
-    let first = data[0];
+    let (&first, remaining) = data.split_first()?;
 
     if first < 0x80 {
-        let len = first as usize;
-        if len > data.len() - 1 {
-            return None;
-        }
-        return Some((len, 1));
+        let len = usize::from(first);
+        return (len <= remaining.len()).then_some((len, 1));
     }
 
-    if first == 0x80 {
-        // Indefinite form - not supported
+    // Reject indefinite form and lengths with more than eight octets.
+    let num_octets = usize::from(first & 0x7F);
+    if !(1..=8).contains(&num_octets) {
         return None;
     }
-
-    // Long form
-    let num_octets = (first & 0x7F) as usize;
-    if num_octets == 0 || num_octets > 8 || data.len() < 1 + num_octets {
-        return None;
-    }
+    let (length, content) = remaining.split_at_checked(num_octets)?;
 
     let mut len: usize = 0;
-    for i in 0..num_octets {
-        len = len.checked_mul(256)?.checked_add(data[1 + i] as usize)?;
+    for &octet in length {
+        len = len.checked_mul(256)?.checked_add(usize::from(octet))?;
     }
 
     // The declared content must fit the enclosing input. Callers can therefore
     // use checked offsets without a second, contradictory global size policy.
-    if len > data.len() - (1 + num_octets) {
-        return None;
-    }
-
-    Some((len, 1 + num_octets))
+    (len <= content.len()).then_some((len, 1 + num_octets))
 }
 
 /// Decode a length from bytes, returning (length, `bytes_consumed`)

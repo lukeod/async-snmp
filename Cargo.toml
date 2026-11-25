@@ -75,10 +75,21 @@ hdrhistogram = "7"
 static_assertions = "1.1"
 tempfile = "3"
 
+[target.'cfg(async_snmp_no_panic)'.dev-dependencies]
+no-panic = "0.1"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(async_snmp_no_panic)'] }
+
 [profile.profiling]
 inherits = "release"
 debug = true
 
+[profile.no-panic]
+inherits = "release"
+lto = "thin"
+overflow-checks = true
+panic = "unwind"
 
 [[bench]]
 name = "ber"
