@@ -34,6 +34,29 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
+  no-panic:
+    name: No-panic wire parsing
+    runs-on: ubuntu-24.04
+    env:
+      RUSTFLAGS: --cfg async_snmp_no_panic
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Run and verify the proof test
+        shell: bash
+        run: |
+          test_name=transport::request_id_tests::no_panic_wire_parsers
+          test_output="$RUNNER_TEMP/no-panic-test.log"
+          cargo test --locked --profile no-panic --no-default-features --lib \
+            "$test_name" -- --exact --color never | tee "$test_output"
+          if ! grep -Fxq "test $test_name ... ok" "$test_output"; then
+            echo "::error::No-panic proof test did not run successfully"
+            exit 1
+          fi
+
   feature-combinations:
     name: Features (${{ matrix.name }})
     runs-on: ubuntu-latest
