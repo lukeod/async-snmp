@@ -118,16 +118,15 @@ async fn run_comparison(num_containers: usize, concurrency_per_target: usize) {
     println!("\n[Comparison]");
     print_comparison(&non_shared_result.stats, &shared_result.stats);
 
+    // Background tasks can close descriptors that were open at baseline.
+    let per_client_fds = non_shared_fds.saturating_sub(baseline_fds);
+    let shared_transport_fds = shared_fds.saturating_sub(baseline_fds);
     println!("\n  FD Usage:");
     println!(
-        "    Per-client: {} FDs ({} per target)",
-        non_shared_fds - baseline_fds,
-        (non_shared_fds - baseline_fds) / targets.len().max(1)
+        "    Per-client: {per_client_fds} FDs ({} per target)",
+        per_client_fds / targets.len().max(1)
     );
-    println!(
-        "    Shared:     {} FDs (1 socket for all targets)",
-        shared_fds - baseline_fds
-    );
+    println!("    Shared:     {shared_transport_fds} FDs (1 socket for all targets)");
 
     // Keep containers alive until end of comparison
     drop(containers);
