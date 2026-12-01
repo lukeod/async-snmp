@@ -815,6 +815,62 @@ async fn v3_discovery_advertises_active_transport_receive_limit() {
     );
 }
 
+#[tokio::test]
+async fn v3_discovery_uses_usm_engine_id_regardless_of_scoped_engine_id() {
+    let level = SecurityLevel::AuthPriv;
+    for context_engine_id in [
+        Bytes::new(),
+        Bytes::from_static(b"\x80\x00\x7e\xd9\x05other-context-engine"),
+    ] {
+        let engine = engine_for(level);
+        let report_engine = engine.clone();
+        let report_context = context_engine_id.clone();
+        let peer = ScriptedV3Peer::udp(
+            engine.clone(),
+            vec![
+                ScriptStep::reply(move |request| {
+                    V3ReplyBuilder::report_to(
+                        request,
+                        &report_engine,
+                        report_oids::unknown_engine_ids(),
+                        1,
+                    )
+                    .context_engine_id(report_context)
+                    .build()
+                }),
+                response_step(engine, "authenticated response"),
+            ],
+        )
+        .await;
+        let log = peer.log();
+        let client = Client::builder(peer.addr(), auth_for(level))
+            .request_timeout(LOOPBACK_TIMEOUT)
+            .retry(Retry::none())
+            .connect()
+            .await
+            .unwrap();
+
+        let result = client
+            .get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0))
+            .await
+            .unwrap_or_else(|error| panic!("discovery context {context_engine_id:?}: {error}"));
+        assert_eq!(
+            result.varbinds[0].value.as_str(),
+            Some("authenticated response")
+        );
+
+        peer.finish().await.unwrap();
+        let requests = log.snapshot();
+        assert_eq!(requests.len(), 2);
+        let request = &requests[1];
+        let scoped = request.scoped_pdu.as_ref().unwrap();
+        assert_eq!(request.usm.engine_id().as_ref(), ENGINE_ID);
+        assert_eq!(scoped.context_engine_id.as_ref(), ENGINE_ID);
+        assert_eq!(scoped.pdu.pdu_type(), async_snmp::PduType::GetRequest);
+        assert_eq!(request.authentication_valid, Some(true));
+    }
+}
+
 type DiscoveryMutation = Box<dyn FnOnce(V3ReplyBuilder) -> V3ReplyBuilder + Send>;
 
 #[tokio::test]
@@ -846,10 +902,6 @@ async fn v3_discovery_rejects_noncanonical_security_and_report_shapes() {
         (
             "privacy parameters",
             Box::new(|reply| reply.priv_params(Bytes::from_static(b"unexpected"))),
-        ),
-        (
-            "context engine ID",
-            Box::new(|reply| reply.context_engine_id(Bytes::from_static(b"wrong-context"))),
         ),
         (
             "context name",

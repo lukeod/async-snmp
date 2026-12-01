@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- SNMPv3 client discovery accepts Reports with an empty or different scoped
+  `contextEngineID` and learns the authoritative engine ID from USM (#47).
 - SNMPv2c and SNMPv3 agents check that SET replies have room for the largest
   legal error fields before invoking any handlers. SNMPv3 also reserves room
   for the widest USM clock fields. A SET near the size limit can receive

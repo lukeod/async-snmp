@@ -668,9 +668,9 @@ impl<T: RequestTransport> Client<T> {
             return Err(malformed());
         }
 
-        if scoped_pdu.context_engine_id != *discovered.engine_id()
-            || !scoped_pdu.context_name.is_empty()
-        {
+        // RFC 3414 section 4 learns the authoritative engine ID from USM.
+        // Some agents echo the probe's empty contextEngineID in the Report.
+        if !scoped_pdu.context_name.is_empty() {
             return Err(malformed());
         }
 
