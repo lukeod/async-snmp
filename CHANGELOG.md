@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.1] - 2026-12-01
+
 ### Fixed
 
 - SNMPv3 client discovery accepts Reports with an empty or different scoped
@@ -1175,7 +1177,8 @@ To upgrade from v0.18, see the [v0.19 migration guide].
 - Zero-copy BER encoding/decoding
 - CLI utilities: `asnmp-get`, `asnmp-walk`, `asnmp-set`
 
-[Unreleased]: https://github.com/lukeod/async-snmp/compare/v0.19.0...HEAD
+[Unreleased]: https://github.com/lukeod/async-snmp/compare/v0.19.1...HEAD
+[0.19.1]: https://github.com/lukeod/async-snmp/compare/v0.19.0...v0.19.1
 [0.19.0]: https://github.com/lukeod/async-snmp/compare/v0.18.1...v0.19.0
 [0.18.1]: https://github.com/lukeod/async-snmp/compare/v0.18.0...v0.18.1
 [0.18.0]: https://github.com/lukeod/async-snmp/compare/v0.17.0...v0.18.0
