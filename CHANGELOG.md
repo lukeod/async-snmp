@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- SNMPv3 client discovery accepts Reports with an empty or different scoped
+  `contextEngineID` and learns the authoritative engine ID from USM (#47).
+
 ## [0.19.0] - 2026-11-25
 
 To upgrade from v0.18, see the [v0.19 migration guide].
