@@ -75,6 +75,7 @@ pub(crate) struct LocalEngineInner {
     pub(crate) snmp_invalid_msgs: Arc<AtomicU32>,
     pub(crate) snmp_unknown_security_models: Arc<AtomicU32>,
     pub(crate) snmp_silent_drops: Arc<AtomicU32>,
+    pub(crate) snmp_unknown_pdu_handlers: AtomicU32,
     #[cfg(feature = "agent")]
     pub(crate) snmp_unknown_contexts: AtomicU32,
     pub(crate) health: tokio::sync::watch::Sender<LocalEngineHealth>,
@@ -150,6 +151,7 @@ impl LocalEngine {
                 snmp_invalid_msgs: Arc::new(AtomicU32::new(0)),
                 snmp_unknown_security_models: Arc::new(AtomicU32::new(0)),
                 snmp_silent_drops: Arc::new(AtomicU32::new(0)),
+                snmp_unknown_pdu_handlers: AtomicU32::new(0),
                 #[cfg(feature = "agent")]
                 snmp_unknown_contexts: AtomicU32::new(0),
                 health: tokio::sync::watch::channel(LocalEngineHealth::Healthy).0,
@@ -308,6 +310,11 @@ impl LocalEngine {
     /// Current shared authoritative persistence health.
     pub fn health(&self) -> LocalEngineHealth {
         *self.inner.health.borrow()
+    }
+
+    /// Sample the shared snmpUnknownPDUHandlers counter (1.3.6.1.6.3.11.2.1.3.0).
+    pub fn snmp_unknown_pdu_handlers(&self) -> u32 {
+        self.inner.snmp_unknown_pdu_handlers.load(Ordering::Relaxed)
     }
 
     /// Sample the shared local USM statistics without exposing mutable counters.

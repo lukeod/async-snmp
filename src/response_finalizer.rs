@@ -138,10 +138,8 @@ pub(crate) fn finalize_too_big(
     }
 }
 
-/// Apply the exact local/originator limit to a Report whose PDU class could not
-/// be recovered during security processing. Such a Report has no confirmed
-/// request from which to construct an alternate Response and never affects
-/// `snmpSilentDrops`.
+/// Apply the exact local/originator limit to a Report. Oversized Reports
+/// have no alternate Response and do not affect `snmpSilentDrops`.
 pub(crate) fn finalize_report(
     report: Bytes,
     local_limit: usize,

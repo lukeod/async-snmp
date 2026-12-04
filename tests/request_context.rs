@@ -224,6 +224,7 @@ async fn agent_captures_complete_v3_contexts_at_every_security_level() {
     let agent = Agent::builder()
         .bind("127.0.0.1:0")
         .authoritative_engine(engine)
+        .command_context(CONTEXT_NAME)
         .usm_user(USERNAME, |user| {
             user.auth_priv(
                 AuthProtocol::Sha256,
@@ -313,6 +314,33 @@ async fn agent_captures_complete_v3_contexts_at_every_security_level() {
         );
     }
 
+    for config in [
+        async_snmp::UsmConfig::new(USERNAME)
+            .auth(AuthProtocol::Sha256, AUTH_PASSWORD)
+            .unwrap(),
+        async_snmp::UsmConfig::new(USERNAME)
+            .auth_priv(
+                AuthProtocol::Sha256,
+                AUTH_PASSWORD,
+                PrivProtocol::Aes128,
+                PRIV_PASSWORD,
+            )
+            .unwrap(),
+    ] {
+        let client = Client::builder(agent.address, config.context_name("tenant-undeclared"))
+            .build_with(&transport)
+            .await
+            .unwrap();
+        let error = client.get(&test_oid()).await.unwrap_err();
+        assert!(
+            matches!(*error, async_snmp::Error::Report { ref status, .. }
+                if matches!(status.as_ref(), async_snmp::v3::ReportStatus::Other { oid, .. }
+                    if *oid == oid!(1, 3, 6, 1, 6, 3, 12, 1, 5, 0))
+            ),
+            "{error:?}"
+        );
+    }
+    assert!(agent.capture.0.lock().unwrap().is_empty());
     transport.control().shutdown().await;
     agent.stop().await;
 }

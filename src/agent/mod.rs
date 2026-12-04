@@ -556,6 +556,7 @@ pub struct AgentBuilder {
     communities: Vec<crate::Community>,
     usm_users: HashMap<Bytes, UsmUser>,
     security_context: Option<crate::UsmSecurityContext>,
+    command_contexts: HashSet<Bytes>,
     handlers: Vec<RegisteredHandler>,
     local_engine: Option<crate::LocalEngine>,
     authoritative_engine: Option<AuthoritativeEngine>,
@@ -610,6 +611,7 @@ struct ValidatedAgentBuilder {
     usm: ValidatedAuthoritativeUsm,
     security_context: Option<crate::UsmSecurityContext>,
     local_engine: Option<crate::LocalEngine>,
+    command_contexts: HashSet<Bytes>,
     handlers: Vec<RegisteredHandler>,
     max_message_size: usize,
     decode_config: crate::DecodeConfig,
@@ -767,6 +769,7 @@ impl AgentBuilder {
             communities: Vec::new(),
             usm_users: HashMap::new(),
             security_context: None,
+            command_contexts: HashSet::new(),
             handlers: Vec::new(),
             local_engine: None,
             authoritative_engine: None,
@@ -938,6 +941,17 @@ impl AgentBuilder {
         }
         self.usm_users.insert(username_bytes, config);
         Ok(self)
+    }
+
+    /// Register a named SNMPv3 command context served by the configured handlers.
+    ///
+    /// The empty context is always available. Declare each additional name,
+    /// including those covered by a VACM prefix rule. Handlers receive the
+    /// requested name through [`RequestContext`].
+    #[must_use]
+    pub fn command_context(mut self, name: impl Into<Bytes>) -> Self {
+        self.command_contexts.insert(name.into());
+        self
     }
 
     /// Select shared inbound USM credentials and remote timeliness state.
@@ -1625,6 +1639,7 @@ impl AgentBuilder {
             security_context,
             communities: config.communities,
             handlers: config.handlers,
+            command_contexts: config.command_contexts,
             max_message_size: config.max_message_size,
             decode_config: config.decode_config,
             concurrency_limit: config.concurrency_limit,
@@ -1972,6 +1987,7 @@ impl AgentBuilder {
             security_context: self.security_context,
             local_engine: self.local_engine,
             handlers: self.handlers,
+            command_contexts: self.command_contexts,
             max_message_size: self.max_message_size,
             decode_config: self.decode_config,
             concurrency_limit,
@@ -2178,6 +2194,7 @@ pub(crate) struct AgentInner {
     task_changed: Arc<tokio::sync::Notify>,
     pub(crate) communities: Vec<crate::Community>,
     pub(crate) security_context: crate::UsmSecurityContext,
+    command_contexts: HashSet<Bytes>,
     pub(crate) handlers: Vec<RegisteredHandler>,
     pub(crate) state: Arc<AgentState>,
     /// Serializes complete SET transactions without restricting retrieval.
@@ -2437,7 +2454,7 @@ impl Agent {
     /// (RFC 3412 Section 7.1). It includes Informs handled by a notification
     /// receiver that shares the engine.
     ///
-    /// OID: 1.3.6.1.6.3.11.2.1.3
+    /// OID: 1.3.6.1.2.1.11.30
     #[must_use]
     pub fn snmp_silent_drops(&self) -> u32 {
         self.inner
@@ -2448,10 +2465,13 @@ impl Agent {
             .load(Ordering::Relaxed)
     }
 
-    /// Returns the snmpUnknownContexts counter value.
-    ///
-    /// This counter tracks command-role requests whose scopedPDU contextEngineID
-    /// names an unsupported context engine. Those requests receive a Report PDU.
+    /// Returns snmpUnknownPDUHandlers for this local engine.
+    #[must_use]
+    pub fn snmp_unknown_pdu_handlers(&self) -> u32 {
+        self.inner.state.local_engine.snmp_unknown_pdu_handlers()
+    }
+
+    /// Returns snmpUnknownContexts for command requests with undeclared context names.
     ///
     /// OID: 1.3.6.1.6.3.12.1.5
     #[must_use]

@@ -378,12 +378,13 @@ async fn v2c_command_role_ignores_informs_with_read_only_vacm() {
 }
 
 fn v3_input(local: &LocalEngine, username: &str, request: Pdu) -> ProcessingInput {
-    v3_input_with_context(local, username, local.engine_id(), request)
+    v3_input_with_scope(local, username, local.engine_id(), Bytes::new(), request)
 }
-fn v3_input_with_context(
+fn v3_input_with_scope(
     local: &LocalEngine,
     username: &str,
     context_engine: &[u8],
+    context_name: Bytes,
     request: Pdu,
 ) -> ProcessingInput {
     let (boots, time) = local.current_boots_time().unwrap();
@@ -404,7 +405,7 @@ fn v3_input_with_context(
         usm.encode().unwrap(),
         ScopedPdu::new(
             Bytes::copy_from_slice(context_engine),
-            Bytes::new(),
+            context_name,
             request,
         ),
     )
@@ -424,8 +425,9 @@ fn v3_pdu(bytes: Bytes) -> Pdu {
 }
 
 #[tokio::test]
-async fn v3_command_role_ignores_informs_before_scoped_context_checks() {
+async fn v3_command_role_reports_unregistered_engine_and_pdu_type_after_usm() {
     let local = local_engine();
+    let _registration = local.register_receive_capacity(limits().receive().advertised());
     let context = UsmSecurityContext::new([UsmUserEntry::new(UsmUser::new("user"))]).unwrap();
     let processor = CommandProcessor::builder()
         .local_engine(local.clone())
@@ -433,30 +435,195 @@ async fn v3_command_role_ignores_informs_before_scoped_context_checks() {
         .allow_all_access()
         .build()
         .unwrap();
-    let _registration = local.register_receive_capacity(limits().receive().advertised());
-    let foreign_context = b"foreign-context-engine";
-    for context_engine in [local.engine_id(), foreign_context] {
-        let input = v3_input_with_context(&local, "user", context_engine, inform(Version::V3));
-        assert!(processor.process(input).await.unwrap().is_none());
+    let foreign_engine = b"foreign-context-engine";
+    let pdu_handler_oid = oid!(1, 3, 6, 1, 6, 3, 11, 2, 1, 3, 0);
+    for (counter, engine, request) in [
+        (1, local.engine_id(), inform(Version::V3)),
+        (2, foreign_engine.as_slice(), inform(Version::V3)),
+        (3, foreign_engine.as_slice(), get(Version::V3)),
+    ] {
+        let request_id = request.request_id();
+        let input = v3_input_with_scope(
+            &local,
+            "user",
+            engine,
+            Bytes::from_static(b"unregistered"),
+            request,
+        );
+        let response = processor.process(input).await.unwrap().unwrap();
+        let decoded = V3Message::decode(response.bytes, async_snmp::DecodeConfig::DEFAULT)
+            .unwrap()
+            .value;
+        let scoped = decoded.scoped_pdu().unwrap();
+        assert_eq!(scoped.context_engine_id, local.engine_id());
+        assert!(scoped.context_name.is_empty());
+        assert_eq!(scoped.pdu.request_id(), request_id);
+        assert_eq!(decoded.msg_id(), 71);
+        assert_eq!(
+            async_snmp::v3::classify_report(&scoped.pdu).unwrap(),
+            async_snmp::v3::ReportStatus::Other {
+                oid: pdu_handler_oid.clone(),
+                value: Value::Counter32(counter),
+            }
+        );
     }
 
-    let unknown_user =
-        v3_input_with_context(&local, "unknown", foreign_context, inform(Version::V3));
+    let trap = NotificationPdu::trap_v2(
+        Version::V3,
+        12,
+        0,
+        &async_snmp::notification::oids::cold_start(),
+        vec![],
+    )
+    .unwrap()
+    .into_raw();
+    // Even a reportableFlag set on an unconfirmed PDU cannot elicit a Report.
+    assert!(
+        processor
+            .process(v3_input(&local, "user", trap))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(local.snmp_unknown_pdu_handlers(), 4);
+    let unknown_user = v3_input_with_scope(
+        &local,
+        "unknown",
+        foreign_engine,
+        Bytes::new(),
+        inform(Version::V3),
+    );
     let response = processor.process(unknown_user).await.unwrap().unwrap();
     assert_eq!(
         async_snmp::v3::classify_report(&v3_pdu(response.bytes)).unwrap(),
         async_snmp::v3::ReportStatus::UnknownUserName { counter: 1 }
     );
+    assert_eq!(local.snmp_unknown_pdu_handlers(), 4);
 
-    let query = v3_input_with_context(&local, "user", foreign_context, get(Version::V3));
-    let response = processor.process(query).await.unwrap().unwrap();
+    let read_counter = RequestPdu::get(Version::V3, 14, &[pdu_handler_oid])
+        .unwrap()
+        .into_raw();
+    let response = processor
+        .process(v3_input(&local, "user", read_counter))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(
-        async_snmp::v3::classify_report(&v3_pdu(response.bytes)).unwrap(),
-        async_snmp::v3::ReportStatus::Other {
-            oid: oid!(1, 3, 6, 1, 6, 3, 12, 1, 5, 0),
-            value: Value::Counter32(1),
-        }
+        v3_pdu(response.bytes).varbinds()[0].value,
+        Value::Counter32(4)
     );
+}
+
+#[tokio::test]
+async fn named_context_existence_precedes_vacm_and_set_preflight() {
+    use async_snmp::handler::SecurityModel;
+
+    let state = Arc::new(State::default());
+    let local = local_engine();
+    let _registration = local.register_receive_capacity(limits().receive().advertised());
+    let context = UsmSecurityContext::new([
+        UsmUserEntry::new(UsmUser::new("user")),
+        UsmUserEntry::new(UsmUser::new("unmapped")),
+    ])
+    .unwrap();
+    let processor = CommandProcessor::builder()
+        .local_engine(local.clone())
+        .security_context(context)
+        .command_context("tenants/known")
+        .max_message_size(250)
+        .handler(prefix(), Arc::new(Handler(state.clone())))
+        .vacm(|vacm| {
+            vacm.group("user", SecurityModel::Usm, "members")
+                .access(
+                    "members",
+                    SecurityModel::Usm,
+                    SecurityLevel::NoAuthNoPriv,
+                    |a| {
+                        a.context_prefix("tenants/")
+                            .context_match_prefix()
+                            .read_view("objects")
+                            .write_view("objects")
+                    },
+                )
+                .view("objects", |view| view.include(prefix()))
+        })
+        .build()
+        .unwrap();
+
+    let input = |user, name: Bytes, request| v3_input_with_scope(&local, user, b"", name, request);
+    let unknown_oid = oid!(1, 3, 6, 1, 6, 3, 12, 1, 5, 0);
+    for (counter, user, request) in [
+        (
+            1,
+            "user",
+            set(Version::V3, Value::OctetString(vec![b'x'; 400].into())),
+        ),
+        (2, "unmapped", get(Version::V3)),
+    ] {
+        let name = Bytes::from_static(b"tenants/undeclared");
+        let reply = processor
+            .process(input(user, name.clone(), request))
+            .await
+            .unwrap()
+            .unwrap();
+        let decoded = V3Message::decode(reply.bytes, async_snmp::DecodeConfig::DEFAULT)
+            .unwrap()
+            .value;
+        let scoped = decoded.scoped_pdu().unwrap();
+        assert_eq!(scoped.context_name, name);
+        assert_eq!(
+            async_snmp::v3::classify_report(&scoped.pdu).unwrap(),
+            async_snmp::v3::ReportStatus::Other {
+                oid: unknown_oid.clone(),
+                value: Value::Counter32(counter)
+            }
+        );
+    }
+    let name = Bytes::from_static(b"tenants/undeclared");
+    let probe = || input("user", name.clone(), get(Version::V3));
+    let report = processor.process(probe()).await.unwrap().unwrap();
+    let decoded = V3Message::decode(report.bytes.clone(), async_snmp::DecodeConfig::DEFAULT)
+        .unwrap()
+        .value;
+    let scoped = decoded.scoped_pdu().unwrap();
+    let fallback = async_snmp::ResponsePdu::too_big(Version::V3, scoped.pdu.request_id(), vec![])
+        .unwrap()
+        .into_raw();
+    let fallback = V3Message::new(
+        decoded.global_data().clone(),
+        decoded.security_params().clone(),
+        ScopedPdu::new(
+            scoped.context_engine_id.clone(),
+            scoped.context_name.clone(),
+            fallback,
+        ),
+    )
+    .unwrap()
+    .encode()
+    .unwrap();
+    let limit = fallback.len();
+    assert!(report.bytes.len() > limit);
+    let (packet, limits) = probe().into_parts();
+    let capped = ProcessingInput::new(
+        packet,
+        ProcessingLimits::new(limits.receive(), limit).unwrap(),
+    )
+    .unwrap();
+    assert!(processor.process(capped).await.unwrap().is_none());
+    assert_eq!(state.tests.load(Ordering::SeqCst), 0);
+    assert_eq!(state.gets.load(Ordering::SeqCst), 0);
+    let reply = processor
+        .process(input(
+            "user",
+            Bytes::from_static(b"tenants/known"),
+            get(Version::V3),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(v3_pdu(reply.bytes).varbinds()[0].value, Value::Integer(42));
+    assert_eq!(state.gets.load(Ordering::SeqCst), 1);
+    assert_eq!(local.snmp_unknown_pdu_handlers(), 0);
 }
 
 #[tokio::test]

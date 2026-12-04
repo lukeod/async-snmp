@@ -9,6 +9,7 @@ pub struct CommandProcessorBuilder {
     local_engine: Option<crate::LocalEngine>,
     security_context: Option<crate::UsmSecurityContext>,
     communities: Vec<crate::Community>,
+    command_contexts: HashSet<Bytes>,
     handlers: Vec<RegisteredHandler>,
     authorization: AgentAuthorization,
     max_message_size: usize,
@@ -24,6 +25,7 @@ impl Default for CommandProcessorBuilder {
             local_engine: None,
             security_context: None,
             communities: Vec::new(),
+            command_contexts: HashSet::new(),
             handlers: Vec::new(),
             authorization: AgentAuthorization::Unset,
             max_message_size: crate::MESSAGE_SIZE_MAXIMUM,
@@ -54,6 +56,17 @@ impl CommandProcessorBuilder {
     /// community requests are rejected.
     pub fn community(mut self, community: impl Into<crate::Community>) -> Self {
         self.communities.push(community.into());
+        self
+    }
+
+    /// Register a named SNMPv3 command context served by the configured handlers.
+    ///
+    /// The empty context is always available. Declare each additional name,
+    /// including those covered by a VACM prefix rule. Handlers receive the
+    /// requested name through [`RequestContext`].
+    #[must_use]
+    pub fn command_context(mut self, name: impl Into<Bytes>) -> Self {
+        self.command_contexts.insert(name.into());
         self
     }
 
@@ -171,6 +184,7 @@ impl CommandProcessorBuilder {
             security_context: self.security_context.unwrap_or_default(),
             communities: self.communities,
             handlers: self.handlers,
+            command_contexts: self.command_contexts,
             authorization: self.authorization,
             max_message_size: self.max_message_size,
             decode_config: self.decode_config,
@@ -534,6 +548,7 @@ pub(super) struct ApplicationConfig {
     pub security_context: crate::UsmSecurityContext,
     pub communities: Vec<crate::Community>,
     pub handlers: Vec<RegisteredHandler>,
+    pub command_contexts: HashSet<Bytes>,
     pub authorization: AgentAuthorization,
     pub max_message_size: usize,
     pub decode_config: crate::DecodeConfig,
@@ -599,6 +614,7 @@ pub(super) fn prepare_application(mut config: ApplicationConfig) -> Result<Arc<A
         communities: config.communities,
         security_context,
         handlers: config.handlers,
+        command_contexts: config.command_contexts,
         state,
         set_coordinator: tokio::sync::Mutex::new(()),
         concurrency_limit: config.concurrency_limit,

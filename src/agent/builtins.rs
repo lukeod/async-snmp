@@ -207,11 +207,11 @@ impl MibHandler for UsmStatsHandler {
 
 /// Handler for the snmpMPDStats group (1.3.6.1.6.3.11.2.1).
 ///
-/// Exposes two read-only Counter32 scalars:
+/// Exposes three read-only Counter32 scalars:
 /// - snmpUnknownSecurityModels (.1.0)
 /// - snmpInvalidMsgs (.2.0)
+/// - snmpUnknownPDUHandlers (.3.0)
 ///
-/// Note: snmpUnknownPDUHandlers (.3.0) is not tracked by the agent.
 /// snmpSilentDrops lives in SNMPv2-MIB (1.3.6.1.2.1.11.30), not here.
 pub(crate) struct MpdStatsHandler {
     pub(crate) state: Arc<AgentState>,
@@ -230,6 +230,9 @@ impl MpdStatsHandler {
             )),
             2 => Some(Value::Counter32(
                 engine.snmp_invalid_msgs.load(Ordering::Relaxed),
+            )),
+            3 => Some(Value::Counter32(
+                self.state.local_engine.snmp_unknown_pdu_handlers(),
             )),
             _ => None,
         }
@@ -266,7 +269,7 @@ impl MibHandler for MpdStatsHandler {
     ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
         Box::pin(async move {
             let prefix = Self::prefix();
-            for col in 1..=2u32 {
+            for col in 1..=3u32 {
                 let scalar_oid = prefix.child(col).child(0);
                 if oid < &scalar_oid {
                     let value = self.get_column_value(col).unwrap();
@@ -300,6 +303,10 @@ mod tests {
             .authoritative_elapsed_override
             .store(12345, Ordering::Relaxed);
         engine.inner.snmp_invalid_msgs.store(10, Ordering::Relaxed);
+        engine
+            .inner
+            .snmp_unknown_pdu_handlers
+            .store(31, Ordering::Relaxed);
         engine
             .inner
             .snmp_unknown_security_models
@@ -527,9 +534,10 @@ mod tests {
         let ctx = test_ctx();
         let prefix = oid!(1, 3, 6, 1, 6, 3, 11, 2, 1);
 
-        let expected: [(u32, u32); 2] = [
+        let expected = [
             (1, 20), // unknownSecurityModels
             (2, 10), // invalidMsgs
+            (3, 31), // unknownPDUHandlers
         ];
 
         for (col, expected_val) in &expected {
@@ -553,9 +561,8 @@ mod tests {
             state: test_state(),
         };
         let ctx = test_ctx();
-        // Column 3 (snmpUnknownPDUHandlers) is not tracked
         let result = handler
-            .get(&ctx, &oid!(1, 3, 6, 1, 6, 3, 11, 2, 1, 3, 0))
+            .get(&ctx, &oid!(1, 3, 6, 1, 6, 3, 11, 2, 1, 4, 0))
             .await
             .unwrap();
         assert!(matches!(result, GetResult::NoSuchObject));
@@ -575,6 +582,6 @@ mod tests {
             count += 1;
             current = vb.oid;
         }
-        assert_eq!(count, 2, "should walk through all 2 mpdStats counters");
+        assert_eq!(count, 3);
     }
 }

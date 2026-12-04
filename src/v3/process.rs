@@ -129,8 +129,7 @@ impl UsmFailure {
     }
 }
 
-/// RFC 3412 MPD statistics counters. Only the agent exposes the MPD MIB;
-/// the notification receiver passes `None`.
+/// RFC 3412 MPD statistics checked during initial message processing.
 pub(crate) struct MpdCounters<'a> {
     /// snmpInvalidMsgs (1.3.6.1.6.3.11.2.1.2)
     pub(crate) invalid_msgs: &'a AtomicU32,
@@ -141,15 +140,12 @@ pub(crate) struct MpdCounters<'a> {
 /// Receiving role for [`process_prepared_v3_inbound`], carrying the differences the
 /// RFC assigns to each engine role.
 pub(crate) enum V3Role<'a> {
-    /// Authoritative engine (agent): only messages under its own engine ID
-    /// are accepted (RFC 3414 Section 3.2 Step 3), timeliness is Step 7a
-    /// against its own boots/time.
-    #[cfg(any(feature = "agent", test))]
+    /// Exercise authoritative-only USM processing in isolation.
+    #[cfg(test)]
     Authoritative,
-    /// Non-authoritative receiver (notification receiver): messages under
-    /// its own engine ID (informs) use Step 7a; messages under a remote
-    /// authoritative engine ID (traps) use Step 7b against per-engine state
-    /// seeded from the first authenticated message.
+    /// Process USM before selecting a command or notification application.
+    /// Local authority uses Step 7a. Traps from a remote authoritative engine
+    /// use Step 7b against that engine's timeliness state.
     Receiver(&'a super::UsmSecurityContext),
     /// An endpoint answering discovery before selecting an application.
     Unclaimed,
@@ -193,6 +189,113 @@ pub(crate) struct V3InboundMessage {
     pub(crate) security_level: SecurityLevel,
     pub(crate) derived_keys: DerivedKeys,
     pub(crate) decode_anomalies: Vec<crate::DecodeAnomaly>,
+}
+
+/// Report status produced by MPD or an application after successful USM.
+pub(crate) enum DispatchFailure {
+    UnknownPduHandler,
+    #[cfg(feature = "agent")]
+    UnknownContext,
+}
+
+impl DispatchFailure {
+    pub(crate) fn report(
+        self,
+        engine: &super::LocalEngine,
+        inbound: &V3InboundMessage,
+        limits: crate::transport::ProcessingLimits,
+        local_limit: usize,
+        source: SocketAddr,
+    ) -> Result<Option<Bytes>> {
+        use crate::pdu::ResponsePdu;
+        use crate::v3::encode::{DesResponseSalt, encode_v3_response, v3_response_encoded_size};
+
+        let (counter, oid, context_name) = match self {
+            Self::UnknownPduHandler => (
+                &engine.inner.snmp_unknown_pdu_handlers,
+                crate::oid!(1, 3, 6, 1, 6, 3, 11, 2, 1, 3, 0),
+                Bytes::new(),
+            ),
+            #[cfg(feature = "agent")]
+            Self::UnknownContext => (
+                &engine.inner.snmp_unknown_contexts,
+                crate::oid!(1, 3, 6, 1, 6, 3, 12, 1, 5, 0),
+                inbound.scoped_pdu.context_name.clone(),
+            ),
+        };
+        let value = counter.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+
+        // RFC 3412 §7.1 step 3 uses the decoded PDU's Confirmed class,
+        // independently of the original reportableFlag.
+        if !inbound.scoped_pdu.pdu.pdu_type().is_confirmed() {
+            return Ok(None);
+        }
+
+        let (boots, time) = engine.current_boots_time()?;
+        if inbound.security_level.requires_auth() && boots == super::MAX_ENGINE_TIME {
+            return Ok(None);
+        }
+
+        // Explicit status overrides under §7.1 step 3d retain the validated
+        // security level and place the Report in the reporting engine's scope.
+        let context_engine_id = engine.inner.engine_id.clone();
+        let usm = UsmSecurityParams::new(
+            context_engine_id.clone(),
+            boots,
+            time,
+            inbound.usm_params.username.clone(),
+        )?;
+        let pdu = ResponsePdu::report(
+            inbound.scoped_pdu.pdu.request_id(),
+            vec![crate::VarBind::new(oid, crate::Value::Counter32(value))],
+        )?
+        .into_raw();
+        let receive_capacity = limits.receive().advertised();
+        let originator_limit = Some(inbound.global_data.msg_max_size.as_usize());
+        let local_limit = local_limit.min(limits.send());
+        let derived_keys = Some(&inbound.derived_keys);
+        let size = v3_response_encoded_size(
+            pdu.standard_encoded_size(),
+            &inbound.global_data,
+            receive_capacity,
+            &usm,
+            (&context_engine_id, &context_name),
+            derived_keys,
+            source,
+        )?;
+        if size > crate::response_finalizer::effective_limit(local_limit, originator_limit) {
+            return Ok(None);
+        }
+
+        if inbound.security_level.requires_priv()
+            && inbound
+                .derived_keys
+                .priv_key
+                .as_ref()
+                .is_some_and(|key| !key.protocol().is_des_family())
+        {
+            engine.ensure_salt_counter(super::SaltCounter::new)?;
+        }
+        let des_state = engine.des_salt_state();
+        let bytes = encode_v3_response(
+            pdu,
+            inbound.global_data.msg_id,
+            receive_capacity,
+            inbound.security_level,
+            usm,
+            context_engine_id,
+            context_name,
+            derived_keys,
+            engine.salt_counter().as_deref(),
+            des_state.as_ref().map(DesResponseSalt::State),
+            source,
+        )?;
+        Ok(crate::response_finalizer::finalize_report(
+            bytes,
+            local_limit,
+            originator_limit,
+        ))
+    }
 }
 
 /// Outcome of inbound USM processing.

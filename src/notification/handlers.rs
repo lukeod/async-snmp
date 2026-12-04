@@ -28,6 +28,14 @@ impl NotificationRole {
                 }
                 Ok(None)
             }
+            NotificationProcessResult::UnknownPduHandler { report } => {
+                if let Some(report) = report
+                    && let Err(error) = self.send_response(report, &route).await
+                {
+                    tracing::debug!(target: "async_snmp::notification", { snmp.source = %source, error = %error }, "failed to send MPD Report");
+                }
+                Ok(None)
+            }
             NotificationProcessResult::UsmFailed { failure, report } => {
                 tracing::warn!(target: "async_snmp::notification", { snmp.source = %source, snmp.failure = ?failure }, "USM processing failed for inbound message");
                 if let Some(report) = report

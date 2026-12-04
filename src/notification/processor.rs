@@ -15,7 +15,7 @@ use crate::message::{CommunityMessage, CommunityPdu};
 use crate::pdu::{Pdu, PduType, ResponsePdu};
 use crate::response_finalizer::effective_limit;
 use crate::v3::process::{
-    MpdCounters, UsmFailure, V3Inbound, V3InboundMessage, V3LocalContext, V3Role,
+    DispatchFailure, MpdCounters, UsmFailure, V3Inbound, V3InboundMessage, V3LocalContext, V3Role,
     process_prepared_v3_inbound,
 };
 use crate::{
@@ -199,8 +199,8 @@ impl std::fmt::Debug for NotificationProcessor {
     }
 }
 
-/// Protocol outcome for one complete input. Security failures retain any Report
-/// bytes alongside their indication; callers decide whether to send them.
+/// Protocol outcome for one complete input. Security and dispatch failures
+/// retain eligible Report bytes for sending on the input route.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum NotificationProcessResult {
@@ -215,6 +215,11 @@ pub enum NotificationProcessResult {
     },
     /// The input was filtered by notification processing or the admission policy.
     Rejected,
+    /// MPD found no application registered for the SNMPv3 PDU.
+    UnknownPduHandler {
+        /// An encoded Report when the PDU class and response size permit one.
+        report: Option<Bytes>,
+    },
     /// Failed USM processing; the corresponding local counter was incremented.
     UsmFailed {
         /// Specific failed USM step.
@@ -587,12 +592,24 @@ impl NotificationProcessor {
                 V3Inbound::Message(inbound) => {
                     let scoped = &inbound.scoped_pdu;
                     let pdu = &scoped.pdu;
-                    if !matches!(pdu.pdu_type(), PduType::TrapV2 | PduType::InformRequest)
-                        || (pdu.pdu_type() == PduType::InformRequest
+                    if matches!(pdu.pdu_type(), PduType::Response | PduType::Report)
+                        || (pdu.is_confirmed()
                             && inbound.usm_params.engine_id.as_ref()
                                 != self.inner.local_engine.engine_id())
                     {
                         return Ok(NotificationProcessResult::Rejected);
+                    }
+                    // Trap and Inform registrations accept any scoped engine
+                    // and name, independently of the authoritative USM engine.
+                    if !matches!(pdu.pdu_type(), PduType::TrapV2 | PduType::InformRequest) {
+                        let report = DispatchFailure::UnknownPduHandler.report(
+                            &self.inner.local_engine,
+                            &inbound,
+                            limits,
+                            self.inner.max_message_size,
+                            info.peer_addr(),
+                        )?;
+                        return Ok(NotificationProcessResult::UnknownPduHandler { report });
                     }
                     let (uptime, trap_oid, varbinds) =
                         extract_notification_varbinds(pdu, self.inner.varbind_validation)?;

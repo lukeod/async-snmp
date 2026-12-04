@@ -21,7 +21,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `NotificationSinkSummary` exposes both security levels. Update exhaustive
   `SinkSkipReason` matches for `OperationNotConfigured`.
 
+- Named SNMPv3 command contexts require explicit `command_context` registration
+  on the agent or command processor. Declare every served name, including
+  names admitted by VACM prefix rules. The empty context remains available.
+
 ### Fixed
+
+- SNMPv3 commands and notifications with no registered application increment
+  `snmpUnknownPDUHandlers`. Commands with an undeclared context name increment
+  `snmpUnknownContexts` before VACM. Confirmed PDUs receive a Report when it fits.
 
 - SNMPv2c and SNMPv3 agents check that SET replies have room for the largest
   legal error fields before invoking any handlers. SNMPv3 also reserves room

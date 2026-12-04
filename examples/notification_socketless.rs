@@ -127,6 +127,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .and_then(EncodedInformResponse::into_bytes)
                 }
                 Ok(NotificationProcessResult::InformTooBig { response }) => response,
+                Ok(NotificationProcessResult::UnknownPduHandler { report }) => report,
                 Ok(NotificationProcessResult::UsmFailed { failure, report }) => {
                     eprintln!("USM failure: {failure:?}");
                     report // Reports are protocol results, independent of persistence.

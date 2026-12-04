@@ -783,3 +783,91 @@ async fn connection_limit_is_shared_and_released_when_a_session_ends() {
         .unwrap();
     agent.shutdown().await.unwrap();
 }
+
+#[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
+#[tokio::test]
+async fn command_listeners_count_enrolled_remote_traps_without_reporting() {
+    use async_snmp::message::{MsgFlags, MsgGlobalData, ScopedPdu, V3Message};
+    use async_snmp::v3::{UsmSecurityParams, auth::authenticate_message};
+    use async_snmp::{
+        AuthProtocol, MessageSize, NotificationPdu, SecurityLevel, UsmConfig, UsmSecurityContext,
+        UsmUserEntry, Version,
+    };
+    use tokio::io::AsyncReadExt;
+
+    let sender_id = "remote-trap-sender";
+    let config = UsmConfig::new("trapuser")
+        .auth(AuthProtocol::Sha256, "authentication-password")
+        .unwrap();
+    let keys = config.provision_localized_keys(sender_id).unwrap();
+    let context = UsmSecurityContext::new([UsmUserEntry::localized("trapuser", keys)]).unwrap();
+    let agent = Agent::builder()
+        .authoritative_engine(engine())
+        .security_context(context)
+        .allow_all_access()
+        .listener(ListenerSource::udp("127.0.0.1:0"))
+        .listener(ListenerSource::tcp("127.0.0.1:0"))
+        .spawn()
+        .await
+        .unwrap();
+    let trap = NotificationPdu::trap_v2(
+        Version::V3,
+        40,
+        0,
+        &async_snmp::notification::oids::cold_start(),
+        vec![],
+    )
+    .unwrap()
+    .into_raw();
+    let keys = config.derive_keys(sender_id.as_bytes()).unwrap();
+    let auth_key = keys.auth_key.as_ref().unwrap();
+    let usm = UsmSecurityParams::new(sender_id, 1, 0, "trapuser")
+        .unwrap()
+        .with_auth_placeholder(auth_key.mac_len())
+        .unwrap();
+    let mut wire = V3Message::new(
+        MsgGlobalData::new(
+            41,
+            MessageSize::new(2048).unwrap(),
+            MsgFlags::new(SecurityLevel::AuthNoPriv, true),
+        )
+        .unwrap(),
+        usm.encode().unwrap(),
+        ScopedPdu::new(sender_id, "", trap),
+    )
+    .unwrap()
+    .encode()
+    .unwrap()
+    .to_vec();
+    let (offset, len) = UsmSecurityParams::find_auth_params_offset(&wire).unwrap();
+    authenticate_message(auth_key, &mut wire, offset, len).unwrap();
+
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    udp.send_to(&wire, agent.bound_addresses()[0].local_addr)
+        .await
+        .unwrap();
+    let mut tcp = TcpStream::connect(agent.bound_addresses()[1].local_addr)
+        .await
+        .unwrap();
+    tcp.write_all(&wire).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while agent.snmp_unknown_pdu_handlers() < 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(agent.snmp_unknown_pdu_handlers(), 2);
+    assert_eq!(agent.usm_unknown_engine_ids(), 0);
+    let mut udp_reply = [0; 2048];
+    let mut tcp_reply = [0; 2048];
+    let deadline = Duration::from_millis(30);
+    let (udp_result, tcp_result) = tokio::join!(
+        tokio::time::timeout(deadline, udp.recv_from(&mut udp_reply)),
+        tokio::time::timeout(deadline, tcp.read(&mut tcp_reply))
+    );
+    assert!(udp_result.is_err(), "unexpected UDP Report: {udp_result:?}");
+    assert!(tcp_result.is_err(), "unexpected TCP Report: {tcp_result:?}");
+    agent.shutdown().await.unwrap();
+}

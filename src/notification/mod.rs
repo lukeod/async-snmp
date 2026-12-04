@@ -322,7 +322,10 @@
 //! takes the local unknown-engine path. The flag also determines Report
 //! eligibility when the PDU type is unknown. Remote timeliness advances only
 //! for recognized, authenticated traps. [`NotificationProcessResult::UsmFailed`]
-//! retains any encoded Report. Send Reports on the original route as protocol replies.
+//! retains a USM Report when eligible. A decoded SNMPv3 command on a
+//! notification-only listener returns [`NotificationProcessResult::UnknownPduHandler`]
+//! with its MPD Report when one fits. Send Reports on the original route.
+//! Traps and Informs can carry arbitrary scoped contexts.
 //!
 //! An accepted Inform includes an owned [`InformResponse`]. Applications can persist
 //! the notification before consuming that capability with [`InformResponse::encode`]

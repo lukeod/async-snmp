@@ -61,6 +61,17 @@ fn inform(version: Version, payload: usize) -> NotificationPdu {
 }
 
 fn v3(engine_id: &[u8], username: &str, pdu: async_snmp::Pdu, reportable: bool) -> Bytes {
+    v3_scoped(engine_id, username, engine_id, b"", pdu, reportable)
+}
+
+fn v3_scoped(
+    engine_id: &[u8],
+    username: &str,
+    context_engine: &[u8],
+    context_name: &[u8],
+    pdu: async_snmp::Pdu,
+    reportable: bool,
+) -> Bytes {
     let usm = if engine_id.is_empty() {
         UsmSecurityParams::discovery()
     } else {
@@ -80,7 +91,11 @@ fn v3(engine_id: &[u8], username: &str, pdu: async_snmp::Pdu, reportable: bool) 
         )
         .unwrap(),
         usm.encode().unwrap(),
-        ScopedPdu::new(Bytes::copy_from_slice(engine_id), Bytes::new(), pdu),
+        ScopedPdu::new(
+            Bytes::copy_from_slice(context_engine),
+            Bytes::copy_from_slice(context_name),
+            pdu,
+        ),
     )
     .unwrap()
     .encode()
@@ -471,6 +486,164 @@ fn managed_traps_check_engine_enrollment_before_username() {
     }
     assert_eq!(local.usm_stats().unknown_engine_ids, 1);
     assert_eq!(local.usm_stats().unknown_usernames, 1);
+}
+
+#[test]
+fn notification_dispatch_reports_missing_command_scope_and_accepts_wildcard_informs() {
+    let local = engine();
+    let context = UsmSecurityContext::new([UsmUserEntry::new(UsmUser::new("user"))]).unwrap();
+    let processor = NotificationProcessor::builder()
+        .local_engine(local.clone())
+        .security_context(context)
+        .admit_all_notifications()
+        .build()
+        .unwrap();
+    let foreign_engine = b"foreign-context-engine";
+    let scope = b"undeclared";
+    let get = async_snmp::RequestPdu::get(Version::V3, 19, &[oid!(1, 3, 6, 1)])
+        .unwrap()
+        .into_raw();
+    // The decoded confirmed PDU remains eligible with a cleared reportableFlag.
+    let request = v3_scoped(local.engine_id(), "user", foreign_engine, scope, get, false);
+    let NotificationProcessResult::UnknownPduHandler {
+        report: Some(report),
+    } = processor
+        .process(input(request.clone(), ProcessingLimits::UDP, false))
+        .unwrap()
+    else {
+        panic!("expected MPD Report");
+    };
+    let report = V3Message::decode(report, DecodeConfig::DEFAULT)
+        .unwrap()
+        .value;
+    let scoped = report.scoped_pdu().unwrap();
+    assert_eq!(scoped.context_engine_id, local.engine_id());
+    assert!(scoped.context_name.is_empty());
+    assert_eq!(scoped.pdu.request_id(), 19);
+    assert_eq!(report.msg_id(), 71);
+    assert_eq!(
+        scoped.pdu.varbinds(),
+        [VarBind::new(
+            oid!(1, 3, 6, 1, 6, 3, 11, 2, 1, 3, 0),
+            Value::Counter32(1)
+        ),]
+    );
+
+    let capped = ProcessingLimits::new(ProcessingLimits::UDP.receive(), 60).unwrap();
+    assert!(matches!(
+        processor.process(input(request, capped, false)).unwrap(),
+        NotificationProcessResult::UnknownPduHandler { report: None }
+    ));
+    assert_eq!(local.snmp_unknown_pdu_handlers(), 2);
+
+    let inform = v3_scoped(
+        local.engine_id(),
+        "user",
+        foreign_engine,
+        scope,
+        inform(Version::V3, 0).into_raw(),
+        true,
+    );
+    let event = accepted(
+        processor
+            .process(input(inform, ProcessingLimits::UDP, false))
+            .unwrap(),
+    );
+    let ack = V3Message::decode(ordinary_bytes(event), DecodeConfig::DEFAULT)
+        .unwrap()
+        .value;
+    let scoped = ack.scoped_pdu().unwrap();
+    assert_eq!(scoped.context_engine_id.as_ref(), foreign_engine);
+    assert_eq!(scoped.context_name.as_ref(), scope);
+    assert_eq!(local.snmp_unknown_pdu_handlers(), 2);
+}
+
+#[tokio::test]
+async fn managed_notification_listener_sends_missing_handler_reports() {
+    use async_snmp::{
+        Client, ClientBuilder, ListenerSource, NotificationReceiver, Retry, TcpTransport,
+        TransportKind, UsmConfig,
+    };
+    use std::time::Duration;
+
+    let local = engine();
+    let config = UsmConfig::new("user").context_name("client-scope");
+    #[cfg(not(any(feature = "crypto-rustcrypto", feature = "crypto-fips")))]
+    let (entry, configs) = (UsmUserEntry::new(UsmUser::new("user")), [config]);
+    #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
+    let (entry, configs) = {
+        use async_snmp::{AuthProtocol, PrivProtocol};
+        let auth = config
+            .clone()
+            .auth(AuthProtocol::Sha256, "auth-password")
+            .unwrap();
+        let privacy = config
+            .clone()
+            .auth_priv(
+                AuthProtocol::Sha256,
+                "auth-password",
+                PrivProtocol::Aes128,
+                "privacy-password",
+            )
+            .unwrap();
+        let keys = privacy
+            .provision_localized_keys(local.engine_id().to_vec())
+            .unwrap();
+        (
+            UsmUserEntry::localized("user", keys),
+            [config, auth, privacy],
+        )
+    };
+    let context = UsmSecurityContext::new([entry]).unwrap();
+    let mut receiver = NotificationReceiver::builder()
+        .local_engine(local.clone())
+        .security_context(context)
+        .admit_all_notifications()
+        .listener(ListenerSource::udp("127.0.0.1:0"))
+        .listener(ListenerSource::tcp("127.0.0.1:0"))
+        .spawn()
+        .await
+        .unwrap();
+    let target = oid!(1, 3, 6, 1, 6, 3, 11, 2, 1, 3, 0);
+    let mut counter = 0;
+    for listener in receiver.bound_addresses() {
+        for config in &configs {
+            counter += 1;
+            let error = if listener.transport == TransportKind::Tcp {
+                let transport = TcpTransport::builder()
+                    .target(listener.local_addr)
+                    .spawn()
+                    .await
+                    .unwrap();
+                let client = ClientBuilder::new(config.clone())
+                    .request_timeout(Duration::from_secs(2))
+                    .retry(Retry::none())
+                    .build_with_transport(transport.transport())
+                    .unwrap();
+                client.get(&target).await.unwrap_err()
+            } else {
+                let client = Client::builder(listener.local_addr, config.clone())
+                    .request_timeout(Duration::from_secs(2))
+                    .retry(Retry::none())
+                    .connect()
+                    .await
+                    .unwrap();
+                client.get(&target).await.unwrap_err()
+            };
+            // Reports may override the original scope. Ordinary response scope
+            // matching remains enforced by the same client on normal requests.
+            assert!(
+                matches!(*error, async_snmp::Error::Report { ref status, .. }
+                    if **status == async_snmp::v3::ReportStatus::Other {
+                        oid: target.clone(), value: Value::Counter32(counter),
+                    }
+                ),
+                "{error:?}"
+            );
+        }
+    }
+    assert_eq!(local.snmp_unknown_pdu_handlers(), counter);
+    receiver.shutdown().await.unwrap();
 }
 
 #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
