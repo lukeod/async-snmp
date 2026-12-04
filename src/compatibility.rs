@@ -39,7 +39,7 @@ pub enum GetBulkField {
 /// Observable non-canonical input accepted by compatibility decoding.
 ///
 /// Collections preserve deterministic decode-observation order. Variants contain the original and
-/// canonical lengths or values needed to describe the lossy normalization.
+/// canonical lengths or values needed to describe the normalization.
 /// They deliberately do not contain offsets: packet-relative positions cannot
 /// describe anomalies found in decrypted scoped-PDU plaintext without a second
 /// coordinate system.
@@ -63,6 +63,27 @@ pub enum DecodeAnomaly {
         original: u64,
         /// Public canonical representation.
         canonical: u32,
+    },
+    /// Redundant sign-extension octets were removed from a BER INTEGER.
+    RedundantIntegerSignOctets {
+        /// Wire content length.
+        original_length: usize,
+        /// Content length after removing redundant sign octets.
+        canonical_length: usize,
+    },
+    /// An unsigned syntax omitted the zero octet that preserves its positive sign.
+    MissingUnsignedSignOctet {
+        /// Wire content length.
+        encoded_length: usize,
+        /// Full unsigned magnitude of the content.
+        value: u64,
+    },
+    /// Leading zero base-128 groups were removed from OID subidentifiers.
+    LeadingZeroOidGroups {
+        /// Wire content length.
+        original_length: usize,
+        /// Canonical content length.
+        canonical_length: usize,
     },
     /// A zero-length Counter64 was normalized to zero.
     EmptyCounter64 {
@@ -116,9 +137,9 @@ pub enum DecodeAnomaly {
 
 /// Configuration for bounded, unambiguous receive compatibility.
 ///
-/// [`Default`] preserves the established receive behavior except that
-/// exception values with non-empty payloads are rejected. Every accepted
-/// deviation emits a warning with a stable `anomaly` field.
+/// [`Default`] accepts value-preserving numeric BER deviations. Numeric overflow
+/// and exception values with non-empty payloads are rejected by default.
+/// Every accepted deviation emits a warning with a stable `anomaly` field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DecodeConfig {
@@ -126,8 +147,15 @@ pub struct DecodeConfig {
     /// Default: enabled.
     pub trailing_bytes: bool,
     /// Truncate generic INTEGER and Unsigned32 values that exceed their public
-    /// 32-bit representation (net-snmp-compatible). Default: enabled.
+    /// 32-bit representation (net-snmp-compatible). Default: disabled.
     pub truncate_numeric_values: bool,
+    /// Accept redundant BER INTEGER sign-extension octets. Default: enabled.
+    pub redundant_integer_sign_octets: bool,
+    /// Read unsigned syntax with an omitted sign octet as an unsigned
+    /// magnitude. Range checks still apply. Default: enabled.
+    pub missing_unsigned_sign_octet: bool,
+    /// Accept leading zero base-128 groups in OID subidentifiers. Default: enabled.
+    pub leading_zero_oid_groups: bool,
     /// Interpret a zero-length Counter64 as zero. Default: enabled.
     pub empty_counter64_as_zero: bool,
     /// Accept a zero-length OBJECT IDENTIFIER as [`crate::Oid::empty`].
@@ -149,6 +177,9 @@ impl DecodeConfig {
     pub const STRICT: Self = Self {
         trailing_bytes: false,
         truncate_numeric_values: false,
+        redundant_integer_sign_octets: false,
+        missing_unsigned_sign_octet: false,
+        leading_zero_oid_groups: false,
         empty_counter64_as_zero: false,
         empty_object_identifier: false,
         clamp_bounded_strings: false,
@@ -156,11 +187,14 @@ impl DecodeConfig {
         malformed_exception_payloads: false,
     };
 
-    /// Established compatibility defaults, with malformed exception payloads
-    /// intentionally kept strict.
+    /// Compatible receive defaults with numeric overflow and malformed
+    /// exception payloads rejected.
     pub const DEFAULT: Self = Self {
         trailing_bytes: true,
-        truncate_numeric_values: true,
+        truncate_numeric_values: false,
+        redundant_integer_sign_octets: true,
+        missing_unsigned_sign_octet: true,
+        leading_zero_oid_groups: true,
         empty_counter64_as_zero: true,
         empty_object_identifier: true,
         clamp_bounded_strings: true,
@@ -183,7 +217,10 @@ mod tests {
     fn decode_config_defaults_are_explicit() {
         let config = DecodeConfig::default();
         assert!(config.trailing_bytes);
-        assert!(config.truncate_numeric_values);
+        assert!(!config.truncate_numeric_values);
+        assert!(config.redundant_integer_sign_octets);
+        assert!(config.missing_unsigned_sign_octet);
+        assert!(config.leading_zero_oid_groups);
         assert!(config.empty_counter64_as_zero);
         assert!(config.empty_object_identifier);
         assert!(config.clamp_bounded_strings);

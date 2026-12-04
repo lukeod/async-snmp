@@ -1015,13 +1015,15 @@ mod integer_overflow {
     use super::*;
 
     #[test]
-    fn integer_5_bytes_truncates() {
-        // 5-byte integers are accepted and truncated to i32, matching net-snmp CHECK_OVERFLOW_S.
-        // 0x0102030405 -> lower 32 bits -> 0x02030405
-        let mut decoder = Decoder::new(Bytes::from_static(&[
-            0x02, 0x05, 0x01, 0x02, 0x03, 0x04, 0x05,
-        ]));
-        assert_eq!(decoder.read_integer().unwrap(), 0x02_03_04_05_i32);
+    fn out_of_range_integer_truncation_requires_opt_in() {
+        let encoded = [0x02, 0x05, 0x01, 0x02, 0x03, 0x04, 0x05];
+        let mut default = Decoder::from_slice(&encoded);
+        assert!(default.read_integer().is_err());
+
+        let mut config = async_snmp::DecodeConfig::DEFAULT;
+        config.truncate_numeric_values = true;
+        let mut compatible = Decoder::from_slice(&encoded).with_decode_config(config);
+        assert_eq!(compatible.read_integer().unwrap(), 0x02_03_04_05_i32);
     }
 
     #[test]

@@ -43,6 +43,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reserved `0xff` length lead octet and `IntegerOverflow` for lengths that
   exceed the platform's representable range.
 
+- Receive decoding rejects out-of-range generic INTEGER and Unsigned32
+  values by default. Library callers can opt into the former truncation
+  with `DecodeConfig::truncate_numeric_values`. Default decoding diagnoses
+  missing unsigned sign octets, redundant INTEGER sign padding, and
+  redundant OID groups. Strict decoding rejects all three deviations.
+
 ### Fixed
 
 - BER decoding, message correlation, and TCP framing accept definite-long

@@ -160,14 +160,11 @@ fn raw_community_response(
         async_snmp::Version::V3 => unreachable!(),
         _ => unreachable!(),
     };
-    let packet = Bytes::from(sequence([
+    Bytes::from(sequence([
         integer(version),
         tlv(0x04, community),
         tlv(0xa2, &pdu_content),
-    ]));
-    let _ = async_snmp::message::CommunityMessage::decode(packet.clone(), DecodeConfig::DEFAULT)
-        .unwrap();
-    packet
+    ]))
 }
 
 fn raw_v2c_trap(request_id: i32, extra_value: Vec<u8>) -> Bytes {
@@ -195,21 +192,18 @@ async fn community_clients_apply_default_strict_and_targeted_value_policies() {
     for auth in [Auth::v1("public"), Auth::v2c("public")] {
         let default = ClientBuilder::new(auth.clone())
             .retry(Retry::none())
-            .build_with_transport(CommunityPolicyTransport::new(false))
+            .build_with_transport(CommunityPolicyTransport::new(true))
             .unwrap();
-        let response = default.get(&oid).await.unwrap();
-        assert!(matches!(
-            response
+        assert!(
+            default
+                .get(&oid)
+                .await
+                .unwrap()
                 .metadata
                 .decode_anomalies()
-                .cloned()
-                .collect::<Vec<_>>()
-                .as_slice(),
-            [async_snmp::DecodeAnomaly::SignedIntegerTruncation {
-                encoded_length: 5,
-                ..
-            }]
-        ));
+                .next()
+                .is_none()
+        );
 
         let strict = ClientBuilder::new(auth.clone())
             .decode_config(DecodeConfig::STRICT)

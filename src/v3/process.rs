@@ -368,7 +368,7 @@ pub(crate) fn process_prepared_v3_inbound(
             // RFC 3412 Section 7.2.4/7.2.7: invalid msgFlags and unknown
             // security models are counted before the message is discarded.
             if let Some(mpd) = &ctx.mpd {
-                match crate::message::classify_mpd_failure(data) {
+                match crate::message::classify_mpd_failure(data, ctx.decode_config) {
                     Some(crate::message::MpdFailure::InvalidMsgFlags) => {
                         mpd.invalid_msgs.fetch_add(1, Ordering::Relaxed);
                     }

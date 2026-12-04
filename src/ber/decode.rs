@@ -286,10 +286,24 @@ impl<'a> Decoder<'a> {
     /// before narrowing it. This prevents over-width encodings such as
     /// `2^32` from aliasing an in-range value after truncation.
     pub(crate) fn read_bounded_integer(&mut self, minimum: i32, maximum: i32) -> Result<i32> {
+        self.read_bounded_integer_impl(minimum, maximum, true)
+    }
+
+    /// Inspect a bounded INTEGER without publishing provisional diagnostics.
+    pub(crate) fn inspect_bounded_integer(&mut self, minimum: i32, maximum: i32) -> Result<i32> {
+        self.read_bounded_integer_impl(minimum, maximum, false)
+    }
+
+    fn read_bounded_integer_impl(
+        &mut self,
+        minimum: i32,
+        maximum: i32,
+        observe: bool,
+    ) -> Result<i32> {
         debug_assert!(minimum <= maximum);
 
         let len = self.expect_tag(tag::universal::INTEGER)?;
-        let value = self.read_signed_integer_value(len)?;
+        let value = self.read_signed_integer_value(len, observe)?;
         if value < i64::from(minimum) || value > i64::from(maximum) {
             tracing::debug!(target: "async_snmp::ber", { snmp.offset = %self.offset, kind = %DecodeErrorKind::IntegerOutOfRange { value, minimum, maximum } }, "integer outside constrained range");
             return Err(self.malformed(DecodeErrorKind::IntegerOutOfRange {
@@ -305,8 +319,8 @@ impl<'a> Decoder<'a> {
     /// Read integer value given the length.
     pub fn read_integer_value(&mut self, len: usize) -> Result<i32> {
         // ASN.1 protocol fields with narrower ranges must use
-        // `read_bounded_integer`, which never consults compatibility policy.
-        let value = self.read_signed_integer_value(len)?;
+        // `read_bounded_integer`, which always enforces the ASN.1 range.
+        let value = self.read_signed_integer_value(len, true)?;
         if value < i64::from(i32::MIN) || value > i64::from(i32::MAX) {
             if !self.config.truncate_numeric_values {
                 return Err(self.malformed(DecodeErrorKind::IntegerOutOfRange {
@@ -327,29 +341,50 @@ impl<'a> Decoder<'a> {
 
     /// Read the complete signed value of an INTEGER accepted by the generic
     /// BER parser, without narrowing it to the public `i32` representation.
-    fn read_signed_integer_value(&mut self, len: usize) -> Result<i64> {
+    fn read_signed_integer_value(&mut self, len: usize, observe: bool) -> Result<i64> {
         if len == 0 {
-            tracing::debug!(target: "async_snmp::ber", { snmp.offset = %self.offset, kind = %DecodeErrorKind::ZeroLengthInteger }, "zero-length integer");
             return Err(self.malformed(DecodeErrorKind::ZeroLengthInteger));
         }
-        if len > 8 {
-            // Net-snmp accepts up to sizeof(long)=8 bytes for INTEGER; longer is truly malformed.
-            tracing::debug!(target: "async_snmp::ber", { snmp.offset = %self.offset, kind = %DecodeErrorKind::IntegerTooLong { length: len } }, "integer encoding too long");
-            return Err(self.malformed(DecodeErrorKind::IntegerTooLong { length: len }));
-        }
-
         let bytes = self.read_slice(len)?;
-
-        // Sign-extend into i64. The generic caller truncates this to i32 to
-        // match net-snmp's CHECK_OVERFLOW_S compatibility behavior.
-        let is_negative = bytes[0] & 0x80 != 0;
-        let mut value: i64 = if is_negative { -1 } else { 0 };
-
-        for &byte in bytes {
-            value = (value << 8) | i64::from(byte);
+        let bytes = super::trim_integer_sign_octets(bytes);
+        let width = bytes.len();
+        if width > 8 {
+            return Err(self.malformed_at(
+                self.offset - len,
+                DecodeErrorKind::IntegerTooLong { length: len },
+            ));
         }
-
+        let initial = if bytes[0] & 0x80 == 0 { 0 } else { -1 };
+        let value = bytes
+            .iter()
+            .fold(initial, |value, &byte| (value << 8) | i64::from(byte));
+        self.check_integer_padding(len, width, observe)?;
         Ok(value)
+    }
+
+    fn check_integer_padding(
+        &self,
+        len: usize,
+        canonical_length: usize,
+        observe: bool,
+    ) -> Result<()> {
+        if len == canonical_length {
+            return Ok(());
+        }
+        if !self.config.redundant_integer_sign_octets {
+            return Err(self.malformed_at(
+                self.offset - len,
+                DecodeErrorKind::RedundantIntegerSignOctets,
+            ));
+        }
+        if observe {
+            tracing::warn!(target: "async_snmp::ber", anomaly = "redundant_integer_sign_octets", original_length = len, canonical_length, "accepted redundant integer sign octets");
+            self.record_anomaly(DecodeAnomaly::RedundantIntegerSignOctets {
+                original_length: len,
+                canonical_length,
+            });
+        }
+        Ok(())
     }
 
     /// Read a 64-bit unsigned integer (Counter64).
@@ -371,26 +406,7 @@ impl<'a> Decoder<'a> {
             });
             return Ok(0);
         }
-        if len > 9 {
-            // 9 bytes max: 1 leading zero + 8 bytes for u64
-            tracing::debug!(target: "async_snmp::ber", { snmp.offset = %self.offset, kind = %DecodeErrorKind::Integer64TooLong { length: len } }, "integer64 too long");
-            return Err(self.malformed(DecodeErrorKind::Integer64TooLong { length: len }));
-        }
-
-        let bytes = self.read_slice(len)?;
-
-        if len == 9 && bytes[0] != 0x00 {
-            tracing::debug!(target: "async_snmp::ber", { snmp.offset = %self.offset, kind = %DecodeErrorKind::Integer64MissingLeadingZero }, "9-octet integer64 missing leading zero");
-            return Err(self.malformed(DecodeErrorKind::Integer64MissingLeadingZero));
-        }
-
-        let mut value: u64 = 0;
-
-        for &byte in bytes {
-            value = (value << 8) | u64::from(byte);
-        }
-
-        Ok(value)
+        self.read_unsigned_integer_value(len, true)
     }
 
     /// Read an unsigned 32-bit integer with specific tag.
@@ -401,7 +417,7 @@ impl<'a> Decoder<'a> {
 
     /// Read unsigned 32-bit integer value given length.
     pub fn read_unsigned32_value(&mut self, len: usize) -> Result<u32> {
-        let value = self.read_unsigned_integer_value(len)?;
+        let value = self.read_unsigned_integer_value(len, false)?;
         if value > u64::from(u32::MAX) {
             if !self.config.truncate_numeric_values {
                 return Err(self.malformed(DecodeErrorKind::UnsignedIntegerOutOfRange {
@@ -424,7 +440,7 @@ impl<'a> Decoder<'a> {
     /// Read a protocol Unsigned32 value without applying generic-value
     /// truncation compatibility.
     pub(crate) fn read_bounded_unsigned32_value(&mut self, len: usize) -> Result<u32> {
-        let value = self.read_unsigned_integer_value(len)?;
+        let value = self.read_unsigned_integer_value(len, false)?;
         if value > u64::from(u32::MAX) {
             return Err(self.malformed(DecodeErrorKind::UnsignedIntegerOutOfRange {
                 value,
@@ -435,27 +451,45 @@ impl<'a> Decoder<'a> {
         Ok(value as u32)
     }
 
-    fn read_unsigned_integer_value(&mut self, len: usize) -> Result<u64> {
+    fn read_unsigned_integer_value(&mut self, len: usize, counter64: bool) -> Result<u64> {
         if len == 0 {
-            tracing::debug!(target: "async_snmp::ber", { snmp.offset = %self.offset, kind = %DecodeErrorKind::ZeroLengthInteger }, "zero-length integer");
             return Err(self.malformed(DecodeErrorKind::ZeroLengthInteger));
         }
-        if len > 9 {
-            // Net-snmp accepts up to sizeof(long)+1=9 bytes for unsigned32; longer is truly malformed.
-            tracing::debug!(target: "async_snmp::ber", { snmp.offset = %self.offset, kind = %DecodeErrorKind::Unsigned32TooLong { length: len } }, "unsigned32 encoding too long");
-            return Err(self.malformed(DecodeErrorKind::Unsigned32TooLong { length: len }));
-        }
-
         let bytes = self.read_slice(len)?;
-
-        if len == 9 && bytes[0] != 0x00 {
-            tracing::debug!(target: "async_snmp::ber", { snmp.offset = %self.offset, kind = %DecodeErrorKind::Unsigned32MissingLeadingZero }, "9-octet unsigned32 missing leading zero");
-            return Err(self.malformed(DecodeErrorKind::Unsigned32MissingLeadingZero));
+        let missing_sign = bytes[0] & 0x80 != 0;
+        // A noncanonical unsigned magnitude may start with multiple 0xff
+        // octets. They are value bits, never redundant negative sign octets.
+        let bytes = if missing_sign {
+            bytes
+        } else {
+            super::trim_integer_sign_octets(bytes)
+        };
+        let width = bytes.len();
+        let magnitude = bytes.strip_prefix(&[0]).unwrap_or(bytes);
+        if magnitude.len() > 8 {
+            let kind = match (counter64, len) {
+                (true, 9) => DecodeErrorKind::Integer64MissingLeadingZero,
+                (false, 9) => DecodeErrorKind::Unsigned32MissingLeadingZero,
+                (true, _) => DecodeErrorKind::Integer64TooLong { length: len },
+                (false, _) => DecodeErrorKind::Unsigned32TooLong { length: len },
+            };
+            return Err(self.malformed_at(self.offset - len, kind));
         }
-
-        let mut value: u64 = 0;
-        for &byte in bytes {
-            value = (value << 8) | u64::from(byte);
+        let value = magnitude
+            .iter()
+            .fold(0, |value, &byte| (value << 8) | u64::from(byte));
+        self.check_integer_padding(len, width, true)?;
+        if missing_sign {
+            if !self.config.missing_unsigned_sign_octet {
+                return Err(
+                    self.malformed_at(self.offset - len, DecodeErrorKind::MissingUnsignedSignOctet)
+                );
+            }
+            tracing::warn!(target: "async_snmp::ber", anomaly = "missing_unsigned_sign_octet", encoded_length = len, "unsigned magnitude omits its zero sign octet");
+            self.record_anomaly(DecodeAnomaly::MissingUnsignedSignOctet {
+                encoded_length: len,
+                value,
+            });
         }
         Ok(value)
     }
@@ -495,18 +529,30 @@ impl<'a> Decoder<'a> {
             });
         }
         let bytes = self.read_bytes(len)?;
-        Oid::from_ber(&bytes).map_err(|error| match *error {
-            Error::Decode(mut error) => {
-                error.offset = self
-                    .base_offset
-                    .saturating_add(self.offset.saturating_sub(len))
-                    .saturating_add(error.offset);
-                error.origin = self.origin;
-                error.peer = self.peer;
-                Error::Decode(error).boxed()
-            }
-            other => Box::new(other),
-        })
+        let (oid, padding) =
+            Oid::decode_ber(&bytes, self.config.leading_zero_oid_groups).map_err(|error| {
+                match *error {
+                    Error::Decode(mut error) => {
+                        error.offset = self
+                            .base_offset
+                            .saturating_add(self.offset.saturating_sub(len))
+                            .saturating_add(error.offset);
+                        error.origin = self.origin;
+                        error.peer = self.peer;
+                        Error::Decode(error).boxed()
+                    }
+                    other => Box::new(other),
+                }
+            })?;
+        if padding != 0 {
+            let canonical_length = len - padding;
+            tracing::warn!(target: "async_snmp::ber", anomaly = "leading_zero_oid_groups", original_length = len, canonical_length, "accepted redundant OID subidentifier groups");
+            self.record_anomaly(DecodeAnomaly::LeadingZeroOidGroups {
+                original_length: len,
+                canonical_length,
+            });
+        }
+        Ok(oid)
     }
 
     /// Read a SEQUENCE, returning a decoder for its contents.
@@ -648,7 +694,7 @@ mod tests {
 
     #[test]
     fn test_accept_non_minimal_integer() {
-        // Non-minimal encodings are accepted per X.690 permissive parsing (matches net-snmp)
+        // Compatibility mode accepts value-preserving sign extension.
         let mut dec = Decoder::from_slice(&[0x02, 0x02, 0x00, 0x01]);
         assert_eq!(dec.read_integer().unwrap(), 1);
 
@@ -666,15 +712,131 @@ mod tests {
     }
 
     #[test]
+    fn oversized_integer_errors_point_to_the_first_content_octet() {
+        for (tag, kind) in [
+            (
+                tag::universal::INTEGER,
+                DecodeErrorKind::IntegerTooLong { length: 10 },
+            ),
+            (
+                tag::application::COUNTER32,
+                DecodeErrorKind::Unsigned32TooLong { length: 10 },
+            ),
+            (
+                tag::application::COUNTER64,
+                DecodeErrorKind::Integer64TooLong { length: 10 },
+            ),
+        ] {
+            let encoded = [0x30, 12, tag, 10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            let mut sequence = Decoder::from_slice(&encoded).read_sequence().unwrap();
+            let error = crate::Value::decode(&mut sequence).unwrap_err();
+            let Error::Decode(error) = *error else {
+                panic!("expected a BER decode error");
+            };
+            assert_eq!(error.kind, kind);
+            assert_eq!(error.offset, 4);
+        }
+    }
+
+    #[test]
+    fn signed_padding_preserves_boundaries_before_the_width_check() {
+        let anomalies = RefCell::new(Vec::new());
+        let upper = [0, 0, 0, 0, 0, 0x7f, 0xff, 0xff, 0xff];
+        let lower = [0xff, 0xff, 0xff, 0xff, 0xff, 0x80, 0, 0, 0];
+        for (contents, expected) in [(upper, i32::MAX), (lower, i32::MIN)] {
+            let mut decoder = Decoder::from_slice(&contents).with_anomaly_sink(&anomalies);
+            assert_eq!(
+                decoder.read_integer_value(contents.len()).unwrap(),
+                expected
+            );
+            let mut strict =
+                Decoder::from_slice(&contents).with_decode_config(DecodeConfig::STRICT);
+            let error = strict.read_integer_value(contents.len()).unwrap_err();
+            assert!(matches!(
+                *error,
+                Error::Decode(DecodeError {
+                    kind: DecodeErrorKind::RedundantIntegerSignOctets,
+                    ..
+                })
+            ));
+        }
+        assert_eq!(
+            anomalies.into_inner(),
+            vec![
+                DecodeAnomaly::RedundantIntegerSignOctets {
+                    original_length: 9,
+                    canonical_length: 4,
+                };
+                2
+            ]
+        );
+    }
+
+    #[test]
+    fn unsigned_magnitude_keeps_every_value_bit_and_canonical_boundaries() {
+        let anomalies = RefCell::new(Vec::new());
+        for tag in [0x41, 0x42, 0x43] {
+            let encoded = [tag, 2, 0xff, 0xff];
+            let mut compatible = Decoder::from_slice(&encoded).with_anomaly_sink(&anomalies);
+            assert_eq!(compatible.read_unsigned32(tag).unwrap(), 65_535);
+            let mut strict = Decoder::from_slice(&encoded).with_decode_config(DecodeConfig::STRICT);
+            assert!(matches!(
+                *strict.read_unsigned32(tag).unwrap_err(),
+                Error::Decode(DecodeError {
+                    kind: DecodeErrorKind::MissingUnsignedSignOctet,
+                    ..
+                })
+            ));
+            let mut maximum = Decoder::from_slice(&[tag, 5, 0, 0xff, 0xff, 0xff, 0xff])
+                .with_decode_config(DecodeConfig::STRICT);
+            assert_eq!(maximum.read_unsigned32(tag).unwrap(), u32::MAX);
+        }
+        assert_eq!(
+            anomalies.into_inner(),
+            vec![
+                DecodeAnomaly::MissingUnsignedSignOctet {
+                    encoded_length: 2,
+                    value: 65_535,
+                };
+                3
+            ]
+        );
+
+        let encoded = [0x46, 8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+        let anomalies = RefCell::new(Vec::new());
+        let mut compatible = Decoder::from_slice(&encoded).with_anomaly_sink(&anomalies);
+        assert_eq!(compatible.read_integer64(0x46).unwrap(), u64::MAX);
+        assert_eq!(
+            anomalies.into_inner(),
+            vec![DecodeAnomaly::MissingUnsignedSignOctet {
+                encoded_length: 8,
+                value: u64::MAX,
+            }]
+        );
+        let mut strict = Decoder::from_slice(&encoded).with_decode_config(DecodeConfig::STRICT);
+        assert!(strict.read_integer64(0x46).is_err());
+        let mut maximum =
+            Decoder::from_slice(&[0x46, 9, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff])
+                .with_decode_config(DecodeConfig::STRICT);
+        assert_eq!(maximum.read_integer64(0x46).unwrap(), u64::MAX);
+    }
+
+    #[test]
     fn test_integer_too_long_truncates() {
-        // 5-8 byte integers are accepted and truncated to i32, matching net-snmp CHECK_OVERFLOW_S.
+        let config = DecodeConfig {
+            truncate_numeric_values: true,
+            ..DecodeConfig::DEFAULT
+        };
+        // With explicit truncation, the excess bits are discarded.
         // 5 bytes: 0x0102030405 -> truncated to 0x02030405
-        let mut dec = Decoder::from_slice(&[0x02, 0x05, 0x01, 0x02, 0x03, 0x04, 0x05]);
+        let mut dec = Decoder::from_slice(&[0x02, 0x05, 0x01, 0x02, 0x03, 0x04, 0x05])
+            .with_decode_config(config);
         assert_eq!(dec.read_integer().unwrap(), 0x02_03_04_05_i32);
 
         // 8 bytes: last 4 bytes kept
         let mut dec =
-            Decoder::from_slice(&[0x02, 0x08, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]);
+            Decoder::from_slice(&[0x02, 0x08, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08])
+                .with_decode_config(config);
         assert_eq!(dec.read_integer().unwrap(), 0x05_06_07_08_i32);
 
         // 9 bytes is rejected (exceeds net-snmp's sizeof(long)=8 limit)
@@ -691,15 +853,19 @@ mod tests {
     fn bounded_integer_rejects_values_that_generic_decode_truncates() {
         const TWO_TO_32: &[u8] = &[0x02, 0x05, 0x01, 0x00, 0x00, 0x00, 0x00];
         const NEGATIVE_TWO_TO_32: &[u8] = &[0x02, 0x05, 0xFF, 0x00, 0x00, 0x00, 0x00];
+        let config = DecodeConfig {
+            truncate_numeric_values: true,
+            ..DecodeConfig::DEFAULT
+        };
 
-        let mut generic = Decoder::from_slice(TWO_TO_32);
+        let mut generic = Decoder::from_slice(TWO_TO_32).with_decode_config(config);
         assert_eq!(generic.read_integer().unwrap(), 0);
-        let mut bounded = Decoder::from_slice(TWO_TO_32);
+        let mut bounded = Decoder::from_slice(TWO_TO_32).with_decode_config(config);
         assert!(bounded.read_bounded_integer(0, i32::MAX).is_err());
 
-        let mut generic = Decoder::from_slice(NEGATIVE_TWO_TO_32);
+        let mut generic = Decoder::from_slice(NEGATIVE_TWO_TO_32).with_decode_config(config);
         assert_eq!(generic.read_integer().unwrap(), 0);
-        let mut bounded = Decoder::from_slice(NEGATIVE_TWO_TO_32);
+        let mut bounded = Decoder::from_slice(NEGATIVE_TWO_TO_32).with_decode_config(config);
         assert!(bounded.read_bounded_integer(0, i32::MAX).is_err());
 
         let mut lower_bound = Decoder::from_slice(&[0x02, 0x01, 0x00]);
@@ -710,17 +876,24 @@ mod tests {
             i32::MAX
         );
 
-        let mut generic_unsigned = Decoder::from_slice(&[0x01, 0x00, 0x00, 0x00, 0x00]);
+        let mut generic_unsigned =
+            Decoder::from_slice(&[0x01, 0x00, 0x00, 0x00, 0x00]).with_decode_config(config);
         assert_eq!(generic_unsigned.read_unsigned32_value(5).unwrap(), 0);
-        let mut bounded_unsigned = Decoder::from_slice(&[0x01, 0x00, 0x00, 0x00, 0x00]);
+        let mut bounded_unsigned =
+            Decoder::from_slice(&[0x01, 0x00, 0x00, 0x00, 0x00]).with_decode_config(config);
         assert!(bounded_unsigned.read_bounded_unsigned32_value(5).is_err());
     }
 
     #[test]
     fn test_unsigned32_too_long_truncates() {
-        // 6-9 byte unsigned32 values are accepted and truncated to u32, matching net-snmp CHECK_OVERFLOW_U.
+        let config = DecodeConfig {
+            truncate_numeric_values: true,
+            ..DecodeConfig::DEFAULT
+        };
+        // Opt-in truncation applies after decoding the full unsigned magnitude.
         // 6 bytes: 0x010203040506 -> truncated to 0x03040506
-        let mut dec = Decoder::from_slice(&[0x42, 0x06, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06]);
+        let mut dec = Decoder::from_slice(&[0x42, 0x06, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06])
+            .with_decode_config(config);
         assert_eq!(dec.read_unsigned32(0x42).unwrap(), 0x03_04_05_06_u32);
 
         // 9 bytes with leading zero: accepted, value fits in u32
@@ -729,13 +902,13 @@ mod tests {
         ]);
         assert_eq!(dec.read_unsigned32(0x42).unwrap(), u32::MAX);
 
-        // 10 bytes is rejected (exceeds net-snmp's sizeof(long)+1=9 limit)
+        // A magnitude wider than u64 is rejected even with truncation enabled.
         let mut dec = Decoder::from_slice(&[
             0x42, 0x0A, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09,
         ]);
         assert!(
             dec.read_unsigned32(0x42).is_err(),
-            "10-byte unsigned32 must be rejected"
+            "unsigned input outside u64 must be rejected"
         );
     }
 
@@ -756,20 +929,31 @@ mod tests {
     fn compatibility_policy_controls_numeric_truncation() {
         let signed = [0x02, 0x05, 0x01, 0x00, 0x00, 0x00, 0x00];
         let unsigned = [0x42, 0x05, 0x01, 0x00, 0x00, 0x00, 0x00];
+        assert!(Decoder::from_slice(&signed).read_integer().is_err());
+        assert!(
+            Decoder::from_slice(&unsigned)
+                .read_unsigned32(0x42)
+                .is_err()
+        );
 
-        let mut compatible_signed = Decoder::from_slice(&signed);
-        assert_eq!(compatible_signed.read_integer().unwrap(), 0);
-        let config = DecodeConfig {
-            truncate_numeric_values: false,
-            ..DecodeConfig::DEFAULT
+        let truncation = DecodeConfig {
+            truncate_numeric_values: true,
+            ..DecodeConfig::STRICT
         };
-        let mut strict_signed = Decoder::from_slice(&signed).with_decode_config(config);
-        assert!(strict_signed.read_integer().is_err());
-
-        let mut compatible_unsigned = Decoder::from_slice(&unsigned);
-        assert_eq!(compatible_unsigned.read_unsigned32(0x42).unwrap(), 0);
-        let mut strict_unsigned = Decoder::from_slice(&unsigned).with_decode_config(config);
-        assert!(strict_unsigned.read_unsigned32(0x42).is_err());
+        let read_signed = |bytes| {
+            Decoder::from_slice(bytes)
+                .with_decode_config(truncation)
+                .read_integer()
+        };
+        let read_unsigned = |bytes| {
+            Decoder::from_slice(bytes)
+                .with_decode_config(truncation)
+                .read_unsigned32(0x42)
+        };
+        assert_eq!(read_signed(&signed).unwrap(), 0);
+        assert_eq!(read_unsigned(&unsigned).unwrap(), 0);
+        assert!(read_unsigned(&[0x42, 1, 0xff]).is_err());
+        assert!(read_signed(&[0x02, 2, 0, 1]).is_err());
     }
 
     #[test]
@@ -844,15 +1028,15 @@ mod tests {
             "9-byte unsigned32 without leading zero must be rejected"
         );
 
-        // 9-byte unsigned32 with 0x00 first byte is accepted and truncated to u32.
+        // Redundant zero sign octets are accepted when the magnitude fits u32.
         let mut dec = Decoder::from_slice(&[
             0x42, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
         ]);
         assert_eq!(dec.read_unsigned32(0x42).unwrap(), u32::MAX);
 
-        // 5-byte unsigned32 with a non-zero first byte is accepted and truncated (matches net-snmp).
+        // A canonical positive 2^32 is out of range for Unsigned32.
         let mut dec = Decoder::from_slice(&[0x42, 0x05, 0x01, 0x00, 0x00, 0x00, 0x00]);
-        assert_eq!(dec.read_unsigned32(0x42).unwrap(), 0u32);
+        assert!(dec.read_unsigned32(0x42).is_err());
     }
 
     #[test]

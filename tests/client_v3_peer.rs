@@ -473,7 +473,7 @@ async fn v3_plaintext_and_authpriv_inner_anomaly_precedes_top_level_suffix() {
                         .clone();
                     let response = V3ReplyBuilder::response_to(request, &response_engine)
                         .varbinds(vec![VarBind::new(oid, Value::Integer(9))])
-                        .first_integer_value_content(Bytes::from_static(&[1, 0, 0, 0, 9]))
+                        .first_integer_value_content(Bytes::from_static(&[0, 0, 9]))
                         .build()?;
                     let mut response = response.to_vec();
                     response.extend_from_slice(&[0xcc, 0xcc]);
@@ -494,9 +494,9 @@ async fn v3_plaintext_and_authpriv_inner_anomaly_precedes_top_level_suffix() {
                     .collect::<Vec<_>>()
                     .as_slice(),
                 [
-                    async_snmp::DecodeAnomaly::SignedIntegerTruncation {
-                        encoded_length: 5,
-                        ..
+                    async_snmp::DecodeAnomaly::RedundantIntegerSignOctets {
+                        original_length: 3,
+                        canonical_length: 1,
                     },
                     async_snmp::DecodeAnomaly::TrailingBytes {
                         original_length: 2,
@@ -577,6 +577,11 @@ async fn v3_client_supports_strict_and_targeted_value_policy_for_plaintext_and_a
     let mut targeted = DecodeConfig::STRICT;
     targeted.truncate_numeric_values = true;
     for level in [SecurityLevel::NoAuthNoPriv, SecurityLevel::AuthPriv] {
+        v3_value_policy_is_applied_to_plaintext_and_decrypted_scoped_pdus(
+            level,
+            DecodeConfig::DEFAULT,
+        )
+        .await;
         v3_value_policy_is_applied_to_plaintext_and_decrypted_scoped_pdus(level, targeted).await;
         v3_value_policy_is_applied_to_plaintext_and_decrypted_scoped_pdus(
             level,

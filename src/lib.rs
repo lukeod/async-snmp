@@ -472,22 +472,29 @@
 //!
 //! ### Malformed BER and value normalization
 //!
-//! [`DecodeConfig`] contains the top-level suffix choice and six targeted
-//! BER/value controls. [`DecodeConfig::DEFAULT`] enables the first six listed below and
-//! leaves malformed exception payloads disabled. Every accepted deviation is
-//! returned as a typed [`DecodeAnomaly`] in [`message::DecodeOutcome::anomalies`]
-//! and emits a tracing warning with a stable `anomaly` field.
-//! [`DecodeConfig::STRICT`] disables all seven controls.
+//! [`DecodeConfig::DEFAULT`] accepts the bounded deviations listed below and
+//! rejects numeric overflow and malformed exception payloads. Each accepted
+//! deviation is returned as a typed [`DecodeAnomaly`] in
+//! [`message::DecodeOutcome::anomalies`] and emits a tracing warning with a
+//! stable `anomaly` field. [`DecodeConfig::STRICT`] disables the compatibility
+//! controls. The bundled CLIs use the default policy.
 //!
 //! | `DecodeConfig` field | Default | Scope and boundary |
 //! |---|:---:|---|
 //! | `trailing_bytes` | on | Accept bytes after one fully consumed top-level message TLV. Both settings reject extra fields inside the declared envelope. |
-//! | `truncate_numeric_values` | on | Decode out-of-range generic INTEGER and Unsigned32 values into their public 32-bit representation. |
+//! | `truncate_numeric_values` | **off** | Decode out-of-range generic INTEGER and Unsigned32 values into their public 32-bit representation. Protocol fields always enforce their ASN.1 ranges. |
+//! | `redundant_integer_sign_octets` | on | Accept redundant BER INTEGER sign extension with a diagnostic. |
+//! | `missing_unsigned_sign_octet` | on | Decode unsigned syntax with an omitted sign octet as an unsigned magnitude, with range checks and a diagnostic. |
+//! | `leading_zero_oid_groups` | on | Accept redundant leading zero groups in OID subidentifiers with a diagnostic. |
 //! | `empty_counter64_as_zero` | on | Decode a zero-length Counter64 as zero. |
 //! | `empty_object_identifier` | on | Decode a zero-length OBJECT IDENTIFIER as [`Oid::empty`]. |
 //! | `clamp_bounded_strings` | on | Clamp an over-declared OCTET STRING or Opaque length to its enclosing varbind; it cannot consume the next varbind. |
 //! | `normalize_negative_get_bulk_fields` | on | Normalize negative GETBULK non-repeaters and max-repetitions to zero while decoding; strict receive policy rejects them. Canonical fields are unsigned. |
 //! | `malformed_exception_payloads` | **off** | When enabled, discard non-empty payloads on exception values; the default rejects them. |
+//!
+//! Version sniffing and shallow correlation normalize redundant sign octets
+//! before checking the width of a signed identity field. Full decoding applies
+//! the selected role's padding policy.
 //!
 //! Unknown BER value tags remain preserved as [`Value::Unknown`] for receive
 //! compatibility, but structured encoders reject that receive-only variant.

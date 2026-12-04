@@ -37,8 +37,9 @@ pub(crate) struct PduPrefix {
 impl PduPrefix {
     pub(crate) fn read(data: Bytes, offset: usize, source: SocketAddr) -> Result<Self> {
         // Limit both the scoped sequence and the PDU to their declared TLVs.
-        // Context strings and the request-id use strict, bounded decoders under
-        // every receive policy. Scope suffixes and varbinds are validated later.
+        // Use bounded fields and normalize only value-preserving sign padding
+        // during classification. The complete scoped decoder applies the
+        // selected policy.
         let mut scoped = Decoder::with_context(data, offset, Some(source)).read_sequence()?;
         scoped.read_octet_string()?;
         scoped.read_octet_string()?;
@@ -49,7 +50,7 @@ impl PduPrefix {
             .filter(|kind| crate::pdu::pdu_type_valid_for_version(*kind, Version::V3))
             .ok_or_else(|| scoped.malformed(DecodeErrorKind::UnknownPduType(tag)))?;
         let mut pdu = scoped.read_constructed(tag)?;
-        let request_id = pdu.read_bounded_integer(i32::MIN, i32::MAX).ok();
+        let request_id = pdu.inspect_bounded_integer(i32::MIN, i32::MAX).ok();
         Ok(Self { kind, request_id })
     }
 }

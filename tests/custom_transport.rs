@@ -853,11 +853,20 @@ fn response_identity_covers_protocols_ids_and_malformed_envelopes() {
         ResponseIdentity::Reject
     );
 
-    // An INTEGER wider than the registered i32 domain must not wrap to a match.
-    let overlong_id = [
+    // Shallow correlation strips redundant sign octets before inspecting the
+    // numeric width. Full decoding decides whether the padding is acceptable.
+    let padded_id = [
         0x30, 0x14, 0x02, 0x01, 0x01, 0x04, 0x06, b'p', b'u', b'b', b'l', b'i', b'c', 0xa2, 0x07,
         0x02, 0x05, 0x00, 0x00, 0x00, 0x00, 0x07,
     ];
+    assert_eq!(
+        v2c.evaluate_response_identity(&padded_id, true),
+        ResponseIdentity::Match
+    );
+
+    // A genuine over-width value must not wrap to a matching ID.
+    let mut overlong_id = padded_id;
+    overlong_id[17] = 1;
     assert_eq!(
         v2c.evaluate_response_identity(&overlong_id, true),
         ResponseIdentity::Reject

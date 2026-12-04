@@ -2832,6 +2832,55 @@ mod tests {
     }
 
     #[test]
+    fn v1_trap_timestamp_enforces_unsigned_sign_policy_and_range() {
+        let encode = |timestamp: &[u8]| {
+            let mut buffer = EncodeBuf::new();
+            buffer
+                .push_constructed(tag::pdu::TRAP_V1, |buffer| {
+                    buffer.push_sequence(|_| Ok(()))?;
+                    buffer.push_bytes(timestamp);
+                    buffer.push_length(timestamp.len())?;
+                    buffer.push_tag(tag::application::TIMETICKS);
+                    buffer.push_integer(0);
+                    buffer.push_integer(0);
+                    buffer.push_bytes(&[127, 0, 0, 1]);
+                    buffer.push_length(4)?;
+                    buffer.push_tag(tag::application::IP_ADDRESS);
+                    buffer.push_oid(&oid!(1, 3, 6, 1, 4, 1, 99999))
+                })
+                .unwrap();
+            buffer.finish()
+        };
+        let abbreviated = encode(&[0xff, 0xff]);
+        let anomalies = std::cell::RefCell::new(Vec::new());
+        let mut compatible = Decoder::new(abbreviated.clone()).with_anomaly_sink(&anomalies);
+        assert_eq!(
+            TrapV1Pdu::decode(&mut compatible).unwrap().time_stamp(),
+            65_535
+        );
+        assert_eq!(
+            anomalies.into_inner(),
+            vec![crate::DecodeAnomaly::MissingUnsignedSignOctet {
+                encoded_length: 2,
+                value: 65_535,
+            }]
+        );
+        let mut strict = Decoder::new(abbreviated).with_decode_config(crate::DecodeConfig::STRICT);
+        assert!(TrapV1Pdu::decode(&mut strict).is_err());
+
+        let mut truncate = crate::DecodeConfig::DEFAULT;
+        truncate.truncate_numeric_values = true;
+        let mut overflow = Decoder::new(encode(&[1, 0, 0, 0, 0])).with_decode_config(truncate);
+        assert!(matches!(
+            *TrapV1Pdu::decode(&mut overflow).unwrap_err(),
+            Error::Decode(crate::DecodeError {
+                kind: DecodeErrorKind::UnsignedIntegerOutOfRange { .. },
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn test_generic_pdu_decode_rejects_trap_v1_tag() {
         // The v1 Trap PDU (tag 0xA4) has a distinct wire layout and must only be
         // decoded via TrapV1Pdu. The generic Pdu decoder must reject the tag so a

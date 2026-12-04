@@ -182,7 +182,7 @@ impl Message {
 pub(crate) fn peek_version(data: Bytes, target: std::net::SocketAddr) -> Result<Version> {
     let mut decoder = Decoder::with_target(data, target);
     let mut seq = decoder.read_sequence()?;
-    let version_num = seq.read_bounded_integer(0, i32::MAX)?;
+    let version_num = seq.inspect_bounded_integer(0, i32::MAX)?;
     Version::from_i32(version_num).ok_or_else(|| {
         tracing::debug!(target: "async_snmp::message", { source = %target, kind = %DecodeErrorKind::UnknownVersion(version_num) }, "unknown SNMP version");
         seq.malformed(DecodeErrorKind::UnknownVersion(version_num))
@@ -269,6 +269,27 @@ mod tests {
                 },
             ),
             (
+                vec![0x02, 3, 0, 0, 0x80],
+                DecodeAnomaly::RedundantIntegerSignOctets {
+                    original_length: 3,
+                    canonical_length: 2,
+                },
+            ),
+            (
+                vec![0x43, 2, 0xff, 0xff],
+                DecodeAnomaly::MissingUnsignedSignOctet {
+                    encoded_length: 2,
+                    value: 65_535,
+                },
+            ),
+            (
+                vec![0x06, 5, 0x80, 0x2b, 0x80, 0x80, 0x06],
+                DecodeAnomaly::LeadingZeroOidGroups {
+                    original_length: 5,
+                    canonical_length: 2,
+                },
+            ),
+            (
                 vec![0x46, 0],
                 DecodeAnomaly::EmptyCounter64 {
                     original_length: 0,
@@ -302,7 +323,16 @@ mod tests {
 
         for (value, expected) in cases {
             let encoded = compatibility_message(0xa2, &[0x02, 1, 0], &[0x02, 1, 0], &[value], &[]);
-            let outcome = Message::decode(encoded.clone(), DecodeConfig::DEFAULT).unwrap();
+            let mut config = DecodeConfig::DEFAULT;
+            if matches!(
+                expected,
+                DecodeAnomaly::SignedIntegerTruncation { .. }
+                    | DecodeAnomaly::Unsigned32Truncation { .. }
+            ) {
+                assert!(Message::decode(encoded.clone(), config).is_err());
+                config.truncate_numeric_values = true;
+            }
+            let outcome = Message::decode(encoded.clone(), config).unwrap();
             assert_eq!(outcome.anomalies, vec![expected]);
             assert!(Message::decode(encoded, DecodeConfig::STRICT).is_err());
         }
@@ -369,6 +399,7 @@ mod tests {
     fn multiple_anomalies_preserve_decode_order_and_strict_modes_reject() {
         let config = DecodeConfig {
             malformed_exception_payloads: true,
+            truncate_numeric_values: true,
             ..DecodeConfig::DEFAULT
         };
         let encoded = compatibility_message(

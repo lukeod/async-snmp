@@ -151,6 +151,12 @@ pub enum DecodeErrorKind {
     },
     /// An OBJECT IDENTIFIER is structurally invalid.
     InvalidOid,
+    /// An OID subidentifier begins with a redundant base-128 zero group.
+    LeadingZeroOidGroup,
+    /// A BER INTEGER contains redundant sign-extension octets.
+    RedundantIntegerSignOctets,
+    /// An unsigned BER syntax would decode as a negative signed INTEGER.
+    MissingUnsignedSignOctet,
     /// An OBJECT IDENTIFIER exceeds the supported arc count.
     OidTooLong {
         /// Decoded arc count.
@@ -250,6 +256,11 @@ impl std::fmt::Display for DecodeErrorKind {
                 write!(f, "need {needed} bytes but only {available} remaining")
             }
             Self::InvalidOid => f.write_str("invalid object identifier"),
+            Self::LeadingZeroOidGroup => f.write_str("leading zero group in object identifier"),
+            Self::RedundantIntegerSignOctets => f.write_str("redundant integer sign octets"),
+            Self::MissingUnsignedSignOctet => {
+                f.write_str("unsigned integer is missing its zero sign octet")
+            }
             Self::OidTooLong { count, max } => {
                 write!(f, "OID has {count} arcs, exceeds maximum {max}")
             }

@@ -1234,10 +1234,10 @@ impl CorrelationEnvelope {
         let (version_len, version_len_bytes) = parse_ber_length(data.get(pos..)?)?;
         pos = pos.checked_add(version_len_bytes)?;
         let version_end = pos.checked_add(version_len)?;
-        if version_end > content_end || version_len == 0 || version_len > 4 {
+        if version_end > content_end {
             return None;
         }
-        let version = Version::from_i32(decode_ber_signed_integer(data.get(pos..version_end)?))?;
+        let version = Version::from_i32(decode_ber_signed_integer(data.get(pos..version_end)?)?)?;
         Some(Self {
             content_end,
             version,
@@ -1330,11 +1330,11 @@ fn extract_v3_msg_id(data: &[u8], mut pos: usize) -> Option<i32> {
     let (id_len, consumed) = parse_ber_length(data.get(pos..)?)?;
     pos = pos.checked_add(consumed)?;
     let id_end = pos.checked_add(id_len)?;
-    if id_len == 0 || id_len > 4 || id_end > global_end {
+    if id_end > global_end {
         return None;
     }
 
-    Some(decode_ber_signed_integer(data.get(pos..id_end)?))
+    decode_ber_signed_integer(data.get(pos..id_end)?)
 }
 
 /// Extract `request_id` from V1/V2c message starting at community position.
@@ -1371,28 +1371,28 @@ fn extract_v1v2c_request_id(data: &[u8], mut pos: usize) -> Option<i32> {
     let (id_len, consumed) = parse_ber_length(data.get(pos..)?)?;
     pos = pos.checked_add(consumed)?;
     let id_end = pos.checked_add(id_len)?;
-    if id_len == 0 || id_len > 4 || id_end > pdu_end {
+    if id_end > pdu_end {
         return None;
     }
 
-    Some(decode_ber_signed_integer(data.get(pos..id_end)?))
+    decode_ber_signed_integer(data.get(pos..id_end)?)
 }
 
-/// Decode a BER-encoded signed integer.
+/// Decode the signed identity after removing value-preserving sign padding.
+/// The complete message decoder applies the selected padding policy.
 #[cfg_attr(all(test, async_snmp_no_panic), inline(always))]
-fn decode_ber_signed_integer(bytes: &[u8]) -> i32 {
-    let Some(&first) = bytes.first() else {
-        return 0;
-    };
-
-    // Sign extend for negative numbers
-    let mut value: i32 = if first & 0x80 != 0 { -1 } else { 0 };
-
-    for &byte in bytes {
-        value = (value << 8) | i32::from(byte);
+fn decode_ber_signed_integer(bytes: &[u8]) -> Option<i32> {
+    let bytes = crate::ber::trim_integer_sign_octets(bytes);
+    if bytes.len() > 4 {
+        return None;
     }
-
-    value
+    let first = bytes.first()?;
+    let initial = if first & 0x80 == 0 { 0 } else { -1 };
+    Some(
+        bytes
+            .iter()
+            .fold(initial, |value, &byte| (value << 8) | i32::from(byte)),
+    )
 }
 
 #[cfg(test)]
@@ -1737,6 +1737,81 @@ mod extract_tests {
                 crate::message::V3Message::decode(Bytes::copy_from_slice(&packet), config).unwrap();
             assert_eq!(decoded.value.msg_id(), 12345);
         }
+    }
+
+    #[test]
+    fn shallow_correlation_normalizes_sign_before_width_checks() {
+        use crate::DecodeAnomaly;
+        use crate::message::{Message, ScopedPdu, peek_version};
+
+        let version = |value| padded_length_tlv(0x02, &[0, 0, 0, 0, 0, 0, 0, 0, value]);
+        let response = |id: &[u8]| {
+            let mut pdu = padded_length_tlv(0x02, id);
+            pdu.extend_from_slice(&[0x02, 1, 0, 0x02, 1, 0, 0x30, 0]);
+            let mut packet = version(1);
+            packet.extend(padded_length_tlv(0x04, b"public"));
+            packet.extend(padded_length_tlv(0xa2, &pdu));
+            Bytes::from(padded_length_tlv(0x30, &packet))
+        };
+        let message = response(&[0xff, 0xff, 0xff, 0xff, 0xff, 0x80, 0, 0, 0]);
+        assert_eq!(
+            peek_version(message.clone(), "127.0.0.1:161".parse().unwrap()).unwrap(),
+            Version::V2c
+        );
+        assert_eq!(extract_request_id(&message), Some(i32::MIN));
+        let outcome = Message::decode(message.clone(), DecodeConfig::DEFAULT).unwrap();
+        assert_eq!(
+            outcome.anomalies,
+            [
+                DecodeAnomaly::RedundantIntegerSignOctets {
+                    original_length: 9,
+                    canonical_length: 1
+                },
+                DecodeAnomaly::RedundantIntegerSignOctets {
+                    original_length: 9,
+                    canonical_length: 4
+                },
+            ]
+        );
+        assert!(Message::decode(message, DecodeConfig::STRICT).is_err());
+
+        // The extra sign octets do not turn a true out-of-range value into an ID.
+        assert_eq!(
+            extract_request_id(&response(&[0, 0, 0, 1, 0, 0, 0, 0])),
+            None
+        );
+
+        let mut global = padded_length_tlv(0x02, &[0, 0, 0, 0, 0, 0, 0, 0x30, 0x39]);
+        global.extend_from_slice(&[0x02, 2, 0x20, 0, 0x04, 1, 0, 0x02, 1, 3]);
+        let mut v3 = version(3);
+        v3.extend(padded_length_tlv(0x30, &global));
+        let usm = crate::v3::UsmSecurityParams::new("ber-sign-engine", 1, 0, "user").unwrap();
+        v3.extend(padded_length_tlv(0x04, &usm.encode().unwrap()));
+        let scoped = ScopedPdu::new(
+            "ber-sign-engine",
+            "",
+            crate::Pdu::response(12345, 0, 0, vec![]),
+        );
+        v3.extend(scoped.encode_to_bytes().unwrap());
+        let packet = Bytes::from(padded_length_tlv(0x30, &v3));
+        assert_eq!(extract_request_id(&packet), Some(12345));
+        let outcome =
+            crate::message::V3Message::decode(packet.clone(), DecodeConfig::DEFAULT).unwrap();
+        assert_eq!(outcome.value.msg_id(), 12345);
+        assert_eq!(
+            outcome.anomalies,
+            [
+                DecodeAnomaly::RedundantIntegerSignOctets {
+                    original_length: 9,
+                    canonical_length: 1
+                },
+                DecodeAnomaly::RedundantIntegerSignOctets {
+                    original_length: 9,
+                    canonical_length: 2
+                },
+            ]
+        );
+        assert!(crate::message::V3Message::decode(packet, DecodeConfig::STRICT).is_err());
     }
 
     #[test]

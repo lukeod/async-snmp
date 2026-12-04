@@ -882,10 +882,10 @@ pub(crate) enum MpdFailure {
 /// Re-parses only the header path so it stays in lockstep with
 /// [`MsgGlobalData::decode`]: the first countable defect wins, and `None`
 /// means the failure was some other malformation.
-pub(crate) fn classify_mpd_failure(data: Bytes) -> Option<MpdFailure> {
-    let mut decoder = Decoder::new(data);
+pub(crate) fn classify_mpd_failure(data: Bytes, config: DecodeConfig) -> Option<MpdFailure> {
+    let mut decoder = Decoder::new(data).with_decode_config(config);
     let mut seq = decoder.read_sequence().ok()?;
-    if seq.read_bounded_integer(0, i32::MAX).ok()? != 3 {
+    if seq.inspect_bounded_integer(0, i32::MAX).ok()? != 3 {
         return None;
     }
     let mut global = seq.read_sequence().ok()?;
@@ -895,9 +895,9 @@ pub(crate) fn classify_mpd_failure(data: Bytes) -> Option<MpdFailure> {
     // stopped at an earlier one (out-of-range msgID/msgMaxSize, wrong-length
     // msgFlags), and those earlier rejections are ASN.1/header errors rather
     // than snmpInvalidMsgs/snmpUnknownSecurityModels, so they return None.
-    global.read_bounded_integer(0, i32::MAX).ok()?;
+    global.inspect_bounded_integer(0, i32::MAX).ok()?;
     global
-        .read_bounded_integer(MESSAGE_SIZE_MINIMUM as i32, i32::MAX)
+        .inspect_bounded_integer(MESSAGE_SIZE_MINIMUM as i32, i32::MAX)
         .ok()?;
     let flags_bytes = global.read_octet_string().ok()?;
     if flags_bytes.len() != 1 {
@@ -906,7 +906,7 @@ pub(crate) fn classify_mpd_failure(data: Bytes) -> Option<MpdFailure> {
     if MsgFlags::from_byte(flags_bytes[0]).is_err() {
         return Some(MpdFailure::InvalidMsgFlags);
     }
-    let model = global.read_bounded_integer(1, i32::MAX).ok()?;
+    let model = global.inspect_bounded_integer(1, i32::MAX).ok()?;
     if V3SecurityModel::from_i32(model).is_none() {
         return Some(MpdFailure::UnknownSecurityModel);
     }
@@ -1481,7 +1481,7 @@ mod tests {
         let model_pattern = [0x04, 0x01, 0x04, 0x02, 0x01, 0x03];
         let unknown_model = patch(&base, &model_pattern, 5, 99);
         assert_eq!(
-            classify_mpd_failure(unknown_model),
+            classify_mpd_failure(unknown_model, DecodeConfig::DEFAULT),
             Some(MpdFailure::UnknownSecurityModel)
         );
 
@@ -1489,7 +1489,29 @@ mod tests {
         // the unknown model must not be attributed.
         let neg_id = patch(&base, &[0x02, 0x01, 0x01, 0x02, 0x03], 2, 0x81);
         let neg_id_unknown_model = patch(&neg_id, &model_pattern, 5, 99);
-        assert_eq!(classify_mpd_failure(neg_id_unknown_model), None);
+        assert_eq!(
+            classify_mpd_failure(neg_id_unknown_model, DecodeConfig::DEFAULT),
+            None
+        );
+    }
+
+    #[test]
+    fn mpd_classification_applies_strict_sign_padding_policy() {
+        let global = global_data_with_integer_contents(&[0, 1], &[0x20, 0], &[99]);
+        let mut packet = EncodeBuf::new();
+        packet
+            .push_sequence(|buf| {
+                buf.push_bytes(&global);
+                buf.push_integer(3);
+                Ok(())
+            })
+            .unwrap();
+        let packet = packet.finish();
+        assert_eq!(
+            classify_mpd_failure(packet.clone(), DecodeConfig::DEFAULT),
+            Some(MpdFailure::UnknownSecurityModel)
+        );
+        assert_eq!(classify_mpd_failure(packet, DecodeConfig::STRICT), None);
     }
 
     /// A valid envelope around a malformed plaintext scoped PDU must decode

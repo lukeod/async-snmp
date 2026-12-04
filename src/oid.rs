@@ -508,12 +508,19 @@ impl Oid {
 
     /// Decode from BER format.
     ///
-    /// Enforces [`MAX_OID_LEN`] limit per RFC 2578 Section 3.5.
+    /// Enforces [`MAX_OID_LEN`] per RFC 2578 Section 3.5 and accepts redundant
+    /// zero groups for compatibility. Use [`crate::ber::Decoder`] for strict
+    /// validation of a wire OID.
     pub fn from_ber(data: &[u8]) -> Result<Self> {
+        Self::decode_ber(data, true).map(|(oid, _)| oid)
+    }
+
+    pub(crate) fn decode_ber(data: &[u8], allow_padding: bool) -> Result<(Self, usize)> {
         if data.is_empty() {
-            return Ok(Self::empty());
+            return Ok((Self::empty(), 0));
         }
 
+        let mut padding = count_leading_zero_groups(data, 0, allow_padding)?;
         let mut arcs = SmallVec::new();
 
         // Decode the combined first subidentifier with its wider valid range.
@@ -540,6 +547,7 @@ impl Oid {
         // Decode remaining arcs
         let mut i = consumed;
         while i < data.len() {
+            padding += count_leading_zero_groups(&data[i..], i, allow_padding)?;
             let (arc, bytes_consumed) = if data[i] & 0x80 == 0 {
                 (u32::from(data[i]), 1)
             } else {
@@ -568,7 +576,7 @@ impl Oid {
             }
         }
 
-        Ok(Self { arcs })
+        Ok((Self { arcs }, padding))
     }
 }
 
@@ -643,6 +651,21 @@ fn encode_subidentifier_smallvec(bytes: &mut SmallVec<[u8; 64]>, value: u32) {
         }
         bytes.push(byte);
     }
+}
+
+/// Count redundant leading base-128 groups in a single subidentifier.
+fn count_leading_zero_groups(data: &[u8], offset: usize, allow_padding: bool) -> Result<usize> {
+    if data.first() != Some(&0x80) {
+        return Ok(0);
+    }
+    if !allow_padding {
+        return Err(Error::Decode(DecodeError::new(
+            offset,
+            DecodeErrorKind::LeadingZeroOidGroup,
+        ))
+        .boxed());
+    }
+    Ok(data.iter().take_while(|&&byte| byte == 0x80).count())
 }
 
 /// Decode the combined first subidentifier, returning (value, `bytes_consumed`).
