@@ -2784,9 +2784,8 @@ impl AgentProcessor {
     /// the authoritative engine ID in the security parameters and the context
     /// engine ID in the scopedPDU), the user name, the context name, and the
     /// auth/priv material. The result is deliberately a conservative work
-    /// budget that may trim later varbinds. It never selects `tooBig`: the first
-    /// candidate and the final response are authoritatively decided by exact
-    /// message-envelope encoding.
+    /// budget that may trim later varbinds. The first candidate and the final
+    /// response are decided by exact message-envelope encoding.
     fn response_overhead(&self, ctx: &RequestContext) -> usize {
         if ctx.version() != Version::V3 {
             // v1/v2c echo the request's community string in the response
@@ -3006,9 +3005,8 @@ impl AgentProcessor {
             if !can_add(&next_vb, current_size) {
                 if response_varbinds.is_empty() {
                     // The budget is deliberately conservative and therefore
-                    // cannot authoritatively select tooBig. Return the first
-                    // candidate to the message-envelope finalizer, which will
-                    // encode it exactly before choosing the protocol fallback.
+                    // cannot determine whether the first binding fits. Keep it
+                    // for an exact check before falling back to empty success.
                     response_varbinds.push(next_vb);
                 }
                 // RFC 3416 Section 4.2.3: truncation removes variable bindings
@@ -3077,8 +3075,8 @@ impl AgentProcessor {
 
                     // Check the conservative work budget before adding. If this
                     // is the first binding, retain it so the exact envelope
-                    // finalizer—not this estimate—decides between the candidate,
-                    // tooBig, and a silent drop.
+                    // finalizer decides whether the candidate or empty success
+                    // fits, or whether the response must be silently dropped.
                     if !can_add(&next_vb, current_size) {
                         if response_varbinds.is_empty() {
                             response_varbinds.push(next_vb);

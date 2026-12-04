@@ -8,8 +8,8 @@ use bytes::Bytes;
 #[cfg(any(test, feature = "agent"))]
 use crate::{
     Version,
-    error::Result,
-    pdu::{Pdu, ResponsePdu},
+    error::{ErrorStatus, Result},
+    pdu::{Pdu, PduType, ResponsePdu},
 };
 
 /// The result of exact response finalization.
@@ -18,7 +18,7 @@ use crate::{
 pub(crate) enum FinalizedResponse {
     /// The requested candidate fit the effective limit.
     Candidate(Bytes),
-    /// The candidate did not fit, but the protocol's `tooBig` alternate did.
+    /// The candidate did not fit, but the protocol's alternate did.
     Alternate(Bytes),
     /// Neither the candidate nor its alternate fit.
     Dropped,
@@ -54,11 +54,8 @@ pub(crate) fn effective_limit(local_limit: usize, originator_limit: Option<usize
     originator_limit.map_or(local_limit, |limit| local_limit.min(limit))
 }
 
-/// Encode a response candidate exactly and apply the version-specific `tooBig`
-/// fallback when it exceeds the effective response limit.
-///
-/// `snmpSilentDrops` is incremented only when the confirmed request's alternate
-/// also fails the exact encoded-size check.
+/// Encode a response candidate exactly and apply the request-specific size
+/// fallback. Increment `snmpSilentDrops` if the final response is still too large.
 #[cfg(any(test, feature = "agent"))]
 pub(crate) fn finalize_response(
     version: Version,
@@ -70,12 +67,51 @@ pub(crate) fn finalize_response(
     mut encode: impl FnMut(Pdu) -> Result<Bytes>,
 ) -> Result<FinalizedResponse> {
     let limit = effective_limit(local_limit, originator_limit);
+    if is_get_bulk_response(version, request, &candidate) {
+        return finalize_get_bulk(version, candidate, silent_drops, |pdu| {
+            let bytes = encode(pdu)?;
+            Ok((bytes.len() <= limit).then_some(bytes))
+        });
+    }
     let candidate = encode(candidate)?;
     if candidate.len() <= limit {
         return Ok(FinalizedResponse::Candidate(candidate));
     }
 
     finalize_too_big(version, request, limit, silent_drops, encode)
+}
+
+#[cfg(any(test, feature = "agent"))]
+pub(crate) fn is_get_bulk_response(version: Version, request: &Pdu, candidate: &Pdu) -> bool {
+    version != Version::V1
+        && request.pdu_type() == PduType::GetBulkRequest
+        && candidate.pdu_type() == PduType::Response
+}
+
+/// The conservative prefix budget admits the first binding for exact sizing.
+/// RFC 3416 §4.2.3 allows an empty success if that binding does not fit.
+/// Oversized error responses retain the original bindings and are dropped.
+#[cfg(any(test, feature = "agent"))]
+pub(crate) fn finalize_get_bulk(
+    version: Version,
+    candidate: Pdu,
+    silent_drops: &AtomicU32,
+    mut encode_if_fits: impl FnMut(Pdu) -> Result<Option<Bytes>>,
+) -> Result<FinalizedResponse> {
+    let request_id = candidate.request_id();
+    let nonempty_success = !candidate.varbinds.is_empty()
+        && candidate.error_fields() == Some((ErrorStatus::NoError.as_i32(), 0));
+    if let Some(bytes) = encode_if_fits(candidate)? {
+        return Ok(FinalizedResponse::Candidate(bytes));
+    }
+    if nonempty_success {
+        let empty = ResponsePdu::success(version, request_id, Vec::new())?;
+        if let Some(bytes) = encode_if_fits(empty.into_raw())? {
+            return Ok(FinalizedResponse::Alternate(bytes));
+        }
+    }
+    silent_drops.fetch_add(1, Ordering::Relaxed);
+    Ok(FinalizedResponse::Dropped)
 }
 
 /// Encode the version-specific alternate for a response already known to be too large.

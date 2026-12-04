@@ -993,15 +993,39 @@ mod tests {
         assert_eq!(agent.snmp_in_asn_parse_errs(), 0);
     }
 
-    async fn getbulk_call_path_agent(
-        callbacks: Arc<CallbackCounts>,
-        max_message_size: usize,
-    ) -> PreparedAgent {
+    const BULK_ENGINE_ID: &[u8] = b"\x80\x00\x00\x00\x01bulkagent";
+
+    fn getbulk_message(version: Version, pdu: Pdu, peer_max_size: i32) -> Bytes {
+        match version {
+            Version::V2c => CommunityMessage::v2c("public", pdu)
+                .unwrap()
+                .encode()
+                .unwrap(),
+            Version::V3 => build_noauth_pdu(
+                BULK_ENGINE_ID,
+                b"bulkuser",
+                BULK_ENGINE_ID,
+                1,
+                0,
+                pdu,
+                peer_max_size,
+            ),
+            Version::V1 => unreachable!(),
+        }
+    }
+
+    async fn getbulk_call_path_agent(max_message_size: usize) -> PreparedAgent {
         Agent::builder()
             .bind("127.0.0.1:0")
             .community(b"public")
+            .engine_id(BULK_ENGINE_ID.to_vec())
+            .usm_user("bulkuser", Ok)
+            .unwrap()
             .max_message_size(max_message_size)
-            .handler(oid!(1, 3, 6, 1, 4, 1, 99999), callbacks)
+            .handler(
+                oid!(1, 3, 6, 1, 4, 1, 99999),
+                Arc::new(CallbackCounts::default()),
+            )
             .without_builtin_handlers()
             .allow_all_access()
             .prepare()
@@ -1010,76 +1034,132 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn getbulk_first_candidates_are_exactly_finalized_before_toobig() {
+    async fn getbulk_first_candidates_use_exact_envelope_even_at_zero_bindings() {
         let source: SocketAddr = "127.0.0.1:9999".parse().unwrap();
         let next_vb = VarBind::new(oid!(1, 3, 6, 1, 4, 1, 99999, 2, 0), Value::Integer(8));
+        let udp_max = crate::UDP_RECEIVE_LIMITS.advertised().as_i32();
 
-        for (non_repeaters, max_repetitions) in [(1, 0), (0, 1)] {
-            let request_pdu = Pdu::get_bulk(
-                41,
-                non_repeaters,
-                max_repetitions,
-                vec![VarBind::null(oid!(1, 3, 6, 1, 4, 1, 99999, 1, 0))],
-            )
-            .unwrap();
-            let candidate_pdu = Pdu::response(41, 0, 0, vec![next_vb.clone()]);
-            let candidate = CommunityMessage::v2c(Bytes::from_static(b"public"), candidate_pdu)
-                .unwrap()
-                .encode()
-                .unwrap();
-            let exact = candidate.len();
+        for version in [Version::V2c, Version::V3] {
+            let candidate = Pdu::response(41, 0, 0, vec![next_vb.clone()]);
+            let empty = Pdu::response(41, 0, 0, vec![]);
+            let exact = getbulk_message(version, candidate.clone(), udp_max).len();
+            let empty_size = getbulk_message(version, empty.clone(), udp_max).len();
             assert!(
-                RESPONSE_OVERHEAD + b"public".len() + next_vb.encoded_size() > exact,
-                "test requires the conservative GETBULK budget to reject the exact-fit candidate"
+                RESPONSE_OVERHEAD
+                    + next_vb.encoded_size()
+                    + match version {
+                        Version::V2c => b"public".len(),
+                        Version::V3 => 2 * BULK_ENGINE_ID.len() + b"bulkuser".len(),
+                        Version::V1 => unreachable!(),
+                    }
+                    > exact,
+                "the conservative GETBULK budget should reject the exact-fit candidate"
             );
-            let request = CommunityMessage::v2c(Bytes::from_static(b"public"), request_pdu.clone())
-                .unwrap()
-                .encode()
+
+            for (non_repeaters, max_repetitions) in [(1, 0), (0, 1), (0, 0)] {
+                let request = getbulk_message(
+                    version,
+                    Pdu::get_bulk(
+                        41,
+                        non_repeaters,
+                        max_repetitions,
+                        vec![VarBind::null(oid!(1, 3, 6, 1, 4, 1, 99999, 1, 0))],
+                    )
+                    .unwrap(),
+                    udp_max,
+                );
+                for (limit, expected) in [
+                    (
+                        exact,
+                        Some(if (non_repeaters, max_repetitions) == (0, 0) {
+                            &empty
+                        } else {
+                            &candidate
+                        }),
+                    ),
+                    (exact - 1, Some(&empty)),
+                    (empty_size, Some(&empty)),
+                    (empty_size - 1, None),
+                ] {
+                    let (agent, _runner, _) = getbulk_call_path_agent(limit).await.into_parts();
+                    agent.inner.state.set_authoritative_elapsed_for_test(0);
+                    let response = agent
+                        .processor()
+                        .handle_request(request.clone(), source)
+                        .await
+                        .unwrap();
+                    if let Some(expected) = expected {
+                        let response = response.expect("GETBULK response should fit");
+                        let expected_size =
+                            getbulk_message(version, expected.clone(), udp_max).len();
+                        assert_eq!(response.len(), expected_size, "{version:?}");
+                        let decoded =
+                            crate::message::Message::decode(response, crate::DecodeConfig::DEFAULT)
+                                .unwrap()
+                                .value;
+                        assert_eq!(decoded.pdu(), Some(expected), "{version:?}");
+                        assert_eq!(agent.snmp_silent_drops(), 0);
+                    } else {
+                        assert!(response.is_none(), "{version:?}");
+                        assert_eq!(agent.snmp_silent_drops(), 1);
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_indexed_getbulk_error_is_counted_and_dropped() {
+        let source: SocketAddr = "127.0.0.1:9999".parse().unwrap();
+        let udp_max = crate::UDP_RECEIVE_LIMITS.advertised().as_i32();
+        let request = Pdu::get_bulk(
+            41,
+            50,
+            0,
+            (1..=50)
+                .map(|index| VarBind::null(oid!(1, 3, 6, 1, 4, 1, 99999, index, 0)))
+                .collect(),
+        )
+        .unwrap();
+        for version in [Version::V2c, Version::V3] {
+            // The callback returns a non-increasing OID for the second cursor.
+            let expected = request
+                .to_error_response(version, crate::ErrorStatus::GenErr, 2)
                 .unwrap();
-
-            let callbacks = Arc::new(CallbackCounts::default());
-            let (agent, _runner, _) = getbulk_call_path_agent(callbacks, exact).await.into_parts();
-            let response = agent
-                .processor()
-                .handle_v2c(request.clone(), source)
-                .await
-                .unwrap()
-                .expect("exact GETBULK candidate should fit");
-            assert_eq!(response, candidate);
-            assert_eq!(agent.snmp_silent_drops(), 0);
-
-            let callbacks = Arc::new(CallbackCounts::default());
-            let (agent, _runner, _) = getbulk_call_path_agent(callbacks, exact - 1)
-                .await
-                .into_parts();
-            let response = agent
-                .processor()
-                .handle_v2c(request.clone(), source)
-                .await
-                .unwrap()
-                .expect("tooBig fallback should fit");
-            let decoded = CommunityMessage::decode(response, crate::DecodeConfig::default())
-                .unwrap()
-                .value;
-            let response_pdu = decoded.pdu().standard().unwrap();
-            assert_eq!(
-                response_pdu.error_fields(),
-                Some((crate::ErrorStatus::TooBig.as_i32(), 0))
-            );
-            assert!(response_pdu.varbinds.is_empty());
-            assert_eq!(agent.snmp_silent_drops(), 0);
-
-            let callbacks = Arc::new(CallbackCounts::default());
-            let (agent, _runner, _) = getbulk_call_path_agent(callbacks, 1).await.into_parts();
-            assert!(
-                agent
-                    .processor()
-                    .handle_v2c(request, source)
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
-            assert_eq!(agent.snmp_silent_drops(), 1);
+            let exact = getbulk_message(version, expected.clone(), udp_max).len();
+            for use_peer_limit in [false, true] {
+                if version == Version::V2c && use_peer_limit {
+                    continue;
+                }
+                for limit in [exact, exact - 1] {
+                    let (local, peer) = if use_peer_limit {
+                        (exact + 1, i32::try_from(limit).unwrap())
+                    } else {
+                        (limit, udp_max)
+                    };
+                    let request = getbulk_message(version, request.clone(), peer);
+                    let (agent, _runner, _) = getbulk_call_path_agent(local).await.into_parts();
+                    agent.inner.state.set_authoritative_elapsed_for_test(0);
+                    let response = agent
+                        .processor()
+                        .handle_request(request, source)
+                        .await
+                        .unwrap();
+                    if limit == exact {
+                        let response = response.expect("indexed genErr should fit");
+                        assert_eq!(response.len(), exact, "{version:?}");
+                        let decoded =
+                            crate::message::Message::decode(response, crate::DecodeConfig::DEFAULT)
+                                .unwrap()
+                                .value;
+                        assert_eq!(decoded.pdu(), Some(&expected), "{version:?}");
+                        assert_eq!(agent.snmp_silent_drops(), 0);
+                    } else {
+                        assert!(response.is_none(), "{version:?}");
+                        assert_eq!(agent.snmp_silent_drops(), 1);
+                    }
+                }
+            }
         }
     }
 

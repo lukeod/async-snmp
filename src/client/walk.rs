@@ -523,12 +523,20 @@ impl<T: RequestTransport + 'static> GetBulkDriver<T> {
                     match result {
                         Ok(response) => {
                             retain_response_metadata(history.as_deref_mut(), &response.metadata);
+                            self.batch_metadata.append(response.metadata);
                             if response.varbinds.is_empty() {
-                                self.finish();
-                                return Poll::Ready(None);
+                                let metadata = self.finish();
+                                if self.max_repetitions == 0 && result_limit.is_none() {
+                                    return Poll::Ready(None);
+                                }
+                                return Poll::Ready(Some(Err(Error::WalkAborted {
+                                    target: self.client.peer_addr(),
+                                    reason: WalkAbortReason::NoProgress,
+                                }
+                                .boxed()
+                                .with_prior_response_metadata(&metadata))));
                             }
 
-                            self.batch_metadata.append(response.metadata);
                             self.batch_yielded = false;
                             self.buffer = response.varbinds.into();
                             // Continue loop to process buffer
@@ -2069,17 +2077,37 @@ mod tests {
             Version::V2c,
             2,
             vec![
-                WalkReply::Response(vec![walk_binding(1), walk_binding(2)]),
-                WalkReply::Response(vec![]),
+                WalkReply::ResponseWithSuffix(vec![walk_binding(1), walk_binding(2)], 1),
+                WalkReply::ResponseWithSuffix(vec![], 2),
             ],
         );
-        let results = client
-            .bulk_walk(walk_base(), 8)
-            .unwrap()
-            .collect()
-            .await
-            .unwrap();
-        assert_eq!(results, vec![walk_binding(1), walk_binding(2)]);
+        let mut walk = client.bulk_walk_with_metadata(walk_base(), 8).unwrap();
+        assert_eq!(walk.next().await.unwrap().unwrap().varbind, walk_binding(1));
+        assert_eq!(walk.next().await.unwrap().unwrap().varbind, walk_binding(2));
+        let error = walk.next().await.unwrap().unwrap_err();
+        assert!(matches!(
+            error.source.exchange_source(),
+            Error::WalkAborted {
+                reason: WalkAbortReason::NoProgress,
+                ..
+            }
+        ));
+        let terminal = error.source.response_metadata().unwrap();
+        assert_eq!(terminal.received_messages.len(), 1);
+        assert_eq!(
+            terminal.decode_anomalies().cloned().collect::<Vec<_>>(),
+            vec![trailing(2)]
+        );
+        assert_eq!(error.metadata.received_messages.len(), 2);
+        assert_eq!(
+            error
+                .metadata
+                .decode_anomalies()
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec![trailing(1), trailing(2)]
+        );
+        assert!(walk.next().await.is_none());
         assert_eq!(
             detailed_requests(&requests),
             vec![
@@ -2113,9 +2141,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn getbulk_additional_empty_out_of_subtree_and_exception_probes_complete() {
+    async fn getbulk_additional_out_of_subtree_and_exception_probes_complete() {
         let completion_replies = [
-            vec![],
             vec![out_of_subtree_binding()],
             vec![VarBind::new(walk_base().child(1), Value::EndOfMibView)],
         ];
@@ -2142,6 +2169,56 @@ mod tests {
                     (PduType::GetBulkRequest, Some(6)),
                     (PduType::GetBulkRequest, Some(1)),
                 ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn getbulk_empty_success_is_only_no_progress_for_positive_repetitions() {
+        let (client, _) = scripted_walk_client(Version::V2c, 10, vec![WalkReply::Response(vec![])]);
+        assert!(
+            client
+                .get_bulk(&[walk_base()], 0, 8)
+                .await
+                .unwrap()
+                .varbinds
+                .is_empty()
+        );
+
+        let (client, requests) =
+            scripted_walk_client(Version::V2c, 10, vec![WalkReply::Response(vec![])]);
+        let mut walk = client.bulk_walk(walk_base(), 0).unwrap();
+        assert!(walk.next().await.is_none());
+        assert_eq!(
+            detailed_requests(&requests),
+            vec![(PduType::GetBulkRequest, Some(0))]
+        );
+
+        for (limit, repetitions, sent_repetitions) in [(10, 8, 8), (0, 0, 1)] {
+            let (client, requests) = scripted_walk_client(
+                Version::V2c,
+                limit,
+                vec![WalkReply::ResponseWithSuffix(vec![], 3)],
+            );
+            let mut walk = client.bulk_walk(walk_base(), repetitions).unwrap();
+            let error = walk.next().await.unwrap().unwrap_err();
+            assert!(matches!(
+                error.exchange_source(),
+                Error::WalkAborted {
+                    reason: WalkAbortReason::NoProgress,
+                    ..
+                }
+            ));
+            let metadata = error.response_metadata().unwrap();
+            assert_eq!(metadata.received_messages.len(), 1);
+            assert_eq!(
+                metadata.decode_anomalies().cloned().collect::<Vec<_>>(),
+                vec![trailing(3)]
+            );
+            assert!(walk.next().await.is_none());
+            assert_eq!(
+                detailed_requests(&requests),
+                vec![(PduType::GetBulkRequest, Some(sent_repetitions))]
             );
         }
     }

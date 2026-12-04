@@ -29,6 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `tooBig` even when the reply would fit at the current clock values.
   Successful SNMPv3 SET replies use the authoritative clock after SET
   processing completes.
+- GETBULK returns an empty successful response when no binding fits. Oversized
+  empty and error responses increment `snmpSilentDrops`.
+- Bulk walks report `WalkAbortReason::NoProgress` with response metadata when a
+  positive-repetition request returns zero bindings, including a limit probe.
 
 ## [0.19.1] - 2026-12-01
 

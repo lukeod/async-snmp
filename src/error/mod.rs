@@ -346,6 +346,8 @@ pub enum WalkAbortReason {
     NonIncreasing,
     /// Agent returned an OID that was already seen (cycle detected).
     Cycle,
+    /// A positive-repetition GETBULK request returned zero bindings.
+    NoProgress,
     /// A one-candidate look-ahead found more in-subtree data after the limit.
     ResultLimitExceeded {
         /// Configured maximum number of yielded bindings.
@@ -358,6 +360,7 @@ impl std::fmt::Display for WalkAbortReason {
         match self {
             Self::NonIncreasing => write!(f, "non-increasing OID"),
             Self::Cycle => write!(f, "cycle detected"),
+            Self::NoProgress => write!(f, "GETBULK response contained no variable bindings"),
             Self::ResultLimitExceeded { limit } => {
                 write!(f, "result limit of {limit} exceeded")
             }

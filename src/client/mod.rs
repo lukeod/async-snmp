@@ -1494,6 +1494,8 @@ impl<T: RequestTransport> Client<T> {
     /// when `EndOfMibView` is returned. All consumption methods observe this same
     /// GETNEXT/GETBULK sequence. A scalar instance OID is not retrieved as a
     /// fallback; use [`get()`](Self::get) to retrieve a scalar value.
+    /// A positive-repetition GETBULK response with zero bindings ends the
+    /// stream with [`WalkAbortReason::NoProgress`](crate::WalkAbortReason::NoProgress).
     ///
     /// Uses the client's snapshotted [`WalkOptions`]. At a configured result limit,
     /// the stream inspects one look-ahead candidate and may make one extra

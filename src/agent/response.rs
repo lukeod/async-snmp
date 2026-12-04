@@ -2,9 +2,10 @@
 
 use crate::error::Result;
 use crate::message::MsgGlobalData;
-use crate::pdu::Pdu;
+use crate::pdu::{Pdu, PduDirection};
 use crate::response_finalizer::{
-    FinalizedResponse, effective_limit, finalize_response, finalize_too_big,
+    FinalizedResponse, effective_limit, finalize_get_bulk, finalize_response, finalize_too_big,
+    is_get_bulk_response,
 };
 use crate::v3::encode::{
     DesResponseSalt, encode_v3_response, reserve_des_response_salt, v3_response_encoded_size,
@@ -89,6 +90,32 @@ impl V3Response<'_> {
         let Some(usm) = self.current_usm()? else {
             return Ok(FinalizedResponse::Dropped);
         };
+        if is_get_bulk_response(Version::V3, request, &response) {
+            return finalize_get_bulk(
+                Version::V3,
+                response,
+                &self.engine.inner.snmp_silent_drops,
+                |pdu| {
+                    // Size against the same clock and envelope used to encode
+                    // the response, without spending a privacy salt on a drop.
+                    pdu.validate_outbound(Version::V3, PduDirection::Response)?;
+                    let size = v3_response_encoded_size(
+                        pdu.standard_encoded_size(),
+                        self.incoming,
+                        self.receive_capacity,
+                        &usm,
+                        (self.context.0, self.context.1),
+                        self.derived_keys,
+                        self.source,
+                    )?;
+                    if size <= self.limit {
+                        self.encode(pdu, &usm, None).map(Some)
+                    } else {
+                        Ok(None)
+                    }
+                },
+            );
+        }
         finalize_response(
             Version::V3,
             request,
@@ -361,6 +388,71 @@ mod tests {
             })
         ));
         assert_eq!(des_state.reserve().unwrap().salt(), 1);
+    }
+
+    #[cfg(feature = "crypto-rustcrypto")]
+    #[tokio::test]
+    async fn getbulk_uses_the_last_des_salt_for_the_fitting_response() {
+        use crate::v3::{AuthProtocol, DesSaltState, PrivProtocol, UsmConfig};
+
+        let engine_id = Bytes::from_static(b"bulk-des-engine");
+        let des_state = DesSaltState::with_last_salt_for_test(1, u32::MAX - 1);
+        let (agent, _runner, _) = Agent::builder()
+            .bind("127.0.0.1:0")
+            .authoritative_engine(crate::v3::AuthoritativeEngine::for_test(
+                engine_id.clone(),
+                1,
+            ))
+            .des_salt_state(des_state.clone())
+            .community("public")
+            .allow_all_access()
+            .prepare()
+            .await
+            .unwrap()
+            .into_parts();
+        let keys = UsmConfig::new("testuser")
+            .auth_priv(
+                AuthProtocol::Sha1,
+                b"auth-password",
+                PrivProtocol::Des,
+                b"priv-password",
+            )
+            .unwrap()
+            .derive_keys(&engine_id)
+            .unwrap();
+        let mut incoming = dummy_v3_msg(SecurityLevel::AuthPriv);
+        incoming.msg_max_size = crate::MessageSize::new(crate::MESSAGE_SIZE_MINIMUM).unwrap();
+        let oid = oid!(1, 3, 6, 1);
+        let request = Pdu::get_bulk(1, 0, 1, vec![crate::VarBind::null(oid.clone())]).unwrap();
+        let candidate = Pdu::response(
+            1,
+            0,
+            0,
+            vec![crate::VarBind::new(
+                oid,
+                crate::Value::OctetString(Bytes::from(vec![0; incoming.msg_max_size.as_usize()])),
+            )],
+        );
+        let result = agent
+            .processor()
+            .v3_response(
+                crate::transport::ProcessingLimits::UDP,
+                "127.0.0.1:161".parse().unwrap(),
+                &incoming,
+                &dummy_usm(),
+                (&engine_id, &Bytes::new()),
+                Some(&keys),
+            )
+            .finalize(&request, candidate, None)
+            .unwrap();
+        assert!(
+            matches!(result, FinalizedResponse::Alternate(bytes) if bytes.len() <= incoming.msg_max_size.as_usize())
+        );
+        assert!(matches!(
+            des_state.reserve(),
+            Err(crate::v3::PrivacyError::DesSaltExhausted { .. })
+        ));
+        assert_eq!(agent.snmp_silent_drops(), 0);
     }
 
     #[tokio::test]

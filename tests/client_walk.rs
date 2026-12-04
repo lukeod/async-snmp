@@ -231,3 +231,51 @@ async fn getbulk_returns_multiple_varbinds() {
         async_snmp::PduType::Response
     );
 }
+
+#[tokio::test]
+async fn bulk_walk_reports_no_progress_after_a_fitting_prefix() {
+    use async_snmp::{Error, PduType, WalkAbortReason};
+
+    let base = oid!(1, 3, 6, 1, 4, 1, 99999);
+    let small = base.child(1);
+    let large = base.child(2);
+    let agent = TestAgent::with_data(
+        [
+            (small.clone(), Value::Integer(7)),
+            (large, Value::OctetString(vec![b'x'; 2048].into())),
+        ]
+        .into_iter()
+        .collect(),
+    )
+    .await;
+    let client = Client::builder(agent.addr().to_string(), Auth::v2c("public"))
+        .connect()
+        .await
+        .unwrap();
+
+    let response = client
+        .get_bulk(std::slice::from_ref(&small), 0, 8)
+        .await
+        .unwrap();
+    assert!(response.varbinds.is_empty());
+
+    let mut walk = client.bulk_walk_with_metadata(base, 8).unwrap();
+    assert_eq!(walk.next().await.unwrap().unwrap().varbind.oid, small);
+    let error = walk.next().await.unwrap().unwrap_err();
+    assert!(matches!(
+        error.source.exchange_source(),
+        Error::WalkAborted {
+            reason: WalkAbortReason::NoProgress,
+            ..
+        }
+    ));
+    assert_eq!(error.metadata.received_messages.len(), 2);
+    assert!(
+        error
+            .metadata
+            .received_messages
+            .iter()
+            .all(|message| message.pdu_type == PduType::Response)
+    );
+    assert!(walk.next().await.is_none());
+}
