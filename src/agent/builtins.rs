@@ -10,19 +10,60 @@ use std::sync::atomic::Ordering;
 use crate::handler::{
     BoxFuture, GetNextResult, GetResult, HandlerResult, MibHandler, RequestContext,
 };
-use crate::oid;
 use crate::oid::Oid;
 use crate::value::Value;
 use crate::varbind::VarBind;
 
-use super::AgentState;
+use super::{AgentState, BuiltinMib};
 
-/// Number of arcs in the snmpEngine prefix (1.3.6.1.6.3.10.2.1).
-const SNMP_ENGINE_PREFIX_LEN: usize = 9;
-/// Number of arcs in the usmStats prefix (1.3.6.1.6.3.15.1.1).
-const USM_STATS_PREFIX_LEN: usize = 9;
-/// Number of arcs in the mpdStats prefix (1.3.6.1.6.3.11.2.1).
-const MPD_STATS_PREFIX_LEN: usize = 9;
+impl BuiltinMib {
+    pub(super) const fn prefix(self) -> &'static [u32] {
+        match self {
+            Self::SnmpEngine => &[1, 3, 6, 1, 6, 3, 10, 2, 1],
+            Self::UsmStats => &[1, 3, 6, 1, 6, 3, 15, 1, 1],
+            Self::MpdStats => &[1, 3, 6, 1, 6, 3, 11, 2, 1],
+        }
+    }
+
+    const fn scalar_count(self) -> u32 {
+        match self {
+            Self::SnmpEngine => 4,
+            Self::UsmStats => 6,
+            Self::MpdStats => 3,
+        }
+    }
+
+    fn scalar(self, oid: &Oid) -> Option<(u32, &[u32])> {
+        let (&column, instance) = oid.arcs().strip_prefix(self.prefix())?.split_first()?;
+        (1..=self.scalar_count())
+            .contains(&column)
+            .then_some((column, instance))
+    }
+
+    /// Find the canonical instance used to check a missing instance's visibility.
+    pub(super) fn missing_scalar_instance(self, oid: &Oid) -> Option<Oid> {
+        let (_, instance) = self.scalar(oid)?;
+        if instance == [0] {
+            return None;
+        }
+        let object = &oid.arcs()[..self.prefix().len() + 1];
+        Some(Oid::from_slice(object).child(0))
+    }
+
+    fn get_scalar(
+        self,
+        oid: &Oid,
+        read: impl FnOnce(u32) -> HandlerResult<Option<Value>>,
+    ) -> HandlerResult<GetResult> {
+        match self.scalar(oid) {
+            Some((column, [0])) => {
+                Ok(read(column)?.map_or(GetResult::NoSuchObject, GetResult::Value))
+            }
+            Some(_) => Ok(GetResult::NoSuchInstance),
+            None => Ok(GetResult::NoSuchObject),
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // SnmpEngineHandler
@@ -40,10 +81,6 @@ pub(crate) struct SnmpEngineHandler {
 }
 
 impl SnmpEngineHandler {
-    fn prefix() -> Oid {
-        oid!(1, 3, 6, 1, 6, 3, 10, 2, 1)
-    }
-
     fn get_column_value(&self, col: u32) -> HandlerResult<Option<Value>> {
         Ok(match col {
             1 => Some(Value::OctetString(
@@ -76,19 +113,7 @@ impl MibHandler for SnmpEngineHandler {
         oid: &'a Oid,
     ) -> BoxFuture<'a, HandlerResult<GetResult>> {
         Box::pin(async move {
-            let arcs = oid.arcs();
-            if arcs.len() != SNMP_ENGINE_PREFIX_LEN + 2 {
-                return Ok(GetResult::NoSuchObject);
-            }
-            let col = arcs[SNMP_ENGINE_PREFIX_LEN];
-            let instance = arcs[SNMP_ENGINE_PREFIX_LEN + 1];
-            if instance != 0 {
-                return Ok(GetResult::NoSuchInstance);
-            }
-            match self.get_column_value(col)? {
-                Some(v) => Ok(GetResult::Value(v)),
-                None => Ok(GetResult::NoSuchObject),
-            }
+            BuiltinMib::SnmpEngine.get_scalar(oid, |column| self.get_column_value(column))
         })
     }
 
@@ -98,8 +123,9 @@ impl MibHandler for SnmpEngineHandler {
         oid: &'a Oid,
     ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
         Box::pin(async move {
-            let prefix = Self::prefix();
-            for col in 1..=4u32 {
+            let mib = BuiltinMib::SnmpEngine;
+            let prefix = Oid::from_slice(mib.prefix());
+            for col in 1..=mib.scalar_count() {
                 let scalar_oid = prefix.child(col).child(0);
                 if oid < &scalar_oid {
                     let value = self.get_column_value(col)?.unwrap();
@@ -129,10 +155,6 @@ pub(crate) struct UsmStatsHandler {
 }
 
 impl UsmStatsHandler {
-    fn prefix() -> Oid {
-        oid!(1, 3, 6, 1, 6, 3, 15, 1, 1)
-    }
-
     fn get_column_value(&self, col: u32) -> Option<Value> {
         let stats = &self.state.local_engine.inner.usm_stats;
         match col {
@@ -166,19 +188,7 @@ impl MibHandler for UsmStatsHandler {
         oid: &'a Oid,
     ) -> BoxFuture<'a, HandlerResult<GetResult>> {
         Box::pin(async move {
-            let arcs = oid.arcs();
-            if arcs.len() != USM_STATS_PREFIX_LEN + 2 {
-                return Ok(GetResult::NoSuchObject);
-            }
-            let col = arcs[USM_STATS_PREFIX_LEN];
-            let instance = arcs[USM_STATS_PREFIX_LEN + 1];
-            if instance != 0 {
-                return Ok(GetResult::NoSuchInstance);
-            }
-            match self.get_column_value(col) {
-                Some(v) => Ok(GetResult::Value(v)),
-                None => Ok(GetResult::NoSuchObject),
-            }
+            BuiltinMib::UsmStats.get_scalar(oid, |column| Ok(self.get_column_value(column)))
         })
     }
 
@@ -188,8 +198,9 @@ impl MibHandler for UsmStatsHandler {
         oid: &'a Oid,
     ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
         Box::pin(async move {
-            let prefix = Self::prefix();
-            for col in 1..=6u32 {
+            let mib = BuiltinMib::UsmStats;
+            let prefix = Oid::from_slice(mib.prefix());
+            for col in 1..=mib.scalar_count() {
                 let scalar_oid = prefix.child(col).child(0);
                 if oid < &scalar_oid {
                     let value = self.get_column_value(col).unwrap();
@@ -218,10 +229,6 @@ pub(crate) struct MpdStatsHandler {
 }
 
 impl MpdStatsHandler {
-    fn prefix() -> Oid {
-        oid!(1, 3, 6, 1, 6, 3, 11, 2, 1)
-    }
-
     fn get_column_value(&self, col: u32) -> Option<Value> {
         let engine = &self.state.local_engine.inner;
         match col {
@@ -246,19 +253,7 @@ impl MibHandler for MpdStatsHandler {
         oid: &'a Oid,
     ) -> BoxFuture<'a, HandlerResult<GetResult>> {
         Box::pin(async move {
-            let arcs = oid.arcs();
-            if arcs.len() != MPD_STATS_PREFIX_LEN + 2 {
-                return Ok(GetResult::NoSuchObject);
-            }
-            let col = arcs[MPD_STATS_PREFIX_LEN];
-            let instance = arcs[MPD_STATS_PREFIX_LEN + 1];
-            if instance != 0 {
-                return Ok(GetResult::NoSuchInstance);
-            }
-            match self.get_column_value(col) {
-                Some(v) => Ok(GetResult::Value(v)),
-                None => Ok(GetResult::NoSuchObject),
-            }
+            BuiltinMib::MpdStats.get_scalar(oid, |column| Ok(self.get_column_value(column)))
         })
     }
 
@@ -268,8 +263,9 @@ impl MibHandler for MpdStatsHandler {
         oid: &'a Oid,
     ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
         Box::pin(async move {
-            let prefix = Self::prefix();
-            for col in 1..=3u32 {
+            let mib = BuiltinMib::MpdStats;
+            let prefix = Oid::from_slice(mib.prefix());
+            for col in 1..=mib.scalar_count() {
                 let scalar_oid = prefix.child(col).child(0);
                 if oid < &scalar_oid {
                     let value = self.get_column_value(col).unwrap();
@@ -288,6 +284,7 @@ mod tests {
     use bytes::Bytes;
 
     use crate::handler::RequestContext;
+    use crate::oid;
     use crate::pdu::PduType;
 
     fn test_state() -> Arc<AgentState> {

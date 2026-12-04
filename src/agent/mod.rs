@@ -206,7 +206,6 @@ use crate::handler::{
 };
 #[cfg(test)]
 use crate::message_size::UDP_RECEIVE_LIMITS;
-use crate::oid;
 use crate::oid::Oid;
 use crate::pdu::{Pdu, PduBody, PduType, ResponsePdu};
 use crate::transport::framing::BufferBudget;
@@ -480,6 +479,7 @@ pub enum AgentShutdownPolicy {
 pub(crate) struct RegisteredHandler {
     pub(crate) prefix: Oid,
     pub(crate) handler: Arc<dyn MibHandler>,
+    builtin: Option<BuiltinMib>,
 }
 
 /// Agent authorization policy selected by the builder.
@@ -1144,7 +1144,11 @@ impl AgentBuilder {
     /// ```
     #[must_use]
     pub fn handler(mut self, prefix: Oid, handler: Arc<dyn MibHandler>) -> Self {
-        self.handlers.push(RegisteredHandler { prefix, handler });
+        self.handlers.push(RegisteredHandler {
+            prefix,
+            handler,
+            builtin: None,
+        });
         self
     }
 
@@ -2196,6 +2200,7 @@ pub(crate) struct AgentInner {
     pub(crate) security_context: crate::UsmSecurityContext,
     command_contexts: HashSet<Bytes>,
     pub(crate) handlers: Vec<RegisteredHandler>,
+    enabled_builtins: Box<[BuiltinMib]>,
     pub(crate) state: Arc<AgentState>,
     /// Serializes complete SET transactions without restricting retrieval.
     pub(crate) set_coordinator: tokio::sync::Mutex<()>,
@@ -2832,24 +2837,7 @@ impl AgentProcessor {
         let mut response_varbinds = Vec::with_capacity(pdu.varbinds.len());
 
         for (index, vb) in pdu.varbinds.iter().enumerate() {
-            // VACM read access check
-            if let Some(vacm) = self.inner.authorization.vacm()
-                && !vacm.check_access(ctx.read_view(), &vb.oid)
-            {
-                // v1: noSuchName, v2c/v3: noAccess or NoSuchObject
-                if ctx.version() == Version::V1 {
-                    return Ok(Some(pdu.to_error_response(
-                        ctx.version(),
-                        ErrorStatus::NoSuchName,
-                        index + 1,
-                    )?));
-                }
-                // For GET, return NoSuchObject for inaccessible OIDs per RFC 3415
-                response_varbinds.push(VarBind::new(vb.oid.clone(), Value::NoSuchObject));
-                continue;
-            }
-
-            let result = if let Some(handler) = self.find_handler(&vb.oid) {
+            let result = if let Some(handler) = self.find_get_handler(ctx, &vb.oid) {
                 match handler.handler.get(ctx, &vb.oid).await.and_then(|result| {
                     if let GetResult::Value(value) = &result {
                         value.validate_varbind_octet_string(ctx.version())?;
@@ -3122,6 +3110,37 @@ impl AgentProcessor {
         Ok(Some(
             ResponsePdu::success(ctx.version(), pdu.request_id, response_varbinds)?.into_raw(),
         ))
+    }
+
+    /// Select an accessible GET handler. For an invalid built-in scalar
+    /// instance, RFC 3416 §4.2.1 tests whether the actual .0 instance is
+    /// accessible when deciding between noSuchObject and noSuchInstance.
+    fn find_get_handler(&self, ctx: &RequestContext, oid: &Oid) -> Option<&RegisteredHandler> {
+        let Some(vacm) = self.inner.authorization.vacm() else {
+            return self.find_handler(oid);
+        };
+        let visible = |oid: &Oid| vacm.check_access(ctx.read_view(), oid);
+        if !visible(oid) {
+            if ctx.version() == Version::V1 {
+                return None;
+            }
+            // Only a visible canonical instance of an enabled built-in can
+            // change a denied GET from noSuchObject to noSuchInstance.
+            let mib = self.inner.enabled_builtins.iter().copied().find(|mib| {
+                mib.missing_scalar_instance(oid)
+                    .is_some_and(|instance| visible(&instance))
+            })?;
+            return self
+                .find_handler(oid)
+                .filter(|handler| handler.builtin == Some(mib));
+        }
+
+        let handler = self.find_handler(oid)?;
+        handler
+            .builtin
+            .and_then(|mib| mib.missing_scalar_instance(oid))
+            .is_none_or(|instance| visible(&instance))
+            .then_some(handler)
     }
 
     /// Find the handler for a given OID.
@@ -8355,6 +8374,236 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(get_result, GetResult::Value(Value::Counter32(0))));
+    }
+
+    #[tokio::test]
+    async fn builtin_scalar_get_exceptions_follow_canonical_instance_visibility() {
+        use crate::message::CommunityMessage;
+
+        let mibs = [
+            (BuiltinMib::SnmpEngine, 5),
+            (BuiltinMib::UsmStats, 7),
+            (BuiltinMib::MpdStats, 4),
+        ];
+        for view in ["unrestricted", "hide-instance", "instance-only"] {
+            let builder = Agent::builder().bind("127.0.0.1:0").community("public");
+            let builder = if view == "unrestricted" {
+                builder.allow_all_access()
+            } else {
+                builder.vacm(|vacm| {
+                    vacm.group("public", SecurityModel::V2c, "readers")
+                        .access(
+                            "readers",
+                            SecurityModel::V2c,
+                            SecurityLevel::NoAuthNoPriv,
+                            |access| access.read_view(view),
+                        )
+                        .view(view, |mut read| {
+                            for (mib, _) in mibs {
+                                let prefix = Oid::from_slice(mib.prefix());
+                                let instance = prefix.child(1).child(0);
+                                read = if view == "hide-instance" {
+                                    read.include(prefix).exclude(instance)
+                                } else {
+                                    read.include(instance)
+                                };
+                            }
+                            read
+                        })
+                })
+            };
+            let (agent, _runner, _) = builder.prepare().await.unwrap().into_parts();
+            let processor = agent.processor();
+            let source = "127.0.0.1:161".parse().unwrap();
+            let exchange = |pdu: Pdu| {
+                let processor = &processor;
+                async move {
+                    let request = CommunityMessage::v2c("public", pdu)
+                        .unwrap()
+                        .encode()
+                        .unwrap();
+                    let response = processor
+                        .handle_request(request, source)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    CommunityMessage::decode(response, crate::DecodeConfig::STRICT)
+                        .unwrap()
+                        .value
+                        .into_pdu()
+                        .unwrap()
+                }
+            };
+
+            let expected_missing = if view == "hide-instance" {
+                Value::NoSuchObject
+            } else {
+                Value::NoSuchInstance
+            };
+            for (mib, unknown_column) in mibs {
+                let prefix = Oid::from_slice(mib.prefix());
+                let object = prefix.child(1);
+                let unknown = prefix.child(unknown_column);
+                let queries = [
+                    object.clone(),
+                    object.child(1),
+                    object.child(0).child(1),
+                    object.child(1).child(0),
+                    unknown.clone(),
+                    unknown.child(0),
+                    unknown.child(1),
+                    object.child(0),
+                ];
+                let response = exchange(Pdu::get_request(7, &queries)).await;
+                assert_eq!(
+                    response.error_fields(),
+                    Some((ErrorStatus::NoError.as_i32(), 0))
+                );
+                for (binding, oid) in response.varbinds.iter().zip(&queries) {
+                    assert_eq!(&binding.oid, oid);
+                }
+                assert_eq!(response.varbinds.len(), queries.len());
+                for binding in &response.varbinds[..4] {
+                    assert_eq!(binding.value, expected_missing, "{view} {}", binding.oid);
+                }
+                for binding in &response.varbinds[4..7] {
+                    assert_eq!(binding.value, Value::NoSuchObject, "{view} {}", binding.oid);
+                }
+                let value = &response.varbinds[7].value;
+                if view == "hide-instance" {
+                    assert_eq!(value, &Value::NoSuchObject);
+                } else {
+                    assert!(!value.is_exception());
+                }
+
+                let next = exchange(Pdu::get_next_request(8, std::slice::from_ref(&object))).await;
+                let bulk =
+                    exchange(Pdu::get_bulk(9, 0, 1, vec![VarBind::null(object)]).unwrap()).await;
+                let next_column = if view == "hide-instance" { 2 } else { 1 };
+                for response in [next, bulk] {
+                    assert_eq!(response.varbinds.len(), 1);
+                    assert_eq!(response.varbinds[0].oid, prefix.child(next_column).child(0));
+                    assert!(!response.varbinds[0].value.is_exception());
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn builtin_visibility_does_not_override_a_custom_handlers_read_view() {
+        use crate::message::CommunityMessage;
+
+        let object = Oid::from_slice(BuiltinMib::SnmpEngine.prefix()).child(1);
+        let custom_oid = object.child(1);
+        for allow_custom in [false, true] {
+            let visible = if allow_custom {
+                custom_oid.clone()
+            } else {
+                object.child(0)
+            };
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (agent, _runner, _) = Agent::builder()
+                .bind("127.0.0.1:0")
+                .community("public")
+                .handler(
+                    custom_oid.clone(),
+                    Arc::new(CountingDropHandler(calls.clone())),
+                )
+                .vacm(|vacm| {
+                    vacm.group("public", SecurityModel::V2c, "readers")
+                        .access(
+                            "readers",
+                            SecurityModel::V2c,
+                            SecurityLevel::NoAuthNoPriv,
+                            |access| access.read_view("instance"),
+                        )
+                        .view("instance", |view| view.include(visible))
+                })
+                .prepare()
+                .await
+                .unwrap()
+                .into_parts();
+            let request = CommunityMessage::v2c(
+                "public",
+                Pdu::get_request(1, std::slice::from_ref(&custom_oid)),
+            )
+            .unwrap()
+            .encode()
+            .unwrap();
+            let response = agent
+                .processor()
+                .handle_request(request, "127.0.0.1:161".parse().unwrap())
+                .await
+                .unwrap();
+            if allow_custom {
+                assert!(
+                    response.is_none(),
+                    "the custom handler dropped this request"
+                );
+            } else {
+                let response =
+                    CommunityMessage::decode(response.unwrap(), crate::DecodeConfig::STRICT)
+                        .unwrap()
+                        .value
+                        .into_pdu()
+                        .unwrap();
+                assert_eq!(
+                    response.varbinds,
+                    [VarBind::new(custom_oid.clone(), Value::NoSuchObject)]
+                );
+            }
+            assert_eq!(calls.load(Ordering::Relaxed), usize::from(allow_custom));
+        }
+    }
+
+    #[tokio::test]
+    async fn v1_builtin_scalar_get_failures_return_indexed_no_such_name() {
+        use crate::message::CommunityMessage;
+
+        let prefix = Oid::from_slice(BuiltinMib::SnmpEngine.prefix());
+        let instance = prefix.child(1).child(0);
+        let (agent, _runner, _) = Agent::builder()
+            .bind("127.0.0.1:0")
+            .community("public")
+            .vacm(|vacm| {
+                vacm.group("public", SecurityModel::V1, "readers")
+                    .access(
+                        "readers",
+                        SecurityModel::V1,
+                        SecurityLevel::NoAuthNoPriv,
+                        |access| access.read_view("read"),
+                    )
+                    .view("read", |view| {
+                        view.include(prefix.clone()).exclude(instance.clone())
+                    })
+            })
+            .prepare()
+            .await
+            .unwrap()
+            .into_parts();
+        for missing in [prefix.child(1), prefix.child(5).child(1), instance] {
+            let request = Pdu::get_request(7, &[prefix.child(2).child(0), missing]);
+            let wire = CommunityMessage::v1("public", request.clone())
+                .unwrap()
+                .encode()
+                .unwrap();
+            let response = agent
+                .processor()
+                .handle_request(wire, "127.0.0.1:161".parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            let pdu = CommunityMessage::decode(response, crate::DecodeConfig::STRICT)
+                .unwrap()
+                .value
+                .into_pdu()
+                .unwrap();
+            assert_eq!(
+                pdu.error_fields(),
+                Some((ErrorStatus::NoSuchName.as_i32(), 2))
+            );
+            assert_eq!(pdu.varbinds, request.varbinds);
+        }
     }
 
     #[tokio::test]

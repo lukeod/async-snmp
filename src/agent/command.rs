@@ -72,7 +72,11 @@ impl CommandProcessorBuilder {
 
     /// Register a handler, selected by longest matching OID prefix.
     pub fn handler(mut self, prefix: Oid, handler: Arc<dyn MibHandler>) -> Self {
-        self.handlers.push(RegisteredHandler { prefix, handler });
+        self.handlers.push(RegisteredHandler {
+            prefix,
+            handler,
+            builtin: None,
+        });
         self
     }
 
@@ -579,7 +583,8 @@ pub(super) fn prepare_application(mut config: ApplicationConfig) -> Result<Arc<A
     // Register built-in handlers for any not disabled
     if !config.disabled_builtins.contains(&BuiltinMib::SnmpEngine) {
         config.handlers.push(RegisteredHandler {
-            prefix: oid!(1, 3, 6, 1, 6, 3, 10, 2, 1),
+            prefix: Oid::from_slice(BuiltinMib::SnmpEngine.prefix()),
+            builtin: Some(BuiltinMib::SnmpEngine),
             handler: Arc::new(builtins::SnmpEngineHandler {
                 state: Arc::clone(&state),
             }),
@@ -587,7 +592,8 @@ pub(super) fn prepare_application(mut config: ApplicationConfig) -> Result<Arc<A
     }
     if !config.disabled_builtins.contains(&BuiltinMib::UsmStats) {
         config.handlers.push(RegisteredHandler {
-            prefix: oid!(1, 3, 6, 1, 6, 3, 15, 1, 1),
+            prefix: Oid::from_slice(BuiltinMib::UsmStats.prefix()),
+            builtin: Some(BuiltinMib::UsmStats),
             handler: Arc::new(builtins::UsmStatsHandler {
                 state: Arc::clone(&state),
             }),
@@ -595,7 +601,8 @@ pub(super) fn prepare_application(mut config: ApplicationConfig) -> Result<Arc<A
     }
     if !config.disabled_builtins.contains(&BuiltinMib::MpdStats) {
         config.handlers.push(RegisteredHandler {
-            prefix: oid!(1, 3, 6, 1, 6, 3, 11, 2, 1),
+            prefix: Oid::from_slice(BuiltinMib::MpdStats.prefix()),
+            builtin: Some(BuiltinMib::MpdStats),
             handler: Arc::new(builtins::MpdStatsHandler {
                 state: Arc::clone(&state),
             }),
@@ -613,6 +620,11 @@ pub(super) fn prepare_application(mut config: ApplicationConfig) -> Result<Arc<A
         task_changed: Arc::new(tokio::sync::Notify::new()),
         communities: config.communities,
         security_context,
+        enabled_builtins: config
+            .handlers
+            .iter()
+            .filter_map(|handler| handler.builtin)
+            .collect(),
         handlers: config.handlers,
         command_contexts: config.command_contexts,
         state,
