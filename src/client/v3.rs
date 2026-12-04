@@ -14,9 +14,8 @@ use crate::message::{
 use crate::pdu::{Pdu, PduType};
 use crate::transport::{Candidate, CorrelationWindow, RequestRegistration, RequestTransport};
 use crate::v3::{
-    DiscoveredEngine, EngineCache, EngineState, ReportStatus, TimelinessCandidateOutcome,
-    TimelinessPublicationOutcome, UsmSecurityParams, auth::verify_message, classify_report,
-    validate_engine_id,
+    DiscoveredEngine, EngineCache, EngineState, ReportStatus, TimelinessPublicationOutcome,
+    TimelinessStage, UsmSecurityParams, auth::verify_message, classify_report, validate_engine_id,
 };
 use bytes::Bytes;
 use std::collections::BTreeSet;
@@ -89,36 +88,39 @@ fn check_and_update_engine_timeliness(
     engine_id: &[u8],
     msg_boots: u32,
     msg_time: u32,
-) -> Result<EngineTimelinessOutcome> {
+    stage: TimelinessStage,
+) -> EngineTimelinessOutcome {
     if state.engine_id().as_ref() != engine_id {
-        return Ok(EngineTimelinessOutcome::IdentityConflict);
+        return EngineTimelinessOutcome::IdentityConflict;
     }
 
     if let Some(cache) = cache {
         return match cache
-            .check_and_update_timeliness(&target, state, engine_id, msg_boots, msg_time)
+            .check_and_update_timeliness(&target, state, engine_id, msg_boots, msg_time, stage)
         {
             TimelinessPublicationOutcome::Published(cached)
             | TimelinessPublicationOutcome::RestoredMapping(cached) => {
                 state.merge_from(&cached);
-                Ok(EngineTimelinessOutcome::Timely)
+                EngineTimelinessOutcome::Timely
             }
             TimelinessPublicationOutcome::Stale(cached) => {
                 state.merge_from(&cached);
-                Ok(EngineTimelinessOutcome::Stale)
+                EngineTimelinessOutcome::Stale
             }
-            TimelinessPublicationOutcome::IdentityConflict => {
-                Ok(EngineTimelinessOutcome::IdentityConflict)
+            TimelinessPublicationOutcome::IdentityConflict { clock } => {
+                if let Some(clock) = clock {
+                    state.merge_from(&clock);
+                }
+                EngineTimelinessOutcome::IdentityConflict
             }
         };
     }
 
-    let timely = state.check_and_update_timeliness(msg_boots, msg_time);
-    Ok(if timely {
+    if state.check_and_update_timeliness(msg_boots, msg_time) {
         EngineTimelinessOutcome::Timely
     } else {
         EngineTimelinessOutcome::Stale
-    })
+    }
 }
 
 // V3-specific Client implementation
@@ -960,6 +962,37 @@ impl<T: RequestTransport> Client<T> {
         Ok(generation)
     }
 
+    /// Only the generation that supplied the verified HMAC key may receive
+    /// the clock update or complete its authenticated exchange.
+    fn process_authenticated_time(
+        &self,
+        generation: &Arc<()>,
+        usm: &UsmSecurityParams,
+        stage: TimelinessStage,
+    ) -> Result<EngineTimelinessOutcome> {
+        let mut engine = self
+            .inner
+            .engine
+            .write()
+            .map_err(|_| Error::Config("engine lock poisoned".into()).boxed())?;
+        let Some(engine) = engine
+            .as_mut()
+            .filter(|engine| Arc::ptr_eq(&engine.generation, generation))
+        else {
+            return Ok(EngineTimelinessOutcome::IdentityConflict);
+        };
+
+        Ok(check_and_update_engine_timeliness(
+            &mut engine.state,
+            self.inner.engine_cache.as_deref(),
+            self.peer_addr(),
+            &usm.engine_id,
+            usm.engine_boots,
+            usm.engine_time,
+            stage,
+        ))
+    }
+
     /// Decrypt an encrypted scoped PDU and parse it.
     fn decrypt_scoped_pdu(
         &self,
@@ -967,6 +1000,7 @@ impl<T: RequestTransport> Client<T> {
         usm_params: &UsmSecurityParams,
         source: std::net::SocketAddr,
         prepared: Option<&mut crate::v3::prepared::PreparedV3>,
+        generation: &Arc<()>,
     ) -> Result<crate::message::DecodeOutcome<ScopedPdu>> {
         tracing::trace!(target: "async_snmp::client", { ciphertext_len = ciphertext.len() }, "decrypting response");
 
@@ -975,17 +1009,18 @@ impl<T: RequestTransport> Client<T> {
             .engine
             .read()
             .map_err(|_| Error::Config("engine lock poisoned".into()).boxed())?;
+        let engine = engine
+            .as_ref()
+            .filter(|engine| Arc::ptr_eq(&engine.generation, generation))
+            .ok_or_else(|| Error::Auth { target: source }.boxed())?;
         let cached = prepared
             .and_then(|p| p.crypto.as_mut())
-            .filter(|crypto| {
-                engine.as_ref().is_some_and(|engine| {
-                    crypto.matches_keys(&engine.derived_keys, &usm_params.engine_id)
-                })
-            })
+            .filter(|crypto| crypto.matches_keys(&engine.derived_keys, &usm_params.engine_id))
             .and_then(|crypto| crypto.plaintext.take());
         let priv_key = engine
+            .derived_keys
+            .priv_key
             .as_ref()
-            .and_then(|engine| engine.derived_keys.priv_key.as_ref())
             .ok_or_else(|| {
                 tracing::warn!(target: "async_snmp::client", { peer = %self.peer_addr(), kind = %CryptoErrorKind::NoPrivKey }, "decryption failed");
                 Error::Auth {
@@ -1084,41 +1119,13 @@ impl<T: RequestTransport> Client<T> {
             Err(_) => return Ok(Candidate::Reject),
         };
 
-        if received_level.requires_auth() {
-            let local_state = self
-                .inner
-                .engine
-                .read()
-                .map_err(|_| Error::Config("engine lock poisoned".into()).boxed())?
-                .as_ref()
-                .filter(|engine| Arc::ptr_eq(&engine.generation, &validated_generation))
-                .ok_or_else(|| {
-                    Error::Auth {
-                        target: self.peer_addr(),
-                    }
-                    .boxed()
-                })?
-                .state
-                .clone();
-            let timely = if let Some(cache) = self.inner.engine_cache.as_deref() {
-                matches!(
-                    cache.timeliness_candidate(
-                        &self.peer_addr(),
-                        &local_state,
-                        &usm.engine_id,
-                        usm.engine_boots,
-                        usm.engine_time,
-                    ),
-                    TimelinessCandidateOutcome::Timely | TimelinessCandidateOutcome::MissingMapping
-                )
-            } else {
-                local_state
-                    .clone()
-                    .check_and_update_timeliness(usm.engine_boots, usm.engine_time)
-            };
-            if !timely {
-                return Ok(Candidate::Reject);
-            }
+        // RFC 3414 §3.2 Step 7(b): publish the authenticated clock and
+        // test the window before decrypting or processing the scoped PDU.
+        if received_level.requires_auth()
+            && self.process_authenticated_time(&validated_generation, &usm, TimelinessStage::Usm)?
+                != EngineTimelinessOutcome::Timely
+        {
+            return Ok(Candidate::Reject);
         }
 
         let scoped_outcome = match &raw.msg_data {
@@ -1135,7 +1142,13 @@ impl<T: RequestTransport> Client<T> {
                 }
             }
             RawMsgData::Encrypted(ciphertext) => {
-                match self.decrypt_scoped_pdu(ciphertext, &usm, source, prepared.as_deref_mut()) {
+                match self.decrypt_scoped_pdu(
+                    ciphertext,
+                    &usm,
+                    source,
+                    prepared.as_deref_mut(),
+                    &validated_generation,
+                ) {
                     Ok(scoped) => scoped,
                     Err(error) if matches!(*error, Error::Config(_)) => return Err(error),
                     Err(_) => return Ok(Candidate::Reject),
@@ -1326,8 +1339,8 @@ impl<T: RequestTransport> Client<T> {
                         validated.decode_anomalies,
                     );
 
-                    // Publish candidate timeliness state only after every deep
-                    // validation check has accepted the response.
+                    // Recheck the generation and time window at delivery.
+                    // Refresh the target mapping only after correlation succeeds.
                     #[cfg(test)]
                     if validated.authenticated_generation.is_some() {
                         let hook = self
@@ -1341,40 +1354,16 @@ impl<T: RequestTransport> Client<T> {
                         }
                     }
                     if let Some(validated_generation) = validated.authenticated_generation {
-                        let publication = {
-                            let mut engine = self
-                                .inner
-                                .engine
-                                .write()
-                                .map_err(|_| Error::Config("engine lock poisoned".into()).boxed())
-                                .map_err(|error| {
-                                    error.with_prior_response_metadata(&exchange_metadata)
-                                })?;
-                            let engine = engine
-                                .as_mut()
-                                .ok_or_else(|| {
-                                    Error::Config("engine not discovered".into()).boxed()
-                                })
-                                .map_err(|error| {
-                                    error.with_prior_response_metadata(&exchange_metadata)
-                                })?;
-                            if !Arc::ptr_eq(&engine.generation, &validated_generation) {
-                                EngineTimelinessOutcome::IdentityConflict
-                            } else {
-                                check_and_update_engine_timeliness(
-                                    &mut engine.state,
-                                    self.inner.engine_cache.as_deref(),
-                                    self.peer_addr(),
-                                    &response_usm.engine_id,
-                                    response_usm.engine_boots,
-                                    response_usm.engine_time,
-                                )
-                                .map_err(|error| {
-                                    error.with_prior_response_metadata(&exchange_metadata)
-                                })?
-                            }
-                        };
-                        match publication {
+                        let outcome = self
+                            .process_authenticated_time(
+                                &validated_generation,
+                                &response_usm,
+                                TimelinessStage::AcceptedResponse,
+                            )
+                            .map_err(|error| {
+                                error.with_prior_response_metadata(&exchange_metadata)
+                            })?;
+                        match outcome {
                             EngineTimelinessOutcome::Timely => {}
                             EngineTimelinessOutcome::Stale => {
                                 return Err(Error::Auth {
@@ -2259,9 +2248,10 @@ mod tests {
             &engine_id,
             4,
             5000,
+            TimelinessStage::Usm,
         );
 
-        assert!(matches!(timely, Ok(EngineTimelinessOutcome::Stale)));
+        assert_eq!(timely, EngineTimelinessOutcome::Stale);
         assert!(cache.get(&target).is_none());
         assert!(cache.is_empty());
     }
@@ -2274,8 +2264,18 @@ mod tests {
         let mut state = EngineState::new(engine_id.clone(), 1, 1000);
         cache.insert_state(target, state.clone());
 
-        let initially_timely = cache.timeliness_candidate(&target, &state, &engine_id, 1, 1100);
-        assert_eq!(initially_timely, TimelinessCandidateOutcome::Timely);
+        assert_eq!(
+            check_and_update_engine_timeliness(
+                &mut state,
+                Some(&cache),
+                target,
+                &engine_id,
+                1,
+                1100,
+                TimelinessStage::Usm,
+            ),
+            EngineTimelinessOutcome::Timely
+        );
 
         assert!(matches!(
             check_and_update_engine_timeliness(
@@ -2285,8 +2285,9 @@ mod tests {
                 &engine_id,
                 1,
                 1400,
+                TimelinessStage::Usm,
             ),
-            Ok(EngineTimelinessOutcome::Timely)
+            EngineTimelinessOutcome::Timely
         ));
         assert!(matches!(
             check_and_update_engine_timeliness(
@@ -2296,8 +2297,9 @@ mod tests {
                 &engine_id,
                 1,
                 1100,
+                TimelinessStage::AcceptedResponse,
             ),
-            Ok(EngineTimelinessOutcome::Stale)
+            EngineTimelinessOutcome::Stale
         ));
     }
 
@@ -4135,7 +4137,7 @@ mod response_validation_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn v3_deferred_update_revalidates_after_concurrent_advancement() {
+    async fn v3_acceptance_rechecks_time_after_concurrent_advancement() {
         let transport = DeferredUpdateTransport::new();
         let security = UsmConfig::new("user")
             .auth(AuthProtocol::Sha1, "authpass12345678")
@@ -4187,7 +4189,7 @@ mod response_validation_tests {
         })
         .await
         .expect("candidate-check waiter panicked")
-        .expect("provisional timeliness check did not complete");
+        .expect("authenticated candidate validation did not complete");
 
         client
             .send_v3_and_recv(Pdu::get_request(2, &[oid!(1, 3, 6, 1, 1)]))
@@ -4223,7 +4225,7 @@ mod response_validation_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn v3_authenticated_publication_restores_mapping_cleared_after_validation() {
+    async fn v3_accepted_authenticated_response_restores_mapping_cleared_after_validation() {
         let transport = DeferredUpdateTransport::new();
         let security = UsmConfig::new("user")
             .auth(AuthProtocol::Sha1, "authpass12345678")
@@ -4263,7 +4265,7 @@ mod response_validation_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn v3_rediscovery_between_validation_and_publication_preserves_new_generation() {
+    async fn v3_rediscovery_between_clock_publication_and_delivery_preserves_new_generation() {
         let transport = RediscoveryRaceTransport::new();
         let security = UsmConfig::new("user")
             .auth(AuthProtocol::Sha1, "authpass12345678")
@@ -4282,16 +4284,16 @@ mod response_validation_tests {
         *client.inner.engine.write().unwrap() = Some(ClientEngine::new(state, derived_keys));
 
         let response_validated = Arc::new(Barrier::new(2));
-        let allow_publication = Arc::new(Barrier::new(2));
+        let allow_delivery = Arc::new(Barrier::new(2));
         let hook_response_validated = Arc::clone(&response_validated);
-        let hook_allow_publication = Arc::clone(&allow_publication);
+        let hook_allow_delivery = Arc::clone(&allow_delivery);
         *client
             .inner
             .authenticated_response_validated_hook
             .write()
             .unwrap() = Some(Arc::new(move || {
             hook_response_validated.wait();
-            hook_allow_publication.wait();
+            hook_allow_delivery.wait();
         }));
 
         let stale_client = client.clone();
@@ -4304,11 +4306,17 @@ mod response_validation_tests {
             .await
             .expect("response-validation barrier waiter panicked");
 
+        let published_time = cache.get(&client.peer_addr()).and_then(|cached| {
+            cached
+                .authenticated_time()
+                .map(|time| time.latest_received_time())
+        });
         let rediscovery = client.rediscover_engine().await;
-        tokio::task::spawn_blocking(move || allow_publication.wait())
+        tokio::task::spawn_blocking(move || allow_delivery.wait())
             .await
-            .expect("publication barrier waiter panicked");
+            .expect("delivery barrier waiter panicked");
         rediscovery.expect("rediscovery should install the replacement engine");
+        assert_eq!(published_time, Some(1100));
 
         let err = stale_request.await.unwrap().unwrap_err();
         assert!(matches!(
@@ -4477,6 +4485,201 @@ mod response_validation_tests {
 
         let result = client.send_v3_and_recv(pdu).await;
         assert!(result.is_ok(), "expected Ok, got: {:?}", result.err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn v3_latches_authenticated_max_boots_even_when_the_response_is_rejected() {
+        let max = crate::v3::MAX_ENGINE_TIME;
+        let security = UsmConfig::new("user")
+            .auth(AuthProtocol::Sha1, "authpass12345678")
+            .unwrap();
+        for cache in [None, Some(Arc::new(EngineCache::new()))] {
+            let reply = build_response(PduType::Response, 123, max, 10, Some(b"authpass12345678"));
+            let client = Client::with_optional_engine_cache(
+                CannedTransport::new(reply),
+                ClientConfig {
+                    auth: crate::Auth::Usm(security.clone()),
+                    ..ClientConfig::default()
+                },
+                cache.clone(),
+                true,
+            )
+            .unwrap();
+            let state = EngineState::new(Bytes::from_static(ENGINE_ID), 1, 1000);
+            let alias = SocketAddr::from((Ipv4Addr::LOCALHOST, 1161));
+            if let Some(cache) = &cache {
+                cache.insert_state(client.peer_addr(), state.clone());
+                cache.insert_state(alias, state.clone());
+            }
+            let keys = security.derive_keys(ENGINE_ID).unwrap();
+            *client.inner.engine.write().unwrap() = Some(ClientEngine::new(state, keys));
+
+            let error = client
+                .send_v3_and_recv(Pdu::get_request(123, &[oid!(1, 3, 6, 1)]))
+                .await
+                .unwrap_err();
+            assert!(matches!(*error, Error::Timeout { .. }));
+            let engine = client.inner.engine.read().unwrap();
+            let clock = engine.as_ref().unwrap().state.authenticated_time().unwrap();
+            assert_eq!((clock.boots(), clock.latest_received_time()), (max, 10));
+            if let Some(cache) = &cache {
+                let shared = cache.get(&alias).unwrap();
+                let clock = shared.authenticated_time().unwrap();
+                assert_eq!((clock.boots(), clock.latest_received_time()), (max, 10));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn v3_clock_publication_precedes_pdu_request_id_correlation() {
+        let security = UsmConfig::new("user")
+            .auth(AuthProtocol::Sha1, "authpass12345678")
+            .unwrap();
+        let reply = build_response(PduType::Response, 124, 1, 1400, Some(b"authpass12345678"));
+        let client = canned_client(reply, 1, 1000, security);
+
+        let error = client
+            .send_v3_and_recv(Pdu::get_request(123, &[oid!(1, 3, 6, 1)]))
+            .await
+            .unwrap_err();
+        assert!(matches!(*error, Error::Timeout { .. }));
+        let engine = client.inner.engine.read().unwrap();
+        let clock = engine.as_ref().unwrap().state.authenticated_time().unwrap();
+        assert_eq!(clock.latest_received_time(), 1400);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn v3_auth_priv_updates_clock_even_if_scoped_pdu_cannot_be_decoded() {
+        let security = UsmConfig::new("user")
+            .auth_priv(
+                AuthProtocol::Sha1,
+                "authpass12345678",
+                crate::PrivProtocol::Aes128,
+                "privpass12345678",
+            )
+            .unwrap();
+        let keys = security.derive_keys(ENGINE_ID).unwrap();
+        let auth_key = keys.auth_key.as_ref().unwrap();
+        let usm = UsmSecurityParams::new(ENGINE_ID, 1, 1400, "user")
+            .unwrap()
+            .with_auth_placeholder(auth_key.mac_len())
+            .unwrap()
+            .with_priv_params(&[0; 8][..])
+            .unwrap();
+        let mut wire = V3Message::new_with_opaque_encrypted_scoped_pdu(
+            MsgGlobalData::new(
+                99,
+                crate::MessageSize::new(65507).unwrap(),
+                MsgFlags::new(SecurityLevel::AuthPriv, false),
+            )
+            .unwrap(),
+            usm.encode().unwrap(),
+            Bytes::from_static(b"x"),
+        )
+        .unwrap()
+        .encode()
+        .unwrap()
+        .to_vec();
+        let (offset, len) = UsmSecurityParams::find_auth_params_offset(&wire).unwrap();
+        authenticate_message(auth_key, &mut wire, offset, len).unwrap();
+
+        let client = canned_client(wire.into(), 1, 1000, security);
+        let error = client
+            .send_v3_and_recv(Pdu::get_request(123, &[oid!(1, 3, 6, 1)]))
+            .await
+            .unwrap_err();
+        assert!(matches!(*error, Error::Timeout { .. }));
+        let engine = client.inner.engine.read().unwrap();
+        assert_eq!(
+            engine
+                .as_ref()
+                .unwrap()
+                .state
+                .authenticated_time()
+                .unwrap()
+                .latest_received_time(),
+            1400
+        );
+    }
+
+    #[test]
+    fn v3_verified_clock_survives_a_rebound_shared_target_mapping() {
+        let engine_id = Bytes::from_static(ENGINE_ID);
+        let mut state = EngineState::new(engine_id.clone(), 1, 1000);
+        let cache = EngineCache::new();
+        let target = SocketAddr::from((Ipv4Addr::LOCALHOST, 161));
+        let alias = SocketAddr::from((Ipv4Addr::LOCALHOST, 1161));
+        cache.insert_state(target, state.clone());
+        cache.insert_state(alias, state.clone());
+        let rebound = EngineState::new(Bytes::from_static(REPLACEMENT_ENGINE_ID), 1, 1200);
+        cache.replace_target(target, rebound.clone());
+
+        assert_eq!(
+            check_and_update_engine_timeliness(
+                &mut state,
+                Some(&cache),
+                target,
+                &engine_id,
+                1,
+                1400,
+                TimelinessStage::Usm,
+            ),
+            EngineTimelinessOutcome::IdentityConflict,
+        );
+        assert_eq!(
+            state.authenticated_time().unwrap().latest_received_time(),
+            1400
+        );
+        assert_eq!(
+            cache
+                .get(&alias)
+                .unwrap()
+                .authenticated_time()
+                .unwrap()
+                .latest_received_time(),
+            1400
+        );
+        let mapped = cache.get(&target).unwrap();
+        assert_eq!(mapped.engine_id(), rebound.engine_id());
+        assert_eq!(
+            mapped.authenticated_time().unwrap().latest_received_time(),
+            1200
+        );
+    }
+
+    #[test]
+    fn v3_verified_clock_cannot_publish_to_a_replaced_generation() {
+        let security = UsmConfig::new("user")
+            .auth(AuthProtocol::Sha1, "authpass12345678")
+            .unwrap();
+        let reply = build_response(PduType::Response, 123, 1, 1400, Some(b"authpass12345678"));
+        let client = canned_client(reply.clone(), 1, 1000, security.clone());
+        let decoded = V3Message::decode(reply.clone(), crate::DecodeConfig::DEFAULT)
+            .unwrap()
+            .value;
+        let usm = UsmSecurityParams::decode(
+            decoded.security_params().clone(),
+            crate::DecodeConfig::DEFAULT,
+        )
+        .unwrap()
+        .value;
+        let old_generation = client
+            .verify_response_security(&reply, &usm, SecurityLevel::AuthNoPriv, None)
+            .unwrap();
+        let replacement = EngineState::new(Bytes::from_static(ENGINE_ID), 1, 1200);
+        let replacement_keys = security.derive_keys(ENGINE_ID).unwrap();
+        *client.inner.engine.write().unwrap() =
+            Some(ClientEngine::new(replacement, replacement_keys));
+
+        assert_eq!(
+            client
+                .process_authenticated_time(&old_generation, &usm, TimelinessStage::Usm)
+                .unwrap(),
+            EngineTimelinessOutcome::IdentityConflict,
+        );
+        let engine = client.inner.engine.read().unwrap();
+        let clock = engine.as_ref().unwrap().state.authenticated_time().unwrap();
+        assert_eq!(clock.latest_received_time(), 1200);
     }
 
     /// RFC 3414 Section 3.2 Step 7b: an authenticated response whose engine

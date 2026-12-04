@@ -31,6 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `snmpUnknownPDUHandlers`. Commands with an undeclared context name increment
   `snmpUnknownContexts` before VACM. Confirmed PDUs receive a Report when it fits.
 
+- SNMPv3 clients update the authenticated USM clock before evaluating
+  timeliness or processing the scoped PDU, including when boots reaches its
+  maximum and the message is rejected.
 - SNMPv2c and SNMPv3 agents check that SET replies have room for the largest
   legal error fields before invoking any handlers. SNMPv3 also reserves room
   for the widest USM clock fields. A SET near the size limit can receive

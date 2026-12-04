@@ -735,7 +735,7 @@ async fn rejected_candidate_then_valid_snmp_error_is_accepted_without_resend() {
 }
 
 #[tokio::test]
-async fn rejected_authenticated_candidate_does_not_commit_timeliness() {
+async fn authenticated_candidate_advances_time_before_scope_validation() {
     let level = SecurityLevel::AuthNoPriv;
     let engine = engine_for(level);
     let response_engine = engine.clone();
@@ -755,15 +755,23 @@ async fn rejected_authenticated_candidate_does_not_commit_timeliness() {
                         Value::OctetString(Bytes::from_static(b"rejected")),
                     )])
                     .build()?;
-                let accepted = V3ReplyBuilder::response_to(request, &response_engine)
+                let stale = V3ReplyBuilder::response_to(request, &response_engine)
                     .engine_time(100)
+                    .context_name("requested-context")
+                    .varbinds(vec![VarBind::new(
+                        oid.clone(),
+                        Value::OctetString(Bytes::from_static(b"stale")),
+                    )])
+                    .build()?;
+                let accepted = V3ReplyBuilder::response_to(request, &response_engine)
+                    .engine_time(280)
                     .context_name("requested-context")
                     .varbinds(vec![VarBind::new(
                         oid,
                         Value::OctetString(Bytes::from_static(b"accepted")),
                     )])
                     .build()?;
-                Ok(vec![rejected, accepted])
+                Ok(vec![rejected, stale, accepted])
             }),
         ],
         100,
@@ -2187,7 +2195,7 @@ async fn v3_unauthenticated_time_report_compatibility_enforces_protocol_gates() 
 }
 
 #[tokio::test]
-async fn v3_failed_authenticated_compatibility_reply_does_not_publish_time() {
+async fn v3_authenticated_compatibility_reply_publishes_time_before_correlation() {
     type Mutate = Box<dyn FnOnce(V3ReplyBuilder) -> V3ReplyBuilder + Send>;
     let cases: Vec<(&str, Mutate)> = vec![
         ("wrong msgID", Box::new(|reply| reply.msg_id(999_999))),
@@ -2210,6 +2218,7 @@ async fn v3_failed_authenticated_compatibility_reply_does_not_publish_time() {
         let engine = engine_for(level);
         let report_engine = engine.clone();
         let advanced_engine = engine.clone().boots_time(9, 300);
+        let next_engine = advanced_engine.clone();
         let transport = ScriptedTransport::new(
             engine.clone(),
             vec![
@@ -2229,7 +2238,7 @@ async fn v3_failed_authenticated_compatibility_reply_does_not_publish_time() {
                 ScriptStep::reply(move |request| {
                     mutate(V3ReplyBuilder::response_to(request, &advanced_engine)).build()
                 }),
-                response_step(engine, "prior state retained"),
+                response_step(next_engine, "new authenticated state"),
             ],
             195,
             false,
@@ -2245,18 +2254,17 @@ async fn v3_failed_authenticated_compatibility_reply_does_not_publish_time() {
         let response = client.get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)).await.unwrap();
         assert_eq!(
             response.varbinds[0].value.as_str(),
-            Some("prior state retained")
+            Some("new authenticated state")
         );
 
         let requests = log.snapshot();
         assert_eq!(requests.len(), 5, "unexpected request count for {case}");
         assert_eq!(
             requests[4].usm.engine_boots(),
-            7,
-            "{case} must not publish the authenticated tuple"
+            9,
+            "{case} must publish the authenticated tuple without accepting the response"
         );
-        assert!(requests[4].usm.engine_time() >= 100);
-        assert!(requests[4].usm.engine_time() < 300);
+        assert!(requests[4].usm.engine_time() >= 300);
     }
 }
 
@@ -3464,7 +3472,7 @@ async fn v3_wrong_report_msg_id_does_not_trigger_correction() {
                 .msg_id(request.global_data.msg_id() - 1)
                 .build()
             }),
-            response_step(valid_response_engine, "state unchanged after rejection"),
+            response_step(valid_response_engine, "clock advanced without correction"),
         ],
         100,
         false,
@@ -3495,16 +3503,16 @@ async fn v3_wrong_report_msg_id_does_not_trigger_correction() {
     let result = client.get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)).await.unwrap();
     assert_eq!(
         result.varbinds[0].value.as_str(),
-        Some("state unchanged after rejection")
+        Some("clock advanced without correction")
     );
     let requests = log.snapshot();
     assert_eq!(requests.len(), 3);
     assert_eq!(
         requests[2].usm.engine_boots(),
-        0,
-        "a wrong-ID Report must not publish its candidate timeliness state"
+        8,
+        "the authenticated clock advances even when the Report fails correlation"
     );
-    assert_eq!(requests[2].usm.engine_time(), 0);
+    assert!(requests[2].usm.engine_time() >= 10);
 }
 
 #[tokio::test]

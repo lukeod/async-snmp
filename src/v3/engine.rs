@@ -470,6 +470,10 @@ impl EngineState {
         now: Instant,
     ) -> bool {
         self.update_time_at(msg_boots, msg_time, now);
+        self.in_remote_time_window_at(msg_boots, msg_time, now)
+    }
+
+    fn in_remote_time_window_at(&self, msg_boots: u32, msg_time: u32, now: Instant) -> bool {
         let (local_boots, local_time) = self.estimated_boots_time_at(now);
         local_boots != MAX_ENGINE_TIME
             && msg_boots >= local_boots
@@ -557,12 +561,11 @@ enum StoreOutcome {
     IdentityConflict(EngineState),
 }
 
+/// USM clock processing and subsequent accepted exchange handling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TimelinessCandidateOutcome {
-    Timely,
-    MissingMapping,
-    Stale,
-    IdentityConflict,
+pub(crate) enum TimelinessStage {
+    Usm,
+    AcceptedResponse,
 }
 
 #[derive(Debug)]
@@ -570,7 +573,7 @@ pub(crate) enum TimelinessPublicationOutcome {
     Published(EngineState),
     RestoredMapping(EngineState),
     Stale(EngineState),
-    IdentityConflict,
+    IdentityConflict { clock: Option<EngineState> },
 }
 
 /// Thread-safe cache of discovered `SNMPv3` engine state.
@@ -1004,12 +1007,11 @@ impl EngineCache {
 
     /// Atomically apply authenticated timeliness processing to shared state.
     ///
-    /// The live client's authenticated notion is merged before evaluating the
-    /// message, so a rebuilt cache cannot weaken that client's time window.
-    /// Timely authenticated messages refresh the target TTL, including older
-    /// in-window messages that do not advance the high-water mark. Rejected
-    /// messages still apply required forward-only high-water processing but do
-    /// not refresh the target mapping.
+    /// USM publishes the authenticated clock even for a message outside the
+    /// time window. Once the exchange accepts the message, recheck the same
+    /// tuple against any concurrent advancement and refresh the target TTL.
+    /// The live clock is merged in both phases, so rebuilding the cache
+    /// cannot weaken an established client's time window.
     pub(crate) fn check_and_update_timeliness(
         &self,
         target: &SocketAddr,
@@ -1017,6 +1019,7 @@ impl EngineCache {
         engine_id: &[u8],
         msg_boots: u32,
         msg_time: u32,
+        stage: TimelinessStage,
     ) -> TimelinessPublicationOutcome {
         self.check_and_update_timeliness_at(
             target,
@@ -1024,79 +1027,12 @@ impl EngineCache {
             engine_id,
             msg_boots,
             msg_time,
+            stage,
             Instant::now(),
         )
     }
 
-    /// Evaluate authenticated timeliness against a coherent live/cache
-    /// snapshot without publishing the message tuple or refreshing cache TTL.
-    ///
-    /// Used while a response to a packet-local compatibility correction is
-    /// still provisional. The returned state may be merged only after full
-    /// response correlation succeeds.
-    pub(crate) fn timeliness_candidate(
-        &self,
-        target: &SocketAddr,
-        local_state: &EngineState,
-        engine_id: &[u8],
-        msg_boots: u32,
-        msg_time: u32,
-    ) -> TimelinessCandidateOutcome {
-        self.timeliness_candidate_at(
-            target,
-            local_state,
-            engine_id,
-            msg_boots,
-            msg_time,
-            Instant::now(),
-        )
-    }
-
-    fn timeliness_candidate_at(
-        &self,
-        target: &SocketAddr,
-        local_state: &EngineState,
-        engine_id: &[u8],
-        msg_boots: u32,
-        msg_time: u32,
-        now: Instant,
-    ) -> TimelinessCandidateOutcome {
-        if local_state.engine_id().as_ref() != engine_id {
-            return TimelinessCandidateOutcome::IdentityConflict;
-        }
-
-        self.with_inner(|inner| {
-            self.expire_target_if_needed(inner, target, now);
-
-            let Some(cached_engine_id) = inner
-                .targets
-                .get(target)
-                .map(|cached| cached.engine_id.clone())
-            else {
-                let mut candidate = local_state.clone();
-                return if candidate.check_and_update_timeliness_at(msg_boots, msg_time, now) {
-                    TimelinessCandidateOutcome::MissingMapping
-                } else {
-                    TimelinessCandidateOutcome::Stale
-                };
-            };
-            if cached_engine_id.as_ref() != engine_id {
-                return TimelinessCandidateOutcome::IdentityConflict;
-            }
-
-            let mut candidate = local_state.clone();
-            candidate.merge_from(
-                &compose_cached_state(inner, target)
-                    .expect("existing target must compose into cached state"),
-            );
-            if candidate.check_and_update_timeliness_at(msg_boots, msg_time, now) {
-                TimelinessCandidateOutcome::Timely
-            } else {
-                TimelinessCandidateOutcome::Stale
-            }
-        })
-    }
-
+    #[allow(clippy::too_many_arguments)]
     fn check_and_update_timeliness_at(
         &self,
         target: &SocketAddr,
@@ -1104,22 +1040,23 @@ impl EngineCache {
         engine_id: &[u8],
         msg_boots: u32,
         msg_time: u32,
+        stage: TimelinessStage,
         now: Instant,
     ) -> TimelinessPublicationOutcome {
         if local_state.engine_id().as_ref() != engine_id {
-            return TimelinessPublicationOutcome::IdentityConflict;
+            return TimelinessPublicationOutcome::IdentityConflict { clock: None };
         }
 
         self.with_inner(|inner| {
             self.expire_target_if_needed(inner, target, now);
 
-            let mapping_missing = match inner.targets.get(target) {
-                Some(cached) if cached.engine_id.as_ref() != engine_id => {
-                    return TimelinessPublicationOutcome::IdentityConflict;
-                }
-                Some(_) => false,
-                None => true,
-            };
+            let mapping = inner.targets.get(target);
+            let identity_conflict =
+                mapping.is_some_and(|cached| cached.engine_id.as_ref() != engine_id);
+            if identity_conflict && stage == TimelinessStage::AcceptedResponse {
+                return TimelinessPublicationOutcome::IdentityConflict { clock: None };
+            }
+            let mapping_missing = mapping.is_none() || identity_conflict;
 
             let engine_id = local_state.engine_id().clone();
             let mut state = local_state.clone();
@@ -1130,14 +1067,15 @@ impl EngineCache {
                 });
             }
 
-            let timely = state.check_and_update_timeliness_at(msg_boots, msg_time, now);
+            state.update_time_at(msg_boots, msg_time, now);
             if let Some(authenticated) = &state.authenticated_time {
                 merge_authenticated_time(&mut inner.authenticated_times, &engine_id, authenticated);
                 #[cfg(test)]
                 self.mutation_checkpoint(CacheMutationStage::AuthenticatedTimeStored);
             }
 
-            if timely {
+            let timely = state.in_remote_time_window_at(msg_boots, msg_time, now);
+            if timely && stage == TimelinessStage::AcceptedResponse {
                 if mapping_missing {
                     let evicted = if let Some(cap) = self.max_capacity
                         && inner.targets.len() >= cap
@@ -1193,7 +1131,15 @@ impl EngineCache {
                 state = compose_cached_state(inner, target)
                     .expect("existing target must compose into cached state");
             }
-            TimelinessPublicationOutcome::Stale(state)
+            if identity_conflict {
+                // The verified engine may still have a live client or other
+                // aliases. Publish its clock without using the rebound target.
+                TimelinessPublicationOutcome::IdentityConflict { clock: Some(state) }
+            } else if timely {
+                TimelinessPublicationOutcome::Published(state)
+            } else {
+                TimelinessPublicationOutcome::Stale(state)
+            }
         })
     }
 
@@ -2164,6 +2110,7 @@ mod tests {
             &engine_id,
             1,
             1100,
+            TimelinessStage::AcceptedResponse,
             now + Duration::from_secs(6),
         );
 
@@ -2200,6 +2147,7 @@ mod tests {
             &engine_id,
             1,
             1100,
+            TimelinessStage::AcceptedResponse,
             now + Duration::from_secs(2),
         );
 
@@ -2233,8 +2181,14 @@ mod tests {
                 cache.remove(&addr).expect("seeded mapping");
             }
 
-            let outcome =
-                cache.check_and_update_timeliness(&addr, &local_state, &engine_id, 1, 1100);
+            let outcome = cache.check_and_update_timeliness(
+                &addr,
+                &local_state,
+                &engine_id,
+                1,
+                1100,
+                TimelinessStage::AcceptedResponse,
+            );
             assert!(matches!(
                 outcome,
                 TimelinessPublicationOutcome::RestoredMapping(_)
@@ -2297,6 +2251,7 @@ mod tests {
                     &publishing_id,
                     1,
                     1100,
+                    TimelinessStage::AcceptedResponse,
                 )
             });
 
@@ -2324,7 +2279,7 @@ mod tests {
                         1100
                     );
                 }
-                TimelinessPublicationOutcome::IdentityConflict => {
+                TimelinessPublicationOutcome::IdentityConflict { clock: None } => {
                     rebind.unwrap();
                     assert_eq!(cached.engine_id(), b"engine-foreign".as_slice());
                     assert!(cached.authenticated_time().is_none());
@@ -2349,6 +2304,7 @@ mod tests {
             &engine_id,
             1,
             900,
+            TimelinessStage::AcceptedResponse,
             now + Duration::from_secs(4),
         );
         assert!(matches!(
@@ -2358,6 +2314,67 @@ mod tests {
         assert!(
             cache.get_at(&addr, now + Duration::from_secs(8)).is_some(),
             "accepted authenticated input must refresh TTL without advancing high-water"
+        );
+    }
+
+    #[test]
+    fn usm_clock_publication_reaches_aliases_without_refreshing_the_target_mapping() {
+        let cache = EngineCache::new().with_ttl(Duration::from_secs(5));
+        let target = "192.0.2.1:161".parse().unwrap();
+        let alias = "192.0.2.2:161".parse().unwrap();
+        let now = Instant::now();
+        let engine_id = Bytes::from_static(b"engine1");
+        let state = EngineState::new(engine_id.clone(), 1, 1000);
+        cache.insert_state_at(target, state.clone(), now);
+        cache.insert_state_at(alias, state.clone(), now + Duration::from_secs(3));
+
+        let outcome = cache.check_and_update_timeliness_at(
+            &target,
+            &state,
+            &engine_id,
+            1,
+            1100,
+            TimelinessStage::Usm,
+            now + Duration::from_secs(4),
+        );
+        assert!(matches!(
+            outcome,
+            TimelinessPublicationOutcome::Published(_)
+        ));
+        let later = now + Duration::from_secs(6);
+        assert!(cache.get_at(&target, later).is_none());
+        assert_eq!(
+            cache
+                .get_at(&alias, later)
+                .unwrap()
+                .authenticated_time()
+                .unwrap()
+                .latest_received_time(),
+            1100
+        );
+
+        let outcome = cache.check_and_update_timeliness_at(
+            &target,
+            &state,
+            &engine_id,
+            1,
+            1200,
+            TimelinessStage::Usm,
+            later,
+        );
+        assert!(matches!(
+            outcome,
+            TimelinessPublicationOutcome::Published(_)
+        ));
+        assert!(cache.get_at(&target, later).is_none());
+        assert_eq!(
+            cache
+                .get_at(&alias, later)
+                .unwrap()
+                .authenticated_time()
+                .unwrap()
+                .latest_received_time(),
+            1200
         );
     }
 
@@ -2383,6 +2400,7 @@ mod tests {
             &engine_id,
             4,
             5000,
+            TimelinessStage::AcceptedResponse,
             now + Duration::from_secs(1),
         );
 
@@ -2409,6 +2427,7 @@ mod tests {
             &engine_id,
             4,
             5000,
+            TimelinessStage::AcceptedResponse,
             now + Duration::from_secs(4),
         );
         assert!(matches!(outcome, TimelinessPublicationOutcome::Stale(_)));
@@ -2431,6 +2450,7 @@ mod tests {
             &engine_id,
             4,
             5000,
+            TimelinessStage::AcceptedResponse,
             now + Duration::from_secs(6),
         );
         assert!(matches!(outcome, TimelinessPublicationOutcome::Stale(_)));
