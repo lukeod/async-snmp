@@ -54,6 +54,36 @@ struct EncodedV3Request {
     context_name: Bytes,
 }
 
+impl EncodedV3Request {
+    fn matches_response_identity(&self, usm: &UsmSecurityParams, scoped: &ScopedPdu) -> bool {
+        usm.engine_id == self.authoritative_engine_id
+            && scoped.context_engine_id == self.context_engine_id
+            && scoped.context_name == self.context_name
+    }
+}
+
+struct V3RequestWindow {
+    authoritative_engine_id: Bytes,
+    msg_ids: BTreeSet<i32>,
+    transport_window: Arc<CorrelationWindow>,
+}
+
+impl V3RequestWindow {
+    fn select<'a>(window: &'a mut Option<Self>, authoritative_engine_id: &Bytes) -> &'a mut Self {
+        if window
+            .as_ref()
+            .is_some_and(|previous| previous.authoritative_engine_id != *authoritative_engine_id)
+        {
+            *window = None;
+        }
+        window.get_or_insert_with(|| Self {
+            authoritative_engine_id: authoritative_engine_id.clone(),
+            msg_ids: BTreeSet::new(),
+            transport_window: CorrelationWindow::new(),
+        })
+    }
+}
+
 struct PacketLocalEngineTime {
     engine_id: Bytes,
     boots: u32,
@@ -756,6 +786,7 @@ impl<T: RequestTransport> Client<T> {
         pdu: &Pdu,
         msg_id: i32,
         engine_time_override: Option<&PacketLocalEngineTime>,
+        scope: Option<&crate::NotificationScope>,
     ) -> Result<EncodedV3Request> {
         let security = self
             .inner
@@ -796,8 +827,10 @@ impl<T: RequestTransport> Client<T> {
             .as_ref()
             .ok_or_else(|| Error::Config("engine not discovered".into()).boxed())?;
 
-        let context_engine_id = engine.state.engine_id().clone();
-        let context_name = security.configured_context_name().clone();
+        let (context_engine_id, context_name) = match scope {
+            Some(scope) => (scope.engine_id(), scope.context_name()),
+            None => (engine.state.engine_id(), security.configured_context_name()),
+        };
         let (engine_boots, engine_time) = if let Some(engine_time) = engine_time_override {
             // Keep the untrusted tuple bound to the engine generation that
             // supplied it. Concurrent explicit rediscovery must not combine
@@ -812,13 +845,14 @@ impl<T: RequestTransport> Client<T> {
         } else {
             engine.state.estimated_boots_time()
         };
-        let data = crate::v3::encode::encode_v3_message(
+        let data = crate::v3::encode::encode_v3_message_scoped(
             pdu,
             msg_id,
-            &context_engine_id,
+            engine.state.engine_id(),
             engine_boots,
             engine_time,
             security,
+            (context_engine_id, context_name),
             Some(&engine.derived_keys),
             self.inner.salt_counter.as_deref(),
             des_salt_state.as_ref(),
@@ -835,8 +869,8 @@ impl<T: RequestTransport> Client<T> {
         Ok(EncodedV3Request {
             authoritative_engine_id: engine.state.engine_id().clone(),
             data: Bytes::from(data),
-            context_engine_id,
-            context_name,
+            context_engine_id: context_engine_id.clone(),
+            context_name: context_name.clone(),
         })
     }
 
@@ -1162,13 +1196,14 @@ impl<T: RequestTransport> Client<T> {
             return Ok(Candidate::Reject);
         }
 
+        // RFC 3412 §7.2 step 12 correlates ordinary Responses to the
+        // request's USM authority and scoped context after USM processing.
         if scoped_pdu.pdu.pdu_type() == PduType::Report {
             if classify_report(&scoped_pdu.pdu).is_err() {
                 return Ok(Candidate::Reject);
             }
         } else if received_level != expected_level
-            || scoped_pdu.context_engine_id != request.context_engine_id
-            || scoped_pdu.context_name != request.context_name
+            || !request.matches_response_identity(&usm, &scoped_pdu)
             || scoped_pdu.pdu.pdu_type() != PduType::Response
             || scoped_pdu.pdu.request_id != expected_pdu_id
         {
@@ -1190,7 +1225,7 @@ impl<T: RequestTransport> Client<T> {
     /// Send a V3 request and handle the response.
     #[instrument(
         level = "debug",
-        skip(self, pdu),
+        skip(self, pdu, scope),
         fields(
             snmp.target = %self.peer_addr(),
             snmp.request_id = pdu.request_id,
@@ -1200,7 +1235,11 @@ impl<T: RequestTransport> Client<T> {
             snmp.elapsed_ms = tracing::field::Empty,
         )
     )]
-    pub(super) async fn send_v3_and_recv(&self, pdu: Pdu) -> Result<DecodedResponse> {
+    pub(super) async fn send_v3_and_recv(
+        &self,
+        pdu: Pdu,
+        scope: Option<&crate::NotificationScope>,
+    ) -> Result<DecodedResponse> {
         let start = Instant::now();
 
         // Validate the caller's structured PDU before engine discovery, which
@@ -1213,6 +1252,27 @@ impl<T: RequestTransport> Client<T> {
             crate::pdu::PduDirection::Request,
         )?;
 
+        // Resolve the originator scope once, before discovery and every
+        // retransmission or time-window correction in this exchange.
+        let local_scope;
+        let scope = if pdu.pdu_type() == PduType::InformRequest && scope.is_none() {
+            let security = self
+                .inner
+                .config
+                .usm_config()
+                .ok_or_else(|| Error::Config("V3 security not configured".into()).boxed())?;
+            let engine = self.inner.config.local_engine.as_ref().ok_or_else(|| {
+                Error::Config(
+                    "SNMPv3 Inform requires a notification scope or a local engine".into(),
+                )
+                .boxed()
+            })?;
+            local_scope =
+                crate::NotificationScope::local(engine, security.configured_context_name().clone());
+            Some(&local_scope)
+        } else {
+            scope
+        };
         let mut exchange_metadata = self.ensure_engine_discovered().await?;
         let exchange_deadline = self
             .start_exchange_deadline()
@@ -1235,11 +1295,9 @@ impl<T: RequestTransport> Client<T> {
         let mut correction_used = false;
         let mut packet_local_engine_time = None;
         let mut pdu = pdu;
-        // msgIDs transmitted for the current exchange. A response correlating to
-        // any of them is acceptable; corrections reset the window because the
-        // corrected message is a new exchange.
-        let mut msg_id_window = BTreeSet::new();
-        let mut correlation_window = CorrelationWindow::new();
+        // Retransmissions retain prior msgIDs and transport admission for the
+        // same authority. Corrections start a fresh exchange.
+        let mut request_window = None;
 
         loop {
             Span::current().record("snmp.attempt", timeout_retries);
@@ -1252,7 +1310,7 @@ impl<T: RequestTransport> Client<T> {
             let msg_id = self.next_request_id();
             let engine_time_override = packet_local_engine_time.take();
             let request = self
-                .build_v3_message(&pdu, msg_id, engine_time_override.as_ref())
+                .build_v3_message(&pdu, msg_id, engine_time_override.as_ref(), scope)
                 .map_err(|error| error.with_prior_response_metadata(&exchange_metadata))?;
 
             tracing::debug!(target: "async_snmp::client", { snmp.pdu_type = ?pdu.pdu_type(), snmp.varbind_count = pdu.varbinds.len(), snmp.msg_id = msg_id }, "sending V3 {} request", pdu.pdu_type());
@@ -1271,6 +1329,8 @@ impl<T: RequestTransport> Client<T> {
                     .map_err(|error| error.with_prior_response_metadata(&exchange_metadata))?,
                 None => attempt_deadline,
             };
+            let window =
+                V3RequestWindow::select(&mut request_window, &request.authoritative_engine_id);
             let registration = RequestRegistration::v3(msg_id, registration_deadline)
                 .with_classification_usm(
                     match &self.inner.config.auth {
@@ -1280,10 +1340,10 @@ impl<T: RequestTransport> Client<T> {
                     Some(request.authoritative_engine_id.clone()),
                 )
                 .with_decode_config(self.inner.config.decode_config)
-                .with_correlation_window(Arc::clone(&correlation_window))
-                .with_aliases(msg_id_window.iter().copied())
+                .with_correlation_window(Arc::clone(&window.transport_window))
+                .with_aliases(window.msg_ids.iter().copied())
                 .map_err(|error| error.with_prior_response_metadata(&exchange_metadata))?;
-            msg_id_window.insert(msg_id);
+            window.msg_ids.insert(msg_id);
 
             // Register, write and validate under one absolute exchange deadline;
             // reliable transports keep framing independent of this future.
@@ -1294,7 +1354,7 @@ impl<T: RequestTransport> Client<T> {
                     |packet| {
                         self.validate_v3_candidate(
                             packet,
-                            &msg_id_window,
+                            &window.msg_ids,
                             &request,
                             pdu.request_id,
                             security_level,
@@ -1408,8 +1468,7 @@ impl<T: RequestTransport> Client<T> {
                             // new request and receives fresh message and PDU IDs.
                             correction_used = true;
                             pdu.set_request_id(self.next_request_id());
-                            msg_id_window.clear();
-                            correlation_window = CorrelationWindow::new();
+                            request_window = None;
                             Span::current().record("snmp.protocol_correction", true);
                             tracing::debug!(target: "async_snmp::client", { snmp.report_status = %status }, "sending SNMPv3 protocol correction");
                             continue;
@@ -1436,8 +1495,7 @@ impl<T: RequestTransport> Client<T> {
                                 time: response_usm.engine_time,
                             });
                             pdu.set_request_id(self.next_request_id());
-                            msg_id_window.clear();
-                            correlation_window = CorrelationWindow::new();
+                            request_window = None;
                             Span::current().record("snmp.protocol_correction", true);
                             tracing::debug!(target: "async_snmp::client", { snmp.report_status = %status }, "sending packet-local SNMPv3 compatibility correction");
                             continue;
@@ -1753,7 +1811,7 @@ mod tests {
                 security.derive_keys(&engine_id).unwrap(),
             ));
             let request = client
-                .build_v3_message(&Pdu::get_request(42, &[]), 9, None)
+                .build_v3_message(&Pdu::get_request(42, &[]), 9, None, None)
                 .unwrap();
             let wire: Bytes = crate::v3::encode::encode_v3_message(
                 &Pdu::response(42, 0, 0, vec![]),
@@ -1983,7 +2041,10 @@ mod tests {
 
         for pdu in malformed {
             let original = pdu.clone();
-            let error = client.send_v3_and_recv(pdu.clone()).await.unwrap_err();
+            let error = client
+                .send_v3_and_recv(pdu.clone(), None)
+                .await
+                .unwrap_err();
             assert!(matches!(&*error, Error::InvalidMessage(_)));
             assert_eq!(pdu, original);
         }
@@ -2035,7 +2096,7 @@ mod tests {
         let pdu = Pdu::get_request(7, &[oid!(1, 3, 6, 1)]);
 
         let request_error = client
-            .build_v3_message(&pdu, 11, None)
+            .build_v3_message(&pdu, 11, None, None)
             .err()
             .expect("stale DES state must reject request encoding");
         assert!(matches!(
@@ -2100,7 +2161,7 @@ mod tests {
         let request = Pdu::get_request(7, &[]);
         let mut salts = Vec::new();
         for client in [&first, &second, &first] {
-            let encoded = client.build_v3_message(&request, 9, None).unwrap();
+            let encoded = client.build_v3_message(&request, 9, None, None).unwrap();
             let raw = RawV3Message::decode(encoded.data, crate::DecodeConfig::DEFAULT)
                 .unwrap()
                 .value;
@@ -2155,7 +2216,7 @@ mod tests {
                 .unwrap()
                 .value
         };
-        let encoded = client.build_v3_message(&request, 9, None).unwrap();
+        let encoded = client.build_v3_message(&request, 9, None, None).unwrap();
         let first = decode(encoded.data);
         assert_eq!(first.engine_boots, 77);
         assert_eq!(&first.priv_params[..4], &1u32.to_be_bytes());
@@ -2164,18 +2225,21 @@ mod tests {
             .unwrap();
 
         local.set_des_salt_state(None).unwrap();
-        assert!(client.build_v3_message(&request, 11, None).is_err());
+        assert!(client.build_v3_message(&request, 11, None, None).is_err());
         assert!(
             client
                 .build_v3_trap_message(notification.as_raw(), 12)
                 .is_err()
         );
         local.set_des_salt_state(Some(first_state.clone())).unwrap();
-        client.build_v3_message(&request, 13, None).unwrap();
+        client.build_v3_message(&request, 13, None, None).unwrap();
 
         authoritative.set_elapsed_for_test(u64::from(crate::v3::MAX_ENGINE_TIME) + 1);
         assert!(matches!(
-            *client.build_v3_message(&request, 14, None).err().unwrap(),
+            *client
+                .build_v3_message(&request, 14, None, None)
+                .err()
+                .unwrap(),
             Error::Privacy(crate::v3::PrivacyError::DesEngineBootsMismatch {
                 state_engine_boots: 1,
                 generating_engine_boots: 2,
@@ -2188,7 +2252,7 @@ mod tests {
             )
             .unwrap();
         local.set_des_salt_state(Some(replacement)).unwrap();
-        let encoded = client.build_v3_message(&request, 15, None).unwrap();
+        let encoded = client.build_v3_message(&request, 15, None, None).unwrap();
         let request_usm = decode(encoded.data);
         assert_eq!(request_usm.engine_boots, 77);
         assert_eq!(&request_usm.priv_params[..4], &2u32.to_be_bytes());
@@ -2351,7 +2415,7 @@ mod tests {
         let pdu = Pdu::get_request(123, &[oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)]);
 
         let encoded = client
-            .build_v3_message(&pdu, 456, None)
+            .build_v3_message(&pdu, 456, None, None)
             .expect("v3 message should encode");
         let decoded = V3Message::decode(encoded.data, crate::DecodeConfig::default())
             .expect("v3 message should decode")
@@ -2362,6 +2426,80 @@ mod tests {
         };
 
         assert_eq!(scoped.context_name.as_ref(), b"ctx");
+    }
+
+    #[test]
+    fn inform_response_identity_keeps_the_receiver_authority_separate_from_scope() {
+        let security = UsmConfig::new("user");
+        let client = Client::new(
+            TestTransport::new(),
+            ClientConfig {
+                auth: crate::Auth::Usm(security.clone()),
+                ..ClientConfig::default()
+            },
+        )
+        .unwrap();
+        let scope = crate::NotificationScope::new("originator-engine", "context").unwrap();
+        let inform = crate::NotificationPdu::inform(
+            crate::Version::V3,
+            123,
+            42,
+            &crate::notification::oids::cold_start(),
+            vec![],
+        )
+        .unwrap()
+        .into_raw();
+
+        let encode = |authority: &'static [u8], msg_id| {
+            let state = EngineState::new(Bytes::from_static(authority), 1, 42);
+            let keys = security.derive_keys_inner(state.engine_id()).unwrap();
+            *client.inner.engine.write().unwrap() = Some(ClientEngine::new(state, keys));
+            client
+                .build_v3_message(&inform, msg_id, None, Some(&scope))
+                .unwrap()
+        };
+        let first = encode(b"receiver-engine-a", 10);
+        let second = encode(b"receiver-engine-b", 20);
+        let second_wire = V3Message::decode(second.data.clone(), crate::DecodeConfig::DEFAULT)
+            .unwrap()
+            .value;
+        let usm =
+            UsmSecurityParams::decode(second_wire.security_params, crate::DecodeConfig::DEFAULT)
+                .unwrap()
+                .value;
+        let V3MessageData::Plaintext(scoped) = second_wire.data else {
+            panic!("expected plaintext Inform");
+        };
+
+        assert_eq!(first.context_engine_id, scoped.context_engine_id);
+        assert_eq!(first.context_name, scoped.context_name);
+        assert!(second.matches_response_identity(&usm, &scoped));
+        assert!(!first.matches_response_identity(&usm, &scoped));
+    }
+
+    #[test]
+    fn request_window_retains_aliases_only_for_the_same_authority() {
+        let first_engine = Bytes::from_static(b"receiver-engine-a");
+        let second_engine = Bytes::from_static(b"receiver-engine-b");
+        let mut window = None;
+
+        let initial = V3RequestWindow::select(&mut window, &first_engine);
+        initial.msg_ids.insert(10);
+        let initial_transport = Arc::clone(&initial.transport_window);
+
+        let same_authority = V3RequestWindow::select(&mut window, &first_engine);
+        assert_eq!(same_authority.msg_ids, BTreeSet::from([10]));
+        assert!(Arc::ptr_eq(
+            &same_authority.transport_window,
+            &initial_transport
+        ));
+
+        let new_authority = V3RequestWindow::select(&mut window, &second_engine);
+        assert!(new_authority.msg_ids.is_empty());
+        assert!(!Arc::ptr_eq(
+            &new_authority.transport_window,
+            &initial_transport
+        ));
     }
 
     #[test]
@@ -2388,7 +2526,7 @@ mod tests {
             time: 99,
         };
         let err = client
-            .build_v3_message(&pdu, 456, Some(&packet_time))
+            .build_v3_message(&pdu, 456, Some(&packet_time), None)
             .err()
             .expect("changed engine generation must fail");
 
@@ -2991,7 +3129,7 @@ mod tests {
                 )],
             );
 
-            let error = client.send_v3_and_recv(oversized).await.unwrap_err();
+            let error = client.send_v3_and_recv(oversized, None).await.unwrap_err();
             assert!(matches!(
                 error.exchange_source(),
                 Error::OutboundMessageTooLarge { limit, .. }
@@ -3487,7 +3625,10 @@ mod tests {
 
         let request = tokio::spawn(async move {
             client
-                .send_v3_and_recv(Pdu::get_request(123, &[oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)]))
+                .send_v3_and_recv(
+                    Pdu::get_request(123, &[oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)]),
+                    None,
+                )
                 .await
         });
         for _ in 0..10 {
@@ -3524,7 +3665,10 @@ mod tests {
         }
 
         let error = client
-            .send_v3_and_recv(Pdu::get_request(123, &[oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)]))
+            .send_v3_and_recv(
+                Pdu::get_request(123, &[oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)]),
+                None,
+            )
             .await
             .unwrap_err();
         assert!(matches!(*error, Error::Timeout { retries: 0, .. }));
@@ -4181,7 +4325,7 @@ mod response_validation_tests {
         let stale_client = client.clone();
         let stale_request = tokio::spawn(async move {
             stale_client
-                .send_v3_and_recv(Pdu::get_request(1, &[oid!(1, 3, 6, 1, 1)]))
+                .send_v3_and_recv(Pdu::get_request(1, &[oid!(1, 3, 6, 1, 1)]), None)
                 .await
         });
         tokio::task::spawn_blocking(move || {
@@ -4192,7 +4336,7 @@ mod response_validation_tests {
         .expect("authenticated candidate validation did not complete");
 
         client
-            .send_v3_and_recv(Pdu::get_request(2, &[oid!(1, 3, 6, 1, 1)]))
+            .send_v3_and_recv(Pdu::get_request(2, &[oid!(1, 3, 6, 1, 1)]), None)
             .await
             .expect("concurrent response should advance trusted time");
         advancement_complete_tx
@@ -4252,7 +4396,7 @@ mod response_validation_tests {
             .unwrap() = Some(Arc::new(move || hook_cache.clear()));
 
         client
-            .send_v3_and_recv(Pdu::get_request(1, &[oid!(1, 3, 6, 1, 1)]))
+            .send_v3_and_recv(Pdu::get_request(1, &[oid!(1, 3, 6, 1, 1)]), None)
             .await
             .expect("authenticated response should restore the cleared mapping");
 
@@ -4299,7 +4443,7 @@ mod response_validation_tests {
         let stale_client = client.clone();
         let stale_request = tokio::spawn(async move {
             stale_client
-                .send_v3_and_recv(Pdu::get_request(1, &[oid!(1, 3, 6, 1, 1)]))
+                .send_v3_and_recv(Pdu::get_request(1, &[oid!(1, 3, 6, 1, 1)]), None)
                 .await
         });
         tokio::task::spawn_blocking(move || response_validated.wait())
@@ -4369,7 +4513,7 @@ mod response_validation_tests {
         }
 
         let pdu = Pdu::get_request(123, &[oid!(1, 3, 6, 1, 1)]);
-        let request = client.build_v3_message(&pdu, 1, None).unwrap();
+        let request = client.build_v3_message(&pdu, 1, None, None).unwrap();
         let msg = V3Message::decode(request.data, crate::DecodeConfig::default())
             .unwrap()
             .value;
@@ -4408,7 +4552,7 @@ mod response_validation_tests {
                         crate::Value::OctetString(Bytes::from(vec![0; length])),
                     )],
                 );
-                let encoded = client.build_v3_message(&pdu, 99, None).unwrap();
+                let encoded = client.build_v3_message(&pdu, 99, None, None).unwrap();
                 (encoded.data.len() == wanted).then_some(pdu)
             })
         };
@@ -4422,10 +4566,13 @@ mod response_validation_tests {
         let derived_keys = security.derive_keys(ENGINE_ID).unwrap();
         *client.inner.engine.write().unwrap() = Some(ClientEngine::new(state, derived_keys));
 
-        client.send_v3_and_recv(exact_pdu).await.unwrap();
+        client.send_v3_and_recv(exact_pdu, None).await.unwrap();
         assert_eq!(client.inner.transport.sends.load(Ordering::Relaxed), 1);
 
-        let error = client.send_v3_and_recv(oversized_pdu).await.unwrap_err();
+        let error = client
+            .send_v3_and_recv(oversized_pdu, None)
+            .await
+            .unwrap_err();
         assert!(matches!(
             *error,
             Error::OutboundMessageTooLarge {
@@ -4450,7 +4597,7 @@ mod response_validation_tests {
         let response = build_response(PduType::Response, 123, 1, 1001, Some(b"authpass12345678"));
         let client = canned_client(response, 1, 1000, UsmConfig::new("user"));
 
-        let err = client.send_v3_and_recv(pdu).await.unwrap_err();
+        let err = client.send_v3_and_recv(pdu, None).await.unwrap_err();
         assert!(
             matches!(*err, Error::Timeout { .. }),
             "single-response transport must exhaust the rejected unverifiable candidate, got: {err}"
@@ -4465,7 +4612,7 @@ mod response_validation_tests {
         let response = build_response(PduType::GetRequest, 123, 1, 1001, None);
         let client = canned_client(response, 1, 1000, UsmConfig::new("user"));
 
-        let err = client.send_v3_and_recv(pdu).await.unwrap_err();
+        let err = client.send_v3_and_recv(pdu, None).await.unwrap_err();
         assert!(
             matches!(*err, Error::Timeout { .. }),
             "expected Timeout after the rejected candidate, got: {err}"
@@ -4483,7 +4630,7 @@ mod response_validation_tests {
         let response = build_response(PduType::Response, 123, 1, 1200, Some(b"authpass12345678"));
         let client = canned_client(response, 1, 1000, security);
 
-        let result = client.send_v3_and_recv(pdu).await;
+        let result = client.send_v3_and_recv(pdu, None).await;
         assert!(result.is_ok(), "expected Ok, got: {:?}", result.err());
     }
 
@@ -4515,7 +4662,7 @@ mod response_validation_tests {
             *client.inner.engine.write().unwrap() = Some(ClientEngine::new(state, keys));
 
             let error = client
-                .send_v3_and_recv(Pdu::get_request(123, &[oid!(1, 3, 6, 1)]))
+                .send_v3_and_recv(Pdu::get_request(123, &[oid!(1, 3, 6, 1)]), None)
                 .await
                 .unwrap_err();
             assert!(matches!(*error, Error::Timeout { .. }));
@@ -4539,7 +4686,7 @@ mod response_validation_tests {
         let client = canned_client(reply, 1, 1000, security);
 
         let error = client
-            .send_v3_and_recv(Pdu::get_request(123, &[oid!(1, 3, 6, 1)]))
+            .send_v3_and_recv(Pdu::get_request(123, &[oid!(1, 3, 6, 1)]), None)
             .await
             .unwrap_err();
         assert!(matches!(*error, Error::Timeout { .. }));
@@ -4585,7 +4732,7 @@ mod response_validation_tests {
 
         let client = canned_client(wire.into(), 1, 1000, security);
         let error = client
-            .send_v3_and_recv(Pdu::get_request(123, &[oid!(1, 3, 6, 1)]))
+            .send_v3_and_recv(Pdu::get_request(123, &[oid!(1, 3, 6, 1)]), None)
             .await
             .unwrap_err();
         assert!(matches!(*error, Error::Timeout { .. }));
@@ -4695,7 +4842,7 @@ mod response_validation_tests {
         let response = build_response(PduType::Response, 123, 1, 500, Some(b"authpass12345678"));
         let client = canned_client(response, 1, 1000, security);
 
-        let err = client.send_v3_and_recv(pdu).await.unwrap_err();
+        let err = client.send_v3_and_recv(pdu, None).await.unwrap_err();
         assert!(
             matches!(*err, Error::Timeout { .. }),
             "single-response transport must exhaust the rejected stale candidate, got: {err}"

@@ -979,7 +979,7 @@ impl<T: RequestTransport> Client<T> {
     async fn send_request(&self, pdu: Pdu) -> Result<DecodedResponse> {
         // Dispatch to V3 handler if configured
         if self.is_v3() {
-            return self.send_v3_and_recv(pdu).await;
+            return self.send_v3_and_recv(pdu, None).await;
         }
 
         tracing::debug!(target: "async_snmp::client", { snmp.pdu_type = ?pdu.pdu_type(), snmp.varbind_count = pdu.varbinds.len() }, "sending {} request", pdu.pdu_type());
@@ -1371,8 +1371,11 @@ impl<T: RequestTransport> Client<T> {
     /// Returns metadata for discovery, correction Reports, and the
     /// acknowledgement in exchange order.
     ///
-    /// For V3: uses engine discovery against the receiver (same as GET/SET).
-    /// V1 is not supported and returns an error.
+    /// SNMPv3 uses the configured local engine ID and the USM configuration's
+    /// context name as the notification scope. Use [`Self::send_inform_with_scope`]
+    /// to supply an independent scope. Without a local engine or explicit scope,
+    /// the operation returns a configuration error before receiver discovery.
+    /// The receiver remains authoritative for USM. SNMPv1 does not support Informs.
     ///
     /// # Arguments
     ///
@@ -1382,6 +1385,33 @@ impl<T: RequestTransport> Client<T> {
     #[instrument(skip(self, varbinds), err, fields(snmp.target = %self.peer_addr(), snmp.trap_oid = %trap_oid))]
     pub async fn send_inform(
         &self,
+        trap_oid: &Oid,
+        uptime: u32,
+        varbinds: Vec<VarBind>,
+    ) -> Result<ResponseMetadata> {
+        self.send_inform_using_scope(None, trap_oid, uptime, varbinds)
+            .await
+    }
+
+    /// Send an Inform using the supplied notification scope and await its acknowledgement.
+    ///
+    /// A scoped engine ID suffices for SNMPv3 identity selection. Sender-side
+    /// privacy state is still required for protocols that need it.
+    /// SNMPv2c carries no scope on the wire.
+    pub async fn send_inform_with_scope(
+        &self,
+        scope: &crate::NotificationScope,
+        trap_oid: &Oid,
+        uptime: u32,
+        varbinds: Vec<VarBind>,
+    ) -> Result<ResponseMetadata> {
+        self.send_inform_using_scope(Some(scope), trap_oid, uptime, varbinds)
+            .await
+    }
+
+    async fn send_inform_using_scope(
+        &self,
+        scope: Option<&crate::NotificationScope>,
         trap_oid: &Oid,
         uptime: u32,
         varbinds: Vec<VarBind>,
@@ -1399,7 +1429,11 @@ impl<T: RequestTransport> Client<T> {
             varbinds,
         )?;
         let expected_varbinds = pdu.as_raw().varbinds().to_vec();
-        let response = self.send_request(pdu.into_raw()).await?;
+        let response = if self.inner.config.version() == Version::V3 {
+            self.send_v3_and_recv(pdu.into_raw(), scope).await?
+        } else {
+            self.send_request(pdu.into_raw()).await?
+        };
         if response.pdu.varbinds != expected_varbinds {
             let metadata = response.metadata;
             return Err(Error::MalformedResponse {

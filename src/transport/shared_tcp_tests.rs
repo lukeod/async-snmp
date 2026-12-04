@@ -796,6 +796,8 @@ async fn v3_bidirectional_commands_traps_and_informs_use_one_accepted_connected_
     let sa = accepted(&a).await;
     let sb = b.tcp_sessions()[0].clone();
     let trap_engine = crate::LocalEngine::new(engine(b"tcp-remote-trap-sender")).unwrap();
+    let scope_a = crate::NotificationScope::new(a.engine_id().to_vec(), "a").unwrap();
+    let scope_b = crate::NotificationScope::new(b.engine_id().to_vec(), "b").unwrap();
     for name in ["noauth", "auth", "priv"] {
         let ab = client(sa.clone(), security(name).into());
         let ba = client(sb.clone(), security(name).into());
@@ -805,8 +807,8 @@ async fn v3_bidirectional_commands_traps_and_informs_use_one_accepted_connected_
         x.unwrap();
         y.unwrap();
         let (x, y) = tokio::join!(
-            ab.send_inform(&trap, 1, vec![]),
-            ba.send_inform(&trap, 1, vec![])
+            ab.send_inform_with_scope(&scope_a, &trap, 1, vec![]),
+            ba.send_inform_with_scope(&scope_b, &trap, 1, vec![])
         );
         x.unwrap();
         y.unwrap();
@@ -941,6 +943,9 @@ async fn standalone_v3_tcp_and_udp_listeners_share_engine_and_full_queue_allows_
             }
             let event = collector.recv().await.unwrap();
             assert_eq!(event.receive_info.endpoint_id(), bound.endpoint_id);
+            assert!(matches!(event.notification, crate::Notification::InformV3 {
+                context_engine_id, context_name, ..
+            } if context_engine_id.as_ref() == trap_engine.engine_id() && context_name.is_empty()));
         }
     }
     let session = TcpTransport::connect(collector.bound_addresses()[1].local_addr)

@@ -25,6 +25,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on the agent or command processor. Declare every served name, including
   names admitted by VACM prefix rules. The empty context remains available.
 
+- SNMPv3 Informs identify the originating engine in the scoped PDU and continue
+  using the receiver's authoritative engine for USM. Standalone clients must
+  supply `NotificationScope` to `send_inform_with_scope` or configure a local
+  engine. Agent notifications use one local context for notify VACM across
+  all targets and for the SNMPv3 wire scope. Use the `send_*_in_context`
+  methods to select a named context when sending.
+
 ### Fixed
 
 - SNMPv3 commands and notifications with no registered application increment

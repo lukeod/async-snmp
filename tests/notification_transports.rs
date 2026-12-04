@@ -590,7 +590,11 @@ async fn runner_abort_wakes_pending_informs_and_blocks_external_peer_traps() {
 #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
 #[tokio::test]
 async fn shared_v3_notifications_keep_trap_and_inform_authority_separate() {
-    use async_snmp::{AuthProtocol, AuthoritativeEngine, Notification, PrivProtocol, UsmConfig};
+    use async_snmp::handler::SecurityModel;
+    use async_snmp::{
+        AuthProtocol, AuthoritativeEngine, Notification, PrivProtocol, SecurityLevel, UsmConfig,
+    };
+    const CONTEXT: &str = "event-scope";
     let make_engine = |name: &[u8]| {
         AuthoritativeEngine::install(name.to_vec(), |_| Ok::<_, std::convert::Infallible>(()))
             .unwrap()
@@ -623,9 +627,24 @@ async fn shared_v3_notifications_keep_trap_and_inform_authority_separate() {
         .spawn()
         .await
         .unwrap();
+    let credentials = async_snmp::NotificationCredentials::v3(
+        Some(async_snmp::NotificationUsm::localized(
+            security.username().clone(),
+            security
+                .provision_localized_keys(local_engine.engine_id().to_vec())
+                .unwrap(),
+        )),
+        Some(async_snmp::NotificationUsm::localized(
+            security.username().clone(),
+            security
+                .provision_localized_keys(sink_engine.engine_id().to_vec())
+                .unwrap(),
+        )),
+    );
     let agent = Agent::builder()
         .bind("127.0.0.1:0")
         .authoritative_engine(local_engine.clone())
+        .client_exchanges(true)
         .usm_user("user", |u| {
             u.auth_priv(
                 AuthProtocol::Sha256,
@@ -636,24 +655,38 @@ async fn shared_v3_notifications_keep_trap_and_inform_authority_separate() {
             .localize(local_engine.engine_id().to_vec())
         })
         .unwrap()
-        .allow_all_access()
+        .vacm(|v| {
+            v.group("notifications", SecurityModel::V2c, "community-notify")
+                .group("user", SecurityModel::Usm, "secured")
+                .access(
+                    "community-notify",
+                    SecurityModel::V2c,
+                    SecurityLevel::NoAuthNoPriv,
+                    |a| a.context_prefix(CONTEXT).notify_view("all"),
+                )
+                .access(
+                    "secured",
+                    SecurityModel::Usm,
+                    SecurityLevel::AuthPriv,
+                    |a| a.read_view("all"),
+                )
+                .access(
+                    "secured",
+                    SecurityModel::Usm,
+                    SecurityLevel::AuthPriv,
+                    |a| a.context_prefix(CONTEXT).notify_view("all"),
+                )
+                .view("all", |v| v.include(oid!(1, 3, 6)))
+        })
+        .notification_sink(
+            id("community"),
+            NotificationTarget::shared_udp(0, receiver.bound_addresses()[0].local_addr.to_string()),
+            async_snmp::NotificationCredentials::v2c("notifications"),
+        )
         .notification_sink(
             id("private"),
             NotificationTarget::shared_udp(0, receiver.bound_addresses()[0].local_addr.to_string()),
-            async_snmp::NotificationCredentials::v3(
-                Some(async_snmp::NotificationUsm::localized(
-                    security.username().clone(),
-                    security
-                        .provision_localized_keys(local_engine.engine_id().to_vec())
-                        .unwrap(),
-                )),
-                Some(async_snmp::NotificationUsm::localized(
-                    security.username().clone(),
-                    security
-                        .provision_localized_keys(sink_engine.engine_id().to_vec())
-                        .unwrap(),
-                )),
-            ),
+            credentials.clone(),
         )
         .inform_retry(Retry::none())
         .inform_timeout(WAIT)
@@ -675,11 +708,19 @@ async fn shared_v3_notifications_keep_trap_and_inform_authority_separate() {
         )
         .unwrap();
     let trap = cold();
+    let denied = agent
+        .send_trap_in_context("other-scope", &trap, 0, vec![])
+        .await;
+    assert_eq!(denied.skipped().count(), 2);
+    assert!(denied.skipped().all(|sink| matches!(
+        sink.status,
+        SinkStatus::Skipped(async_snmp::SinkSkipReason::NotInNotifyView)
+    )));
     let query = engine_oid();
     let (command, informed, trapped) = tokio::join!(
         client.get(&query),
-        agent.send_inform(&trap, 5, vec![]),
-        agent.send_trap(&trap, 6, vec![])
+        agent.send_inform_in_context(CONTEXT, &trap, 5, vec![]),
+        agent.send_trap_in_context(CONTEXT, &trap, 6, vec![])
     );
     assert!(informed.all_succeeded(), "{informed:?}");
     assert!(trapped.all_succeeded(), "{trapped:?}");
@@ -689,7 +730,9 @@ async fn shared_v3_notifications_keep_trap_and_inform_authority_separate() {
     );
     let mut saw_trap = false;
     let mut saw_inform = false;
-    for _ in 0..2 {
+    let mut saw_community_trap = false;
+    let mut saw_community_inform = false;
+    for _ in 0..4 {
         let event = tokio::time::timeout(WAIT, receiver.recv())
             .await
             .unwrap()
@@ -698,23 +741,117 @@ async fn shared_v3_notifications_keep_trap_and_inform_authority_separate() {
             event.receive_info.peer_addr(),
             agent.bound_addresses()[0].local_addr
         );
-        let wire = event.wire_identity.v3.as_ref().unwrap();
         match event.notification {
-            Notification::TrapV3 { .. } => {
+            Notification::TrapV3 {
+                context_engine_id,
+                context_name,
+                ..
+            } => {
                 saw_trap = true;
-                assert_eq!(wire.authoritative_engine_id.as_ref(), agent.engine_id());
+                assert_eq!(
+                    event
+                        .wire_identity
+                        .v3
+                        .unwrap()
+                        .authoritative_engine_id
+                        .as_ref(),
+                    agent.engine_id()
+                );
+                assert_eq!(context_engine_id.as_ref(), agent.engine_id());
+                assert_eq!(context_name.as_ref(), CONTEXT.as_bytes());
             }
-            Notification::InformV3 { .. } => {
+            Notification::InformV3 {
+                context_engine_id,
+                context_name,
+                ..
+            } => {
                 saw_inform = true;
                 assert_eq!(
-                    wire.authoritative_engine_id.as_ref(),
+                    event
+                        .wire_identity
+                        .v3
+                        .unwrap()
+                        .authoritative_engine_id
+                        .as_ref(),
                     sink_engine.engine_id()
                 );
+                assert_eq!(context_engine_id.as_ref(), agent.engine_id());
+                assert_eq!(context_name.as_ref(), CONTEXT.as_bytes());
             }
+            Notification::TrapV2c { .. } => saw_community_trap = true,
+            Notification::InformV2c { .. } => saw_community_inform = true,
             other => panic!("unexpected notification: {other:?}"),
         }
     }
-    assert!(saw_trap && saw_inform);
+    assert!(saw_trap && saw_inform && saw_community_trap && saw_community_inform);
+    let listener = &agent.bound_addresses()[0];
+    let peer = agent
+        .notification_peer(
+            id("runtime"),
+            agent
+                .udp_endpoint(listener.endpoint_id)
+                .unwrap()
+                .handle(receiver.bound_addresses()[0].local_addr)
+                .unwrap(),
+            credentials,
+        )
+        .unwrap();
+    for inform in [false, true] {
+        let denied = if inform {
+            peer.send_inform_in_context("other-scope", &trap, 0, vec![])
+                .await
+        } else {
+            peer.send_trap_in_context("other-scope", &trap, 0, vec![])
+                .await
+        };
+        assert!(matches!(
+            denied.status,
+            SinkStatus::Skipped(async_snmp::SinkSkipReason::NotInNotifyView)
+        ));
+
+        let allowed = if inform {
+            peer.send_inform_in_context(CONTEXT, &trap, 0, vec![]).await
+        } else {
+            peer.send_trap_in_context(CONTEXT, &trap, 0, vec![]).await
+        };
+        assert!(
+            matches!(allowed.status, SinkStatus::Succeeded),
+            "{allowed:?}"
+        );
+        let event = tokio::time::timeout(WAIT, receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let (context_engine_id, context_name) = match event.notification {
+            Notification::InformV3 {
+                context_engine_id,
+                context_name,
+                ..
+            } if inform => (context_engine_id, context_name),
+            Notification::TrapV3 {
+                context_engine_id,
+                context_name,
+                ..
+            } if !inform => (context_engine_id, context_name),
+            other => panic!("unexpected notification: {other:?}"),
+        };
+        assert_eq!(context_engine_id.as_ref(), agent.engine_id());
+        assert_eq!(context_name.as_ref(), CONTEXT.as_bytes());
+        let expected_authority = if inform {
+            sink_engine.engine_id()
+        } else {
+            agent.engine_id()
+        };
+        assert_eq!(
+            event
+                .wire_identity
+                .v3
+                .unwrap()
+                .authoritative_engine_id
+                .as_ref(),
+            expected_authority
+        );
+    }
     agent.shutdown().await.unwrap();
 }
 

@@ -684,8 +684,8 @@ pub use notification::{
     NotificationAdmissionError, NotificationAdmissionInfo, NotificationAdmissionPolicy,
     NotificationAdmissionResult, NotificationControl, NotificationPduClass,
     NotificationProcessResult, NotificationProcessor, NotificationProcessorBuilder,
-    NotificationReceiver, NotificationReceiverBuilder, NotificationRunner, NotificationStatus,
-    NotificationVarbindValidation, NotificationWireIdentity, PendingInformAck,
+    NotificationReceiver, NotificationReceiverBuilder, NotificationRunner, NotificationScope,
+    NotificationStatus, NotificationVarbindValidation, NotificationWireIdentity, PendingInformAck,
     PreparedNotificationReceiver, ProcessedNotification, ReceivedNotification,
     RunningNotificationReceiver, V3NotificationWireIdentity, validate_notification_varbinds,
 };

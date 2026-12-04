@@ -786,6 +786,92 @@ async fn authenticated_candidate_advances_time_before_scope_validation() {
 }
 
 #[tokio::test]
+async fn v3_inform_missing_scope_fails_before_discovery() {
+    let level = SecurityLevel::AuthNoPriv;
+    let transport = ScriptedTransport::new(engine_for(level), vec![], 100, true);
+    let log = transport.log();
+    let client = custom_client(transport, level, Some("context-name-alone"));
+    let result = client
+        .send_inform(&oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1), 0, vec![])
+        .await;
+    assert!(matches!(result, Err(error) if matches!(*error, async_snmp::Error::Config(_))));
+    assert_eq!(log.len(), 0);
+}
+
+#[tokio::test]
+async fn v3_inform_keeps_independent_scope_on_timeout_and_clock_correction() {
+    let level = SecurityLevel::AuthPriv;
+    let engine = engine_for(level);
+    let final_reply_engine = engine.clone();
+    let correction_engine = engine.clone();
+    let peer = ScriptedV3Peer::udp(
+        engine.clone(),
+        vec![
+            discovery_step(engine),
+            ScriptStep::silence(),
+            ScriptStep::reply(move |request| {
+                V3ReplyBuilder::report_to(
+                    request,
+                    &correction_engine,
+                    async_snmp::v3::report_oids::not_in_time_windows(),
+                    1,
+                )
+                .security_level(SecurityLevel::AuthNoPriv)
+                .build()
+            }),
+            ScriptStep::replies(move |request| {
+                let wrong_engine = V3ReplyBuilder::response_to(request, &final_reply_engine)
+                    .context_engine_id(Bytes::from_static(ENGINE_ID))
+                    .error_status(ErrorStatus::GenErr.as_i32())
+                    .error_index(1)
+                    .build()?;
+                let wrong_name = V3ReplyBuilder::response_to(request, &final_reply_engine)
+                    .context_name("polling-context")
+                    .error_status(ErrorStatus::GenErr.as_i32())
+                    .error_index(1)
+                    .build()?;
+                let acknowledgement =
+                    V3ReplyBuilder::response_to(request, &final_reply_engine).build()?;
+                Ok(vec![wrong_engine, wrong_name, acknowledgement])
+            }),
+        ],
+    )
+    .await;
+    let client = Client::builder(peer.addr(), user_for(level).context_name("polling-context"))
+        .request_timeout(LOOPBACK_TIMEOUT)
+        .retry(Retry::fixed(1, Duration::ZERO).unwrap())
+        .connect()
+        .await
+        .unwrap();
+    let scope =
+        async_snmp::NotificationScope::new("inform-originating-engine", "notify-context").unwrap();
+    client
+        .send_inform_with_scope(&scope, &oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1), 0, vec![])
+        .await
+        .unwrap();
+
+    let requests = peer.log().snapshot();
+    let [discovery, first, retry, correction] = requests.as_slice() else {
+        panic!("expected discovery and three Inform transmissions");
+    };
+    assert!(discovery.usm.engine_id().is_empty());
+    for request in [first, retry, correction] {
+        assert_eq!(request.usm.engine_id().as_ref(), ENGINE_ID);
+        assert_eq!(request.authentication_valid, Some(true));
+        let scoped = request.scoped_pdu.as_ref().unwrap();
+        assert_eq!(scoped.pdu.pdu_type(), async_snmp::PduType::InformRequest);
+        assert_eq!(&scoped.context_engine_id, scope.engine_id());
+        assert_eq!(&scoped.context_name, scope.context_name());
+    }
+    let request_id = |request: &common::v3::CapturedV3Request| {
+        request.scoped_pdu.as_ref().unwrap().pdu.request_id()
+    };
+    assert_eq!(request_id(first), request_id(retry));
+    assert_ne!(request_id(retry), request_id(correction));
+    peer.finish().await.unwrap();
+}
+
+#[tokio::test]
 async fn v3_discovery_advertises_active_transport_receive_limit() {
     let level = SecurityLevel::NoAuthNoPriv;
     let engine = engine_for(level);

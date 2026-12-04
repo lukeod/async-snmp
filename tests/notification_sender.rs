@@ -549,46 +549,82 @@ async fn v3_inform_send_receive() {
         .unwrap();
     let recv_addr = receiver.bound_addresses()[0].local_addr;
 
-    let recv_handle = tokio::spawn(async move {
-        tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+    let config = async_snmp::UsmConfig::new("informuser")
+        .auth_priv(
+            AuthProtocol::Sha256,
+            "authpass12345678",
+            PrivProtocol::Aes128,
+            "privpass12345678",
+        )
+        .unwrap()
+        .context_name("fallback-context");
+    let explicit_client = Client::builder(recv_addr, config.clone())
+        .connect()
+        .await
+        .unwrap();
+    let sender =
+        async_snmp::LocalEngine::new(test_authoritative_engine(b"local-inform-sender".to_vec()))
+            .unwrap();
+    let local_client = Client::builder(recv_addr, config)
+        .local_engine(sender.clone())
+        .connect()
+        .await
+        .unwrap();
+    let trap_oid = oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 4);
+    let explicit_scope =
+        async_snmp::NotificationScope::new("explicit-inform-originator", "sensor-data").unwrap();
+
+    for (client, scope, expected_id, expected_name) in [
+        (
+            &explicit_client,
+            Some(&explicit_scope),
+            explicit_scope.engine_id().as_ref(),
+            explicit_scope.context_name().as_ref(),
+        ),
+        (
+            &local_client,
+            None,
+            sender.engine_id(),
+            b"fallback-context".as_slice(),
+        ),
+    ] {
+        let result = if let Some(scope) = scope {
+            client
+                .send_inform_with_scope(scope, &trap_oid, 7777, vec![])
+                .await
+        } else {
+            client.send_inform(&trap_oid, 7777, vec![]).await
+        };
+        result.unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
             .await
-            .expect("timeout waiting for v3 inform")
             .unwrap()
-    });
-
-    let client = Client::builder(
-        recv_addr.to_string(),
-        async_snmp::UsmConfig::new("informuser")
-            .auth_priv(
-                AuthProtocol::Sha256,
-                "authpass12345678",
-                PrivProtocol::Aes128,
-                "privpass12345678",
-            )
-            .unwrap(),
-    )
-    .connect()
-    .await
-    .unwrap();
-
-    let trap_oid = oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 4); // linkUp
-
-    client.send_inform(&trap_oid, 7777, vec![]).await.unwrap();
-
-    let notification = recv_handle.await.unwrap().notification;
-
-    match notification {
-        Notification::InformV3 {
+            .unwrap();
+        assert_eq!(
+            event
+                .wire_identity
+                .v3
+                .unwrap()
+                .authoritative_engine_id
+                .as_ref(),
+            engine.engine_id(),
+        );
+        let Notification::InformV3 {
             username,
+            context_engine_id,
+            context_name,
             uptime,
             trap_oid: received_oid,
             ..
-        } => {
-            assert_eq!(username.as_ref(), b"informuser");
-            assert_eq!(uptime, 7777);
-            assert_eq!(received_oid, trap_oid);
-        }
-        other => panic!("expected InformV3, got {other:?}"),
+        } = event.notification
+        else {
+            panic!("expected InformV3, got {:?}", event.notification);
+        };
+        assert_eq!(username.as_ref(), b"informuser");
+        assert_eq!(context_engine_id.as_ref(), expected_id);
+        assert_eq!(context_name.as_ref(), expected_name);
+        assert_eq!(uptime, 7777);
+        assert_eq!(received_oid, trap_oid);
     }
 }
 
@@ -1330,9 +1366,7 @@ async fn agent_sink_summaries_and_outcomes_preserve_distinct_ids_and_order() {
             NotificationSinkId::new("usm").unwrap(),
             async_snmp::NotificationTarget::shared_udp(0, dest.to_string()),
             async_snmp::NotificationCredentials::v3(
-                Some(
-                    async_snmp::NotificationUsm::no_auth(USER_SECRET).context_name(CONTEXT_SECRET),
-                ),
+                Some(async_snmp::NotificationUsm::no_auth(USER_SECRET)),
                 None,
             ),
         )
@@ -1362,7 +1396,12 @@ async fn agent_sink_summaries_and_outcomes_preserve_distinct_ids_and_order() {
     }
 
     let outcome = agent
-        .send_trap(&oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1), 0, vec![])
+        .send_trap_in_context(
+            CONTEXT_SECRET,
+            &oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1),
+            0,
+            vec![],
+        )
         .await;
     assert_eq!(outcome.len(), 2);
     assert_eq!(outcome.sinks()[0].sink, summaries[0]);

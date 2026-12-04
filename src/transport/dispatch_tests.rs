@@ -566,6 +566,8 @@ async fn shared_v3_discovery_get_and_inform_at_every_security_level() {
     let mut b = secured_agent(b"secured-endpoint-b").spawn().await.unwrap();
     let mut na = a.take_notifications().unwrap();
     let mut nb = b.take_notifications().unwrap();
+    let scope_a = crate::NotificationScope::new(a.engine_id().to_vec(), "a").unwrap();
+    let scope_b = crate::NotificationScope::new(b.engine_id().to_vec(), "b").unwrap();
     for name in ["noauth", "auth", "priv"] {
         let ab = client(
             &endpoint(&a),
@@ -579,7 +581,10 @@ async fn shared_v3_discovery_get_and_inform_at_every_security_level() {
         );
         let oid = get_oid();
         let trap = crate::notification::oids::cold_start();
-        let (get, inform) = tokio::join!(ab.get(&oid), ba.send_inform(&trap, 1, vec![]));
+        let (get, inform) = tokio::join!(
+            ab.get(&oid),
+            ba.send_inform_with_scope(&scope_b, &trap, 1, vec![])
+        );
         assert_eq!(
             get.unwrap().varbinds[0].value,
             Value::OctetString(b.engine_id().to_vec().into())
@@ -589,7 +594,9 @@ async fn shared_v3_discovery_get_and_inform_at_every_security_level() {
             na.recv().await.unwrap().receive_info.peer_addr(),
             b.bound_addresses()[0].local_addr
         );
-        ab.send_inform(&trap, 1, vec![]).await.unwrap();
+        ab.send_inform_with_scope(&scope_a, &trap, 1, vec![])
+            .await
+            .unwrap();
         assert_eq!(
             nb.recv().await.unwrap().receive_info.peer_addr(),
             a.bound_addresses()[0].local_addr
@@ -924,8 +931,9 @@ async fn closing_commands_keeps_fresh_inform_discovery_and_notification_security
     .connect()
     .await
     .unwrap();
+    let scope = crate::NotificationScope::new("closed-commands-sender", "").unwrap();
     client
-        .send_inform(&crate::notification::oids::cold_start(), 1, vec![])
+        .send_inform_with_scope(&scope, &crate::notification::oids::cold_start(), 1, vec![])
         .await
         .unwrap();
     assert!(matches!(

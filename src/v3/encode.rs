@@ -61,6 +61,41 @@ pub fn encode_v3_message(
     reportable: bool,
     msg_max_size: MessageSize,
 ) -> Result<Vec<u8>> {
+    let context_engine_id = Bytes::copy_from_slice(engine_id);
+    encode_v3_message_scoped(
+        pdu,
+        msg_id,
+        engine_id,
+        engine_boots,
+        engine_time,
+        security,
+        (&context_engine_id, security.configured_context_name()),
+        derived_keys,
+        salt_counter,
+        des_salt_state,
+        des_generating_engine_boots,
+        reportable,
+        msg_max_size,
+    )
+}
+
+/// Encode a request or Trap with an independent scoped identity.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_v3_message_scoped(
+    pdu: &Pdu,
+    msg_id: i32,
+    engine_id: &[u8],
+    engine_boots: u32,
+    engine_time: u32,
+    security: &UsmConfig,
+    scope: (&Bytes, &Bytes),
+    derived_keys: Option<&DerivedKeys>,
+    salt_counter: Option<&SaltCounter>,
+    des_salt_state: Option<&DesSaltState>,
+    des_generating_engine_boots: Option<u32>,
+    reportable: bool,
+    msg_max_size: MessageSize,
+) -> Result<Vec<u8>> {
     let security_level = security.security_level();
 
     let privacy_context = if security_level.requires_priv() {
@@ -103,11 +138,7 @@ pub fn encode_v3_message(
     };
 
     // Build scoped PDU after DES allocation so any later failure burns it.
-    let scoped_pdu = ScopedPdu::new(
-        Bytes::copy_from_slice(engine_id),
-        security.configured_context_name().clone(),
-        pdu.clone(),
-    );
+    let scoped_pdu = ScopedPdu::new(scope.0.clone(), scope.1.clone(), pdu.clone());
 
     // Handle encryption if needed
     let (msg_data, priv_params) = if security_level.requires_priv() {

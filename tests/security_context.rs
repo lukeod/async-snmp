@@ -189,8 +189,9 @@ async fn replacement_reaches_shared_command_and_notification_roles_without_crypt
         .get(&oid!(1, 3, 6, 1, 6, 3, 10, 2, 1, 1, 0))
         .await
         .unwrap();
+    let scope = async_snmp::NotificationScope::new("dynamic-user-originator", "").unwrap();
     client
-        .send_inform(&oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1), 0, vec![])
+        .send_inform_with_scope(&scope, &oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1), 0, vec![])
         .await
         .unwrap();
     let event = tokio::time::timeout(WAIT, notifications.recv())
@@ -332,8 +333,9 @@ async fn replacement_can_add_aes_after_empty_context_preparation() {
         .get(&oid!(1, 3, 6, 1, 6, 3, 10, 2, 1, 1, 0))
         .await
         .unwrap();
+    let scope = async_snmp::NotificationScope::new("dynamic-aes-originator", "").unwrap();
     client
-        .send_inform(&oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1), 0, vec![])
+        .send_inform_with_scope(&scope, &oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1), 0, vec![])
         .await
         .unwrap();
     assert!(matches!(

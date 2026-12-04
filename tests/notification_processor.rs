@@ -722,8 +722,10 @@ async fn caller_owned_udp_defers_two_auth_priv_informs_until_persistence() {
         .unwrap();
 
     let trap_oid = oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1);
-    let send_a = client_a.send_inform(&trap_oid, 1, vec![]);
-    let send_b = client_b.send_inform(&trap_oid, 2, vec![]);
+    let scope_a = async_snmp::NotificationScope::new("tenant-a-originator", "tenant-a").unwrap();
+    let scope_b = async_snmp::NotificationScope::new("tenant-b-originator", "tenant-b").unwrap();
+    let send_a = client_a.send_inform_with_scope(&scope_a, &trap_oid, 1, vec![]);
+    let send_b = client_b.send_inform_with_scope(&scope_b, &trap_oid, 2, vec![]);
     tokio::pin!(send_a, send_b);
 
     let endpoint = EndpointId::new();

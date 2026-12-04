@@ -118,6 +118,14 @@ establish identity. Custom UDP/TCP endpoints also retain a
 The engine MIB reports the minimum registered capacity; per-message limits remain
 specific to the receiving endpoint.
 
+For standalone SNMPv3 Informs, configure a local engine for `send_inform` or
+pass a `NotificationScope` to `send_inform_with_scope`. The scope identifies the
+source of the notification data. USM uses the receiver's authoritative engine.
+DES and 3DES privacy still require durable sender salt state.
+Agent notifications use the local engine and an empty context name by default.
+Use `send_trap_in_context` or `send_inform_in_context` to select a named context
+for both notify VACM and the SNMPv3 scoped PDU.
+
 `LocalEngine` shares persisted authoritative identity/boots/time, counters,
 persistence health and privacy sender state across roles. Prepare persisted
 engine state once and pass clones to builders. `UsmSecurityContext` independently
