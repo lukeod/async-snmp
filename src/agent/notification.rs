@@ -23,7 +23,7 @@ use crate::error::{Error, Result};
 use crate::handler::SecurityModel;
 use crate::message::{CommunityMessage, SecurityLevel};
 use crate::oid::Oid;
-use crate::pdu::{NotificationPdu, TrapV1Address};
+use crate::pdu::{NotificationPdu, TrapV1Address, TrapV1Notification};
 use crate::transport::BuiltinTransport;
 use crate::v3::{LocalizedUsmKeys, UsmConfig};
 use crate::varbind::VarBind;
@@ -762,17 +762,11 @@ impl super::Agent {
         {
             SinkStatus::Skipped(SinkSkipReason::NotInNotifyView)
         } else {
-            match NotificationPdu::trap_v2(
-                Version::V3,
-                self.next_notification_id(),
-                uptime,
-                trap_oid,
-                varbinds.to_vec(),
-            ) {
-                Ok(pdu) => match self.send_trap_to_sink(sink, scope, &pdu).await {
-                    Ok(()) => SinkStatus::Succeeded,
-                    Err(error) => SinkStatus::Failed(error),
-                },
+            match self
+                .send_trap_to_sink(sink, scope, trap_oid, uptime, varbinds)
+                .await
+            {
+                Ok(()) => SinkStatus::Succeeded,
                 Err(error) => SinkStatus::Failed(error),
             }
         };
@@ -1176,21 +1170,32 @@ impl super::Agent {
                 && vacm.check_access(notify_view, &crate::notification::oids::snmp_trap_oid()))
     }
 
-    /// Send a trap PDU to a single sink.
+    /// Encode a trap for the sink's wire version and send it.
     async fn send_trap_to_sink(
         &self,
         sink: &TrapSink,
         scope: &NotificationScope,
-        pdu: &NotificationPdu,
+        trap_oid: &Oid,
+        uptime: u32,
+        varbinds: &[VarBind],
     ) -> Result<()> {
+        let request_id = self.next_notification_id();
         self.ensure_notification_active()?;
+        let trap_v2 = |version| {
+            NotificationPdu::trap_v2(version, request_id, uptime, trap_oid, varbinds.to_vec())
+        };
         let data = match &sink.credentials {
             NotificationCredentials::Community {
                 version: CommunityVersion::V1,
                 community,
             } => {
                 let address = TrapV1Address::Originator(sink.peer.notification_source_ipv4());
-                let trap = pdu.to_v1_trap(address)?;
+                let trap = TrapV1Notification::from_notification_fields(
+                    trap_oid,
+                    uptime,
+                    varbinds.to_vec(),
+                    address,
+                )?;
                 CommunityMessage::v1_trap(community.clone(), trap.into_raw())?.encode()
             }
             NotificationCredentials::Community {
@@ -1199,10 +1204,11 @@ impl super::Agent {
             } => CommunityMessage::new(
                 CommunityVersion::V2c,
                 community.clone(),
-                pdu.as_raw().clone(),
+                trap_v2(Version::V2c)?,
             )?
             .encode(),
             NotificationCredentials::V3 { trap, .. } => {
+                let pdu = trap_v2(Version::V3)?;
                 let security = &trap.as_ref().expect("configured Trap operation").0;
                 let engine = &self.inner.state.local_engine;
                 let derived = security

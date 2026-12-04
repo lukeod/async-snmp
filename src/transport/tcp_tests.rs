@@ -1410,7 +1410,7 @@ async fn frame_larger_than_udp_capacity_is_received_with_exact_length() {
             0,
             vec![crate::VarBind::new(
                 crate::oid!(1, 3, 6, 1),
-                crate::Value::OctetString(Bytes::from(vec![1; 70_000])),
+                crate::Value::Opaque(Bytes::from(vec![1; 70_000])),
             )],
         ),
     )

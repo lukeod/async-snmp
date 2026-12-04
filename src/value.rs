@@ -7,7 +7,10 @@ use crate::error::internal::DecodeErrorKind;
 use crate::error::{Error, Result};
 use crate::format::hex;
 use crate::oid::Oid;
+use crate::version::Version;
 use bytes::Bytes;
+
+const MAX_SMI_V2_OCTET_STRING_LEN: usize = 65_535;
 
 /// RFC 2579 `RowStatus` textual convention.
 ///
@@ -246,10 +249,8 @@ pub enum Value {
 
     /// OCTET STRING (arbitrary bytes).
     ///
-    /// Per RFC 2578 (`SMIv2`), OCTET STRING values have a maximum size of 65535 octets.
-    /// This limit is **not enforced** during decoding to maintain permissive parsing
-    /// behavior. Applications that require strict compliance must validate the
-    /// size after decoding.
+    /// SNMPv2c and SNMPv3 enforce the SMIv2 limit of 65,535 octets for
+    /// varbind values when validating or decoding their wire PDUs.
     OctetString(Bytes),
 
     /// NULL
@@ -1150,6 +1151,27 @@ impl Value {
 
     /// Decode from BER.
     pub fn decode(decoder: &mut Decoder) -> Result<Self> {
+        Self::decode_with_smi_v2_limit(decoder, false)
+    }
+
+    pub(crate) fn validate_varbind_octet_string(&self, version: Version) -> Result<()> {
+        if version != Version::V1
+            && let Self::OctetString(bytes) = self
+            && bytes.len() > MAX_SMI_V2_OCTET_STRING_LEN
+        {
+            return Err(Error::InvalidMessage(
+                format!(
+                    "OCTET STRING varbind length {} exceeds the SMIv2 limit of {MAX_SMI_V2_OCTET_STRING_LEN}",
+                    bytes.len()
+                )
+                .into(),
+            )
+            .boxed());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn decode_with_smi_v2_limit(decoder: &mut Decoder, smi_v2: bool) -> Result<Self> {
         let tag_offset = decoder.local_offset();
         let tag = decoder.read_tag()?;
         let len = decoder.read_length()?;
@@ -1160,6 +1182,12 @@ impl Value {
                 Ok(Value::Integer(value))
             }
             tag::universal::OCTET_STRING => {
+                if smi_v2 && len > MAX_SMI_V2_OCTET_STRING_LEN {
+                    return Err(decoder.malformed_at(
+                        tag_offset,
+                        DecodeErrorKind::VarBindOctetStringTooLong { length: len },
+                    ));
+                }
                 let available = decoder.remaining();
                 let len = if len > available {
                     // The decoder is bounded to the enclosing varbind SEQUENCE,

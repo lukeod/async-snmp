@@ -353,7 +353,7 @@ impl ScopedPdu {
 
         let context_engine_id = seq.read_octet_string()?;
         let context_name = seq.read_octet_string()?;
-        let pdu = Pdu::decode(&mut seq)?;
+        let pdu = Pdu::decode_with_version(&mut seq, Some(crate::Version::V3))?;
 
         if !seq.is_empty() {
             return Err(seq.malformed(DecodeErrorKind::TrailingData {
@@ -977,6 +977,80 @@ mod tests {
             params
         };
         params.encode().unwrap()
+    }
+
+    #[test]
+    fn v3_octet_string_varbind_limit_applies_to_plaintext_and_decrypted_scopes() {
+        let global = MsgGlobalData::new(
+            1,
+            crate::MessageSize::new(128 * 1024).unwrap(),
+            MsgFlags::new(SecurityLevel::NoAuthNoPriv, false),
+        )
+        .unwrap();
+        let security_params = no_auth_security_params();
+        for length in [65_535, 65_536] {
+            let varbinds = vec![crate::VarBind::new(
+                oid!(1, 3, 6, 1),
+                crate::Value::OctetString(vec![42; length].into()),
+            )];
+            let scoped = ScopedPdu::new(
+                "engine",
+                Bytes::new(),
+                Pdu::response(1, 0, 0, varbinds.clone()),
+            );
+            let mut raw_scope = EncodeBuf::new();
+            raw_scope
+                .push_sequence(|buf| {
+                    buf.push_constructed(crate::ber::tag::pdu::RESPONSE, |buf| {
+                        crate::varbind::encode_varbind_list(buf, &varbinds)?;
+                        buf.push_integer(0);
+                        buf.push_integer(0);
+                        buf.push_integer(1);
+                        Ok(())
+                    })?;
+                    buf.push_octet_string(b"")?;
+                    buf.push_octet_string(b"engine")
+                })
+                .unwrap();
+            let raw_scope = raw_scope.finish();
+            let mut raw_message = EncodeBuf::new();
+            raw_message
+                .push_sequence(|buf| {
+                    buf.push_bytes(&raw_scope);
+                    buf.push_octet_string(&security_params)?;
+                    global.encode(buf)?;
+                    buf.push_integer(3);
+                    Ok(())
+                })
+                .unwrap();
+            let raw_message = raw_message.finish();
+
+            for config in [DecodeConfig::DEFAULT, DecodeConfig::STRICT] {
+                let message = V3Message::decode(raw_message.clone(), config);
+                let decrypted = decode_scoped_pdu(
+                    raw_scope.clone(),
+                    0,
+                    "127.0.0.1:161".parse().unwrap(),
+                    Some(crate::v3::PrivProtocol::Aes128),
+                    config,
+                );
+                if length == 65_535 {
+                    assert_eq!(message.unwrap().value.scoped_pdu(), Some(&scoped));
+                    assert_eq!(decrypted.unwrap().value, scoped);
+                } else {
+                    for error in [message.unwrap_err(), decrypted.unwrap_err()] {
+                        assert!(matches!(*error, Error::Decode(error)
+                            if error.kind == DecodeErrorKind::VarBindOctetStringTooLong { length }));
+                    }
+                }
+            }
+            let outbound = V3Message::new(global.clone(), security_params.clone(), scoped);
+            if length == 65_535 {
+                assert_eq!(outbound.unwrap().encode().unwrap(), raw_message);
+            } else {
+                assert!(matches!(*outbound.unwrap_err(), Error::InvalidMessage(_)));
+            }
+        }
     }
 
     fn raw_too_big_message_with_varbind() -> Bytes {

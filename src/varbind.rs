@@ -57,9 +57,13 @@ impl VarBind {
 
     /// Decode from BER.
     pub fn decode(decoder: &mut Decoder) -> Result<Self> {
+        Self::decode_with_smi_v2_limit(decoder, false)
+    }
+
+    fn decode_with_smi_v2_limit(decoder: &mut Decoder, smi_v2: bool) -> Result<Self> {
         let mut seq = decoder.read_sequence()?;
         let oid = seq.read_oid()?;
-        let value = Value::decode(&mut seq)?;
+        let value = Value::decode_with_smi_v2_limit(&mut seq, smi_v2)?;
         if !seq.is_empty() {
             return Err(seq.malformed(crate::error::DecodeErrorKind::TrailingData {
                 remaining: seq.remaining(),
@@ -93,6 +97,13 @@ pub fn encode_varbind_list(buf: &mut EncodeBuf, varbinds: &[VarBind]) -> Result<
 ///
 /// Expects a SEQUENCE containing zero or more `VarBind` SEQUENCE elements.
 pub fn decode_varbind_list(decoder: &mut Decoder) -> Result<Vec<VarBind>> {
+    decode_varbind_list_with_smi_v2_limit(decoder, false)
+}
+
+pub(crate) fn decode_varbind_list_with_smi_v2_limit(
+    decoder: &mut Decoder,
+    smi_v2: bool,
+) -> Result<Vec<VarBind>> {
     let mut seq = decoder.read_sequence()?;
 
     // Estimate capacity: typical VarBind is 20-50 bytes, use 16 as conservative divisor
@@ -101,7 +112,7 @@ pub fn decode_varbind_list(decoder: &mut Decoder) -> Result<Vec<VarBind>> {
     let mut varbinds = Vec::with_capacity(estimated_capacity);
 
     while !seq.is_empty() {
-        varbinds.push(VarBind::decode(&mut seq)?);
+        varbinds.push(VarBind::decode_with_smi_v2_limit(&mut seq, smi_v2)?);
     }
 
     Ok(varbinds)

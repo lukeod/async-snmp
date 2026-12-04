@@ -697,7 +697,7 @@ async fn v3_commands_and_reports_use_selected_runtime_credentials() {
 #[tokio::test]
 async fn stream_sizes_and_set_preflight_use_exact_input_limits() {
     let state = Arc::new(State {
-        payload: Some(Bytes::from(vec![b'x'; 70 * 1024])),
+        payload: Some(Bytes::from(vec![b'x'; 65_535])),
         ..State::default()
     });
     let processor = builder(state.clone()).build().unwrap();
@@ -714,7 +714,7 @@ async fn stream_sizes_and_set_preflight_use_exact_input_limits() {
     let small_send = ProcessingLimits::new(big.receive(), 64).unwrap();
     let request = set(
         Version::V2c,
-        Value::OctetString(Bytes::from(vec![b'y'; 70 * 1024])),
+        Value::OctetString(Bytes::from(vec![b'y'; 65_535])),
     );
     let response = processor
         .process(community(Version::V2c, request, small_send))

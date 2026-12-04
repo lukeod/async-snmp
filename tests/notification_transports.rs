@@ -1023,7 +1023,7 @@ async fn tcp_traps_and_informs_exceed_udp_capacity() {
         .unwrap();
     let payload = async_snmp::VarBind::new(
         oid!(1, 3, 6, 1, 4, 1, 99999, 1, 0),
-        async_snmp::Value::OctetString(vec![42; 80_000].into()),
+        async_snmp::Value::Opaque(vec![42; 80_000].into()),
     );
     for inform in [false, true] {
         let result = if inform {
@@ -1039,4 +1039,63 @@ async fn tcp_traps_and_informs_exceed_udp_capacity() {
         assert!(event.receive_info.received_len() > async_snmp::MAX_UDP_PAYLOAD);
     }
     agent.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn large_octet_strings_are_allowed_for_v1_trap_originators_over_tcp() {
+    let mut receiver = NotificationReceiver::builder()
+        .listener(ListenerSource::tcp("127.0.0.1:0"))
+        .spawn()
+        .await
+        .unwrap();
+    let destination = receiver.bound_addresses()[0].local_addr;
+    let route = || NotificationTarget::tcp(TcpTransport::builder().target(destination));
+    let agent = Agent::builder()
+        .bind("127.0.0.1:0")
+        .notification_sink(
+            id("v1"),
+            route(),
+            async_snmp::NotificationCredentials::v1("public"),
+        )
+        .notification_sink(
+            id("v2c"),
+            route(),
+            async_snmp::NotificationCredentials::v2c("public"),
+        )
+        .spawn()
+        .await
+        .unwrap();
+    let varbinds = vec![VarBind::new(
+        oid!(1, 3, 6, 1, 4, 1, 99999, 1, 0),
+        Value::OctetString(vec![42; 65_536].into()),
+    )];
+    let outcome = agent.send_trap(&cold(), 0, varbinds.clone()).await;
+    assert!(matches!(outcome.sinks()[0].status, SinkStatus::Succeeded));
+    assert!(
+        matches!(&outcome.sinks()[1].status, SinkStatus::Failed(error)
+        if matches!(**error, async_snmp::Error::InvalidMessage(_)))
+    );
+
+    let client = ClientBuilder::new(Auth::v1("public"))
+        .target(destination)
+        .connect_tcp()
+        .await
+        .unwrap();
+    client
+        .send_trap(&cold(), 0, varbinds.clone())
+        .await
+        .unwrap();
+
+    for _ in 0..2 {
+        let event = tokio::time::timeout(WAIT, receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let Notification::TrapV1 { trap, .. } = event.notification else {
+            panic!("expected a v1 trap");
+        };
+        assert_eq!(trap.varbinds(), varbinds);
+    }
+    agent.shutdown().await.unwrap();
+    receiver.shutdown().await.unwrap();
 }

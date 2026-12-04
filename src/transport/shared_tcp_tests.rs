@@ -1034,7 +1034,7 @@ async fn shared_tcp_response_above_one_megabyte_retains_exact_metadata() {
         0,
         vec![crate::VarBind::new(
             oid(),
-            Value::OctetString(vec![42; 1_100_000].into()),
+            Value::Opaque(vec![42; 1_100_000].into()),
         )],
     ));
     stream.write_all(&bytes).await.unwrap();
@@ -1172,7 +1172,7 @@ async fn tcp_only_notification_accepts_and_acknowledges_frames_above_udp_capacit
         &trap(),
         vec![crate::VarBind::new(
             oid(),
-            Value::OctetString(vec![42; 1_100_000].into()),
+            Value::Opaque(vec![42; 1_100_000].into()),
         )],
     ));
     stream.write_all(&bytes).await.unwrap();

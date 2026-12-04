@@ -9,7 +9,9 @@ use crate::error::internal::DecodeErrorKind;
 use crate::error::{Error, ErrorStatus, Result};
 use crate::oid::Oid;
 use crate::value::Value;
-use crate::varbind::{VarBind, decode_varbind_list, encode_varbind_list};
+use crate::varbind::{
+    VarBind, decode_varbind_list, decode_varbind_list_with_smi_v2_limit, encode_varbind_list,
+};
 use crate::version::Version;
 
 fn invalid_outbound(reason: impl Into<Box<str>>) -> Box<Error> {
@@ -52,6 +54,7 @@ fn validate_outbound_values(
     for varbind in varbinds {
         varbind.oid.validate_for_wire()?;
         let value = &varbind.value;
+        value.validate_varbind_octet_string(version)?;
         if let Value::ObjectIdentifier(oid) = value {
             oid.validate_for_wire()?;
         }
@@ -854,7 +857,18 @@ impl Pdu {
     }
 
     /// Decode from BER (after tag has been peeked).
+    ///
+    /// Tags specific to SNMPv2c or SNMPv3 enforce the SMIv2 OCTET STRING
+    /// limit. For tags shared with SNMPv1, decode the enclosing message to
+    /// apply its version's limit.
     pub fn decode(decoder: &mut Decoder) -> Result<Self> {
+        Self::decode_with_version(decoder, None)
+    }
+
+    pub(crate) fn decode_with_version(
+        decoder: &mut Decoder,
+        version: Option<Version>,
+    ) -> Result<Self> {
         let tag_offset = decoder.local_offset();
         let tag = decoder.read_tag()?;
         let pdu_type = PduType::from_tag(tag).ok_or_else(|| {
@@ -881,7 +895,11 @@ impl Pdu {
         let request_id = pdu_decoder.read_bounded_integer(i32::MIN, i32::MAX)?;
         let mut first_field = pdu_decoder.read_bounded_integer(i32::MIN, i32::MAX)?;
         let mut second_field = pdu_decoder.read_bounded_integer(i32::MIN, i32::MAX)?;
-        let varbinds = decode_varbind_list(&mut pdu_decoder)?;
+        let smi_v2 = match version {
+            Some(version) => version != Version::V1,
+            None => !pdu_type_valid_for_version(pdu_type, Version::V1),
+        };
+        let varbinds = decode_varbind_list_with_smi_v2_limit(&mut pdu_decoder, smi_v2)?;
         if !pdu_decoder.is_empty() {
             return Err(pdu_decoder.malformed(DecodeErrorKind::TrailingData {
                 remaining: pdu_decoder.remaining(),
@@ -1639,70 +1657,11 @@ impl NotificationPdu {
     /// OID cannot be represented by the v1 fields, or the derived enterprise
     /// and copied varbinds do not form an encodable SNMPv1 Trap.
     pub fn to_v1_trap(&self, address: TrapV1Address) -> Result<TrapV1Notification> {
-        use crate::notification::oids;
-
-        if self
-            .pdu
-            .varbinds
-            .iter()
-            .any(|varbind| matches!(varbind.value, Value::Counter64(_)))
-        {
-            return Err(invalid_outbound(
-                "Counter64 notification values cannot be represented in SNMPv1",
-            ));
-        }
-
-        let trap_oid = self.trap_oid();
-        let snmp_traps_prefix = oids::snmp_traps();
-        let (generic_trap, specific_trap, enterprise) = if trap_oid.starts_with(&snmp_traps_prefix)
-            && trap_oid.len() == snmp_traps_prefix.len() + 1
-            && (1..=6).contains(&trap_oid.arcs()[trap_oid.len() - 1])
-        {
-            let last_arc = trap_oid.arcs()[trap_oid.len() - 1];
-            let enterprise = self.pdu.varbinds[2..]
-                .iter()
-                .find(|varbind| varbind.oid == oids::snmp_trap_enterprise())
-                .and_then(|varbind| match &varbind.value {
-                    Value::ObjectIdentifier(oid) => Some(oid.clone()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| snmp_traps_prefix.clone());
-            (GenericTrap::from_i32((last_arc - 1) as i32), 0, enterprise)
-        } else if trap_oid.len() >= 2 {
-            let arcs = trap_oid.arcs();
-            let specific_trap = i32::try_from(arcs[arcs.len() - 1])
-                .map_err(|_| invalid_outbound("trap OID specific value exceeds Integer32"))?;
-            let enterprise = if arcs[arcs.len() - 2] == 0 {
-                Oid::from_slice(&arcs[..arcs.len() - 2])
-            } else {
-                Oid::from_slice(&arcs[..arcs.len() - 1])
-            };
-            (GenericTrap::EnterpriseSpecific, specific_trap, enterprise)
-        } else {
-            return Err(invalid_outbound(
-                "trap OID is too short for SNMPv1 conversion",
-            ));
-        };
-
-        let agent_addr = match address {
-            TrapV1Address::Originator(local) => local.octets(),
-            TrapV1Address::Proxy => self.pdu.varbinds[2..]
-                .iter()
-                .find(|varbind| varbind.oid == oids::snmp_trap_address())
-                .and_then(|varbind| match varbind.value {
-                    Value::IpAddress(address) => Some(address),
-                    _ => None,
-                })
-                .unwrap_or(Ipv4Addr::UNSPECIFIED.octets()),
-        };
-
-        TrapV1Notification::new(
-            enterprise,
-            agent_addr,
-            generic_trap,
-            specific_trap,
+        TrapV1Notification::from_notification_fields(
+            self.trap_oid(),
             self.uptime(),
             self.pdu.varbinds[2..].to_vec(),
+            address,
         )
     }
 
@@ -2188,6 +2147,85 @@ impl TrapV1Pdu {
 }
 
 impl TrapV1Notification {
+    /// Translate notification data directly to the SNMPv1 wire representation.
+    /// Originators can use SMIv1 values without constructing a v2 envelope.
+    pub(crate) fn from_notification_fields(
+        trap_oid: &Oid,
+        uptime: u32,
+        varbinds: Vec<VarBind>,
+        address: TrapV1Address,
+    ) -> Result<Self> {
+        use crate::notification::oids;
+
+        trap_oid.validate_for_wire()?;
+        if varbinds
+            .iter()
+            .any(|varbind| matches!(varbind.value, Value::Counter64(_)))
+        {
+            return Err(invalid_outbound(
+                "Counter64 notification values cannot be represented in SNMPv1",
+            ));
+        }
+
+        if varbinds.iter().any(|varbind| varbind.value == Value::Null) {
+            return Err(invalid_outbound(
+                "notification variable bindings require concrete values",
+            ));
+        }
+
+        let snmp_traps_prefix = oids::snmp_traps();
+        let (generic_trap, specific_trap, enterprise) = if trap_oid.starts_with(&snmp_traps_prefix)
+            && trap_oid.len() == snmp_traps_prefix.len() + 1
+            && (1..=6).contains(&trap_oid.arcs()[trap_oid.len() - 1])
+        {
+            let last_arc = trap_oid.arcs()[trap_oid.len() - 1];
+            let enterprise = varbinds
+                .iter()
+                .find(|varbind| varbind.oid == oids::snmp_trap_enterprise())
+                .and_then(|varbind| match &varbind.value {
+                    Value::ObjectIdentifier(oid) => Some(oid.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| snmp_traps_prefix.clone());
+            (GenericTrap::from_i32((last_arc - 1) as i32), 0, enterprise)
+        } else if trap_oid.len() >= 2 {
+            let arcs = trap_oid.arcs();
+            let specific_trap = i32::try_from(arcs[arcs.len() - 1])
+                .map_err(|_| invalid_outbound("trap OID specific value exceeds Integer32"))?;
+            let enterprise = if arcs[arcs.len() - 2] == 0 {
+                Oid::from_slice(&arcs[..arcs.len() - 2])
+            } else {
+                Oid::from_slice(&arcs[..arcs.len() - 1])
+            };
+            (GenericTrap::EnterpriseSpecific, specific_trap, enterprise)
+        } else {
+            return Err(invalid_outbound(
+                "trap OID is too short for SNMPv1 conversion",
+            ));
+        };
+
+        let agent_addr = match address {
+            TrapV1Address::Originator(local) => local.octets(),
+            TrapV1Address::Proxy => varbinds
+                .iter()
+                .find(|varbind| varbind.oid == oids::snmp_trap_address())
+                .and_then(|varbind| match varbind.value {
+                    Value::IpAddress(address) => Some(address),
+                    _ => None,
+                })
+                .unwrap_or(Ipv4Addr::UNSPECIFIED.octets()),
+        };
+
+        Self::new(
+            enterprise,
+            agent_addr,
+            generic_trap,
+            specific_trap,
+            uptime,
+            varbinds,
+        )
+    }
+
     /// Construct a validated outbound SNMPv1 Trap PDU.
     ///
     /// # Errors
@@ -2298,6 +2336,77 @@ mod tests {
         DecodeConfig {
             normalize_negative_get_bulk_fields: false,
             ..DecodeConfig::DEFAULT
+        }
+    }
+
+    #[test]
+    fn bare_pdu_octet_string_bound_follows_the_pdu_tag() {
+        for length in [65_535, 65_536] {
+            let binding =
+                VarBind::new(oid!(1, 3, 6, 1), Value::OctetString(vec![0; length].into()));
+            for kind in [
+                PduType::GetBulkRequest,
+                PduType::InformRequest,
+                PduType::TrapV2,
+                PduType::Report,
+                PduType::Response,
+            ] {
+                let wire = RawPdu {
+                    pdu_type: kind.tag(),
+                    request_id: 1,
+                    error_status: 0,
+                    error_index: 0,
+                    varbinds: vec![binding.clone()],
+                }
+                .encode();
+                for config in [DecodeConfig::DEFAULT, DecodeConfig::STRICT] {
+                    let mut decoder = Decoder::new(wire.clone()).with_decode_config(config);
+                    let result = Pdu::decode(&mut decoder);
+                    if length == 65_535 || kind == PduType::Response {
+                        assert_eq!(result.unwrap().varbinds(), std::slice::from_ref(&binding));
+                    } else {
+                        let Err(error) = result else {
+                            panic!("{kind} accepted an oversized SMIv2 binding");
+                        };
+                        assert!(
+                            matches!(*error, Error::Decode(error)
+                            if error.kind == DecodeErrorKind::VarBindOctetStringTooLong { length }),
+                            "{kind}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn outbound_v2c_and_v3_constructors_reject_oversized_octet_string_varbinds() {
+        let oid = oid!(1, 3, 6, 1, 2);
+        let trap_oid = oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1);
+        for version in [Version::V2c, Version::V3] {
+            for length in [65_535, 65_536] {
+                let varbinds = vec![VarBind::new(
+                    oid.clone(),
+                    Value::OctetString(vec![0; length].into()),
+                )];
+                let outcomes = [
+                    RequestPdu::set(version, 1, varbinds.clone()).map(|_| ()),
+                    ResponsePdu::success(version, 1, varbinds.clone()).map(|_| ()),
+                    NotificationPdu::trap_v2(version, 1, 0, &trap_oid, varbinds.clone())
+                        .map(|_| ()),
+                    NotificationPdu::inform(version, 1, 0, &trap_oid, varbinds).map(|_| ()),
+                ];
+                for outcome in outcomes {
+                    if length == 65_535 {
+                        assert!(outcome.is_ok());
+                    } else {
+                        assert!(matches!(
+                            outcome.unwrap_err().as_ref(),
+                            Error::InvalidMessage(_)
+                        ));
+                    }
+                }
+            }
         }
     }
 

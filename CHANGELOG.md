@@ -51,6 +51,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- SNMPv2c and SNMPv3 reject OCTET STRING varbinds larger than 65,535 octets
+  on receive and send. An agent handler returning such a value produces an
+  indexed `genErr` response.
 - BER decoding, message correlation, and TCP framing accept definite-long
   lengths with up to 126 octets after the lead octet. TCP receive limits count
   the complete encoded frame.

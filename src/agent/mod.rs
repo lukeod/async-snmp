@@ -2850,7 +2850,12 @@ impl AgentProcessor {
             }
 
             let result = if let Some(handler) = self.find_handler(&vb.oid) {
-                match handler.handler.get(ctx, &vb.oid).await {
+                match handler.handler.get(ctx, &vb.oid).await.and_then(|result| {
+                    if let GetResult::Value(value) = &result {
+                        value.validate_varbind_octet_string(ctx.version())?;
+                    }
+                    Ok(result)
+                }) {
                     Ok(result) => result,
                     Err(err) if err.is_drop_request() => {
                         tracing::debug!(target: "async_snmp::agent", error = %err, "handler requested dropping response");
@@ -3148,14 +3153,14 @@ impl AgentProcessor {
                         search_from = next_vb.oid.clone();
                         continue;
                     }
-                    if let Some(vacm) = self.inner.authorization.vacm() {
-                        if vacm.check_access(ctx.read_view(), &next_vb.oid) {
-                            return Ok(candidate);
-                        }
+                    if let Some(vacm) = self.inner.authorization.vacm()
+                        && !vacm.check_access(ctx.read_view(), &next_vb.oid)
+                    {
                         search_from = next_vb.oid.clone();
-                    } else {
-                        return Ok(candidate);
+                        continue;
                     }
+                    next_vb.value.validate_varbind_octet_string(ctx.version())?;
+                    return Ok(candidate);
                 }
             }
         }
@@ -5138,6 +5143,124 @@ mod tests {
             response.error_fields(),
             Some((ErrorStatus::GenErr.as_i32(), 2))
         );
+    }
+
+    struct OversizedOctetStringHandler {
+        first: Oid,
+        second: Oid,
+        value: Value,
+    }
+
+    impl MibHandler for OversizedOctetStringHandler {
+        fn get<'a>(
+            &'a self,
+            _ctx: &'a RequestContext,
+            oid: &'a Oid,
+        ) -> BoxFuture<'a, HandlerResult<GetResult>> {
+            Box::pin(async move {
+                let value = if oid == &self.first {
+                    Value::Integer(1)
+                } else {
+                    self.value.clone()
+                };
+                Ok(GetResult::Value(value))
+            })
+        }
+
+        fn get_next<'a>(
+            &'a self,
+            _ctx: &'a RequestContext,
+            oid: &'a Oid,
+        ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
+            Box::pin(async move {
+                let next = if oid < &self.first {
+                    GetNextResult::Value(VarBind::new(self.first.clone(), Value::Integer(1)))
+                } else if oid < &self.second {
+                    GetNextResult::Value(VarBind::new(self.second.clone(), self.value.clone()))
+                } else {
+                    GetNextResult::EndOfMibView
+                };
+                Ok(next)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_handler_octet_strings_produce_indexed_generr_for_retrieval_pdus() {
+        use crate::message::{CommunityMessage, Message};
+
+        let engine_id = b"oversized-handler-engine";
+        let source = "127.0.0.1:9999".parse().unwrap();
+        let prefix = oid!(1, 3, 6, 1, 4, 1, 99999);
+        let first = prefix.child(1);
+        let second = prefix.child(2);
+        let (agent, _runner, _) = Agent::builder()
+            .bind("127.0.0.1:0")
+            .community("public")
+            .engine_id(engine_id.to_vec())
+            .usm_user("user", Ok)
+            .unwrap()
+            .handler(
+                prefix.clone(),
+                Arc::new(OversizedOctetStringHandler {
+                    first: first.clone(),
+                    second: second.clone(),
+                    value: Value::OctetString(vec![0; 65_536].into()),
+                }),
+            )
+            .without_builtin_handlers()
+            .allow_all_access()
+            .prepare()
+            .await
+            .unwrap()
+            .into_parts();
+        let bulk = || vec![VarBind::null(prefix.clone()), VarBind::null(first.clone())];
+        let requests = [
+            Pdu::get_request(1, &[first.clone(), second]),
+            Pdu::get_next_request(2, &[prefix.clone(), first.clone()]),
+            Pdu::get_bulk(3, 2, 0, bulk()).unwrap(),
+            Pdu::get_bulk(4, 1, 2, bulk()).unwrap(),
+        ];
+        for version in [Version::V2c, Version::V3] {
+            for request in &requests {
+                let wire = if version == Version::V2c {
+                    CommunityMessage::v2c("public", request.clone())
+                        .unwrap()
+                        .encode()
+                        .unwrap()
+                } else {
+                    crate::v3::encode::encode_v3_message(
+                        request,
+                        1,
+                        engine_id,
+                        1,
+                        0,
+                        &crate::UsmConfig::new("user"),
+                        None,
+                        None,
+                        None,
+                        None,
+                        true,
+                        crate::UDP_RECEIVE_LIMITS.advertised(),
+                    )
+                    .unwrap()
+                    .into()
+                };
+                let response = agent
+                    .processor()
+                    .handle_request(wire, source)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let message = Message::decode(response, crate::DecodeConfig::STRICT)
+                    .unwrap()
+                    .value;
+                let pdu = message.pdu().unwrap();
+                assert_eq!(pdu.request_id(), request.request_id());
+                assert_eq!(pdu.error_fields(), Some((ErrorStatus::GenErr.as_i32(), 2)));
+                assert_eq!(pdu.varbinds, request.varbinds);
+            }
+        }
     }
 
     struct DropBackendHandler;

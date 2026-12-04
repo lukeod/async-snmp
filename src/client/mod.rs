@@ -1268,12 +1268,11 @@ impl<T: RequestTransport> Client<T> {
         varbinds: Vec<VarBind>,
     ) -> Result<()> {
         if self.inner.config.version() == Version::V1 {
-            // request_id is unused in the v1 wire format, use 0 to avoid
-            // wasting a slot in the request_id sequence.
-            let pdu = NotificationPdu::trap_v2(Version::V2c, 0, uptime, trap_oid, varbinds)?;
             let address =
                 TrapV1Address::Originator(self.inner.transport.notification_source_ipv4());
-            return self.send_v1_trap(pdu.to_v1_trap(address)?).await;
+            let trap =
+                TrapV1Notification::from_notification_fields(trap_oid, uptime, varbinds, address)?;
+            return self.send_v1_trap(trap).await;
         }
 
         let request_id = self.next_request_id();

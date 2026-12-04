@@ -135,6 +135,11 @@ pub enum DecodeErrorKind {
         /// Received content length.
         length: usize,
     },
+    /// An SNMPv2c or SNMPv3 OCTET STRING varbind exceeds 65,535 octets.
+    VarBindOctetStringTooLong {
+        /// Declared content length.
+        length: usize,
+    },
     /// A Counter64 encoding uses too many content octets.
     Integer64TooLong {
         /// Received content length.
@@ -249,6 +254,12 @@ impl std::fmt::Display for DecodeErrorKind {
             Self::InvalidNull => f.write_str("NULL with non-zero length"),
             Self::InvalidIpAddressLength { length } => {
                 write!(f, "IP address must be 4 bytes, got {length}")
+            }
+            Self::VarBindOctetStringTooLong { length } => {
+                write!(
+                    f,
+                    "OCTET STRING varbind length {length} exceeds the SMIv2 limit of 65535"
+                )
             }
             Self::Integer64TooLong { length } => write!(f, "integer64 too long: {length} bytes"),
             Self::TlvOverflow => f.write_str("TLV extends past end of data"),

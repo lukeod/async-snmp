@@ -300,7 +300,7 @@ fn inform_response_fits_before_delivery_on_udp_and_tcp() {
     assert_eq!(calls.load(Ordering::Relaxed), 3);
     let limits =
         ProcessingLimits::new(ReceiveLimits::tcp(128 * 1024).unwrap(), 128 * 1024).unwrap();
-    let wire = CommunityMessage::v2c("public", inform(Version::V2c, 70 * 1024).into_raw())
+    let wire = CommunityMessage::v2c("public", inform(Version::V2c, 65_535).into_raw())
         .unwrap()
         .encode()
         .unwrap();

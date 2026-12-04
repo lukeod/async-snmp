@@ -12,18 +12,14 @@ use std::{convert::Infallible, sync::Arc, time::Duration};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
-struct BytesHandler(usize);
+struct BytesHandler(Value);
 impl MibHandler for BytesHandler {
     fn get<'a>(
         &'a self,
         _: &'a RequestContext,
         _: &'a async_snmp::Oid,
     ) -> BoxFuture<'a, HandlerResult<GetResult>> {
-        Box::pin(async move {
-            Ok(GetResult::Value(Value::OctetString(
-                vec![42; self.0].into(),
-            )))
-        })
+        Box::pin(async move { Ok(GetResult::Value(self.0.clone())) })
     }
     fn get_next<'a>(
         &'a self,
@@ -192,7 +188,10 @@ async fn tcp_budget_reserves_space_for_a_maximum_sized_reply() {
             .allow_all_access()
             .buffered_bytes(2048)
             .max_message_size(1024)
-            .handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(BytesHandler(960)))
+            .handler(
+                oid!(1, 3, 6, 1, 4, 1, 99999),
+                Arc::new(BytesHandler(Value::OctetString(vec![42; 960].into()))),
+            )
             .listener(ListenerSource::Tcp(
                 TcpListenerSource::bind("127.0.0.1:0").session_options(options),
             ))
@@ -353,7 +352,7 @@ async fn tcp_can_reply_above_udp_limit_and_reports_its_capacity() {
         ))
         .handler(
             oid!(1, 3, 6, 1, 4, 1, 99999),
-            Arc::new(BytesHandler(90_000)),
+            Arc::new(BytesHandler(Value::Opaque(vec![42; 90_000].into()))),
         )
         .spawn()
         .await
@@ -371,7 +370,7 @@ async fn tcp_can_reply_above_udp_limit_and_reports_its_capacity() {
         .unwrap();
     assert_eq!(
         result.varbinds[0].value,
-        Value::OctetString(vec![42; 90_000].into())
+        Value::Opaque(vec![42; 90_000].into())
     );
     let capacity = client
         .get(&oid!(1, 3, 6, 1, 6, 3, 10, 2, 1, 4, 0))

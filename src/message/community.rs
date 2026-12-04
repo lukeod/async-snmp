@@ -274,7 +274,7 @@ impl CommunityMessage {
             }
             CommunityPdu::TrapV1(TrapV1Pdu::decode(seq)?)
         } else {
-            let pdu = Pdu::decode(seq)?;
+            let pdu = Pdu::decode_with_version(seq, Some(version))?;
             // Enforce version<->PDU-type compatibility. GETBULK, InformRequest,
             // and SNMPv2-Trap are SNMPv2 constructs (RFC 3416) and are not valid
             // in an SNMPv1 message (RFC 1157).
@@ -401,6 +401,110 @@ mod tests {
 
     fn assert_invalid_message<T: std::fmt::Debug>(result: Result<T>) {
         assert!(matches!(&*result.unwrap_err(), Error::InvalidMessage(_)));
+    }
+
+    #[test]
+    fn smi_v2_octet_string_varbind_bound_does_not_apply_to_v1_or_opaque() {
+        for length in [65_535, 65_536] {
+            let vb = VarBind::new(
+                crate::oid!(1, 3, 6, 1),
+                Value::OctetString(vec![42; length].into()),
+            );
+            for version in [Version::V1, Version::V2c] {
+                let pdu = Pdu::response(1, 0, 0, vec![vb.clone()]);
+                let wire = raw_response_message(version, 0, 0, std::slice::from_ref(&vb));
+                let constructed = if version == Version::V1 {
+                    CommunityMessage::v1("public", pdu.clone())
+                } else {
+                    CommunityMessage::v2c("public", pdu.clone())
+                };
+                for config in [DecodeConfig::DEFAULT, DecodeConfig::STRICT] {
+                    let decoded = CommunityMessage::decode(wire.clone(), config);
+                    let envelope = crate::message::Message::decode(wire.clone(), config);
+                    if version == Version::V2c && length > 65_535 {
+                        for error in [decoded.unwrap_err(), envelope.unwrap_err()] {
+                            assert!(matches!(*error, Error::Decode(error)
+                                if error.kind == DecodeErrorKind::VarBindOctetStringTooLong { length }));
+                        }
+                    } else {
+                        assert_eq!(decoded.unwrap().value.into_pdu(), Some(pdu.clone()));
+                        assert!(envelope.is_ok());
+                    }
+                }
+                if version == Version::V2c && length > 65_535 {
+                    assert_invalid_message(constructed);
+                } else {
+                    assert_eq!(constructed.unwrap().encode().unwrap(), wire);
+                }
+            }
+        }
+
+        let opaque = VarBind::new(
+            crate::oid!(1, 3, 6, 1),
+            Value::Opaque(vec![42; 65_536].into()),
+        );
+        let pdu = Pdu::response(1, 0, 0, vec![opaque]);
+        let message = CommunityMessage::v2c(vec![b'c'; 65_536], pdu.clone()).unwrap();
+        let decoded =
+            CommunityMessage::decode(message.encode().unwrap(), DecodeConfig::STRICT).unwrap();
+        assert_eq!(decoded.value.into_pdu(), Some(pdu));
+    }
+
+    #[test]
+    fn smi_v2_bound_applies_to_declared_length_before_bounded_clamping() {
+        let first = oid!(1, 3, 6, 1, 1);
+        let second = VarBind::new(oid!(1, 3, 6, 1, 2), Value::Integer(7));
+        let encode = |version: Version, declared: usize| {
+            let mut buf = EncodeBuf::new();
+            buf.push_sequence(|buf| {
+                buf.push_constructed(PduType::Response.tag(), |buf| {
+                    buf.push_sequence(|buf| {
+                        second.encode(buf)?;
+                        buf.push_sequence(|buf| {
+                            buf.push_bytes(b"x");
+                            buf.push_length(declared)?;
+                            buf.push_tag(crate::ber::tag::universal::OCTET_STRING);
+                            buf.push_oid(&first)
+                        })
+                    })?;
+                    buf.push_integer(0);
+                    buf.push_integer(0);
+                    buf.push_integer(1);
+                    Ok(())
+                })?;
+                buf.push_octet_string(b"public")?;
+                buf.push_integer(version.as_i32());
+                Ok(())
+            })
+            .unwrap();
+            buf.finish()
+        };
+
+        for (version, declared) in [(Version::V1, 65_536), (Version::V2c, 65_535)] {
+            let decoded =
+                CommunityMessage::decode(encode(version, declared), DecodeConfig::DEFAULT).unwrap();
+            assert_eq!(
+                decoded.anomalies,
+                [crate::DecodeAnomaly::BoundedStringClamp {
+                    kind: crate::BoundedStringKind::OctetString,
+                    declared_length: declared,
+                    canonical_length: 1,
+                }]
+            );
+            assert_eq!(
+                decoded.value.into_pdu().unwrap().varbinds,
+                [
+                    VarBind::new(first.clone(), Value::OctetString(Bytes::from_static(b"x"))),
+                    second.clone()
+                ]
+            );
+        }
+
+        for config in [DecodeConfig::DEFAULT, DecodeConfig::STRICT] {
+            let error = CommunityMessage::decode(encode(Version::V2c, 65_536), config).unwrap_err();
+            assert!(matches!(*error, Error::Decode(error)
+                if error.kind == DecodeErrorKind::VarBindOctetStringTooLong { length: 65_536 }));
+        }
     }
 
     #[test]
