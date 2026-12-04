@@ -732,8 +732,10 @@ impl PrivKey {
         }
     }
 
-    pub(crate) fn key_material(&self) -> &[u8] {
-        &self.key
+    /// Effective finalized bytes, including the pre-IV for DES and 3DES.
+    /// Unused trailing bytes supplied on import are excluded.
+    pub fn effective_key_bytes(&self) -> &[u8] {
+        &self.key[..self.protocol.key_len()]
     }
 
     /// Encrypt with already selected protocol-specific sender inputs.

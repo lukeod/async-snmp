@@ -46,7 +46,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 b"authpass12345678",
                 PrivProtocol::Aes128,
                 b"privpass12345678",
-            )
+            )?
+            .localize(engine.engine_id().to_vec())
         })
         .unwrap()
         // This local example also receives cleartext SNMPv2c messages. For
@@ -102,14 +103,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 b"authpass12345678",
                 PrivProtocol::Aes128,
                 b"privpass12345678",
-            )
+            )?
+            .localize(engine.engine_id().to_vec())
         })
         .unwrap()
         // Configure a sink. The agent sends each notification to all sinks.
         .notification_sink(
             NotificationSinkId::new("local-receiver").unwrap(),
             async_snmp::NotificationTarget::shared_udp(0, recv_addr.to_string()),
-            Auth::v2c("public"),
+            async_snmp::NotificationCredentials::v2c("public"),
         )
         .allow_all_access()
         .spawn()

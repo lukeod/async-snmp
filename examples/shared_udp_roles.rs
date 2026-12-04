@@ -25,7 +25,7 @@ async fn main() -> async_snmp::Result<()> {
         .notification_sink(
             NotificationSinkId::new("collector").unwrap(),
             NotificationTarget::shared_udp(0, collector_target.to_string()),
-            Auth::v2c("public"),
+            async_snmp::NotificationCredentials::v2c("public"),
         )
         .spawn()
         .await?;

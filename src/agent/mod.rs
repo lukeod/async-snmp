@@ -174,9 +174,9 @@ mod set_handler;
 pub mod vacm;
 
 pub use notification::{
-    NotificationOutcome, NotificationPeer, NotificationSendStream, NotificationSinkId,
-    NotificationSinkIdError, NotificationSinkSummary, NotificationTarget, SinkOutcome,
-    SinkSkipReason, SinkStatus,
+    NotificationCredentials, NotificationOutcome, NotificationPeer, NotificationSendStream,
+    NotificationSinkId, NotificationSinkIdError, NotificationSinkSummary, NotificationTarget,
+    NotificationUsm, SinkOutcome, SinkSkipReason, SinkStatus,
 };
 pub use vacm::{
     DuplicateVacmAccessEntry, VacmAccessIndex, VacmBuilder, VacmConfig, VacmSecurityModel, View,
@@ -566,7 +566,11 @@ pub struct AgentBuilder {
     recv_buffer_size: Option<usize>,
     authorization: AgentAuthorization,
     cancel: Option<CancellationToken>,
-    trap_sinks: Vec<(NotificationSinkId, NotificationTarget, crate::client::Auth)>,
+    trap_sinks: Vec<(
+        NotificationSinkId,
+        NotificationTarget,
+        NotificationCredentials,
+    )>,
     trap_send_timeout: Duration,
     inform_timeout: Duration,
     inform_retry: crate::client::Retry,
@@ -591,7 +595,7 @@ struct ValidatedTrapSink {
     id: NotificationSinkId,
     target: Option<TrapSinkTarget>,
     transport: NotificationTarget,
-    auth: crate::client::Auth,
+    auth: NotificationCredentials,
 }
 
 struct ValidatedAgentBuilder {
@@ -887,48 +891,32 @@ impl AgentBuilder {
         self
     }
 
-    /// Add a USM user for `SNMPv3` authentication.
+    /// Add an SNMPv3 user for the Agent's local engine.
     ///
-    /// Configure supported authentication and privacy mechanisms using the
-    /// closure. The strongest configured mechanism is available through
-    /// [`UsmUser::maximum_security_level`](crate::UsmUser::maximum_security_level),
-    /// but it is not a minimum: lower-level packets naming the user remain
-    /// valid USM input and are controlled by the Agent authorization policy.
+    /// The user returned by `configure` must have the supplied `username`.
     ///
-    /// # Security levels
-    ///
-    /// - **noAuthNoPriv**: No authentication or encryption
-    /// - **authNoPriv**: Authentication only (HMAC verification)
-    /// - **authPriv**: Authentication and encryption
+    /// Authenticated users require final keys provisioned for this engine ID.
+    /// For a shared table or for enrolled Trap senders use
+    /// [`Self::security_context`].
     ///
     /// # Example
     ///
     /// ```rust,no_run
-    /// use async_snmp::agent::Agent;
-    /// use async_snmp::{AuthProtocol, AuthoritativeEngine, PrivProtocol};
+    /// use async_snmp::{Agent, AuthProtocol, AuthoritativeEngine, UsmConfig};
     /// use std::convert::Infallible;
     ///
     /// # async fn example() -> Result<(), Box<async_snmp::Error>> {
-    /// // Persist the engine ID and boots in durable storage in a deployed application.
+    /// // Run this step off-device. Load only the final keys on the agent.
+    /// let keys = UsmConfig::new("monitor")
+    ///     .auth(AuthProtocol::Sha256, b"monitorpass123").unwrap()
+    ///     .provision_localized_keys("agent-engine").unwrap();
     /// let engine = AuthoritativeEngine::install(b"agent-engine".to_vec(), |_| {
     ///     Ok::<(), Infallible>(())
     /// })?;
     /// let agent = Agent::builder()
     ///     .bind("0.0.0.0:1161")
     ///     .authoritative_engine(engine)
-    ///     // User capable of authentication
-    ///     .usm_user("monitor", |u| {
-    ///         u.auth(AuthProtocol::Sha256, b"monitorpass123")
-    ///     }).unwrap()
-    ///     // User capable of authentication and privacy
-    ///     .usm_user("admin", |u| {
-    ///         u.auth_priv(
-    ///             AuthProtocol::Sha256,
-    ///             b"adminauth123",
-    ///             PrivProtocol::Aes128,
-    ///             b"adminpriv123",
-    ///         )
-    ///     }).unwrap()
+    ///     .usm_user("monitor", |user| user.with_localized_keys(keys)).unwrap()
     ///     .allow_all_access()
     ///     .spawn()
     ///     .await?;
@@ -944,7 +932,10 @@ impl AgentBuilder {
         F: FnOnce(UsmUser) -> crate::CryptoResult<UsmUser>,
     {
         let username_bytes: Bytes = username.into();
-        let config = configure(UsmUser::new(username_bytes.clone()))?;
+        let config = UsmUser::configure_for_registration(&username_bytes, configure)?;
+        if config.auth_protocol().is_some() && config.localized_engine_id().is_none() {
+            return Err(crate::CryptoError::LocalizedKeysRequired);
+        }
         self.usm_users.insert(username_bytes, config);
         Ok(self)
     }
@@ -1242,7 +1233,7 @@ impl AgentBuilder {
     /// ```rust,no_run
     /// use async_snmp::agent::Agent;
     /// use async_snmp::{
-    ///     Auth, AuthProtocol, AuthoritativeEngine, NotificationSinkId, PrivProtocol,
+    ///     AuthoritativeEngine, NotificationCredentials, NotificationSinkId, NotificationUsm,
     /// };
     /// use std::convert::Infallible;
     ///
@@ -1255,15 +1246,12 @@ impl AgentBuilder {
     ///     .bind("0.0.0.0:1161")
     ///     .authoritative_engine(engine)
     ///     .community(b"public")
-    ///     .notification_sink(NotificationSinkId::new("primary").unwrap(), async_snmp::NotificationTarget::shared_udp(0, "192.168.1.100:162"), Auth::v2c("public"))
-    ///     .notification_sink(NotificationSinkId::new("secure").unwrap(), async_snmp::NotificationTarget::shared_udp(0, "10.0.0.1:162"), async_snmp::UsmConfig::new("trapuser")
-    ///         .auth_priv(
-    ///             AuthProtocol::Sha256,
-    ///             "authpass",
-    ///             PrivProtocol::Aes128,
-    ///             "privpass",
-    ///         )
-    ///         .unwrap())
+    ///     .notification_sink(NotificationSinkId::new("primary").unwrap(), async_snmp::NotificationTarget::shared_udp(0, "192.168.1.100:162"), NotificationCredentials::v2c("public"))
+    ///     .notification_sink(
+    ///         NotificationSinkId::new("diagnostics").unwrap(),
+    ///         async_snmp::NotificationTarget::shared_udp(0, "10.0.0.1:162"),
+    ///         NotificationCredentials::v3(Some(NotificationUsm::no_auth("traps")), None),
+    ///     )
     ///     .allow_all_access()
     ///     .spawn()
     ///     .await?;
@@ -1275,9 +1263,9 @@ impl AgentBuilder {
         mut self,
         id: NotificationSinkId,
         target: NotificationTarget,
-        auth: impl Into<crate::client::Auth>,
+        auth: NotificationCredentials,
     ) -> Self {
-        self.trap_sinks.push((id, target, auth.into()));
+        self.trap_sinks.push((id, target, auth));
         self
     }
 
@@ -1606,9 +1594,10 @@ impl AgentBuilder {
             construction.check(ConstructionStage::Prepare, None, None)?;
             config.usm.prepare(generate_engine_id)?
         };
-        let security_context = config
-            .security_context
-            .unwrap_or_else(|| crate::UsmSecurityContext::from_prepared(usm_users));
+        let security_context = match config.security_context {
+            Some(context) => context,
+            None => crate::UsmSecurityContext::from_prepared(usm_users, false)?,
+        };
         let local_engine = match config.local_engine {
             Some(engine) => {
                 if config.requires_privacy {
@@ -1650,7 +1639,7 @@ impl AgentBuilder {
             shutdown_policy: config.shutdown_policy,
             notification_fanout_limit: config.notification_fanout_limit,
             disabled_builtins: config.disabled_builtins,
-        });
+        })?;
         construction.check(ConstructionStage::Prepare, None, None)?;
         let agent = Agent {
             sinks: Arc::new(trap_sinks),
@@ -1828,36 +1817,60 @@ impl AgentBuilder {
             self.des_salt_state = engine.des_salt_state();
         }
 
-        let context_users = self
-            .security_context
+        let local_id = self
+            .authoritative_engine
             .as_ref()
-            .map(crate::UsmSecurityContext::snapshot);
+            .map_or(&[][..], |engine| engine.engine_id());
+        if self
+            .usm_users
+            .values()
+            .any(|user| user.localized_engine_id().is_some_and(|id| id != local_id))
+        {
+            return Err(Error::Config(
+                "USM user keys belong to a different authoritative engine".into(),
+            )
+            .boxed());
+        }
+        let context_users = if let Some(context) = &self.security_context {
+            context.validate_for_command()?;
+            Some(context.snapshot())
+        } else {
+            None
+        };
         let uses_des = self
             .usm_users
             .values()
-            .chain(context_users.iter().flat_map(|users| users.values()))
+            .chain(
+                context_users
+                    .iter()
+                    .flat_map(|users| users.local_values(local_id)),
+            )
             .any(|security| {
                 security
                     .priv_protocol()
                     .is_some_and(PrivProtocol::is_des_family)
             })
-            || self.trap_sinks.iter().any(|(_, _, auth)| {
-                matches!(auth, crate::client::Auth::Usm(security)
-                if security.priv_protocol().is_some_and(PrivProtocol::is_des_family))
-            });
+            || self
+                .trap_sinks
+                .iter()
+                .any(|(_, _, auth)| auth.uses_privacy(PrivProtocol::is_des_family));
         let uses_aes = self
             .usm_users
             .values()
-            .chain(context_users.iter().flat_map(|users| users.values()))
+            .chain(
+                context_users
+                    .iter()
+                    .flat_map(|users| users.local_values(local_id)),
+            )
             .any(|security| {
                 security
                     .priv_protocol()
                     .is_some_and(|protocol| !protocol.is_des_family())
             })
-            || self.trap_sinks.iter().any(|(_, _, auth)| {
-                matches!(auth, crate::client::Auth::Usm(security)
-                if security.priv_protocol().is_some_and(|protocol| !protocol.is_des_family()))
-            });
+            || self
+                .trap_sinks
+                .iter()
+                .any(|(_, _, auth)| auth.uses_privacy(|p| !p.is_des_family()));
         if uses_des && self.des_salt_state.is_none() {
             return Err(Error::Config(
                 "durable DES sender state is required for DES/3DES agent roles".into(),
@@ -1873,19 +1886,11 @@ impl AgentBuilder {
             )
             .boxed());
         }
-        let requires_authoritative_engine = security_context_required
-            || self
-                .trap_sinks
-                .iter()
-                .any(|(_, _, auth)| matches!(auth, crate::client::Auth::Usm(_)));
+        let requires_authoritative_engine =
+            security_context_required || self.trap_sinks.iter().any(|(_, _, auth)| auth.is_v3());
 
         for (_, _, auth) in &mut self.trap_sinks {
-            if let crate::client::Auth::Usm(config) = auth {
-                config.validate_and_precompute().map_err(|error| {
-                    Error::Config(format!("invalid trap sink USM configuration: {error}").into())
-                        .boxed()
-                })?;
-            }
+            auth.validate(local_id)?;
         }
         let usm = validate_authoritative_usm_deferred(
             self.usm_users,
@@ -5545,6 +5550,7 @@ mod tests {
                     crate::PrivProtocol::Aes128,
                     b"privacy-password",
                 )
+                .and_then(|user| user.localize(b"handler-drop-engine".as_slice()))
             })
             .unwrap()
             .handler(root.clone(), Arc::new(CountingDropHandler(calls.clone())))
@@ -7272,7 +7278,10 @@ mod tests {
             .notification_sink(
                 NotificationSinkId::new("v3-sink").unwrap(),
                 crate::NotificationTarget::shared_udp(0, "127.0.0.1:162"),
-                crate::Auth::usm("trapuser"),
+                crate::NotificationCredentials::v3(
+                    Some(crate::NotificationUsm::no_auth("trapuser")),
+                    None,
+                ),
             )
             .prepare()
             .await;
@@ -7282,6 +7291,32 @@ mod tests {
             *err,
             Error::Config(ref message)
                 if message.contains("authoritative engine state is required")
+        ));
+    }
+
+    #[tokio::test]
+    async fn trap_engine_discovery_context_is_rejected_before_agent_setup() {
+        let context = crate::UsmSecurityContext::with_remote_engine_limit([], 1).unwrap();
+        let engine = AuthoritativeEngine::with_rollover_persistence_failure_for_test(
+            b"test-agent-engine".to_vec(),
+        );
+        let error = Agent::builder()
+            .bind("127.0.0.1:0")
+            .security_context(context)
+            .authoritative_engine(engine)
+            .allow_all_access()
+            .prepare_with_dependencies(
+                |_, _| async { panic!("socket binder must not run") },
+                |_, _| async { panic!("resolver must not run") },
+                || panic!("engine ID generator must not run"),
+                || panic!("salt generator must not run"),
+            )
+            .await
+            .err()
+            .expect("command agents must reject Trap engine discovery");
+        assert!(matches!(
+            *error,
+            Error::Config(ref message) if message.as_ref() == "managed command applications require a managed USM context"
         ));
     }
 
@@ -7465,7 +7500,7 @@ mod tests {
             .notification_sink(
                 NotificationSinkId::new("never-resolved").unwrap(),
                 crate::NotificationTarget::shared_udp(0, "sink.example:162"),
-                crate::Auth::v2c("public"),
+                crate::NotificationCredentials::v2c("public"),
             )
             .prepare_with_dependencies(
                 |_, _| async { panic!("socket binder must not run") },
@@ -7493,12 +7528,12 @@ mod tests {
             .notification_sink(
                 NotificationSinkId::new("first").unwrap(),
                 crate::NotificationTarget::shared_udp(0, "first.example:162"),
-                crate::Auth::v2c("public"),
+                crate::NotificationCredentials::v2c("public"),
             )
             .notification_sink(
                 NotificationSinkId::new("second").unwrap(),
                 crate::NotificationTarget::shared_udp(0, "second.example:162"),
-                crate::Auth::v2c("public"),
+                crate::NotificationCredentials::v2c("public"),
             )
             .prepare_with_dependencies(
                 |addr, recv_buffer_size| bind_udp_socket(addr, recv_buffer_size, None, false),
@@ -7552,7 +7587,7 @@ mod tests {
             .notification_sink(
                 NotificationSinkId::new("resolver-must-not-run").unwrap(),
                 crate::NotificationTarget::shared_udp(0, "unresolvable.invalid:162"),
-                crate::Auth::v2c("public"),
+                crate::NotificationCredentials::v2c("public"),
             )
             .prepare_with_dependencies(
                 |_, _| async { panic!("socket binder must not run") },
@@ -7602,7 +7637,7 @@ mod tests {
             .notification_sink(
                 NotificationSinkId::new("invalid").unwrap(),
                 crate::NotificationTarget::shared_udp(0, "missing-port"),
-                crate::Auth::v2c("public"),
+                crate::NotificationCredentials::v2c("public"),
             )
             .prepare_with_dependencies(
                 move |addr, recv_buffer_size| {
@@ -7653,7 +7688,7 @@ mod tests {
             .notification_sink(
                 NotificationSinkId::new("unresolved").unwrap(),
                 crate::NotificationTarget::shared_udp(0, "unresolvable.invalid:162"),
-                crate::Auth::v2c("public"),
+                crate::NotificationCredentials::v2c("public"),
             )
             .prepare_with_dependencies(
                 |addr, recv_buffer_size| bind_udp_socket(addr, recv_buffer_size, None, false),
@@ -7683,7 +7718,7 @@ mod tests {
             .notification_sink(
                 NotificationSinkId::new("unresolved").unwrap(),
                 crate::NotificationTarget::shared_udp(0, "unresolvable.invalid:162"),
-                crate::Auth::v2c("public"),
+                crate::NotificationCredentials::v2c("public"),
             )
             .prepare_with_dependencies(
                 |addr, recv_buffer_size| bind_udp_socket(addr, recv_buffer_size, None, false),
@@ -7743,6 +7778,7 @@ mod tests {
                     crate::PrivProtocol::Aes128,
                     b"privacy-password",
                 )
+                .and_then(|user| user.localize(b"test-agent-engine".as_slice()))
             })
             .unwrap()
             .allow_all_access()
@@ -7766,7 +7802,7 @@ mod tests {
             .notification_sink(
                 NotificationSinkId::new("numeric").unwrap(),
                 crate::NotificationTarget::shared_udp(0, destination.to_string()),
-                crate::Auth::v2c("public"),
+                crate::NotificationCredentials::v2c("public"),
             )
             .validate_and_normalize()?;
         let target = &config.trap_sinks[0].target;
@@ -7823,7 +7859,7 @@ mod tests {
             .notification_sink(
                 NotificationSinkId::new("hostname").unwrap(),
                 crate::NotificationTarget::shared_udp(0, "sink.example:162"),
-                crate::Auth::v2c("public"),
+                crate::NotificationCredentials::v2c("public"),
             )
             .prepare_with_dependencies(
                 |addr, recv_buffer_size| bind_udp_socket(addr, recv_buffer_size, None, false),
@@ -7957,7 +7993,7 @@ mod tests {
             .notification_sink(
                 NotificationSinkId::new("shared").unwrap(),
                 crate::NotificationTarget::shared_udp(0, "sink.example:162"),
-                crate::Auth::v2c("public"),
+                crate::NotificationCredentials::v2c("public"),
             )
             .notification_sink(
                 NotificationSinkId::new("dedicated").unwrap(),
@@ -7965,7 +8001,7 @@ mod tests {
                     crate::UdpEndpoint::builder().from_socket(dedicated),
                     "sink.example:162",
                 ),
-                crate::Auth::v2c("public"),
+                crate::NotificationCredentials::v2c("public"),
             )
             .prepare_with_dependencies(
                 |_, _| async { panic!("the agent must use its supplied socket") },
@@ -7998,22 +8034,22 @@ mod tests {
             .notification_sink(
                 NotificationSinkId::new("numeric-mapped").unwrap(),
                 crate::NotificationTarget::shared_udp(0, "[::ffff:192.0.2.10]:1162"),
-                crate::Auth::v2c("public"),
+                crate::NotificationCredentials::v2c("public"),
             )
             .notification_sink(
                 NotificationSinkId::new("resolved").unwrap(),
                 crate::NotificationTarget::shared_udp(0, "first.example:162"),
-                crate::Auth::v2c("public"),
+                crate::NotificationCredentials::v2c("public"),
             )
             .notification_sink(
                 NotificationSinkId::new("numeric-v4").unwrap(),
                 crate::NotificationTarget::shared_udp(0, "192.0.2.30:1162"),
-                crate::Auth::v2c("public"),
+                crate::NotificationCredentials::v2c("public"),
             )
             .notification_sink(
                 NotificationSinkId::new("mapped").unwrap(),
                 crate::NotificationTarget::shared_udp(0, "second.example:162"),
-                crate::Auth::v2c("public"),
+                crate::NotificationCredentials::v2c("public"),
             )
             .prepare_with_dependencies(
                 |addr, recv_buffer_size| bind_udp_socket(addr, recv_buffer_size, None, false),

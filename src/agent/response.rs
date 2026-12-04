@@ -315,12 +315,11 @@ mod tests {
     #[tokio::test]
     async fn agent_response_rejects_des_state_after_authoritative_rollover() {
         let engine = crate::v3::AuthoritativeEngine::for_test(&b"agent-engine"[..], 1);
-        engine.set_elapsed_for_test(u64::from(crate::v3::MAX_ENGINE_TIME) + 1);
         let des_state =
             crate::v3::DesSaltState::install(|_| Ok::<(), std::convert::Infallible>(())).unwrap();
         let (agent, _runner, _) = Agent::builder()
             .bind("127.0.0.1:0")
-            .authoritative_engine(engine)
+            .authoritative_engine(engine.clone())
             .des_salt_state(des_state.clone())
             .usm_user("testuser", |user| {
                 user.auth_priv(
@@ -329,6 +328,7 @@ mod tests {
                     crate::v3::PrivProtocol::Des,
                     b"priv-password",
                 )
+                .and_then(|user| user.localize(b"agent-engine".as_slice()))
             })
             .unwrap()
             .allow_all_access()
@@ -336,6 +336,7 @@ mod tests {
             .await
             .unwrap()
             .into_parts();
+        engine.set_elapsed_for_test(u64::from(crate::v3::MAX_ENGINE_TIME) + 1);
         let users = agent.inner.security_context.snapshot();
         let user = users.lookup(agent.engine_id(), b"testuser").unwrap();
         let keys = user.derive_keys(b"agent-engine").unwrap();

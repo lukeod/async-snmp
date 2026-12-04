@@ -225,7 +225,7 @@ async fn closed_tcp_sink_unregisters_capacity_even_after_inform_exchange() {
                     .target(receiver.bound_addresses()[0].local_addr)
                     .max_message_size(8192),
             ),
-            Auth::v2c("public"),
+            async_snmp::NotificationCredentials::v2c("public"),
         )
         .inform_retry(Retry::none())
         .inform_timeout(WAIT)

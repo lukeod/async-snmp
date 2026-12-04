@@ -472,9 +472,12 @@ async fn v3_trap_send_receive() {
 
     let mut receiver = NotificationReceiver::builder()
         .bind("127.0.0.1:0")
-        .authoritative_engine(shared_engine.clone())
+        .authoritative_engine(test_authoritative_engine(
+            b"test-trap-receiver-engine".to_vec(),
+        ))
         .usm_user("trapuser", |u| {
-            u.auth(AuthProtocol::Sha256, b"authpass12345678")
+            u.auth(AuthProtocol::Sha256, b"authpass12345678")?
+                .localize(shared_engine.engine_id().to_vec())
         })
         .unwrap()
         .admit_all_notifications()
@@ -529,14 +532,15 @@ async fn v3_inform_send_receive() {
     let engine = test_authoritative_engine(b"inform-receiver-engine".to_vec());
     let mut receiver = NotificationReceiver::builder()
         .bind("127.0.0.1:0")
-        .authoritative_engine(engine)
+        .authoritative_engine(engine.clone())
         .usm_user("informuser", |u| {
             u.auth_priv(
                 AuthProtocol::Sha256,
                 b"authpass12345678",
                 PrivProtocol::Aes128,
                 b"privpass12345678",
-            )
+            )?
+            .localize(engine.engine_id().to_vec())
         })
         .unwrap()
         .admit_all_notifications()
@@ -727,9 +731,10 @@ async fn v3_trap_without_local_engine_returns_error() {
     let engine = test_authoritative_engine(b"trap-receiver-engine".to_vec());
     let receiver = NotificationReceiver::builder()
         .bind("127.0.0.1:0")
-        .authoritative_engine(engine)
+        .authoritative_engine(engine.clone())
         .usm_user("user", |u| {
-            u.auth(AuthProtocol::Sha256, b"authpass12345678")
+            u.auth(AuthProtocol::Sha256, b"authpass12345678")?
+                .localize(engine.engine_id().to_vec())
         })
         .unwrap()
         .admit_all_notifications()
@@ -768,7 +773,7 @@ async fn agent_v2c_trap_to_sink() {
         .notification_sink(
             NotificationSinkId::new("v2c").unwrap(),
             async_snmp::NotificationTarget::shared_udp(0, recv_addr.to_string()),
-            Auth::v2c("public"),
+            async_snmp::NotificationCredentials::v2c("public"),
         )
         .allow_all_access()
         .spawn()
@@ -811,7 +816,7 @@ async fn agent_trap_send_timeout_is_bounded_and_reported() {
         .notification_sink(
             NotificationSinkId::new("timed").unwrap(),
             async_snmp::NotificationTarget::shared_udp(0, recv_addr.to_string()),
-            Auth::v2c("public"),
+            async_snmp::NotificationCredentials::v2c("public"),
         )
         .trap_send_timeout(Duration::ZERO)
         .allow_all_access()
@@ -866,7 +871,7 @@ async fn agent_trap_stream_is_lazy_and_preserves_sink_identity() {
         .notification_sink(
             NotificationSinkId::new("lazy").unwrap(),
             async_snmp::NotificationTarget::shared_udp(0, recv_addr.to_string()),
-            Auth::v2c("public"),
+            async_snmp::NotificationCredentials::v2c("public"),
         )
         .allow_all_access()
         .spawn()
@@ -909,7 +914,7 @@ async fn agent_v2c_inform_to_sink() {
         .notification_sink(
             NotificationSinkId::new("v2c").unwrap(),
             async_snmp::NotificationTarget::shared_udp(0, recv_addr.to_string()),
-            Auth::v2c("public"),
+            async_snmp::NotificationCredentials::v2c("public"),
         )
         .allow_all_access()
         .spawn()
@@ -954,12 +959,12 @@ async fn agent_inform_sinks_share_source_endpoint() {
         .notification_sink(
             NotificationSinkId::new("first").unwrap(),
             async_snmp::NotificationTarget::shared_udp(0, first_addr.to_string()),
-            Auth::v2c("public"),
+            async_snmp::NotificationCredentials::v2c("public"),
         )
         .notification_sink(
             NotificationSinkId::new("second").unwrap(),
             async_snmp::NotificationTarget::shared_udp(0, second_addr.to_string()),
-            Auth::v2c("private"),
+            async_snmp::NotificationCredentials::v2c("private"),
         )
         .allow_all_access()
         .spawn()
@@ -990,9 +995,12 @@ async fn agent_v3_trap_to_sink() {
 
     let mut receiver = NotificationReceiver::builder()
         .bind("127.0.0.1:0")
-        .authoritative_engine(engine.clone())
+        .authoritative_engine(test_authoritative_engine(
+            b"agent-trap-receiving-engine".to_vec(),
+        ))
         .usm_user("trapuser", |u| {
-            u.auth(AuthProtocol::Sha256, b"authpass12345678")
+            u.auth(AuthProtocol::Sha256, b"authpass12345678")?
+                .localize(engine.engine_id().to_vec())
         })
         .unwrap()
         .admit_all_notifications()
@@ -1006,15 +1014,20 @@ async fn agent_v3_trap_to_sink() {
         .community(b"public")
         .authoritative_engine(engine)
         .usm_user("trapuser", |u| {
-            u.auth(AuthProtocol::Sha256, b"authpass12345678")
+            u.auth(AuthProtocol::Sha256, b"authpass12345678")?
+                .localize(b"agent-trap-test-engine".as_slice())
         })
         .unwrap()
         .notification_sink(
             NotificationSinkId::new("v3").unwrap(),
             async_snmp::NotificationTarget::shared_udp(0, recv_addr.to_string()),
-            async_snmp::UsmConfig::new("trapuser")
-                .auth(AuthProtocol::Sha256, "authpass12345678")
-                .unwrap(),
+            async_snmp::NotificationCredentials::v3(
+                Some(localized_notification_user(
+                    "trapuser",
+                    b"agent-trap-test-engine",
+                )),
+                None,
+            ),
         )
         .allow_all_access()
         .spawn()
@@ -1060,12 +1073,12 @@ async fn agent_multiple_sinks() {
         .notification_sink(
             NotificationSinkId::new("first").unwrap(),
             async_snmp::NotificationTarget::shared_udp(0, addr1.to_string()),
-            Auth::v2c("public"),
+            async_snmp::NotificationCredentials::v2c("public"),
         )
         .notification_sink(
             NotificationSinkId::new("second").unwrap(),
             async_snmp::NotificationTarget::shared_udp(0, addr2.to_string()),
-            Auth::v2c("trap-community"),
+            async_snmp::NotificationCredentials::v2c("trap-community"),
         )
         .allow_all_access()
         .spawn()
@@ -1120,7 +1133,7 @@ async fn agent_v1_trap_to_sink() {
         .notification_sink(
             NotificationSinkId::new("v1").unwrap(),
             async_snmp::NotificationTarget::shared_udp(0, recv_addr.to_string()),
-            Auth::v1("public"),
+            async_snmp::NotificationCredentials::v1("public"),
         )
         .allow_all_access()
         .spawn()
@@ -1165,12 +1178,12 @@ async fn agent_mixed_v1_v2c_sinks() {
         .notification_sink(
             NotificationSinkId::new("v1").unwrap(),
             async_snmp::NotificationTarget::shared_udp(0, addr_v1.to_string()),
-            Auth::v1("v1comm"),
+            async_snmp::NotificationCredentials::v1("v1comm"),
         )
         .notification_sink(
             NotificationSinkId::new("v2c").unwrap(),
             async_snmp::NotificationTarget::shared_udp(0, addr_v2.to_string()),
-            Auth::v2c("v2comm"),
+            async_snmp::NotificationCredentials::v2c("v2comm"),
         )
         .allow_all_access()
         .spawn()
@@ -1260,12 +1273,12 @@ async fn agent_rejects_duplicate_sink_ids_before_bind_configuration() {
         .notification_sink(
             NotificationSinkId::new("duplicate").unwrap(),
             async_snmp::NotificationTarget::shared_udp(0, "127.0.0.1:9"),
-            Auth::v1("first"),
+            async_snmp::NotificationCredentials::v1("first"),
         )
         .notification_sink(
             NotificationSinkId::new("duplicate").unwrap(),
             async_snmp::NotificationTarget::shared_udp(0, "127.0.0.1:10"),
-            Auth::v2c("second"),
+            async_snmp::NotificationCredentials::v2c("second"),
         )
         .spawn()
         .await;
@@ -1289,7 +1302,7 @@ async fn agent_preserves_non_utf8_sink_id_octets() {
         .notification_sink(
             id.clone(),
             async_snmp::NotificationTarget::shared_udp(0, "127.0.0.1:9"),
-            Auth::v1("public"),
+            async_snmp::NotificationCredentials::v1("public"),
         )
         .spawn()
         .await
@@ -1311,12 +1324,17 @@ async fn agent_sink_summaries_and_outcomes_preserve_distinct_ids_and_order() {
         .notification_sink(
             NotificationSinkId::new("community").unwrap(),
             async_snmp::NotificationTarget::shared_udp(0, dest.to_string()),
-            Auth::v2c(COMMUNITY_SECRET),
+            async_snmp::NotificationCredentials::v2c(COMMUNITY_SECRET),
         )
         .notification_sink(
             NotificationSinkId::new("usm").unwrap(),
             async_snmp::NotificationTarget::shared_udp(0, dest.to_string()),
-            async_snmp::UsmConfig::new(USER_SECRET).context_name(CONTEXT_SECRET),
+            async_snmp::NotificationCredentials::v3(
+                Some(
+                    async_snmp::NotificationUsm::no_auth(USER_SECRET).context_name(CONTEXT_SECRET),
+                ),
+                None,
+            ),
         )
         .spawn()
         .await
@@ -1328,13 +1346,13 @@ async fn agent_sink_summaries_and_outcomes_preserve_distinct_ids_and_order() {
     assert_eq!(summaries[0].id().as_bytes(), b"community");
     assert_eq!(summaries[0].dest(), dest);
     assert_eq!(summaries[0].version(), Version::V2c);
-    assert_eq!(summaries[0].security_level(), None);
+    assert_eq!(summaries[0].trap_security_level(), None);
     assert_eq!(summaries[1].index(), 1);
     assert_eq!(summaries[1].id().as_bytes(), b"usm");
     assert_eq!(summaries[1].dest(), dest);
     assert_eq!(summaries[1].version(), Version::V3);
     assert_eq!(
-        summaries[1].security_level(),
+        summaries[1].trap_security_level(),
         Some(SecurityLevel::NoAuthNoPriv)
     );
 
@@ -1366,7 +1384,7 @@ async fn agent_inform_reports_failing_sink() {
         .notification_sink(
             NotificationSinkId::new("dead").unwrap(),
             async_snmp::NotificationTarget::shared_udp(0, dead_addr.to_string()),
-            Auth::v2c("public"),
+            async_snmp::NotificationCredentials::v2c("public"),
         )
         .inform_timeout(Duration::from_millis(50))
         .inform_retry(Retry::none())
@@ -1384,6 +1402,88 @@ async fn agent_inform_reports_failing_sink() {
     assert_eq!(failures.len(), 1);
     assert_eq!(failures[0].sink.dest(), dead_addr);
     assert!(matches!(&failures[0].status, SinkStatus::Failed(_)));
+}
+
+#[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
+fn localized_notification_user(
+    username: &'static str,
+    engine_id: &[u8],
+) -> async_snmp::NotificationUsm {
+    let keys = async_snmp::UsmConfig::new(username)
+        .auth(AuthProtocol::Sha256, "authpass12345678")
+        .unwrap()
+        .provision_localized_keys(engine_id.to_vec())
+        .unwrap();
+    async_snmp::NotificationUsm::localized(username, keys)
+}
+
+#[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
+#[tokio::test]
+async fn pinned_inform_rejects_a_different_discovered_engine() {
+    let actual = test_authoritative_engine(b"actual-inform-engine".to_vec());
+    let mut receiver = NotificationReceiver::builder()
+        .bind("127.0.0.1:0")
+        .authoritative_engine(actual.clone())
+        .admit_all_notifications()
+        .usm_user("user", |user| {
+            user.auth(AuthProtocol::Sha256, "authpass12345678")?
+                .localize(actual.engine_id().to_vec())
+        })
+        .unwrap()
+        .spawn()
+        .await
+        .unwrap();
+    let agent = Agent::builder()
+        .bind("127.0.0.1:0")
+        .authoritative_engine(test_authoritative_engine(
+            b"pinned-inform-originator".to_vec(),
+        ))
+        .notification_sink(
+            NotificationSinkId::new("inform-only").unwrap(),
+            async_snmp::NotificationTarget::shared_udp(
+                0,
+                receiver.bound_addresses()[0].local_addr.to_string(),
+            ),
+            async_snmp::NotificationCredentials::v3(
+                None,
+                Some(localized_notification_user(
+                    "user",
+                    b"expected-inform-engine",
+                )),
+            ),
+        )
+        .allow_all_access()
+        .inform_retry(Retry::none())
+        .inform_timeout(Duration::from_millis(100))
+        .spawn()
+        .await
+        .unwrap();
+    let trap = oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 2);
+    let traps = agent.send_trap(&trap, 0, vec![]).await;
+    assert!(matches!(
+        traps.sinks()[0].status,
+        SinkStatus::Skipped(async_snmp::SinkSkipReason::OperationNotConfigured)
+    ));
+    assert_eq!(traps.sinks()[0].sink.trap_security_level(), None);
+    assert_eq!(
+        traps.sinks()[0].sink.inform_security_level(),
+        Some(async_snmp::SecurityLevel::AuthNoPriv)
+    );
+    let informs = agent.send_inform(&trap, 0, vec![]).await;
+    assert!(
+        matches!(
+            &informs.sinks()[0].status,
+            SinkStatus::Failed(error) if error.kind() == async_snmp::ErrorKind::Timeout
+        ),
+        "{informs:?}"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), receiver.recv())
+            .await
+            .is_err()
+    );
+    agent.shutdown().await.unwrap();
+    receiver.shutdown().await.unwrap();
 }
 
 #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
@@ -1443,9 +1543,13 @@ async fn agent_failed_v3_inform_exposes_accepted_exchange_metadata() {
         .notification_sink(
             NotificationSinkId::new("metadata").unwrap(),
             async_snmp::NotificationTarget::shared_udp(0, peer.addr().to_string()),
-            async_snmp::UsmConfig::new("informuser")
-                .auth(AuthProtocol::Sha256, "authpass12345678")
-                .unwrap(),
+            async_snmp::NotificationCredentials::v3(
+                None,
+                Some(localized_notification_user(
+                    "informuser",
+                    b"\x80\x00\x7e\xd9\x05inform-metadata",
+                )),
+            ),
         )
         .inform_timeout(Duration::from_millis(50))
         .inform_retry(Retry::none())
@@ -1528,9 +1632,13 @@ async fn agent_malformed_v3_inform_acknowledgement_retains_metadata_once() {
         .notification_sink(
             NotificationSinkId::new("malformed").unwrap(),
             async_snmp::NotificationTarget::shared_udp(0, peer.addr().to_string()),
-            async_snmp::UsmConfig::new("informuser")
-                .auth(AuthProtocol::Sha256, "authpass12345678")
-                .unwrap(),
+            async_snmp::NotificationCredentials::v3(
+                None,
+                Some(localized_notification_user(
+                    "informuser",
+                    b"\x80\x00\x7e\xd9\x05inform-malformed-ack",
+                )),
+            ),
         )
         .inform_timeout(Duration::from_millis(50))
         .inform_retry(Retry::none())
@@ -1577,12 +1685,12 @@ async fn agent_inform_stream_yields_live_sink_before_unreachable_sink_timeout() 
         .notification_sink(
             NotificationSinkId::new("dead").unwrap(),
             async_snmp::NotificationTarget::shared_udp(0, dead_addr.to_string()),
-            Auth::v2c("public"),
+            async_snmp::NotificationCredentials::v2c("public"),
         )
         .notification_sink(
             NotificationSinkId::new("live").unwrap(),
             async_snmp::NotificationTarget::shared_udp(0, live_addr.to_string()),
-            Auth::v2c("public"),
+            async_snmp::NotificationCredentials::v2c("public"),
         )
         .inform_timeout(Duration::from_secs(2))
         .inform_retry(Retry::none())
@@ -1625,7 +1733,7 @@ async fn dropping_inform_stream_cancels_retries() {
         .notification_sink(
             NotificationSinkId::new("cancelled").unwrap(),
             async_snmp::NotificationTarget::shared_udp(0, target_addr.to_string()),
-            Auth::v2c("public"),
+            async_snmp::NotificationCredentials::v2c("public"),
         )
         .inform_timeout(Duration::from_millis(50))
         .inform_retry(Retry::fixed(2, Duration::ZERO).unwrap())
@@ -1670,12 +1778,12 @@ async fn agent_inform_aggregate_restores_configuration_order() {
         .notification_sink(
             NotificationSinkId::new("dead").unwrap(),
             async_snmp::NotificationTarget::shared_udp(0, dead_addr.to_string()),
-            Auth::v2c("public"),
+            async_snmp::NotificationCredentials::v2c("public"),
         )
         .notification_sink(
             NotificationSinkId::new("live").unwrap(),
             async_snmp::NotificationTarget::shared_udp(0, live_addr.to_string()),
-            Auth::v2c("public"),
+            async_snmp::NotificationCredentials::v2c("public"),
         )
         .inform_timeout(Duration::from_millis(100))
         .inform_retry(Retry::none())
@@ -1707,7 +1815,7 @@ async fn agent_trap_reports_total_conversion_failure() {
         .notification_sink(
             NotificationSinkId::new("v1").unwrap(),
             async_snmp::NotificationTarget::shared_udp(0, sink_addr.to_string()),
-            Auth::v1("public"),
+            async_snmp::NotificationCredentials::v1("public"),
         )
         .allow_all_access()
         .spawn()
@@ -1748,12 +1856,12 @@ async fn agent_trap_reports_ordered_partial_success() {
         .notification_sink(
             NotificationSinkId::new("v1").unwrap(),
             async_snmp::NotificationTarget::shared_udp(0, v1_addr.to_string()),
-            Auth::v1("public"),
+            async_snmp::NotificationCredentials::v1("public"),
         )
         .notification_sink(
             NotificationSinkId::new("v2c").unwrap(),
             async_snmp::NotificationTarget::shared_udp(0, v2_addr.to_string()),
-            Auth::v2c("public"),
+            async_snmp::NotificationCredentials::v2c("public"),
         )
         .allow_all_access()
         .spawn()
@@ -1798,7 +1906,7 @@ async fn agent_v1_inform_is_explicitly_skipped() {
         .notification_sink(
             NotificationSinkId::new("v1").unwrap(),
             async_snmp::NotificationTarget::shared_udp(0, sink_addr.to_string()),
-            Auth::v1("public"),
+            async_snmp::NotificationCredentials::v1("public"),
         )
         .allow_all_access()
         .spawn()
@@ -1828,7 +1936,7 @@ async fn agent_inform_stream_yields_skipped_sink() {
         .notification_sink(
             NotificationSinkId::new("v1-skip").unwrap(),
             async_snmp::NotificationTarget::shared_udp(0, "127.0.0.1:9"),
-            Auth::v1("public"),
+            async_snmp::NotificationCredentials::v1("public"),
         )
         .allow_all_access()
         .spawn()
@@ -1859,7 +1967,7 @@ async fn agent_best_effort_helpers_complete_after_failure_and_skip() {
                 0,
                 receiver.bound_addresses()[0].local_addr.to_string(),
             ),
-            Auth::v1("public"),
+            async_snmp::NotificationCredentials::v1("public"),
         )
         .allow_all_access()
         .spawn()

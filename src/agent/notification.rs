@@ -8,7 +8,7 @@ use std::fmt::Write;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -26,7 +26,7 @@ use crate::message::{CommunityMessage, SecurityLevel};
 use crate::oid::Oid;
 use crate::pdu::NotificationPdu;
 use crate::transport::BuiltinTransport;
-use crate::v3::{DerivedKeys, UsmConfig};
+use crate::v3::{LocalizedUsmKeys, UsmConfig};
 use crate::varbind::VarBind;
 use crate::version::{CommunityVersion, Version};
 
@@ -250,6 +250,118 @@ impl TryFrom<String> for NotificationSinkId {
     }
 }
 
+/// USM credentials for one managed outbound notification operation.
+#[derive(Clone, Debug)]
+pub struct NotificationUsm(Arc<UsmConfig>);
+
+impl NotificationUsm {
+    /// Configure an unauthenticated operation.
+    pub fn no_auth(username: impl Into<Bytes>) -> Self {
+        Self(Arc::new(UsmConfig::new(username)))
+    }
+
+    /// Configure final keys: sender-localized for Traps, receiver-localized for Informs.
+    pub fn localized(username: impl Into<Bytes>, keys: LocalizedUsmKeys) -> Self {
+        Self(Arc::new(UsmConfig::localized(username, keys)))
+    }
+
+    /// Select the outgoing context name.
+    pub fn context_name(mut self, context_name: impl Into<Bytes>) -> Self {
+        self.0 = Arc::new(Arc::unwrap_or_clone(self.0).context_name(context_name));
+        self
+    }
+}
+
+/// Credentials for the operations available on a managed notification target.
+#[derive(Clone, Debug)]
+pub enum NotificationCredentials {
+    /// A community notification target.
+    Community {
+        /// Community protocol version.
+        version: CommunityVersion,
+        /// Configured community.
+        community: Community,
+    },
+    /// An SNMPv3 target with operation-specific credentials.
+    V3 {
+        /// Credentials for Traps, if supported.
+        trap: Option<NotificationUsm>,
+        /// Credentials for Informs, if supported.
+        inform: Option<NotificationUsm>,
+    },
+}
+
+impl NotificationCredentials {
+    /// Configure an SNMPv1 Trap target.
+    pub fn v1(community: impl Into<Community>) -> Self {
+        Self::Community {
+            version: CommunityVersion::V1,
+            community: community.into(),
+        }
+    }
+
+    /// Configure an SNMPv2c target for Traps and Informs.
+    pub fn v2c(community: impl Into<Community>) -> Self {
+        Self::Community {
+            version: CommunityVersion::V2c,
+            community: community.into(),
+        }
+    }
+
+    /// Configure Trap and Inform credentials for an SNMPv3 target.
+    pub fn v3(trap: Option<NotificationUsm>, inform: Option<NotificationUsm>) -> Self {
+        Self::V3 { trap, inform }
+    }
+
+    pub(super) fn uses_privacy(&self, matches: impl Fn(crate::PrivProtocol) -> bool) -> bool {
+        match self {
+            Self::Community { .. } => false,
+            Self::V3 { trap, inform } => trap
+                .iter()
+                .chain(inform)
+                .filter_map(|operation| operation.0.priv_protocol())
+                .any(matches),
+        }
+    }
+
+    pub(super) fn is_v3(&self) -> bool {
+        matches!(self, Self::V3 { .. })
+    }
+
+    pub(super) fn validate(&mut self, local_id: &[u8]) -> Result<()> {
+        let Self::V3 { trap, inform } = self else {
+            return Ok(());
+        };
+        if trap.is_none() && inform.is_none() {
+            return Err(Error::Config(
+                "configure at least one SNMPv3 notification operation".into(),
+            )
+            .boxed());
+        }
+        if trap
+            .as_ref()
+            .and_then(|op| op.0.localized_engine_id())
+            .is_some_and(|id| id != local_id)
+        {
+            return Err(Error::Config(
+                "Trap keys belong to a different authoritative engine".into(),
+            )
+            .boxed());
+        }
+        for operation in trap.iter_mut().chain(inform) {
+            Arc::make_mut(&mut operation.0)
+                .validate_and_precompute()
+                .map_err(|error| {
+                    Error::Config(
+                        format!("invalid notification sink USM configuration: {error}").into(),
+                    )
+                    .boxed()
+                })?;
+        }
+        Ok(())
+    }
+}
+
 /// Credential-free description of a configured notification sink.
 ///
 /// This summary deliberately excludes community identifiers, USM usernames,
@@ -267,7 +379,8 @@ pub struct NotificationSinkSummary {
     receive_limits: crate::ReceiveLimits,
     send_capacity: usize,
     version: Version,
-    security_level: Option<SecurityLevel>,
+    trap_security_level: Option<SecurityLevel>,
+    inform_security_level: Option<SecurityLevel>,
 }
 
 impl NotificationSinkSummary {
@@ -320,10 +433,16 @@ impl NotificationSinkSummary {
         self.version
     }
 
-    /// Configured SNMPv3 security level, or `None` for community versions.
+    /// SNMPv3 security level for Traps, if configured.
     #[must_use]
-    pub fn security_level(&self) -> Option<SecurityLevel> {
-        self.security_level
+    pub fn trap_security_level(&self) -> Option<SecurityLevel> {
+        self.trap_security_level
+    }
+
+    /// SNMPv3 security level for Informs, if configured.
+    #[must_use]
+    pub fn inform_security_level(&self) -> Option<SecurityLevel> {
+        self.inform_security_level
     }
 }
 
@@ -334,12 +453,7 @@ impl NotificationSinkSummary {
 pub(crate) struct TrapSink {
     peer: BuiltinTransport,
     pub(crate) summary: NotificationSinkSummary,
-    auth: Auth,
-    pub(crate) community: Community,
-    pub(crate) v3_security: Option<UsmConfig>,
-    /// Keys derived against the agent's `engine_id` for V3 trap sending.
-    /// Lazily populated on first use.
-    pub(crate) derived_keys: RwLock<Option<DerivedKeys>>,
+    credentials: NotificationCredentials,
     /// Timeout for each unconfirmed trap message send.
     trap_send_timeout: Duration,
     /// Inform request timeout and retry policy.
@@ -350,17 +464,24 @@ pub(crate) struct TrapSink {
 }
 
 impl TrapSink {
-    /// Create from an Auth configuration and resolved destination address.
+    /// Create from validated credentials and a resolved peer.
     pub(crate) fn new(
         index: usize,
         id: NotificationSinkId,
         peer: BuiltinTransport,
-        auth: Auth,
+        credentials: NotificationCredentials,
         trap_send_timeout: Duration,
         inform_timeout: Duration,
         inform_retry: Retry,
     ) -> Self {
-        let sink_auth = auth.clone();
+        let (version, trap_security_level, inform_security_level) = match &credentials {
+            NotificationCredentials::Community { version, .. } => ((*version).into(), None, None),
+            NotificationCredentials::V3 { trap, inform } => (
+                Version::V3,
+                trap.as_ref().map(|op| op.0.security_level()),
+                inform.as_ref().map(|op| op.0.security_level()),
+            ),
+        };
         let summary = NotificationSinkSummary {
             index,
             id,
@@ -371,37 +492,18 @@ impl TrapSink {
             local_addr: peer.local_addr(),
             receive_limits: peer.receive_limits(),
             send_capacity: peer.send_capacity(),
-            version: auth.version(),
-            security_level: match &auth {
-                Auth::Community { .. } => None,
-                Auth::Usm(security) => Some(security.security_level()),
-            },
+            version,
+            trap_security_level,
+            inform_security_level,
         };
-        match auth {
-            Auth::Community { community, .. } => TrapSink {
-                summary,
-                peer,
-                auth: sink_auth,
-                community: community.clone(),
-                v3_security: None,
-                derived_keys: RwLock::new(None),
-                trap_send_timeout,
-                inform_timeout,
-                inform_retry,
-                inform_client: AsyncMutex::new(None),
-            },
-            Auth::Usm(security) => TrapSink {
-                summary,
-                peer,
-                auth: sink_auth,
-                community: Community::default(),
-                v3_security: Some(security),
-                derived_keys: RwLock::new(None),
-                trap_send_timeout,
-                inform_timeout,
-                inform_retry,
-                inform_client: AsyncMutex::new(None),
-            },
+        Self {
+            summary,
+            peer,
+            credentials,
+            trap_send_timeout,
+            inform_timeout,
+            inform_retry,
+            inform_client: AsyncMutex::new(None),
         }
     }
 
@@ -430,34 +532,6 @@ impl TrapSink {
         }
     }
 
-    /// Ensure keys are derived against the given `engine_id` for V3 trap sending.
-    fn ensure_keys_derived(&self, engine_id: &[u8]) -> Result<()> {
-        {
-            let keys = self.derived_keys.read().map_err(|_| {
-                Error::Config("trap sink derived_keys lock poisoned".into()).boxed()
-            })?;
-            if keys.is_some() {
-                return Ok(());
-            }
-        }
-
-        let security = self.v3_security.as_ref().ok_or_else(|| {
-            Error::Config("V3 security not configured for trap sink".into()).boxed()
-        })?;
-
-        let keys = security
-            .derive_keys_inner(engine_id)
-            .map_err(|e| Error::Config(e.to_string().into()).boxed())?;
-
-        let mut derived = self
-            .derived_keys
-            .write()
-            .map_err(|_| Error::Config("trap sink derived_keys lock poisoned".into()).boxed())?;
-        *derived = Some(keys);
-
-        Ok(())
-    }
-
     /// Get or create the cached inform client for this sink.
     async fn get_or_create_inform_client(
         &self,
@@ -472,7 +546,20 @@ impl TrapSink {
             unreachable!("v1 does not support informs");
         }
         let config = ClientConfig {
-            auth: self.auth.clone(),
+            auth: match &self.credentials {
+                NotificationCredentials::Community { version, community } => Auth::Community {
+                    version: *version,
+                    community: community.clone(),
+                },
+                NotificationCredentials::V3 { inform, .. } => Auth::Usm(
+                    inform
+                        .as_ref()
+                        .expect("configured Inform operation")
+                        .0
+                        .as_ref()
+                        .clone(),
+                ),
+            },
             request_timeout: self.inform_timeout,
             retry: self.inform_retry.clone(),
             local_engine: Some(local_engine.clone()),
@@ -490,6 +577,8 @@ impl TrapSink {
 pub enum SinkSkipReason {
     /// SNMPv1 does not support Inform requests.
     InformUnsupportedForV1,
+    /// The sink has no credentials for this operation.
+    OperationNotConfigured,
     /// VACM did not resolve a notify view containing the notification.
     NotInNotifyView,
 }
@@ -498,6 +587,9 @@ impl std::fmt::Display for SinkSkipReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InformUnsupportedForV1 => write!(f, "SNMPv1 does not support informs"),
+            Self::OperationNotConfigured => {
+                write!(f, "notification operation is not configured for this sink")
+            }
             Self::NotInNotifyView => write!(f, "notification is not in the sink's notify view"),
         }
     }
@@ -707,23 +799,26 @@ impl super::Agent {
         uptime: u32,
         varbinds: &[VarBind],
     ) -> SinkOutcome {
-        let status = if !self.notification_allowed(sink, trap_oid, varbinds) {
-            SinkStatus::Skipped(SinkSkipReason::NotInNotifyView)
-        } else {
-            match NotificationPdu::trap_v2(
-                Version::V3,
-                self.next_notification_id(),
-                uptime,
-                trap_oid,
-                varbinds.to_vec(),
-            ) {
-                Ok(pdu) => match self.send_trap_to_sink(sink, &pdu).await {
-                    Ok(()) => SinkStatus::Succeeded,
+        let status =
+            if sink.summary.version == Version::V3 && sink.summary.trap_security_level.is_none() {
+                SinkStatus::Skipped(SinkSkipReason::OperationNotConfigured)
+            } else if !self.notification_allowed(sink, trap_oid, varbinds, false) {
+                SinkStatus::Skipped(SinkSkipReason::NotInNotifyView)
+            } else {
+                match NotificationPdu::trap_v2(
+                    Version::V3,
+                    self.next_notification_id(),
+                    uptime,
+                    trap_oid,
+                    varbinds.to_vec(),
+                ) {
+                    Ok(pdu) => match self.send_trap_to_sink(sink, &pdu).await {
+                        Ok(()) => SinkStatus::Succeeded,
+                        Err(error) => SinkStatus::Failed(error),
+                    },
                     Err(error) => SinkStatus::Failed(error),
-                },
-                Err(error) => SinkStatus::Failed(error),
-            }
-        };
+                }
+            };
         SinkOutcome {
             sink: sink.summary.clone(),
             status,
@@ -743,7 +838,14 @@ impl super::Agent {
                 SinkStatus::Skipped(SinkSkipReason::InformUnsupportedForV1),
                 crate::client::ResponseMetadata::default(),
             )
-        } else if !self.notification_allowed(sink, trap_oid, varbinds) {
+        } else if sink.summary.version == Version::V3
+            && sink.summary.inform_security_level.is_none()
+        {
+            (
+                SinkStatus::Skipped(SinkSkipReason::OperationNotConfigured),
+                crate::client::ResponseMetadata::default(),
+            )
+        } else if !self.notification_allowed(sink, trap_oid, varbinds, true) {
             (
                 SinkStatus::Skipped(SinkSkipReason::NotInNotifyView),
                 crate::client::ResponseMetadata::default(),
@@ -817,12 +919,12 @@ impl super::Agent {
     ///
     /// ```rust,no_run
     /// # use async_snmp::agent::Agent;
-    /// # use async_snmp::{Auth, NotificationSinkId, oid};
+    /// # use async_snmp::{NotificationCredentials, NotificationSinkId, oid};
     /// # async fn example() -> Result<(), Box<async_snmp::Error>> {
     /// let agent = Agent::builder()
     ///     .bind("0.0.0.0:1161")
     ///     .community(b"public")
-    ///     .notification_sink(NotificationSinkId::new("primary").unwrap(), async_snmp::NotificationTarget::shared_udp(0, "192.168.1.100:162"), Auth::v2c("public"))
+    ///     .notification_sink(NotificationSinkId::new("primary").unwrap(), async_snmp::NotificationTarget::shared_udp(0, "192.168.1.100:162"), NotificationCredentials::v2c("public"))
     ///     .allow_all_access()
     ///     .spawn()
     ///     .await?;
@@ -913,12 +1015,12 @@ impl super::Agent {
     ///
     /// ```rust,no_run
     /// # use async_snmp::agent::Agent;
-    /// # use async_snmp::{Auth, NotificationSinkId, oid};
+    /// # use async_snmp::{NotificationCredentials, NotificationSinkId, oid};
     /// # async fn example() -> Result<(), Box<async_snmp::Error>> {
     /// let agent = Agent::builder()
     ///     .bind("0.0.0.0:1161")
     ///     .community(b"public")
-    ///     .notification_sink(NotificationSinkId::new("primary").unwrap(), async_snmp::NotificationTarget::shared_udp(0, "192.168.1.100:162"), Auth::v2c("public"))
+    ///     .notification_sink(NotificationSinkId::new("primary").unwrap(), async_snmp::NotificationTarget::shared_udp(0, "192.168.1.100:162"), NotificationCredentials::v2c("public"))
     ///     .allow_all_access()
     ///     .spawn()
     ///     .await?;
@@ -968,13 +1070,19 @@ impl super::Agent {
     }
 
     /// Resolve and apply the target sink's VACM notify view.
-    fn notification_allowed(&self, sink: &TrapSink, trap_oid: &Oid, varbinds: &[VarBind]) -> bool {
+    fn notification_allowed(
+        &self,
+        sink: &TrapSink,
+        trap_oid: &Oid,
+        varbinds: &[VarBind],
+        inform: bool,
+    ) -> bool {
         let Some(vacm) = self.inner.authorization.vacm() else {
             return true;
         };
 
-        let (model, security_name, security_level, context_name) = match &sink.auth {
-            Auth::Community { version, community } => {
+        let (model, security_name, security_level, context_name) = match &sink.credentials {
+            NotificationCredentials::Community { version, community } => {
                 let model = match version {
                     CommunityVersion::V1 => SecurityModel::V1,
                     CommunityVersion::V2c => SecurityModel::V2c,
@@ -986,12 +1094,22 @@ impl super::Agent {
                     &[][..],
                 )
             }
-            Auth::Usm(security) => (
-                SecurityModel::Usm,
-                security.username().as_ref(),
-                security.security_level(),
-                security.configured_context_name().as_ref(),
-            ),
+            NotificationCredentials::V3 {
+                trap,
+                inform: inform_security,
+            } => {
+                let security = if inform { inform_security } else { trap };
+                let security = &security
+                    .as_ref()
+                    .expect("configured notification operation")
+                    .0;
+                (
+                    SecurityModel::Usm,
+                    security.username().as_ref(),
+                    security.security_level(),
+                    security.configured_context_name().as_ref(),
+                )
+            }
         };
 
         let Some(group) = vacm.get_group(model, security_name) else {
@@ -1020,30 +1138,29 @@ impl super::Agent {
     /// Send a trap PDU to a single sink.
     async fn send_trap_to_sink(&self, sink: &TrapSink, pdu: &NotificationPdu) -> Result<()> {
         self.ensure_notification_active()?;
-        let data = match sink.summary.version {
-            Version::V1 => {
+        let data = match &sink.credentials {
+            NotificationCredentials::Community {
+                version: CommunityVersion::V1,
+                community,
+            } => {
                 let trap = pdu.to_v1_trap_with(|| sink.local_ipv4_addr().unwrap_or_default())?;
-                let msg = CommunityMessage::v1_trap(sink.community.clone(), trap.into_raw())?;
-                msg.encode()
+                CommunityMessage::v1_trap(community.clone(), trap.into_raw())?.encode()
             }
-            Version::V2c => {
-                let msg = CommunityMessage::new(
-                    CommunityVersion::V2c,
-                    sink.community.clone(),
-                    pdu.as_raw().clone(),
-                )?;
-                msg.encode()
-            }
-            Version::V3 => {
-                let security = sink.v3_security.as_ref().ok_or_else(|| {
-                    Error::Config("V3 security not configured for trap sink".into()).boxed()
-                })?;
-
+            NotificationCredentials::Community {
+                version: CommunityVersion::V2c,
+                community,
+            } => CommunityMessage::new(
+                CommunityVersion::V2c,
+                community.clone(),
+                pdu.as_raw().clone(),
+            )?
+            .encode(),
+            NotificationCredentials::V3 { trap, .. } => {
+                let security = &trap.as_ref().expect("configured Trap operation").0;
                 let engine = &self.inner.state.local_engine;
-                sink.ensure_keys_derived(engine.engine_id())?;
-                let derived = sink.derived_keys.read().map_err(|_| {
-                    Error::Config("trap sink derived_keys lock poisoned".into()).boxed()
-                })?;
+                let derived = security
+                    .derive_keys_inner(engine.engine_id())
+                    .map_err(|error| Error::Config(error.to_string().into()).boxed())?;
 
                 let (engine_boots, engine_time) = engine.current_boots_time()?;
 
@@ -1055,7 +1172,7 @@ impl super::Agent {
                     engine_boots,
                     engine_time,
                     security,
-                    derived.as_ref(),
+                    Some(&derived),
                     engine.salt_counter().as_deref(),
                     engine.des_salt_state().as_ref(),
                     Some(engine_boots),
@@ -1117,40 +1234,33 @@ impl super::Agent {
         &self,
         id: NotificationSinkId,
         peer: impl Into<BuiltinTransport>,
-        auth: impl Into<Auth>,
+        mut credentials: NotificationCredentials,
     ) -> Result<NotificationPeer> {
         self.ensure_notification_active()?;
-        let mut auth = auth.into();
-        if let Auth::Usm(security) = &mut auth {
-            security
-                .validate_and_precompute()
-                .map_err(|e| Error::Config(e.to_string().into()).boxed())?;
-            if self
-                .inner
-                .state
-                .local_engine
-                .inner
-                .authoritative_engine
-                .is_none()
-            {
+        let local_engine = &self.inner.state.local_engine;
+        credentials.validate(local_engine.engine_id())?;
+        if credentials.is_v3() {
+            if local_engine.authoritative_engine().is_none() {
                 return Err(Error::Config(
                     "authoritative engine state is required for SNMPv3 notification originators"
                         .into(),
                 )
                 .boxed());
             }
-            if security
-                .priv_protocol()
-                .is_some_and(crate::PrivProtocol::is_des_family)
-                && self.inner.state.local_engine.des_salt_state().is_none()
-            {
-                return Err(Error::Config(
-                    "durable DES sender state is required for DES/3DES notifications".into(),
-                )
-                .boxed());
+            if credentials.uses_privacy(crate::PrivProtocol::is_des_family) {
+                let (boots, _) = local_engine.current_boots_time()?;
+                if local_engine
+                    .des_salt_state()
+                    .is_none_or(|state| state.engine_boots() != boots)
+                {
+                    return Err(Error::Config(
+                        "durable DES sender state must match the local engine boots".into(),
+                    )
+                    .boxed());
+                }
             }
-            if security.priv_protocol().is_some_and(|p| !p.is_des_family())
-                && self.inner.state.local_engine.salt_counter().is_none()
+            if credentials.uses_privacy(|p| !p.is_des_family())
+                && local_engine.salt_counter().is_none()
             {
                 return Err(Error::Config(
                     "configure an AES USM role before preparing an AES notification originator"
@@ -1165,7 +1275,7 @@ impl super::Agent {
                 0,
                 id,
                 peer.into(),
-                auth,
+                credentials,
                 self.inner.trap_send_timeout,
                 self.inner.inform_timeout,
                 self.inner.inform_retry.clone(),
@@ -1217,20 +1327,38 @@ impl NotificationPeer {
 
 #[cfg(test)]
 mod tests {
+    use super::{NotificationCredentials, NotificationUsm};
     use super::{
         NotificationOperation, NotificationSendStream, NotificationSinkId, PendingSinkOutcome,
         SinkOutcome, SinkSkipReason, SinkStatus, TrapSink,
     };
     use crate::agent::{Agent, VacmSecurityModel};
     use crate::handler::SecurityModel;
-    use crate::{Auth, Error, SecurityLevel, Value, VarBind, oid};
     #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
     use crate::{AuthProtocol, PrivProtocol};
+    use crate::{Error, SecurityLevel, Value, VarBind, oid};
     use bytes::Bytes;
     use futures_util::stream::FuturesUnordered;
     use std::sync::Arc;
 
-    async fn test_sink(auth: impl Into<Auth>) -> TrapSink {
+    fn trap_credentials(config: crate::UsmConfig, engine: &[u8]) -> NotificationCredentials {
+        let user = fixture_usm(config, engine);
+        NotificationCredentials::v3(Some(user), None)
+    }
+
+    fn fixture_usm(config: crate::UsmConfig, engine: &[u8]) -> NotificationUsm {
+        let user = if config.security_level() == SecurityLevel::NoAuthNoPriv {
+            NotificationUsm::no_auth(config.username().clone())
+        } else {
+            NotificationUsm::localized(
+                config.username().clone(),
+                config.provision_localized_keys(engine.to_vec()).unwrap(),
+            )
+        };
+        user.context_name(config.configured_context_name().clone())
+    }
+
+    async fn test_sink(credentials: NotificationCredentials) -> TrapSink {
         TrapSink::new(
             0,
             NotificationSinkId::new("test-sink").unwrap(),
@@ -1244,7 +1372,7 @@ mod tests {
                 .handle("127.0.0.1:9".parse().unwrap())
                 .unwrap()
                 .into(),
-            auth.into(),
+            credentials,
             crate::client::DEFAULT_SEND_TIMEOUT,
             std::time::Duration::from_millis(10),
             crate::client::Retry::default(),
@@ -1273,7 +1401,7 @@ mod tests {
             .notification_sink(
                 NotificationSinkId::new("des-sink").unwrap(),
                 crate::NotificationTarget::shared_udp(0, "127.0.0.1:9"),
-                auth,
+                trap_credentials(auth, b"agent-engine"),
             )
             .allow_all_access()
             .prepare()
@@ -1313,13 +1441,14 @@ mod tests {
             .bind("127.0.0.1:0")
             .authoritative_engine(receiver_engine)
             .des_salt_state(receiver_des_state)
-            .usm_user("informuser", |user| {
-                user.auth_priv(
+            .usm_user("informuser", |u| {
+                u.auth_priv(
                     AuthProtocol::Sha1,
                     b"auth-password",
                     PrivProtocol::Des,
                     b"priv-password",
-                )
+                )?
+                .localize("receiver-inform-health")
             })
             .unwrap()
             .admit_all_notifications()
@@ -1356,7 +1485,10 @@ mod tests {
             .notification_sink(
                 NotificationSinkId::new("des-inform").unwrap(),
                 crate::NotificationTarget::shared_udp(0, receiver_addr.to_string()),
-                sink_auth,
+                NotificationCredentials::v3(
+                    None,
+                    Some(fixture_usm(sink_auth, b"receiver-inform-health")),
+                ),
             )
             .inform_timeout(std::time::Duration::from_secs(1))
             .inform_retry(crate::Retry::none())
@@ -1418,13 +1550,14 @@ mod tests {
             .bind("127.0.0.1:0")
             .authoritative_engine(receiver_engine)
             .des_salt_state(receiver_des)
-            .usm_user("user", |user| {
-                user.auth_priv(
+            .usm_user("user", |u| {
+                u.auth_priv(
                     AuthProtocol::Sha1,
                     b"authentication",
                     PrivProtocol::Des,
                     b"privacy-password",
-                )
+                )?
+                .localize("cached-inform-receiver")
             })
             .unwrap()
             .admit_all_notifications()
@@ -1450,7 +1583,10 @@ mod tests {
             .notification_sink(
                 NotificationSinkId::new("cached-des").unwrap(),
                 crate::NotificationTarget::shared_udp(0, receiver.local_addr().to_string()),
-                auth,
+                NotificationCredentials::v3(
+                    None,
+                    Some(fixture_usm(auth, b"cached-inform-receiver")),
+                ),
             )
             .inform_timeout(std::time::Duration::from_secs(1))
             .inform_retry(crate::Retry::none())
@@ -1572,41 +1708,59 @@ mod tests {
         let trap_oid = oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1);
 
         assert!(agent.notification_allowed(
-            &test_sink(Auth::v1("v1-community")).await,
+            &test_sink(NotificationCredentials::v1("v1-community")).await,
             &trap_oid,
-            &[]
+            &[],
+            false
         ));
         assert!(agent.notification_allowed(
-            &test_sink(Auth::v2c("v2-community")).await,
+            &test_sink(NotificationCredentials::v2c("v2-community")).await,
             &trap_oid,
-            &[]
-        ));
-        assert!(agent.notification_allowed(
-            &test_sink(crate::UsmConfig::new("context-user").context_name("tenant/blue"),).await,
-            &trap_oid,
-            &[]
-        ));
-        assert!(!agent.notification_allowed(
-            &test_sink(crate::UsmConfig::new("context-user").context_name("tenant/red"),).await,
-            &trap_oid,
-            &[]
+            &[],
+            false
         ));
         assert!(
+            agent.notification_allowed(
+                &test_sink(trap_credentials(
+                    crate::UsmConfig::new("context-user").context_name("tenant/blue"),
+                    b"test-local-engine"
+                ),)
+                .await,
+                &trap_oid,
+                &[],
+                false
+            )
+        );
+        assert!(
             !agent.notification_allowed(
-                &test_sink(
+                &test_sink(trap_credentials(
+                    crate::UsmConfig::new("context-user").context_name("tenant/red"),
+                    b"test-local-engine"
+                ),)
+                .await,
+                &trap_oid,
+                &[],
+                false
+            )
+        );
+        assert!(
+            !agent.notification_allowed(
+                &test_sink(trap_credentials(
                     crate::UsmConfig::new("security-user")
                         .auth(AuthProtocol::Sha256, "auth-password")
                         .unwrap()
-                        .context_name("secure")
-                )
+                        .context_name("secure"),
+                    b"test-local-engine"
+                ))
                 .await,
                 &trap_oid,
-                &[]
+                &[],
+                false
             )
         );
         assert!(
             agent.notification_allowed(
-                &test_sink(
+                &test_sink(trap_credentials(
                     crate::UsmConfig::new("security-user")
                         .auth_priv(
                             AuthProtocol::Sha256,
@@ -1615,11 +1769,13 @@ mod tests {
                             "privacy-password",
                         )
                         .unwrap()
-                        .context_name("secure")
-                )
+                        .context_name("secure"),
+                    b"test-local-engine"
+                ))
                 .await,
                 &trap_oid,
-                &[]
+                &[],
+                false
             )
         );
     }
@@ -1675,34 +1831,40 @@ mod tests {
         let extra = VarBind::new(denied_extra, Value::Integer(1));
 
         assert!(!agent.notification_allowed(
-            &test_sink(Auth::v2c("trap-denied")).await,
+            &test_sink(NotificationCredentials::v2c("trap-denied")).await,
             &denied_trap,
-            &[]
+            &[],
+            false
         ));
         assert!(!agent.notification_allowed(
-            &test_sink(Auth::v2c("extra-denied")).await,
+            &test_sink(NotificationCredentials::v2c("extra-denied")).await,
             &allowed_trap,
-            &[extra]
+            &[extra],
+            false
         ));
         assert!(!agent.notification_allowed(
-            &test_sink(Auth::v2c("missing")).await,
+            &test_sink(NotificationCredentials::v2c("missing")).await,
             &allowed_trap,
-            &[]
+            &[],
+            false
         ));
         assert!(!agent.notification_allowed(
-            &test_sink(Auth::v2c("empty")).await,
+            &test_sink(NotificationCredentials::v2c("empty")).await,
             &allowed_trap,
-            &[]
+            &[],
+            false
         ));
         assert!(!agent.notification_allowed(
-            &test_sink(Auth::v2c("no-access")).await,
+            &test_sink(NotificationCredentials::v2c("no-access")).await,
             &allowed_trap,
-            &[]
+            &[],
+            false
         ));
         assert!(!agent.notification_allowed(
-            &test_sink(Auth::v2c("no-group")).await,
+            &test_sink(NotificationCredentials::v2c("no-group")).await,
             &allowed_trap,
-            &[]
+            &[],
+            false
         ));
     }
 
@@ -1732,14 +1894,16 @@ mod tests {
         let extra = VarBind::new(extra_oid, Value::Integer(1));
 
         assert!(agent.notification_allowed(
-            &test_sink(Auth::v1("v1")).await,
+            &test_sink(NotificationCredentials::v1("v1")).await,
             &trap_oid,
-            std::slice::from_ref(&extra)
+            std::slice::from_ref(&extra),
+            false
         ));
         assert!(!agent.notification_allowed(
-            &test_sink(Auth::v2c("v2")).await,
+            &test_sink(NotificationCredentials::v2c("v2")).await,
             &trap_oid,
-            &[extra]
+            &[extra],
+            false
         ));
     }
 
@@ -1753,9 +1917,10 @@ mod tests {
             .unwrap()
             .into_parts();
         assert!(permissive.notification_allowed(
-            &test_sink(Auth::v2c("unmapped")).await,
+            &test_sink(NotificationCredentials::v2c("unmapped")).await,
             &trap_oid,
-            &[VarBind::new(oid!(9, 9), Value::Integer(1))]
+            &[VarBind::new(oid!(9, 9), Value::Integer(1))],
+            false
         ));
 
         let (mixed, _runner, _) = Agent::builder()
@@ -1763,12 +1928,12 @@ mod tests {
             .notification_sink(
                 NotificationSinkId::new("allowed").unwrap(),
                 crate::NotificationTarget::shared_udp(0, "127.0.0.1:9"),
-                Auth::v2c("allowed"),
+                crate::NotificationCredentials::v2c("allowed"),
             )
             .notification_sink(
                 NotificationSinkId::new("denied").unwrap(),
                 crate::NotificationTarget::shared_udp(0, "127.0.0.1:9"),
-                Auth::v2c("denied"),
+                crate::NotificationCredentials::v2c("denied"),
             )
             .vacm(|v| {
                 v.group("allowed", SecurityModel::V2c, "allowed")
@@ -1804,7 +1969,7 @@ mod tests {
             .notification_sink(
                 NotificationSinkId::new("denied").unwrap(),
                 crate::NotificationTarget::shared_udp(0, "127.0.0.1:9"),
-                Auth::v2c("denied"),
+                crate::NotificationCredentials::v2c("denied"),
             )
             .vacm(|v| {
                 v.group("denied", SecurityModel::V2c, "denied")
@@ -1831,7 +1996,7 @@ mod tests {
             .notification_sink(
                 NotificationSinkId::new("denied-v1").unwrap(),
                 crate::NotificationTarget::shared_udp(0, "127.0.0.1:9"),
-                Auth::v1("denied"),
+                crate::NotificationCredentials::v1("denied"),
             )
             .vacm(|v| v)
             .prepare()
@@ -1853,7 +2018,7 @@ mod tests {
             .notification_sink(
                 NotificationSinkId::new("public").unwrap(),
                 crate::NotificationTarget::shared_udp(0, "127.0.0.1:9"),
-                Auth::v2c("public"),
+                crate::NotificationCredentials::v2c("public"),
             )
             .allow_all_access()
             .prepare()
@@ -1887,7 +2052,7 @@ mod tests {
             .notification_sink(
                 NotificationSinkId::new("lazy").unwrap(),
                 crate::NotificationTarget::shared_udp(0, "127.0.0.1:9"),
-                Auth::v1("public"),
+                crate::NotificationCredentials::v1("public"),
             )
             .prepare()
             .await
@@ -1915,7 +2080,7 @@ mod tests {
             builder = builder.notification_sink(
                 NotificationSinkId::new(format!("sink-{index}")).unwrap(),
                 crate::NotificationTarget::shared_udp(0, format!("127.0.0.1:{}", 20_000 + index)),
-                Auth::v2c("public"),
+                crate::NotificationCredentials::v2c("public"),
             );
         }
         let (agent, _runner, _) = builder.prepare().await.unwrap().into_parts();
@@ -1949,7 +2114,9 @@ mod tests {
             .into_parts();
         let pending = FuturesUnordered::new();
         for (index, delay) in [(0, 20), (1, 1)] {
-            let mut sink = test_sink(Auth::v2c("public")).await.summary;
+            let mut sink = test_sink(NotificationCredentials::v2c("public"))
+                .await
+                .summary;
             sink.index = index;
             pending.push(Box::pin(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(delay)).await;

@@ -432,17 +432,22 @@ async fn v3_udp_tcp_manual_ack_retains_captured_credentials_at_every_security_le
             async_snmp::SecurityLevel::AuthNoPriv,
             async_snmp::SecurityLevel::AuthPriv,
         ] {
-            let context = async_snmp::UsmSecurityContext::new([async_snmp::UsmUserEntry::new(
-                async_snmp::UsmUser::new("user")
-                    .auth_priv(
-                        async_snmp::AuthProtocol::Sha256,
-                        b"authentication-password",
-                        async_snmp::PrivProtocol::Aes128,
-                        b"privacy-password",
-                    )
-                    .unwrap(),
-            )])
-            .unwrap();
+            let context =
+                async_snmp::UsmSecurityContext::new([async_snmp::UsmUserEntry::for_engine(
+                    "manual-security-engine",
+                    async_snmp::UsmUser::new("user")
+                        .auth_priv(
+                            async_snmp::AuthProtocol::Sha256,
+                            b"authentication-password",
+                            async_snmp::PrivProtocol::Aes128,
+                            b"privacy-password",
+                        )
+                        .unwrap()
+                        .localize("manual-security-engine")
+                        .unwrap(),
+                )
+                .unwrap()])
+                .unwrap();
             let engine = AuthoritativeEngine::install(b"manual-security-engine".as_slice(), |_| {
                 Ok::<_, Infallible>(())
             })
@@ -598,18 +603,27 @@ async fn manual_des_receives_before_sender_state_is_installed_and_encodes_on_com
         Ok::<_, Infallible>(())
     })
     .unwrap();
+    let config = async_snmp::UsmConfig::new("user")
+        .auth_priv(
+            async_snmp::AuthProtocol::Sha256,
+            b"authentication-password",
+            async_snmp::PrivProtocol::Des,
+            b"privacy-password",
+        )
+        .unwrap();
+    let provision = |config: &async_snmp::UsmConfig| {
+        async_snmp::UsmUserEntry::localized(
+            "user",
+            config
+                .provision_localized_keys("manual-des-receiver")
+                .unwrap(),
+        )
+    };
+    let context = async_snmp::UsmSecurityContext::new([provision(&config)]).unwrap();
     let mut receiver = manual()
         .bind("127.0.0.1:0")
         .authoritative_engine(engine)
-        .usm_user("user", |user| {
-            user.auth_priv(
-                async_snmp::AuthProtocol::Sha256,
-                b"authentication-password",
-                async_snmp::PrivProtocol::Des,
-                b"privacy-password",
-            )
-        })
-        .unwrap()
+        .security_context(context.clone())
         .admit_all_notifications()
         .spawn()
         .await
@@ -624,10 +638,10 @@ async fn manual_des_receives_before_sender_state_is_installed_and_encodes_on_com
             async_snmp::DesSaltState::install(|_| Ok::<_, Infallible>(())).unwrap(),
         ))
         .unwrap();
-    let config = async_snmp::UsmConfig::new("user")
+    let replacement = async_snmp::UsmConfig::new("user")
         .auth_priv(
             async_snmp::AuthProtocol::Sha256,
-            b"authentication-password",
+            b"replacement-password",
             async_snmp::PrivProtocol::Des,
             b"privacy-password",
         )
@@ -650,12 +664,14 @@ async fn manual_des_receives_before_sender_state_is_installed_and_encodes_on_com
             .await
             .is_err()
     );
+    assert!(context.replace_users([provision(&replacement)]).is_err());
     receiver
         .local_engine()
         .set_des_salt_state(Some(
             async_snmp::DesSaltState::install(|_| Ok::<_, Infallible>(())).unwrap(),
         ))
         .unwrap();
+    context.replace_users([provision(&replacement)]).unwrap();
     assert!(matches!(token.acknowledge().await, InformAckOutcome::Sent));
     send.await.unwrap().unwrap();
     receiver.shutdown().await.unwrap();

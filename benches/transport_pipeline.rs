@@ -58,6 +58,7 @@ fn secure_builder(engine_id: &[u8]) -> async_snmp::agent::AgentBuilder {
                 PrivProtocol::Aes128,
                 PRIV_PASSWORD,
             )
+            .and_then(|user| user.localize(engine_id.to_vec()))
         })
         .unwrap()
         .allow_all_access()

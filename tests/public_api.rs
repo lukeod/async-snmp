@@ -788,7 +788,7 @@ fn notification_sink_identity_types_are_public() {
     let builder: AgentBuilder = Agent::builder().notification_sink(
         from_str,
         async_snmp::NotificationTarget::shared_udp(0, "127.0.0.1:162"),
-        async_snmp::Auth::v2c("public"),
+        async_snmp::NotificationCredentials::v2c("public"),
     );
     drop(builder);
     let _: Option<NotificationSinkSummary> = None;

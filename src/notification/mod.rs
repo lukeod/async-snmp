@@ -126,14 +126,15 @@
 //! })?;
 //! let mut receiver = NotificationReceiver::builder()
 //!     .bind("0.0.0.0:1162")
-//!     .authoritative_engine(engine)
+//!     .authoritative_engine(engine.clone())
 //!     .usm_user("informuser", |u| {
 //!         u.auth_priv(
 //!             AuthProtocol::Sha1,
 //!             b"authpass123",
 //!             PrivProtocol::Aes128,
 //!             b"privpass123",
-//!         )
+//!         )?
+//!         .localize(engine.engine_id().to_vec())
 //!     }).unwrap()
 //!     .admission_policy(|notification| {
 //!         if notification.security_level >= Some(SecurityLevel::AuthNoPriv) {
@@ -218,6 +219,7 @@
 //!     .bind("0.0.0.0:1162")
 //!     .authoritative_engine(engine)
 //!     .communities(["public", "monitor"]) // gates v1/v2c
+//!     .discover_trap_engines(true)
 //!     .usm_user("trapuser", |u| {          // gates v3
 //!         u.auth_priv(
 //!             AuthProtocol::Sha1,
@@ -774,6 +776,7 @@ pub struct NotificationReceiverBuilder {
     bind_explicit: bool,
     socket: Option<UdpSocket>,
     usm_users: HashMap<Bytes, UsmUser>,
+    discover_trap_engines: Option<bool>,
     security_context: Option<crate::UsmSecurityContext>,
     local_engine: Option<crate::LocalEngine>,
     authoritative_engine: Option<AuthoritativeEngine>,
@@ -889,6 +892,7 @@ impl NotificationReceiverBuilder {
             bind_explicit: false,
             socket: None,
             usm_users: HashMap::new(),
+            discover_trap_engines: None,
             security_context: None,
             local_engine: None,
             authoritative_engine: None,
@@ -1088,14 +1092,34 @@ impl NotificationReceiverBuilder {
         self.try_admission_policy(AdmitAllNotifications)
     }
 
+    /// Enable a managing receiver to authenticate previously unknown remote engines.
+    ///
+    /// This mode permits password or master-key defaults for remote-authoritative
+    /// Traps and uses a bounded engine discovery cache. Authenticated Informs
+    /// always require an exact credential provisioned for the receiver's engine.
+    /// Discovery defaults to disabled for users added with [`Self::usm_user`].
+    /// A shared [`Self::security_context`] supplies its own discovery setting.
+    /// If this method is called, its value must match the context.
+    /// Receivers attached to an agent require discovery to be disabled.
+    pub fn discover_trap_engines(mut self, enabled: bool) -> Self {
+        self.discover_trap_engines = Some(enabled);
+        self
+    }
+
     /// Add a USM user for V3 processing.
+    ///
+    /// The user returned by `configure` must have the supplied `username`.
     ///
     /// Adding any user requires a persisted [`AuthoritativeEngine`] and an
     /// explicit [`admission_policy`](Self::admission_policy),
     /// [`try_admission_policy`](Self::try_admission_policy), or
     /// [`admit_all_notifications`](Self::admit_all_notifications) before
     /// [`prepare`](Self::prepare), because this receiver is authoritative for V3
-    /// Inform exchanges.
+    /// Inform exchanges. Use final keys bound to the receiver for Informs
+    /// and to the remote authoritative engine for Traps. A managing receiver
+    /// may use password or master key defaults for remote-authoritative Traps
+    /// when [discovery is enabled](Self::discover_trap_engines).
+    /// For multiple IDs sharing a username use [`Self::security_context`].
     ///
     /// # Example
     ///
@@ -1111,6 +1135,7 @@ impl NotificationReceiverBuilder {
     /// })?;
     /// let mut receiver = NotificationReceiver::builder()
     ///     .bind("0.0.0.0:162")
+    ///     .discover_trap_engines(true)
     ///     .authoritative_engine(engine)
     ///     .usm_user("trapuser", |u| {
     ///         u.auth_priv(
@@ -1141,7 +1166,7 @@ impl NotificationReceiverBuilder {
         F: FnOnce(UsmUser) -> crate::CryptoResult<UsmUser>,
     {
         let username_bytes: Bytes = username.into();
-        let config = configure(UsmUser::new(username_bytes.clone()))?;
+        let config = UsmUser::configure_for_registration(&username_bytes, configure)?;
         self.usm_users.insert(username_bytes, config);
         Ok(self)
     }
@@ -1229,6 +1254,8 @@ impl NotificationReceiverBuilder {
     /// Conflicts with separately configured `usm_user` entries. An explicit
     /// context requires persisted local engine state and an admission policy
     /// even when initially empty, including across later user replacement.
+    /// The context determines whether remote Trap engine discovery is enabled.
+    /// An explicit [`Self::discover_trap_engines`] setting must agree with it.
     #[must_use]
     pub fn security_context(mut self, context: crate::UsmSecurityContext) -> Self {
         self.security_context = Some(context);
@@ -1299,6 +1326,35 @@ impl NotificationReceiverBuilder {
             )
             .boxed());
         }
+        let discover_trap_engines = match &self.security_context {
+            Some(context) => {
+                let enabled = context.trap_engine_discovery_enabled();
+                if self
+                    .discover_trap_engines
+                    .is_some_and(|value| value != enabled)
+                {
+                    return Err(Error::Config(
+                        "discover_trap_engines conflicts with security_context configuration"
+                            .into(),
+                    )
+                    .boxed());
+                }
+                enabled
+            }
+            None => self.discover_trap_engines.unwrap_or(false),
+        };
+        if !discover_trap_engines
+            && self
+                .usm_users
+                .values()
+                .any(|user| user.auth_protocol().is_some() && user.localized_engine_id().is_none())
+        {
+            return Err(Error::Config(
+                "managed notification users require exact engine-bound localized keys".into(),
+            )
+            .boxed());
+        }
+
         let security_context_required =
             self.security_context.is_some() || !self.usm_users.is_empty();
         self.role.validate_queue_and_processing()?;
@@ -1328,6 +1384,10 @@ impl NotificationReceiverBuilder {
             self.des_salt_state = engine.des_salt_state();
         }
 
+        let local_id = self
+            .authoritative_engine
+            .as_ref()
+            .map_or(&[][..], |engine| engine.engine_id());
         let context_users = self
             .security_context
             .as_ref()
@@ -1335,7 +1395,12 @@ impl NotificationReceiverBuilder {
         let uses_des = self
             .usm_users
             .values()
-            .chain(context_users.iter().flat_map(|users| users.values()))
+            .filter(|user| user.localized_engine_id() == Some(local_id))
+            .chain(
+                context_users
+                    .iter()
+                    .flat_map(|users| users.local_values(local_id)),
+            )
             .any(|security| {
                 security
                     .priv_protocol()
@@ -1344,7 +1409,12 @@ impl NotificationReceiverBuilder {
         let uses_aes = self
             .usm_users
             .values()
-            .chain(context_users.iter().flat_map(|users| users.values()))
+            .filter(|user| user.localized_engine_id() == Some(local_id))
+            .chain(
+                context_users
+                    .iter()
+                    .flat_map(|users| users.local_values(local_id)),
+            )
             .any(|security| {
                 security
                     .priv_protocol()
@@ -1430,10 +1500,10 @@ impl NotificationReceiverBuilder {
             engine_id,
             engine_boots,
         } = validated_usm.prepare(generate_engine_id)?;
-        let security_context = self
-            .security_context
-            .take()
-            .unwrap_or_else(|| crate::UsmSecurityContext::from_prepared(usm_users));
+        let security_context = match self.security_context.take() {
+            Some(context) => context,
+            None => crate::UsmSecurityContext::from_prepared(usm_users, discover_trap_engines)?,
+        };
         let local_engine = match self.local_engine.take() {
             Some(engine) => {
                 if uses_aes {
@@ -1449,6 +1519,11 @@ impl NotificationReceiverBuilder {
                 self.des_salt_state.take(),
             ),
         };
+        let security_context = security_context.attach(
+            &local_engine,
+            role.0.acknowledgement_mode == InformAcknowledgementMode::ApplicationControlled,
+            true,
+        )?;
         let capacity_registration =
             crate::transport::listener::PreparedListener::register_receive_capacities(
                 &mut listeners,
@@ -1478,6 +1553,12 @@ impl NotificationReceiverBuilder {
     #[cfg(feature = "agent")]
     pub(crate) fn validate_attached(self, has_users: bool) -> Result<ValidatedNotificationRole> {
         self.role.validate_acknowledgement()?;
+        if self.discover_trap_engines == Some(true) {
+            return Err(Error::Config(
+                "discover_trap_engines cannot be enabled on a receiver attached to an agent".into(),
+            )
+            .boxed());
+        }
         if self.socket.is_some()
             || self.network_explicit
             || !self.listeners.is_empty()
@@ -1773,6 +1854,7 @@ impl Notification {
 /// let mut receiver = NotificationReceiver::builder()
 ///     .bind("0.0.0.0:162")
 ///     .authoritative_engine(engine)
+///     .discover_trap_engines(true)
 ///     .usm_user("trapuser", |u| {
 ///         u.auth(AuthProtocol::Sha1, b"authpassword")
 ///     }).unwrap()
@@ -2349,6 +2431,7 @@ mod tests {
                     .remote_engines()
                     .lock()
                     .unwrap()
+                    .discovered
                     .is_empty()
             );
             assert_eq!(
@@ -2479,6 +2562,7 @@ mod tests {
     async fn configured_engine_id_avoids_engine_id_entropy() {
         let configured_engine_id = b"receiver-engine";
         let receiver = NotificationReceiver::builder()
+            .discover_trap_engines(true)
             .bind("127.0.0.1:0")
             .engine_id(configured_engine_id.to_vec())
             .prepare_with_engine_id_generator(|| panic!("engine ID generator must not be called"))
@@ -2650,7 +2734,8 @@ mod tests {
             .bind("127.0.0.1:0")
             .authoritative_engine(engine.clone())
             .usm_user("informuser", |user| {
-                user.auth(AuthProtocol::Sha1, b"authpass12345678")
+                user.auth(AuthProtocol::Sha1, b"authpass12345678")?
+                    .localize(engine.engine_id().to_vec())
             })
             .unwrap()
             .admit_all_notifications()
@@ -2709,6 +2794,7 @@ mod tests {
         })
         .unwrap();
         let receiver = NotificationReceiver::builder()
+            .discover_trap_engines(true)
             .bind("127.0.0.1:0")
             .authoritative_engine(engine.clone())
             .usm_user("informuser", Ok)
@@ -3177,6 +3263,7 @@ mod tests {
     #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
     async fn remote_trap_receiver() -> RunningNotificationReceiver {
         NotificationReceiver::builder()
+            .discover_trap_engines(true)
             .bind("127.0.0.1:0")
             .engine_id(b"my-receiver-engine".to_vec())
             .engine_boots(1)
@@ -3255,6 +3342,7 @@ mod tests {
     #[tokio::test]
     async fn receiver_policy_drops_lower_level_trap() {
         let receiver = NotificationReceiver::builder()
+            .discover_trap_engines(true)
             .bind("127.0.0.1:0")
             .engine_id(b"my-receiver-engine".to_vec())
             .engine_boots(1)
@@ -3285,6 +3373,53 @@ mod tests {
 
     #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
     #[tokio::test]
+    async fn managing_trap_default_cannot_authenticate_local_informs() {
+        let id = "local-inform-engine";
+        let user = UsmUser::new("informuser")
+            .auth(AuthProtocol::Sha1, b"authpass12345678")
+            .unwrap();
+        let context = crate::UsmSecurityContext::with_remote_engine_limit(
+            [crate::UsmUserEntry::new(user.clone())],
+            1,
+        )
+        .unwrap();
+        let receiver = NotificationReceiver::builder()
+            .bind("127.0.0.1:0")
+            .engine_id(id.as_bytes().to_vec())
+            .engine_boots(1)
+            .security_context(context.clone())
+            .admit_all_notifications()
+            .spawn()
+            .await
+            .unwrap();
+        let source = "127.0.0.1:9999".parse().unwrap();
+        let inform = build_authed_v3_inform(
+            id.as_bytes(),
+            1,
+            0,
+            b"informuser",
+            b"authpass12345678",
+            AuthProtocol::Sha1,
+        );
+        assert!(
+            receiver
+                .handle_v3(inform.clone(), source)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(receiver.usm_unknown_usernames(), 1);
+        context
+            .replace_users([
+                crate::UsmUserEntry::new(user.clone()),
+                crate::UsmUserEntry::for_engine(id, user.localize(id).unwrap()).unwrap(),
+            ])
+            .unwrap();
+        assert!(receiver.handle_v3(inform, source).await.unwrap().is_some());
+    }
+
+    #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
+    #[tokio::test]
     async fn admission_policy_rejects_lower_security_v3_inform_before_sizing() {
         let engine_id = b"my-receiver-engine".to_vec();
         let message = build_noauth_v3_inform(&engine_id, b"informuser");
@@ -3297,7 +3432,8 @@ mod tests {
                 .engine_id(engine_id.clone())
                 .engine_boots(1)
                 .usm_user("informuser", |user| {
-                    user.auth(AuthProtocol::Sha1, b"authpass12345678")
+                    user.auth(AuthProtocol::Sha1, b"authpass12345678")?
+                        .localize(engine_id.clone())
                 })
                 .unwrap()
                 .admission_policy(move |notification: &NotificationAdmissionInfo<'_>| {
@@ -3399,9 +3535,13 @@ mod tests {
                 let updated_at = state
                     .last_authenticated_update_at()
                     .expect("dummy state has authenticated time");
-                engines.insert(id, state, updated_at);
+                engines.discovered.insert(
+                    id,
+                    Arc::new(std::sync::Mutex::new(Some(state))),
+                    updated_at,
+                );
             }
-            assert_eq!(engines.len(), MAX_REMOTE_ENGINES);
+            assert_eq!(engines.discovered.len(), MAX_REMOTE_ENGINES);
         }
 
         // An authenticated trap under a not-yet-seen engine ID is accepted.
@@ -3418,9 +3558,17 @@ mod tests {
             .remote_engines()
             .lock()
             .unwrap();
-        assert_eq!(engines.len(), MAX_REMOTE_ENGINES);
-        assert!(engines.contains_key(&Bytes::from_static(b"fresh-remote-engine")));
-        assert!(!engines.contains_key(&Bytes::from_static(b"dummy-engine-0")));
+        assert_eq!(engines.discovered.len(), MAX_REMOTE_ENGINES);
+        assert!(
+            engines
+                .discovered
+                .contains_key(&Bytes::from_static(b"fresh-remote-engine"))
+        );
+        assert!(
+            !engines
+                .discovered
+                .contains_key(&Bytes::from_static(b"dummy-engine-0"))
+        );
     }
 
     /// A replayed (stale) trap from a known remote engine is rejected:
@@ -3523,7 +3671,8 @@ mod tests {
             .engine_id(b"test-engine".to_vec())
             .engine_boots(1)
             .usm_user("informuser", |u| {
-                u.auth(AuthProtocol::Sha1, b"authpass12345678")
+                u.auth(AuthProtocol::Sha1, b"authpass12345678")?
+                    .localize("test-engine")
             })
             .unwrap()
             .admit_all_notifications()
@@ -3559,7 +3708,8 @@ mod tests {
             .engine_id(b"test-engine".to_vec())
             .engine_boots(1)
             .usm_user("informuser", |u| {
-                u.auth(AuthProtocol::Sha1, b"authpass12345678")
+                u.auth(AuthProtocol::Sha1, b"authpass12345678")?
+                    .localize("test-engine")
             })
             .unwrap()
             .admit_all_notifications()
@@ -3595,7 +3745,8 @@ mod tests {
             .engine_id(b"test-engine".to_vec())
             .engine_boots(1)
             .usm_user("informuser", |u| {
-                u.auth(AuthProtocol::Sha1, b"authpass12345678")
+                u.auth(AuthProtocol::Sha1, b"authpass12345678")?
+                    .localize("test-engine")
             })
             .unwrap()
             .admit_all_notifications()
@@ -3885,7 +4036,8 @@ mod tests {
             .engine_id(b"my-receiver-engine".to_vec())
             .engine_boots(1)
             .usm_user("informuser", |u| {
-                u.auth(AuthProtocol::Sha1, b"authpass12345678")
+                u.auth(AuthProtocol::Sha1, b"authpass12345678")?
+                    .localize("my-receiver-engine")
             })
             .unwrap()
             .admit_all_notifications()
@@ -3923,7 +4075,8 @@ mod tests {
             .engine_id(b"my-receiver-engine".to_vec())
             .engine_boots(1)
             .usm_user("informuser", |u| {
-                u.auth(AuthProtocol::Sha1, b"authpass12345678")
+                u.auth(AuthProtocol::Sha1, b"authpass12345678")?
+                    .localize("my-receiver-engine")
             })
             .unwrap()
             .admit_all_notifications()
@@ -3966,7 +4119,8 @@ mod tests {
             .engine_id(b"my-receiver-engine".to_vec())
             .engine_boots(1)
             .usm_user("informuser", |u| {
-                u.auth(AuthProtocol::Sha1, b"authpass12345678")
+                u.auth(AuthProtocol::Sha1, b"authpass12345678")?
+                    .localize("my-receiver-engine")
             })
             .unwrap()
             .admit_all_notifications()
@@ -4029,12 +4183,11 @@ mod tests {
     #[tokio::test]
     async fn receiver_inform_ack_rejects_des_state_after_authoritative_rollover() {
         let engine = AuthoritativeEngine::for_test(&b"receiver-engine"[..], 1);
-        engine.set_elapsed_for_test(u64::from(crate::v3::MAX_ENGINE_TIME) + 1);
         let response_des_state =
             crate::v3::DesSaltState::install(|_| Ok::<(), std::convert::Infallible>(())).unwrap();
         let receiver = NotificationReceiver::builder()
             .bind("127.0.0.1:0")
-            .authoritative_engine(engine)
+            .authoritative_engine(engine.clone())
             .des_salt_state(response_des_state.clone())
             .usm_user("informuser", |user| {
                 user.auth_priv(
@@ -4042,7 +4195,8 @@ mod tests {
                     b"auth-password",
                     crate::v3::PrivProtocol::Des,
                     b"priv-password",
-                )
+                )?
+                .localize(engine.engine_id().to_vec())
             })
             .unwrap()
             .admit_all_notifications()
@@ -4050,6 +4204,7 @@ mod tests {
             .await
             .unwrap();
 
+        engine.set_elapsed_for_test(u64::from(crate::v3::MAX_ENGINE_TIME) + 1);
         let security = crate::v3::UsmConfig::new("informuser")
             .auth_priv(
                 AuthProtocol::Sha1,
@@ -4181,7 +4336,13 @@ mod tests {
                 let receiver = NotificationReceiver::builder()
                     .bind("127.0.0.1:0")
                     .authoritative_engine(AuthoritativeEngine::for_test(engine_id.clone(), 1))
-                    .usm_user(username.clone(), move |_| Ok(config))
+                    .usm_user(username.clone(), |_| {
+                        if config.auth_protocol().is_some() {
+                            config.localize(engine_id.clone())
+                        } else {
+                            Ok(config)
+                        }
+                    })
                     .unwrap()
                     .admission_policy(move |notification: &NotificationAdmissionInfo<'_>| {
                         assert_eq!(notification.version, Version::V3);
@@ -4282,7 +4443,8 @@ mod tests {
             .engine_id(b"my-receiver-engine".to_vec())
             .engine_boots(7)
             .usm_user("informuser", |u| {
-                u.auth(AuthProtocol::Sha1, b"authpass12345678")
+                u.auth(AuthProtocol::Sha1, b"authpass12345678")?
+                    .localize("my-receiver-engine")
             })
             .unwrap()
             .admit_all_notifications()
@@ -4405,6 +4567,7 @@ mod tests {
         let policy_calls = Arc::new(AtomicU32::new(0));
         let policy_calls_for_receiver = Arc::clone(&policy_calls);
         let receiver = NotificationReceiver::builder()
+            .discover_trap_engines(true)
             .bind("127.0.0.1:0")
             .engine_id(b"my-receiver-engine".to_vec())
             .engine_boots(1)
@@ -4497,7 +4660,8 @@ mod tests {
             .engine_id(b"test-engine".to_vec())
             .engine_boots(1)
             .usm_user("informuser", |u| {
-                u.auth(AuthProtocol::Sha1, b"authpass12345678")
+                u.auth(AuthProtocol::Sha1, b"authpass12345678")?
+                    .localize("test-engine")
             })
             .unwrap()
             .admit_all_notifications()
@@ -4664,7 +4828,8 @@ mod tests {
                     b"authpass12345678",
                     crate::v3::PrivProtocol::Aes128,
                     b"privpass12345678",
-                )
+                )?
+                .localize("remote-sender-engine")
             })
             .unwrap()
             .admission_policy(move |_: &NotificationAdmissionInfo<'_>| {
@@ -4721,7 +4886,8 @@ mod tests {
             .engine_id(b"test-engine".to_vec())
             .engine_boots(1)
             .usm_user("informuser", |u| {
-                u.auth(AuthProtocol::Sha1, b"authpass12345678")
+                u.auth(AuthProtocol::Sha1, b"authpass12345678")?
+                    .localize("test-engine")
             })
             .unwrap()
             .admit_all_notifications()
@@ -4803,7 +4969,8 @@ mod tests {
             .engine_id(b"test-engine".to_vec())
             .engine_boots(MAX_ENGINE_TIME)
             .usm_user("informuser", |u| {
-                u.auth(AuthProtocol::Sha1, b"authpass12345678")
+                u.auth(AuthProtocol::Sha1, b"authpass12345678")?
+                    .localize("test-engine")
             })
             .unwrap()
             .admit_all_notifications()
@@ -4870,7 +5037,8 @@ mod tests {
             .engine_id(b"test-engine".to_vec())
             .engine_boots(1)
             .usm_user("informuser", |u| {
-                u.auth(AuthProtocol::Sha1, b"authpass12345678")
+                u.auth(AuthProtocol::Sha1, b"authpass12345678")?
+                    .localize("test-engine")
             })
             .unwrap()
             .admit_all_notifications()
@@ -5276,7 +5444,13 @@ mod tests {
             let mut receiver = NotificationReceiver::builder()
                 .bind("127.0.0.1:0")
                 .authoritative_engine(AuthoritativeEngine::for_test(engine_id.clone(), 1))
-                .usm_user(username.clone(), move |_| Ok(config))
+                .usm_user(username.clone(), |_| {
+                    if config.auth_protocol().is_some() {
+                        config.localize(engine_id.clone())
+                    } else {
+                        Ok(config)
+                    }
+                })
                 .unwrap()
                 .admit_all_notifications()
                 .spawn()
@@ -5329,7 +5503,13 @@ mod tests {
             let receiver = NotificationReceiver::builder()
                 .bind("127.0.0.1:0")
                 .authoritative_engine(AuthoritativeEngine::for_test(engine_id.clone(), 1))
-                .usm_user(username.clone(), move |_| Ok(config))
+                .usm_user(username.clone(), |_| {
+                    if config.auth_protocol().is_some() {
+                        config.localize(engine_id.clone())
+                    } else {
+                        Ok(config)
+                    }
+                })
                 .unwrap()
                 .admit_all_notifications()
                 .decode_config(crate::DecodeConfig::STRICT)
@@ -6267,8 +6447,9 @@ mod tests {
             .bind("0.0.0.0:0")
             .engine_id(b"wildcard-inform-engine".to_vec())
             .engine_boots(1)
-            .usm_user("informuser", |user| {
-                user.auth(AuthProtocol::Sha1, b"authpass12345678")
+            .usm_user("informuser", |u| {
+                u.auth(AuthProtocol::Sha1, b"authpass12345678")?
+                    .localize("wildcard-inform-engine")
             })
             .unwrap()
             .admit_all_notifications()

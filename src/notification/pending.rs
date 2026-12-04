@@ -20,6 +20,10 @@ pub enum InformAcknowledgementMode {
     #[default]
     Automatic,
     /// Deliver a pending capability for completion after application processing.
+    ///
+    /// A receiver may start with DES/3DES Inform keys and add its sender state
+    /// before completing an acknowledgment. Credential replacement still checks
+    /// that the sender state matches the local engine's boots.
     ApplicationControlled,
 }
 
@@ -841,7 +845,8 @@ mod tests {
             .pending_inform_timeout(Duration::from_secs(3))
             .authoritative_engine(engine.clone())
             .usm_user("user", |user| {
-                user.auth(crate::AuthProtocol::Sha256, b"authentication-password")
+                user.auth(crate::AuthProtocol::Sha256, b"authentication-password")?
+                    .localize(engine.engine_id().to_vec())
             })
             .unwrap()
             .admit_all_notifications()

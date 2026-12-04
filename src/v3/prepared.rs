@@ -16,6 +16,7 @@ pub(crate) struct PreparedV3 {
     pub(crate) usm: Option<DecodeOutcome<UsmSecurityParams>>,
     pub(crate) crypto: Option<PreparedCrypto>,
     pub(crate) selected_users: Option<Arc<super::security::UsmUsers>>,
+    pub(crate) remote_clock: Option<Arc<super::security::InputClock>>,
     pub(crate) client_conflict: bool,
 }
 pub(crate) struct PreparedCrypto {
@@ -67,6 +68,7 @@ impl PreparedV3 {
             usm: Some(usm),
             crypto: None,
             selected_users: None,
+            remote_clock: None,
             client_conflict: false,
         }
     }
@@ -83,6 +85,7 @@ impl PreparedV3 {
             usm: None,
             crypto: None,
             selected_users: Some(users),
+            remote_clock: None,
             client_conflict: false,
         }
     }
@@ -199,7 +202,7 @@ impl PreparedCrypto {
             (Some(a), Some(b)) => {
                 a.protocol() == b.protocol()
                     && a.crypto_backend() == b.crypto_backend()
-                    && bool::from(a.key_material().ct_eq(b.key_material()))
+                    && bool::from(a.effective_key_bytes().ct_eq(b.effective_key_bytes()))
             }
             (None, None) => true,
             _ => false,

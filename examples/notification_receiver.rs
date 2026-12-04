@@ -17,7 +17,9 @@
 //! snmptrap -v 2c -c public localhost:1162 '' SNMPv2-MIB::coldStart
 //! snmpinform -v 2c -c public localhost:1162 '' SNMPv2-MIB::coldStart
 //! snmptrap -v 3 -u trapuser -l authPriv -a SHA -A authpass123 \
-//!     -x AES -X privpass123 localhost:1163 '' SNMPv2-MIB::warmStart
+//!     -x AES -X privpass123 localhost:1163 '' .1.3.6.1.6.3.1.1.5.2
+//! snmpinform -v 3 -u readonly -l authNoPriv -a SHA-256 -A readonlypass \
+//!     localhost:1163 '' .1.3.6.1.6.3.1.1.5.1
 //! ```
 
 use async_snmp::notification::{
@@ -69,10 +71,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok::<(), std::convert::Infallible>(())
     })?;
     let authenticated_receiver = NotificationReceiver::builder()
+        .discover_trap_engines(true)
         .bind("0.0.0.0:1163")
-        .authoritative_engine(engine)
-        // Configure authentication and privacy capabilities. A keyed user also
-        // supports noAuthNoPriv, so the policy below enforces the minimum.
+        .authoritative_engine(engine.clone())
+        // Trap discovery uses a password to derive keys for each sender's engine.
         .usm_user("trapuser", |u| {
             u.auth_priv(
                 AuthProtocol::Sha1,
@@ -81,12 +83,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 b"privpass123",
             )
         })?
-        // Add a second USM user.
+        // Inform credentials are bound to the receiver's authoritative engine.
         .usm_user("readonly", |u| {
-            u.auth(AuthProtocol::Sha256, b"readonlypass")
+            u.auth(AuthProtocol::Sha256, b"readonlypass")?
+                .localize(engine.engine_id().to_vec())
         })?
         // This policy runs after USM processing and notification-prefix
         // validation, before Inform sizing. Keep it bounded and non-blocking.
+        // Keyed users can also match at noAuthNoPriv, so require authentication.
         .admission_policy(|notification: &NotificationAdmissionInfo<'_>| {
             if notification.security_level >= Some(SecurityLevel::AuthNoPriv)
                 && notification
@@ -105,7 +109,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "SNMPv3 authenticated receiver on {}",
         authenticated_receiver.bound_addresses()[0].local_addr
     );
-    println!("Configured users: trapuser (authPriv), readonly (authNoPriv)\n");
+    println!("Configured users: trapuser (authPriv Trap), readonly (authNoPriv Inform)\n");
 
     // =========================================================================
     // Example 3: Receiver with community filtering
@@ -132,11 +136,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Example 4: Main receive loop
     // =========================================================================
     println!("--- Waiting for notifications ---\n");
-    println!("Send test traps with:");
+    println!("Send test notifications with:");
     println!("  snmptrap -v 2c -c public localhost:1162 '' SNMPv2-MIB::coldStart");
     println!("  snmpinform -v 2c -c public localhost:1162 '' SNMPv2-MIB::warmStart");
     println!("  snmptrap -v 3 -u trapuser -l authPriv -a SHA -A authpass123 \\");
-    println!("      -x AES -X privpass123 localhost:1163 '' SNMPv2-MIB::warmStart\n");
+    println!("      -x AES -X privpass123 localhost:1163 '' .1.3.6.1.6.3.1.1.5.2");
+    println!("  snmpinform -v 3 -u readonly -l authNoPriv -a SHA-256 -A readonlypass \\");
+    println!("      localhost:1163 '' .1.3.6.1.6.3.1.1.5.1\n");
 
     // Each receiver has its own socket, so run one receive loop per port. An
     // application can instead combine community filters, authoritative state,

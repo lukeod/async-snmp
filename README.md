@@ -121,13 +121,14 @@ specific to the receiving endpoint.
 `LocalEngine` shares persisted authoritative identity/boots/time, counters,
 persistence health and privacy sender state across roles. Prepare persisted
 engine state once and pass clones to builders. `UsmSecurityContext` independently
-shares inbound credentials and bounded remote-engine timeliness; separate contexts
-isolate those tables even on one socket and one local engine. An exact
-`UsmUserEntry::for_engine` engine-ID/username binding precedes an explicit
-`UsmUserEntry::new` default. A failed exact entry never retries a default.
-`replace_users` validates the complete replacement before atomic publication;
-invalid replacements leave the current table intact, and remote timeliness is
-retained. Each input keeps one selected credential snapshot, including its
+shares inbound credentials and timeliness for enrolled Trap engines. Managed
+roles use final keys provisioned for each authoritative engine ID. The
+`UsmSecurityContext` selects exact engine-ID and username bindings before
+unauthenticated defaults. Managing receivers can explicitly enable discovery
+for arbitrary remote senders and retain their timeliness in a bounded cache.
+`replace_users` validates all attached sender prerequisites before publication.
+An authenticated Trap sender keeps its retained clock when switching between
+discovery and exact enrollment. Each input keeps one selected credential snapshot, including its
 deferred Inform response. Managed attached roles share their configured context.
 Caller-owned I/O may select a logical processor explicitly, using untrusted routing
 hints before security processing. Pass each message once to the selected

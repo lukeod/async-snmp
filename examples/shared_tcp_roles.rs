@@ -26,7 +26,7 @@ async fn main() -> async_snmp::Result<()> {
     let originator = device.notification_peer(
         NotificationSinkId::new("collector").unwrap(),
         device.tcp_sessions()[0].clone(),
-        Auth::v2c("public"),
+        async_snmp::NotificationCredentials::v2c("public"),
     )?;
     let outcome = originator
         .send_inform(&oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1), 0, vec![])

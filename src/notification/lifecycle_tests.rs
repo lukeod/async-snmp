@@ -714,10 +714,12 @@ async fn persistence_degradation_withholds_local_acceptance_and_recovers_without
     })
     .unwrap();
     let mut receiver = NotificationReceiver::builder()
+        .discover_trap_engines(true)
         .bind("127.0.0.1:0")
         .authoritative_engine(engine.clone())
         .usm_user("informuser", |user| {
-            user.auth(crate::AuthProtocol::Sha1, b"authpass12345678")
+            user.auth(crate::AuthProtocol::Sha1, b"authpass12345678")?
+                .localize(engine_id.clone())
         })
         .unwrap()
         .usm_user("trapuser", |user| {

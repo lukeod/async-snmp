@@ -281,6 +281,7 @@ async fn v3_commands_discover_and_secure_udp_and_tcp() {
         .unwrap()
         .usm_user("authNoPriv", |u| {
             u.auth(AuthProtocol::Sha256, b"authpassword123")
+                .and_then(|user| user.localize(engine().engine_id().to_vec()))
         })
         .unwrap()
         .usm_user("authPriv", |u| {
@@ -290,6 +291,7 @@ async fn v3_commands_discover_and_secure_udp_and_tcp() {
                 PrivProtocol::Aes128,
                 b"privpassword123",
             )
+            .and_then(|user| user.localize(engine().engine_id().to_vec()))
         })
         .unwrap()
         .spawn()
@@ -382,24 +384,37 @@ async fn v3_traps_and_informs_over_udp_and_tcp() {
     if !available(&["snmptrap", "snmpinform"]).await {
         return;
     }
+    let engine = engine();
+    let trap_engine: &[u8] = &[0x80, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+    use async_snmp::{UsmSecurityContext, UsmUser, UsmUserEntry};
+    let mut entries = vec![UsmUserEntry::new(UsmUser::new("noAuthNoPriv"))];
+    for engine_id in [engine.engine_id(), trap_engine] {
+        for user in [
+            UsmUser::new("authNoPriv")
+                .auth(AuthProtocol::Sha256, b"authpassword123")
+                .unwrap(),
+            UsmUser::new("authPriv")
+                .auth_priv(
+                    AuthProtocol::Sha256,
+                    b"authpassword123",
+                    PrivProtocol::Aes128,
+                    b"privpassword123",
+                )
+                .unwrap(),
+        ] {
+            entries.push(
+                UsmUserEntry::for_engine(
+                    engine_id.to_vec(),
+                    user.localize(engine_id.to_vec()).unwrap(),
+                )
+                .unwrap(),
+            );
+        }
+    }
     let mut receiver = NotificationReceiver::builder()
         .admit_all_notifications()
-        .authoritative_engine(engine())
-        .usm_user("noAuthNoPriv", Ok)
-        .unwrap()
-        .usm_user("authNoPriv", |u| {
-            u.auth(AuthProtocol::Sha256, b"authpassword123")
-        })
-        .unwrap()
-        .usm_user("authPriv", |u| {
-            u.auth_priv(
-                AuthProtocol::Sha256,
-                b"authpassword123",
-                PrivProtocol::Aes128,
-                b"privpassword123",
-            )
-        })
-        .unwrap()
+        .authoritative_engine(engine)
+        .security_context(UsmSecurityContext::new(entries).unwrap())
         .listener(ListenerSource::udp("127.0.0.1:0"))
         .listener(ListenerSource::tcp("127.0.0.1:0"))
         .spawn()

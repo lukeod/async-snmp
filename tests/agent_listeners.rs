@@ -48,7 +48,7 @@ async fn invalid_listener_and_sink_configs_never_connect_to_an_earlier_session_p
     let peer_addr = peer.local_addr().unwrap();
     let agent = || Agent::builder().session(TcpTransport::builder().target(peer_addr));
     let sink = || NotificationSinkId::new("sink").unwrap();
-    let auth = || Auth::v2c("public");
+    let auth = || async_snmp::NotificationCredentials::v2c("public");
     let udp_bind = "127.0.0.1:0";
     let udp_target = "127.0.0.1:162";
     let options = TcpTransport::builder()
@@ -168,7 +168,7 @@ async fn default_udp_listener_index_is_validated_before_bind() {
         .notification_sink(
             NotificationSinkId::new("sink").unwrap(),
             NotificationTarget::shared_udp(1, "127.0.0.1:162"),
-            Auth::v2c("public"),
+            async_snmp::NotificationCredentials::v2c("public"),
         )
         .prepare()
         .await
@@ -437,7 +437,10 @@ async fn v3_discovery_authentication_and_privacy_across_udp_tcp() {
         .allow_all_access()
         .usm_user("noauth", Ok)
         .unwrap()
-        .usm_user("auth", |u| u.auth(AuthProtocol::Sha256, b"authpassword123"))
+        .usm_user("auth", |u| {
+            u.auth(AuthProtocol::Sha256, b"authpassword123")
+                .and_then(|user| user.localize(engine().engine_id().to_vec()))
+        })
         .unwrap()
         .usm_user("priv", |u| {
             u.auth_priv(
@@ -446,6 +449,7 @@ async fn v3_discovery_authentication_and_privacy_across_udp_tcp() {
                 PrivProtocol::Aes128,
                 b"privpassword123",
             )
+            .and_then(|user| user.localize(engine().engine_id().to_vec()))
         })
         .unwrap()
         .listener(ListenerSource::udp("127.0.0.1:0"))

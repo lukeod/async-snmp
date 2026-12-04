@@ -269,29 +269,36 @@ impl TestAgentBuilder {
             builder = builder.community(community);
         }
 
-        for user in &self.usm_users {
-            builder = builder
-                .usm_user(user.username.clone(), |u| match (&user.auth, &user.priv_) {
-                    (
-                        Some((auth_protocol, auth_password)),
-                        Some((priv_protocol, priv_password)),
-                    ) => u.auth_priv(*auth_protocol, auth_password, *priv_protocol, priv_password),
-                    (Some((auth_protocol, auth_password)), None) => {
-                        u.auth(*auth_protocol, auth_password)
-                    }
-                    (None, None) => Ok(u),
-                    (None, Some(_)) => panic!("test USM privacy requires authentication"),
-                })
-                .unwrap();
-        }
-
         if !self.usm_users.is_empty() {
-            let engine = AuthoritativeEngine::install(generate_engine_id().unwrap(), |_| {
-                Ok::<(), std::convert::Infallible>(())
-            })
-            .expect("failed to initialize test authoritative engine");
+            let engine_id = generate_engine_id().unwrap();
+            for user in &self.usm_users {
+                builder = builder
+                    .usm_user(user.username.clone(), |u| match (&user.auth, &user.priv_) {
+                        (
+                            Some((auth_protocol, auth_password)),
+                            Some((priv_protocol, priv_password)),
+                        ) => u
+                            .auth_priv(
+                                *auth_protocol,
+                                auth_password,
+                                *priv_protocol,
+                                priv_password,
+                            )?
+                            .localize(engine_id.clone()),
+                        (Some((auth_protocol, auth_password)), None) => u
+                            .auth(*auth_protocol, auth_password)?
+                            .localize(engine_id.clone()),
+                        (None, None) => Ok(u),
+                        (None, Some(_)) => panic!("test USM privacy requires authentication"),
+                    })
+                    .unwrap();
+            }
+            let engine =
+                AuthoritativeEngine::install(engine_id, |_| Ok::<(), std::convert::Infallible>(()))
+                    .expect("failed to initialize test authoritative engine");
             builder = builder.authoritative_engine(engine);
         }
+
         if let Some(state) = des_salt_state {
             builder = builder.des_salt_state(state);
         }

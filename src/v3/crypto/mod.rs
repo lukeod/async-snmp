@@ -17,6 +17,14 @@ use super::{AuthProtocol, PrivProtocol};
 /// separate privacy error type in builds that enable a crypto backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CryptoError {
+    /// Final keys were provisioned for a different authoritative engine.
+    LocalizedEngineMismatch,
+    /// An authoritative engine ID for provisioning was invalid.
+    InvalidLocalizedEngineId,
+    /// Provisioning final keys requires authentication credentials.
+    MissingAuthenticationKey,
+    /// A managed role requires final engine-bound credentials.
+    LocalizedKeysRequired,
     /// No cryptographic backend was compiled into the crate.
     ///
     /// `noAuthNoPriv` remains available without a backend, but configuring
@@ -44,6 +52,8 @@ pub enum CryptoError {
     /// RFC 3414 Section 11.2 requires passwords of at least 8 octets, and
     /// net-snmp rejects shorter passwords with `USM_PASSWORDTOOSHORT`.
     PasswordTooShort,
+    /// The configured USM user has a different username from the registration name.
+    UsmUsernameMismatch,
     /// The USM username is outside the RFC 3414 range of 1 through 32 octets.
     InvalidUsmUsernameLength {
         /// Supplied username length in octets.
@@ -54,6 +64,18 @@ pub enum CryptoError {
 impl std::fmt::Display for CryptoError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::LocalizedEngineMismatch => write!(
+                f,
+                "localized USM credentials belong to a different authoritative engine"
+            ),
+            Self::InvalidLocalizedEngineId => {
+                write!(f, "invalid authoritative engine ID for localized keys")
+            }
+            Self::MissingAuthenticationKey => write!(
+                f,
+                "USM authentication is required to provision localized keys"
+            ),
+            Self::LocalizedKeysRequired => write!(f, "managed USM roles require localized keys"),
             Self::BackendUnavailable => write!(f, "no crypto backend is enabled"),
             Self::BackendNotCompiled(backend) => {
                 write!(f, "cryptographic backend {backend:?} is not compiled")
@@ -73,6 +95,10 @@ impl std::fmt::Display for CryptoError {
             Self::PasswordTooShort => write!(
                 f,
                 "password is shorter than the RFC 3414 minimum of 8 octets"
+            ),
+            Self::UsmUsernameMismatch => write!(
+                f,
+                "configured USM username differs from the registration name"
             ),
             Self::InvalidUsmUsernameLength { length } => write!(
                 f,

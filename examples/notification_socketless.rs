@@ -52,11 +52,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let engine = engine::load(&state)?;
     let make_context = |password: &[u8]| -> Result<UsmSecurityContext, Box<dyn std::error::Error>> {
         let user = UsmUser::new("collector").auth(AuthProtocol::Sha256, password)?;
-        Ok(UsmSecurityContext::new([
-            // Exact local binding for Informs; explicit default for remote traps.
-            UsmUserEntry::for_engine(engine.engine_id().to_vec(), user.clone())?,
-            UsmUserEntry::new(user),
-        ])?)
+        Ok(UsmSecurityContext::with_remote_engine_limit(
+            [
+                // Exact local binding for Informs; explicit default for remote traps.
+                UsmUserEntry::for_engine(
+                    engine.engine_id().to_vec(),
+                    user.clone().localize(engine.engine_id().to_vec())?,
+                )?,
+                UsmUserEntry::new(user),
+            ],
+            8192,
+        )?)
     };
     let make_processor = |context| {
         NotificationProcessor::builder()

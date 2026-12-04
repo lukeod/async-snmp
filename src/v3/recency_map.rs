@@ -48,6 +48,35 @@ where
         self.entries.contains_key(key)
     }
 
+    pub(crate) fn retain(&mut self, keep: impl Fn(&K) -> bool) {
+        self.entries.retain(|key, entry| {
+            if keep(key) {
+                return true;
+            }
+            self.order.remove(&(entry.updated_at, key.clone()));
+            false
+        });
+    }
+
+    pub(crate) fn remove(&mut self, key: &K) -> Option<V> {
+        let entry = self.entries.remove(key)?;
+        let removed = self.order.remove(&(entry.updated_at, key.clone()));
+        debug_assert!(removed);
+        Some(entry.value)
+    }
+
+    /// Restore an entry at its original update time, keeping the newest entries.
+    pub(crate) fn insert_if_recent(&mut self, key: K, value: V, updated_at: Instant) {
+        if self.entries.len() < self.capacity
+            || self
+                .order
+                .first()
+                .is_some_and(|(first_at, first_key)| (updated_at, &key) > (*first_at, first_key))
+        {
+            self.insert(key, value, updated_at);
+        }
+    }
+
     /// Insert or replace an entry, returning the capacity-evicted entry.
     pub(crate) fn insert(&mut self, key: K, value: V, updated_at: Instant) -> Option<(K, V)> {
         if let Some(previous) = self.entries.remove(&key) {
@@ -103,7 +132,6 @@ where
         self.order.len()
     }
 
-    #[cfg(test)]
     pub(crate) fn get(&self, key: &K) -> Option<&V> {
         self.entries.get(key).map(|entry| &entry.value)
     }

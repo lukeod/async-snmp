@@ -1,17 +1,17 @@
 //! Selectable inbound USM credentials and remote-engine timeliness.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use bytes::Bytes;
 
-use super::process::RemoteEngineTable;
-use super::{UsmUser, validate_engine_id};
+use super::recency_map::RecencyMap;
+use super::{EngineState, UsmUser, validate_engine_id};
 use crate::{Error, Result};
 
 pub(crate) const DEFAULT_REMOTE_ENGINE_LIMIT: usize = 8192;
 
-/// A USM user bound to one authoritative engine, or used as an explicit default.
+/// A USM user bound to one authoritative engine, or an explicit discovery default.
 #[derive(Clone, Debug)]
 pub struct UsmUserEntry {
     engine_id: Option<Bytes>,
@@ -20,6 +20,7 @@ pub struct UsmUserEntry {
 
 impl UsmUserEntry {
     /// Use these credentials when no exact engine-ID/username entry exists.
+    /// Managed tables permit only unauthenticated defaults.
     pub fn new(user: UsmUser) -> Self {
         Self {
             engine_id: None,
@@ -34,10 +35,25 @@ impl UsmUserEntry {
         let engine_id = engine_id.into();
         validate_engine_id(&engine_id)
             .map_err(|error| Error::Config(error.to_string().into()).boxed())?;
+        if user.auth_protocol().is_some() && user.localized_engine_id() != Some(engine_id.as_ref())
+        {
+            return Err(Error::Config(
+                "authenticated USM entry must use final keys declared for its engine".into(),
+            )
+            .boxed());
+        }
         Ok(Self {
             engine_id: Some(engine_id),
             user,
         })
+    }
+
+    /// Create an exact authenticated entry from final engine-bound keys.
+    pub fn localized(username: impl Into<Bytes>, keys: super::LocalizedUsmKeys) -> Self {
+        Self {
+            engine_id: Some(Bytes::copy_from_slice(keys.engine_id())),
+            user: UsmUser::localized(username, keys),
+        }
     }
 
     /// Authoritative engine binding; `None` means an explicit default.
@@ -53,16 +69,18 @@ impl UsmUserEntry {
 
 /// A selectable USM security context independent of local engine and transport.
 ///
-/// Clones share credentials and a bounded remote-authoritative timeliness
-/// table. Local identity, authoritative clock, privacy-sender state and counters
+/// Clones share credentials and remote-authoritative timeliness records.
+/// Local identity, authoritative clock, privacy-sender state and counters
 /// belong to [`super::LocalEngine`]. Separate contexts isolate credentials and
 /// remote timeliness even when local engine state or sockets are shared.
 ///
 /// One immutable credential snapshot is selected for each input. Replacement
 /// affects later selections; in-flight processing and its response retain the
-/// selected credentials. Remote timeliness survives credential replacement.
-/// Exact engine-ID/username bindings precede defaults, with no retry against a
-/// default after an exact entry fails security checks.
+/// selected credentials. An authenticated Trap engine keeps its clock across
+/// transitions between discovery and exact enrollment. Exact enrollment pins
+/// the clock. Discovery-only clocks are subject to cache eviction. Restart or
+/// complete withdrawal of authenticated access gives enrollment a fresh baseline.
+/// Exact engine-ID/username bindings precede defaults.
 ///
 /// Managed builders require persisted local engine state and applicable
 /// application authorization or admission policy even for an initially empty
@@ -82,12 +100,23 @@ impl UsmUserEntry {
 #[derive(Clone)]
 pub struct UsmSecurityContext {
     inner: Arc<SecurityContextInner>,
+    attachment: Option<Arc<Attachment>>,
+}
+
+struct Attachment {
+    engine: crate::LocalEngine,
+}
+
+struct ContextState {
+    users: Arc<UsmUsers>,
+    attachments: Vec<Weak<Attachment>>,
 }
 
 struct SecurityContextInner {
     identity: Arc<()>,
-    users: RwLock<Arc<UsmUsers>>,
-    remote_engines: Mutex<RemoteEngineTable>,
+    state: RwLock<ContextState>,
+    discovery: bool,
+    remote_engines: Arc<Mutex<RemoteEngineTable>>,
 }
 
 /// One immutable table, including its originating security-context identity.
@@ -95,6 +124,115 @@ pub(crate) struct UsmUsers {
     identity: Arc<()>,
     defaults: HashMap<Bytes, UsmUser>,
     exact: HashMap<Bytes, HashMap<Bytes, UsmUser>>,
+    enrolled_engines: HashMap<Bytes, Clock>,
+}
+
+type Clock = Arc<Mutex<Option<EngineState>>>;
+
+// A classified input keeps its engine clock alongside its credential snapshot.
+// Pending selections cannot populate the authenticated discovery cache.
+pub(crate) struct InputClock {
+    id: Bytes,
+    clock: Clock,
+    table: Arc<Mutex<RemoteEngineTable>>,
+}
+
+struct PendingClock {
+    input: Weak<InputClock>,
+    clock: Clock,
+    enrolled: bool,
+}
+
+pub(crate) struct RemoteEngineTable {
+    pending: HashMap<Bytes, PendingClock>,
+    pub(crate) discovered: RecencyMap<Bytes, Clock>,
+}
+
+impl RemoteEngineTable {
+    fn new(limit: usize) -> Self {
+        Self {
+            pending: HashMap::new(),
+            discovered: RecencyMap::new(limit),
+        }
+    }
+
+    fn replace(&mut self, old: &UsmUsers, new: &mut UsmUsers) {
+        self.pending.retain(|id, pending| {
+            pending.enrolled = new.enrolled_engines.contains_key(id);
+            new.authenticates_engine(id)
+        });
+        self.discovered.retain(|id| new.authenticates_engine(id));
+
+        // Promote first so demotions cannot evict a clock about to be pinned.
+        for (id, clock) in &mut new.enrolled_engines {
+            if let Some(previous) = old
+                .enrolled_engines
+                .get(id)
+                .cloned()
+                .or_else(|| self.discovered.remove(id))
+                .or_else(|| self.pending.get(id).map(|p| p.clock.clone()))
+            {
+                *clock = previous;
+            }
+        }
+        for (id, clock) in &old.enrolled_engines {
+            if !new.enrolled_engines.contains_key(id)
+                && new.authenticates_engine(id)
+                && let Some(updated) = clock
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(EngineState::last_authenticated_update_at)
+            {
+                self.discovered
+                    .insert_if_recent(id.clone(), clock.clone(), updated);
+            }
+        }
+    }
+}
+
+impl InputClock {
+    pub(crate) fn check(&self, boots: u32, time: u32) -> (bool, Option<(u32, u32)>) {
+        let mut table = self.table.lock().unwrap();
+        let mut clock = self.clock.lock().unwrap();
+        let state = clock.get_or_insert_with(|| EngineState::new(self.id.clone(), boots, time));
+        let timely = state.check_and_update_timeliness(boots, time);
+        if table
+            .pending
+            .get(&self.id)
+            .is_some_and(|p| !p.enrolled && std::ptr::eq(p.input.as_ptr(), self))
+        {
+            let updated = state
+                .last_authenticated_update_at()
+                .expect("remote engine retains authenticated time");
+            if table
+                .discovered
+                .update(&self.id, |_| ((), updated))
+                .is_none()
+            {
+                table
+                    .discovered
+                    .insert_if_recent(self.id.clone(), self.clock.clone(), updated);
+            }
+        }
+        (timely, (!timely).then(|| state.estimated_boots_time()))
+    }
+}
+
+impl Drop for InputClock {
+    fn drop(&mut self) {
+        let mut table = self
+            .table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if table
+            .pending
+            .get(&self.id)
+            .is_some_and(|p| std::ptr::eq(p.input.as_ptr(), self))
+        {
+            table.pending.remove(&self.id);
+        }
+    }
 }
 
 impl std::fmt::Debug for UsmSecurityContext {
@@ -111,40 +249,59 @@ impl std::fmt::Debug for UsmSecurityContext {
 
 impl Default for UsmSecurityContext {
     fn default() -> Self {
-        Self::from_prepared(HashMap::new())
+        Self::new([]).expect("empty managed USM context is valid")
     }
 }
 
 impl UsmSecurityContext {
-    /// Validate and precompute credentials, retaining up to 8192 remote engines.
-    /// Duplicate exact bindings or duplicate defaults are configuration errors.
+    /// Create a managed table. Authenticated users require exact bindings with
+    /// final keys. Duplicate exact bindings or defaults are configuration errors.
     pub fn new(users: impl IntoIterator<Item = UsmUserEntry>) -> Result<Self> {
-        Self::with_remote_engine_limit(users, DEFAULT_REMOTE_ENGINE_LIMIT)
+        Self::new_inner(users, DEFAULT_REMOTE_ENGINE_LIMIT, false)
     }
 
-    /// Configure a nonzero bound for remote-authoritative timeliness records.
-    /// When full, the least-recently-updated remote engine is evicted.
+    /// Enable explicit managing receiver discovery with a nonzero cache limit.
+    ///
+    /// Default users may use passwords or master keys to authenticate Traps
+    /// from previously unknown remote engines. Authenticated local Informs
+    /// require an exact entry. When the discovery cache is full, the
+    /// least-recently-updated discovered engine is evicted. Exact authenticated
+    /// enrollments pin their clocks outside the cache. Managed commands use [`Self::new`].
     pub fn with_remote_engine_limit(
         users: impl IntoIterator<Item = UsmUserEntry>,
         limit: usize,
+    ) -> Result<Self> {
+        Self::new_inner(users, limit, true)
+    }
+
+    fn new_inner(
+        users: impl IntoIterator<Item = UsmUserEntry>,
+        limit: usize,
+        discovery: bool,
     ) -> Result<Self> {
         if limit == 0 {
             return Err(Error::Config("remote engine limit must be nonzero".into()).boxed());
         }
         let identity = Arc::new(());
-        let users = Arc::new(UsmUsers::validate(users, identity.clone())?);
+        let users = Arc::new(UsmUsers::validate(users, identity.clone(), discovery)?);
         Ok(Self {
             inner: Arc::new(SecurityContextInner {
                 identity,
-                users: RwLock::new(users),
-                remote_engines: Mutex::new(RemoteEngineTable::new(limit)),
+                state: RwLock::new(ContextState {
+                    users,
+                    attachments: Vec::new(),
+                }),
+                discovery,
+                remote_engines: Arc::new(Mutex::new(RemoteEngineTable::new(limit))),
             }),
+            attachment: None,
         })
     }
 
     /// Atomically replace the credential table after validation/precomputation.
     /// Errors leave the previous snapshot intact. Existing inputs retain their
-    /// snapshot and remote-engine timeliness records are preserved.
+    /// snapshot. Retained clocks for continuously authorized engines survive
+    /// replacement. Local sender prerequisites are checked on each attachment.
     ///
     /// On a shared endpoint, replacement can introduce an application/client
     /// credential conflict after a client exchange registered. Such inputs are
@@ -154,29 +311,92 @@ impl UsmSecurityContext {
     /// pending exchange may time out. Registration-time conflict checks are
     /// not a lifetime guarantee.
     pub fn replace_users(&self, users: impl IntoIterator<Item = UsmUserEntry>) -> Result<()> {
-        let users = Arc::new(UsmUsers::validate(users, self.inner.identity.clone())?);
-        *self.inner.users.write().unwrap() = users;
+        let mut users =
+            UsmUsers::validate(users, self.inner.identity.clone(), self.inner.discovery)?;
+        let mut state = self.inner.state.write().unwrap();
+        state
+            .attachments
+            .retain(|attachment| attachment.strong_count() != 0);
+        for attachment in state.attachments.iter().filter_map(Weak::upgrade) {
+            attachment.validate(&users, false)?;
+        }
+        let mut clocks = self.inner.remote_engines.lock().unwrap();
+        clocks.replace(&state.users, &mut users);
+        state.users = Arc::new(users);
         Ok(())
     }
 
-    pub(crate) fn from_prepared(users: HashMap<Bytes, UsmUser>) -> Self {
-        let identity = Arc::new(());
-        let users = Arc::new(UsmUsers {
-            identity: identity.clone(),
-            defaults: users,
-            exact: HashMap::new(),
+    pub(crate) fn from_prepared(users: HashMap<Bytes, UsmUser>, discovery: bool) -> Result<Self> {
+        let entries = users.into_values().map(|user| {
+            let engine_id = user.localized_engine_id().map(Bytes::copy_from_slice);
+            UsmUserEntry { engine_id, user }
         });
-        Self {
-            inner: Arc::new(SecurityContextInner {
-                identity,
-                users: RwLock::new(users),
-                remote_engines: Mutex::new(RemoteEngineTable::new(DEFAULT_REMOTE_ENGINE_LIMIT)),
-            }),
+        Self::new_inner(entries, DEFAULT_REMOTE_ENGINE_LIMIT, discovery)
+    }
+
+    pub(crate) fn trap_engine_discovery_enabled(&self) -> bool {
+        self.inner.discovery
+    }
+
+    /// USM Step 3 considers the engine before Step 4 looks up the username.
+    /// A wildcard credential covers every engine for that first check.
+    pub(crate) fn accepts_remote_engine(&self, users: &UsmUsers, id: &[u8]) -> bool {
+        self.inner.discovery || !users.defaults.is_empty() || users.exact.contains_key(id)
+    }
+
+    pub(crate) fn validate_for_command(&self) -> Result<()> {
+        if self.trap_engine_discovery_enabled() {
+            return Err(Error::Config(
+                "managed command applications require a managed USM context".into(),
+            )
+            .boxed());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn attach(
+        &self,
+        engine: &crate::LocalEngine,
+        defer_des_at_startup: bool,
+        allow_discovery: bool,
+    ) -> Result<Self> {
+        if !allow_discovery {
+            self.validate_for_command()?;
+        }
+        let attachment = Arc::new(Attachment {
+            engine: engine.clone(),
+        });
+        let mut state = self.inner.state.write().unwrap();
+        attachment.validate(&state.users, defer_des_at_startup)?;
+        state
+            .attachments
+            .retain(|attachment| attachment.strong_count() != 0);
+        state.attachments.push(Arc::downgrade(&attachment));
+        Ok(Self {
+            inner: self.inner.clone(),
+            attachment: Some(attachment),
+        })
+    }
+
+    pub(crate) fn lookup<'a>(
+        &self,
+        users: &'a UsmUsers,
+        engine: &[u8],
+        username: &[u8],
+    ) -> Option<&'a UsmUser> {
+        if self
+            .attachment
+            .as_ref()
+            .is_some_and(|attachment| attachment.engine.engine_id() == engine)
+        {
+            users.lookup_local(engine, username)
+        } else {
+            users.lookup(engine, username)
         }
     }
 
     pub(crate) fn snapshot(&self) -> Arc<UsmUsers> {
-        self.inner.users.read().unwrap().clone()
+        self.inner.state.read().unwrap().users.clone()
     }
 
     pub(crate) fn users_for_input(
@@ -198,13 +418,100 @@ impl UsmSecurityContext {
         Ok(self.snapshot())
     }
 
+    pub(crate) fn select_input(
+        &self,
+        id: &Bytes,
+        username: &[u8],
+        remote_auth: bool,
+    ) -> (Arc<UsmUsers>, Option<Arc<InputClock>>) {
+        let state = self.inner.state.read().unwrap();
+        let users = state.users.clone();
+        if !remote_auth
+            || validate_engine_id(id).is_err()
+            || users
+                .lookup(id, username)
+                .is_none_or(|user| user.auth_protocol().is_none())
+        {
+            return (users, None);
+        }
+        let mut table = self.inner.remote_engines.lock().unwrap();
+        if let Some(input) = table.pending.get(id).and_then(|p| p.input.upgrade()) {
+            return (users, Some(input));
+        }
+        let id = Bytes::copy_from_slice(id);
+        let enrolled = users.enrolled_engines.get(&id);
+        let clock = enrolled
+            .or_else(|| table.discovered.get(&id))
+            .cloned()
+            .unwrap_or_default();
+        let input = Arc::new(InputClock {
+            id: id.clone(),
+            clock: clock.clone(),
+            table: self.inner.remote_engines.clone(),
+        });
+        table.pending.insert(
+            id,
+            PendingClock {
+                input: Arc::downgrade(&input),
+                clock,
+                enrolled: enrolled.is_some(),
+            },
+        );
+        (users, Some(input))
+    }
+
+    #[cfg(test)]
     pub(crate) fn remote_engines(&self) -> &Mutex<RemoteEngineTable> {
         &self.inner.remote_engines
     }
 }
 
+impl Attachment {
+    fn validate(&self, users: &UsmUsers, defer_des: bool) -> Result<()> {
+        for user in users.local_values(self.engine.engine_id()) {
+            if let Some(protocol) = user.priv_protocol() {
+                if protocol.is_des_family() {
+                    if defer_des {
+                        continue;
+                    }
+                    // Do not invoke the application's persistence callback while
+                    // publishing a table. Reply encoding samples the current clock
+                    // and rechecks the sender epoch after any subsequent rollover.
+                    let boots = self
+                        .engine
+                        .authoritative_engine()
+                        .ok_or_else(|| {
+                            Error::Config(
+                                "USM privacy users require a persisted local engine".into(),
+                            )
+                            .boxed()
+                        })?
+                        .engine_boots();
+                    if self
+                        .engine
+                        .des_salt_state()
+                        .is_none_or(|state| state.engine_boots() != boots)
+                    {
+                        return Err(Error::Config(
+                            "durable DES sender state must match the local engine boots".into(),
+                        )
+                        .boxed());
+                    }
+                } else {
+                    self.engine.ensure_salt_counter(super::SaltCounter::new)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl UsmUsers {
-    fn validate(users: impl IntoIterator<Item = UsmUserEntry>, identity: Arc<()>) -> Result<Self> {
+    fn validate(
+        users: impl IntoIterator<Item = UsmUserEntry>,
+        identity: Arc<()>,
+        discovery: bool,
+    ) -> Result<Self> {
         // Deterministic validation and duplicate detection before publication.
         let mut ordered = BTreeMap::new();
         for entry in users {
@@ -217,8 +524,22 @@ impl UsmUsers {
             identity,
             defaults: HashMap::new(),
             exact: HashMap::new(),
+            enrolled_engines: HashMap::new(),
         };
         for ((engine, name), mut user) in ordered {
+            if user.auth_protocol().is_some() {
+                match engine.as_ref() {
+                    Some(id) if user.localized_engine_id() == Some(id.as_ref()) => {
+                        table.enrolled_engines.entry(id.clone()).or_default();
+                    }
+                    None if discovery && user.localized_engine_id().is_none() => {}
+                    _ => return Err(Error::Config(
+                        "authenticated managed USM users require exact engine-bound localized keys"
+                            .into(),
+                    )
+                    .boxed()),
+                }
+            }
             user.validate_and_precompute().map_err(|error| {
                 Error::Config(format!("invalid USM user configuration: {error}").into()).boxed()
             })?;
@@ -241,10 +562,43 @@ impl UsmUsers {
             .or_else(|| self.defaults.get(username))
     }
 
-    pub(crate) fn values(&self) -> impl Iterator<Item = &UsmUser> {
+    pub(crate) fn lookup_local(&self, engine: &[u8], username: &[u8]) -> Option<&UsmUser> {
+        self.exact
+            .get(engine)
+            .and_then(|users| users.get(username))
+            .or_else(|| {
+                self.defaults
+                    .get(username)
+                    .filter(|user| user.auth_protocol().is_none())
+            })
+    }
+
+    pub(crate) fn local_values(&self, engine: &[u8]) -> impl Iterator<Item = &UsmUser> {
+        let local = self.exact.get(engine);
         self.defaults
-            .values()
-            .chain(self.exact.values().flat_map(HashMap::values))
+            .iter()
+            .filter(move |(name, user)| {
+                user.auth_protocol().is_none()
+                    && local.is_none_or(|local| !local.contains_key(*name))
+            })
+            .map(|(_, user)| user)
+            .chain(local.into_iter().flat_map(HashMap::values))
+    }
+
+    fn authenticates_engine(&self, id: &Bytes) -> bool {
+        self.enrolled_engines.contains_key(id)
+            || self.defaults.iter().any(|(name, user)| {
+                user.auth_protocol().is_some()
+                    && self
+                        .exact
+                        .get(id)
+                        .is_none_or(|exact| !exact.contains_key(name))
+            })
+    }
+
+    #[cfg(all(test, any(feature = "crypto-rustcrypto", feature = "crypto-fips")))]
+    pub(crate) fn enrolled_engine(&self, engine: &[u8]) -> Option<&Mutex<Option<EngineState>>> {
+        self.enrolled_engines.get(engine).map(Arc::as_ref)
     }
 
     #[cfg(test)]
@@ -374,25 +728,24 @@ mod tests {
             mpd: None,
             source: "127.0.0.1:9999".parse().unwrap(),
         };
-        process_prepared_v3_inbound(
-            data,
-            &ctx,
-            &V3Role::Receiver {
-                remote_engines: context.remote_engines(),
-            },
-            None,
-        )
-        .unwrap()
+        process_prepared_v3_inbound(data, &ctx, &V3Role::Receiver(context), None).unwrap()
     }
 
     #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
     #[test]
     fn authentication_failure_for_exact_entry_does_not_try_valid_default() {
         use super::super::process::{UsmFailure, V3Inbound};
-        let context = UsmSecurityContext::new([
-            UsmUserEntry::new(user(b"authentication-password")),
-            UsmUserEntry::for_engine("remote-one", user(b"different-password")).unwrap(),
-        ])
+        let context = UsmSecurityContext::with_remote_engine_limit(
+            [
+                UsmUserEntry::new(user(b"authentication-password")),
+                UsmUserEntry::for_engine(
+                    "remote-one",
+                    user(b"different-password").localize("remote-one").unwrap(),
+                )
+                .unwrap(),
+            ],
+            DEFAULT_REMOTE_ENGINE_LIMIT,
+        )
         .unwrap();
         let engine = crate::LocalEngine::new(super::super::AuthoritativeEngine::for_test(
             b"local-engine".as_slice(),
@@ -416,10 +769,16 @@ mod tests {
     #[test]
     fn remote_timeliness_survives_user_replacement_and_is_isolated_per_context() {
         use super::super::process::V3Inbound;
-        let context =
-            UsmSecurityContext::new([UsmUserEntry::new(user(b"authentication-password"))]).unwrap();
-        let independent =
-            UsmSecurityContext::new([UsmUserEntry::new(user(b"authentication-password"))]).unwrap();
+        let context = UsmSecurityContext::with_remote_engine_limit(
+            [UsmUserEntry::new(user(b"authentication-password"))],
+            DEFAULT_REMOTE_ENGINE_LIMIT,
+        )
+        .unwrap();
+        let independent = UsmSecurityContext::with_remote_engine_limit(
+            [UsmUserEntry::new(user(b"authentication-password"))],
+            DEFAULT_REMOTE_ENGINE_LIMIT,
+        )
+        .unwrap();
         let engine = crate::LocalEngine::new(super::super::AuthoritativeEngine::for_test(
             b"local-engine".as_slice(),
             1,
@@ -466,8 +825,206 @@ mod tests {
             V3Inbound::Message(_)
         ));
         let remotes = context.remote_engines().lock().unwrap();
-        assert_eq!(remotes.len(), 1);
-        assert!(remotes.contains_key(&Bytes::from_static(b"remote-two")));
-        assert!(!remotes.contains_key(&Bytes::from_static(b"remote-one")));
+        assert_eq!(remotes.discovered.len(), 1);
+        assert!(
+            remotes
+                .discovered
+                .contains_key(&Bytes::from_static(b"remote-two"))
+        );
+        assert!(
+            !remotes
+                .discovered
+                .contains_key(&Bytes::from_static(b"remote-one"))
+        );
+    }
+    #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
+    #[test]
+    fn enrolled_remote_clock_survives_other_engines_and_ordered_rotation() {
+        use super::super::process::V3Inbound;
+        let entry = |id: &'static str, password: &[u8]| {
+            UsmUserEntry::for_engine(id, user(password).localize(id).unwrap()).unwrap()
+        };
+        let first = || entry("remote-one", b"authentication-password");
+        let other = || entry("remote-two", b"authentication-password");
+        let context = UsmSecurityContext::with_remote_engine_limit([first(), other()], 1).unwrap();
+        let engine = crate::LocalEngine::new(super::super::AuthoritativeEngine::for_test(
+            b"local-engine".as_slice(),
+            1,
+        ))
+        .unwrap();
+        assert!(matches!(
+            process(&context, &engine, wire(b"remote-one", 1000)),
+            V3Inbound::Message(_)
+        ));
+        assert!(matches!(
+            process(&context, &engine, wire(b"remote-two", 1000)),
+            V3Inbound::Message(_)
+        ));
+        assert_eq!(context.remote_engines().lock().unwrap().discovered.len(), 0);
+        let old_snapshot = context.snapshot();
+        context.replace_users([first(), other()]).unwrap();
+        assert!(std::ptr::eq(
+            old_snapshot.enrolled_engine(b"remote-one").unwrap(),
+            context.snapshot().enrolled_engine(b"remote-one").unwrap()
+        ));
+        assert!(matches!(
+            process(&context, &engine, wire(b"remote-one", 800)),
+            V3Inbound::RemoteNotInTimeWindow
+        ));
+        context.replace_users([other()]).unwrap();
+        context.replace_users([first(), other()]).unwrap();
+        assert!(!std::ptr::eq(
+            old_snapshot.enrolled_engine(b"remote-one").unwrap(),
+            context.snapshot().enrolled_engine(b"remote-one").unwrap()
+        ));
+        assert!(matches!(
+            process(&context, &engine, wire(b"remote-one", 800)),
+            V3Inbound::Message(_)
+        ));
+    }
+
+    #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
+    #[test]
+    fn retained_trap_clock_follows_enrollment_and_selected_snapshots() {
+        let id = Bytes::from_static(b"remote-one");
+        let default = || UsmUserEntry::new(user(b"authentication-password"));
+        let exact = || {
+            UsmUserEntry::for_engine(
+                id.clone(),
+                user(b"authentication-password")
+                    .localize(id.clone())
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let context = UsmSecurityContext::with_remote_engine_limit([default()], 1).unwrap();
+        let select = || context.select_input(&id, b"shared-user", true).1.unwrap();
+        let discovery = select();
+        assert!(discovery.check(1, 1000).0);
+        context.replace_users([exact()]).unwrap();
+        let pinned = select();
+        assert!(Arc::ptr_eq(
+            &discovery.clock,
+            &context.snapshot().enrolled_engines[&id]
+        ));
+        assert!(
+            context
+                .remote_engines()
+                .lock()
+                .unwrap()
+                .discovered
+                .is_empty()
+        );
+        assert!(discovery.check(1, 2000).0);
+        assert!(!pinned.check(1, 1000).0);
+
+        context.replace_users([default()]).unwrap();
+        let demoted = select();
+        assert!(pinned.check(1, 3000).0);
+        assert!(!demoted.check(1, 2000).0);
+        assert!(!discovery.check(1, 2000).0);
+
+        // The sole authenticated default is shadowed for this engine.
+        let masked = UsmUserEntry::for_engine(id.clone(), UsmUser::new("shared-user")).unwrap();
+        context.replace_users([default(), masked]).unwrap();
+        assert!(
+            context
+                .remote_engines()
+                .lock()
+                .unwrap()
+                .discovered
+                .is_empty()
+        );
+        context.replace_users([exact()]).unwrap();
+        let fresh = select();
+        assert!(!Arc::ptr_eq(&discovery.clock, &fresh.clock));
+        assert!(discovery.check(1, 4000).0);
+        assert!(fresh.check(1, 1000).0);
+        assert!(
+            context
+                .remote_engines()
+                .lock()
+                .unwrap()
+                .discovered
+                .is_empty()
+        );
+    }
+
+    #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
+    #[test]
+    fn first_authenticated_update_after_promotion_uses_the_pinned_clock() {
+        let id = Bytes::from_static(b"remote-one");
+        let context = UsmSecurityContext::with_remote_engine_limit(
+            [UsmUserEntry::new(user(b"authentication-password"))],
+            1,
+        )
+        .unwrap();
+        let (_, discovery) = context.select_input(&id, b"shared-user", true);
+        let discovery = discovery.unwrap();
+        let localized = user(b"authentication-password")
+            .localize(id.clone())
+            .unwrap();
+        context
+            .replace_users([UsmUserEntry::for_engine(id.clone(), localized).unwrap()])
+            .unwrap();
+        assert!(discovery.check(2, 1000).0);
+        assert!(
+            context
+                .snapshot()
+                .enrolled_engine(&id)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .is_some()
+        );
+        drop(discovery);
+        let table = context.remote_engines().lock().unwrap();
+        assert!(table.pending.is_empty());
+        assert!(table.discovered.is_empty());
+    }
+
+    #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
+    #[test]
+    fn selection_preserves_discovery_capacity_and_replacement_promotes_before_demoting() {
+        let default = || UsmUserEntry::new(user(b"authentication-password"));
+        let exact = |id: &Bytes| {
+            UsmUserEntry::for_engine(
+                id.clone(),
+                user(b"authentication-password")
+                    .localize(id.clone())
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let first = Bytes::from_static(b"remote-one");
+        let second = Bytes::from_static(b"remote-two");
+        let context =
+            UsmSecurityContext::with_remote_engine_limit([default(), exact(&first)], 1).unwrap();
+        let select = |id: &Bytes| context.select_input(id, b"shared-user", true).1.unwrap();
+        assert!(select(&second).check(1, 1000).0);
+        assert!(select(&first).check(2, 2000).0);
+        drop(select(&Bytes::from_static(b"remote-three")));
+        {
+            let table = context.remote_engines().lock().unwrap();
+            assert!(table.pending.is_empty());
+            assert_eq!(table.discovered.len(), 1);
+            assert!(table.discovered.contains_key(&second));
+        }
+        context.replace_users([default(), exact(&second)]).unwrap();
+        assert!(!select(&second).check(1, 700).0);
+        assert!(!select(&first).check(1, 2000).0);
+        let table = context.remote_engines().lock().unwrap();
+        assert_eq!(table.discovered.len(), 1);
+        assert!(table.discovered.contains_key(&first));
+    }
+
+    #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
+    #[test]
+    fn managed_table_rejects_unbound_and_mismatched_authentication_credentials() {
+        let original = user(b"authentication-password");
+        assert!(UsmSecurityContext::new([UsmUserEntry::new(original.clone())]).is_err());
+        assert!(UsmUserEntry::for_engine("remote-one", original.clone()).is_err());
+        let provisioned = original.localize("remote-one").unwrap();
+        assert!(UsmUserEntry::for_engine("remote-two", provisioned).is_err());
     }
 }

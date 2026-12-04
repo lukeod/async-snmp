@@ -231,6 +231,7 @@ async fn agent_captures_complete_v3_contexts_at_every_security_level() {
                 PrivProtocol::Aes128,
                 PRIV_PASSWORD,
             )
+            .and_then(|user| user.localize(b"context-test-engine".as_slice()))
         })
         .unwrap()
         .handler(oid!(1, 3, 6, 1, 4, 1, 99999), capture.clone())

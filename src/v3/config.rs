@@ -28,6 +28,81 @@ enum UsmCredentials {
         privacy: Option<(PrivProtocol, Password)>,
     },
     MasterKeys(crate::v3::MasterKeys),
+    Localized(std::sync::Arc<LocalizedUsmKeys>),
+}
+
+/// Final USM keys provisioned for a declared authoritative engine.
+///
+/// The engine ID describes the key provenance supplied by the provisioner.
+/// Raw imported bytes cannot prove that provenance. Treat all exported key
+/// bytes as secrets. Deploy the final keys to a managed engine and retain
+/// passwords or master keys only in the provisioning environment.
+#[derive(Clone, Debug)]
+pub struct LocalizedUsmKeys {
+    engine_id: Bytes,
+    auth: LocalizedKey,
+    privacy: Option<PrivKey>,
+}
+
+impl LocalizedUsmKeys {
+    /// Import final authentication and optional privacy key bytes.
+    /// DES and 3DES privacy bytes include the corresponding eight-byte pre-IV.
+    pub fn from_bytes(
+        engine_id: impl Into<Bytes>,
+        auth: (AuthProtocol, Vec<u8>),
+        privacy: Option<(PrivProtocol, Vec<u8>)>,
+        backend: CryptoBackend,
+    ) -> crate::Result<Self> {
+        let engine_id = engine_id.into();
+        super::validate_engine_id(&engine_id).map_err(credential_error)?;
+        Ok(Self {
+            engine_id,
+            auth: LocalizedKey::from_bytes_with_backend(auth.0, auth.1, backend)
+                .map_err(credential_error)?,
+            privacy: privacy
+                .map(|(protocol, key)| PrivKey::from_bytes_with_backend(protocol, key, backend))
+                .transpose()
+                .map_err(credential_error)?,
+        })
+    }
+
+    fn set_crypto_backend(&mut self, backend: CryptoBackend) -> CryptoResult<()> {
+        if self.auth.crypto_backend() != backend {
+            let auth = LocalizedKey::from_bytes_with_backend(
+                self.auth.protocol(),
+                self.auth.as_bytes(),
+                backend,
+            )?;
+            let privacy = self
+                .privacy()
+                .map(|(protocol, bytes)| PrivKey::from_bytes_with_backend(protocol, bytes, backend))
+                .transpose()?;
+            self.auth = auth;
+            self.privacy = privacy;
+        }
+        Ok(())
+    }
+
+    /// Authoritative engine ID declared by the provisioner.
+    pub fn engine_id(&self) -> &[u8] {
+        &self.engine_id
+    }
+
+    /// Authentication algorithm and final key bytes.
+    pub fn authentication(&self) -> (AuthProtocol, &[u8]) {
+        (self.auth.protocol(), self.auth.as_bytes())
+    }
+
+    /// Privacy algorithm and effective bytes, including any DES-family pre-IV.
+    pub fn privacy(&self) -> Option<(PrivProtocol, &[u8])> {
+        self.privacy
+            .as_ref()
+            .map(|key| (key.protocol(), key.effective_key_bytes()))
+    }
+}
+
+fn credential_error(error: impl std::fmt::Display) -> Box<crate::Error> {
+    crate::Error::Config(error.to_string().into()).boxed()
 }
 
 /// USM user credentials for `SNMPv3` authentication.
@@ -76,6 +151,17 @@ impl UsmUser {
         Self {
             config: UsmConfig::new(username),
         }
+    }
+
+    pub(crate) fn configure_for_registration(
+        username: &Bytes,
+        configure: impl FnOnce(Self) -> CryptoResult<Self>,
+    ) -> CryptoResult<Self> {
+        let user = configure(Self::new(username.clone()))?;
+        if user.username() != username {
+            return Err(CryptoError::UsmUsernameMismatch);
+        }
+        Ok(user)
     }
 
     /// Add password-backed authentication capability.
@@ -147,13 +233,51 @@ impl UsmUser {
         self.config.security_level()
     }
 
-    pub(crate) fn supports_outbound_credentials(&self, config: &UsmConfig) -> crate::Result<bool> {
+    /// Install final keys generated for this user's authoritative engine.
+    ///
+    /// An explicitly selected user backend must support both key algorithms.
+    /// Users without an explicit selection adopt the backend of the supplied keys.
+    pub fn with_localized_keys(mut self, mut keys: LocalizedUsmKeys) -> CryptoResult<Self> {
+        if self.config.crypto_backend_explicit {
+            keys.set_crypto_backend(self.config.crypto_backend)?;
+        }
+        self.config = self.config.install_localized_keys(keys);
+        Ok(self)
+    }
+
+    pub(crate) fn localized(username: impl Into<Bytes>, keys: LocalizedUsmKeys) -> Self {
+        Self {
+            config: UsmConfig::localized(username, keys),
+        }
+    }
+
+    /// Provision the final keys for one engine off-device.
+    pub fn localize(self, engine_id: impl Into<Bytes>) -> CryptoResult<Self> {
+        let keys = self.config.provision_localized_keys(engine_id)?;
+        self.with_localized_keys(keys)
+    }
+
+    pub(crate) fn localized_engine_id(&self) -> Option<&[u8]> {
+        self.config.localized_engine_id()
+    }
+
+    pub(crate) fn supports_outbound_credentials(
+        &self,
+        config: &UsmConfig,
+        engine_id: &[u8],
+    ) -> crate::Result<bool> {
         use subtle::ConstantTimeEq;
+        if config
+            .localized_engine_id()
+            .is_some_and(|id| id != engine_id)
+        {
+            return Ok(false);
+        }
         let inbound = self
-            .derive_keys(b"shared-usm-identity-check")
+            .derive_keys(engine_id)
             .map_err(|e| crate::Error::Config(e.to_string().into()).boxed())?;
         let outbound = config
-            .derive_keys_inner(b"shared-usm-identity-check")
+            .derive_keys_inner(engine_id)
             .map_err(|e| crate::Error::Config(e.to_string().into()).boxed())?;
         if let Some(key) = &outbound.auth_key {
             let Some(other) = &inbound.auth_key else {
@@ -170,7 +294,7 @@ impl UsmUser {
                 return Ok(false);
             };
             if key.protocol() != other.protocol()
-                || !bool::from(key.key_material().ct_eq(other.key_material()))
+                || !bool::from(key.effective_key_bytes().ct_eq(other.effective_key_bytes()))
             {
                 return Ok(false);
             }
@@ -267,8 +391,12 @@ impl UsmConfig {
         self.crypto_backend = backend;
         self.crypto_backend_explicit = true;
         self.validate_credential_capabilities()?;
-        if let UsmCredentials::MasterKeys(master_keys) = &mut self.credentials {
-            master_keys.set_crypto_backend(backend);
+        match &mut self.credentials {
+            UsmCredentials::MasterKeys(master_keys) => master_keys.set_crypto_backend(backend),
+            UsmCredentials::Localized(keys) => {
+                std::sync::Arc::make_mut(keys).set_crypto_backend(backend)?;
+            }
+            _ => {}
         }
         Ok(self)
     }
@@ -325,6 +453,42 @@ impl UsmConfig {
         &self.context_name
     }
 
+    /// Provision final keys for one authoritative engine from this configuration.
+    /// Perform this operation off-device when configuring a managed SNMP engine.
+    pub fn provision_localized_keys(
+        &self,
+        engine_id: impl Into<Bytes>,
+    ) -> CryptoResult<LocalizedUsmKeys> {
+        let engine_id = engine_id.into();
+        super::validate_engine_id(&engine_id).map_err(|_| CryptoError::InvalidLocalizedEngineId)?;
+        let DerivedKeys { auth_key, priv_key } = self.derive_keys_inner(&engine_id)?;
+        let auth = auth_key.ok_or(CryptoError::MissingAuthenticationKey)?;
+        Ok(LocalizedUsmKeys {
+            engine_id,
+            auth,
+            privacy: priv_key,
+        })
+    }
+
+    /// Use final credentials strictly with their declared authoritative engine.
+    pub(crate) fn localized(username: impl Into<Bytes>, keys: LocalizedUsmKeys) -> Self {
+        Self::new(username).install_localized_keys(keys)
+    }
+
+    fn install_localized_keys(mut self, keys: LocalizedUsmKeys) -> Self {
+        self.crypto_backend = keys.auth.crypto_backend();
+        self.credentials = UsmCredentials::Localized(std::sync::Arc::new(keys));
+        self.identity = std::sync::Arc::new(());
+        self
+    }
+
+    pub(crate) fn localized_engine_id(&self) -> Option<&[u8]> {
+        match &self.credentials {
+            UsmCredentials::Localized(keys) => Some(keys.engine_id()),
+            _ => None,
+        }
+    }
+
     /// Return the configured authentication protocol, if any.
     #[must_use]
     pub fn auth_protocol(&self) -> Option<AuthProtocol> {
@@ -332,6 +496,7 @@ impl UsmConfig {
             UsmCredentials::NoAuthNoPriv => None,
             UsmCredentials::Passwords { auth, .. } => Some(auth.0),
             UsmCredentials::MasterKeys(master_keys) => Some(master_keys.auth_protocol()),
+            UsmCredentials::Localized(keys) => Some(keys.auth.protocol()),
         }
     }
 
@@ -345,6 +510,7 @@ impl UsmConfig {
                 ..
             } => Some(*protocol),
             UsmCredentials::MasterKeys(master_keys) => master_keys.priv_protocol(),
+            UsmCredentials::Localized(keys) => keys.privacy.as_ref().map(PrivKey::protocol),
         }
     }
 
@@ -360,13 +526,16 @@ impl UsmConfig {
             UsmCredentials::MasterKeys(master_keys) if master_keys.priv_protocol().is_some() => {
                 SecurityLevel::AuthPriv
             }
-            UsmCredentials::MasterKeys(_) => SecurityLevel::AuthNoPriv,
+            UsmCredentials::Localized(keys) if keys.privacy.is_some() => SecurityLevel::AuthPriv,
+            UsmCredentials::MasterKeys(_) | UsmCredentials::Localized(_) => {
+                SecurityLevel::AuthNoPriv
+            }
         }
     }
 
     fn validate_credential_capabilities(&self) -> CryptoResult<()> {
         match &self.credentials {
-            UsmCredentials::NoAuthNoPriv => Ok(()),
+            UsmCredentials::NoAuthNoPriv | UsmCredentials::Localized(_) => Ok(()),
             UsmCredentials::MasterKeys(master_keys) => {
                 if !self.crypto_backend_explicit && CryptoBackend::default_backend().is_none() {
                     return Err(CryptoError::BackendUnavailable);
@@ -413,7 +582,9 @@ impl UsmConfig {
         self.validate_credential_capabilities()?;
 
         match &self.credentials {
-            UsmCredentials::NoAuthNoPriv | UsmCredentials::MasterKeys(_) => Ok(()),
+            UsmCredentials::NoAuthNoPriv
+            | UsmCredentials::MasterKeys(_)
+            | UsmCredentials::Localized(_) => Ok(()),
             UsmCredentials::Passwords { auth, privacy } => {
                 let (auth_protocol, auth_password) = auth;
                 let master_keys = crate::v3::MasterKeys::new_with_backend(
@@ -456,6 +627,15 @@ impl UsmConfig {
                 auth_key: None,
                 priv_key: None,
             }),
+            UsmCredentials::Localized(keys) => {
+                if keys.engine_id() != engine_id {
+                    return Err(CryptoError::LocalizedEngineMismatch);
+                }
+                Ok(DerivedKeys {
+                    auth_key: Some(keys.auth.clone()),
+                    priv_key: keys.privacy.clone(),
+                })
+            }
             UsmCredentials::MasterKeys(master_keys) => {
                 tracing::trace!(target: "async_snmp::client", { engine_id_len = engine_id.len(), auth_protocol = ?master_keys.auth_protocol(), priv_protocol = ?master_keys.priv_protocol() }, "localizing from cached master keys");
                 let (auth_key, priv_key) = master_keys.localize(engine_id)?;
@@ -503,6 +683,13 @@ impl std::fmt::Debug for UsmConfig {
                 Some("[REDACTED]"),
                 privacy.as_ref().map(|value| value.0),
                 privacy.as_ref().map(|_| "[REDACTED]"),
+                None,
+            ),
+            UsmCredentials::Localized(keys) => (
+                Some(keys.auth.protocol()),
+                None,
+                keys.privacy.as_ref().map(PrivKey::protocol),
+                None,
                 None,
             ),
             UsmCredentials::MasterKeys(master_keys) => (
@@ -936,5 +1123,115 @@ mod tests {
             config,
             Err(CryptoError::UnsupportedAlgorithm("MD5"))
         ));
+    }
+
+    #[cfg(all(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
+    #[test]
+    fn localized_keys_use_the_explicit_user_backend_in_either_order() {
+        let engine_id = "backend-test-engine";
+        let imported = |backend| {
+            LocalizedUsmKeys::from_bytes(
+                engine_id,
+                (AuthProtocol::Sha256, vec![1; 32]),
+                Some((PrivProtocol::Aes128, vec![2; 16])),
+                backend,
+            )
+            .unwrap()
+        };
+        let rust = CryptoBackend::RustCrypto;
+        let fips = CryptoBackend::AwsLcFips;
+        let user = UsmUser::new("user");
+        for configured in [
+            user.clone()
+                .with_crypto_backend(fips)
+                .unwrap()
+                .with_localized_keys(imported(rust))
+                .unwrap(),
+            user.clone()
+                .with_localized_keys(imported(rust))
+                .unwrap()
+                .with_crypto_backend(fips)
+                .unwrap(),
+            user.with_localized_keys(imported(rust))
+                .unwrap()
+                .with_localized_keys(imported(fips))
+                .unwrap(),
+        ] {
+            assert_eq!(configured.crypto_backend(), Some(fips));
+            let derived = configured.derive_keys(engine_id.as_bytes()).unwrap();
+            let auth = derived.auth_key.unwrap();
+            let privacy = derived.priv_key.unwrap();
+            assert_eq!(auth.crypto_backend(), fips);
+            assert_eq!(auth.as_bytes(), &[1; 32]);
+            assert_eq!(privacy.crypto_backend(), fips);
+            assert_eq!(privacy.effective_key_bytes(), &[2; 16]);
+        }
+    }
+
+    #[cfg(all(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
+    #[test]
+    fn explicit_fips_backend_rejects_unsupported_localized_algorithms() {
+        let user = UsmUser::new("user")
+            .with_crypto_backend(CryptoBackend::AwsLcFips)
+            .unwrap();
+        for (auth, privacy, algorithm) in [
+            (AuthProtocol::Md5, None, "MD5"),
+            (AuthProtocol::Sha256, Some(PrivProtocol::Des), "DES"),
+        ] {
+            let keys = LocalizedUsmKeys::from_bytes(
+                "backend-test-engine",
+                (auth, vec![1; auth.digest_len()]),
+                privacy.map(|protocol| (protocol, vec![2; protocol.key_len()])),
+                CryptoBackend::RustCrypto,
+            )
+            .unwrap();
+            assert!(matches!(user.clone().with_localized_keys(keys),
+                Err(CryptoError::UnsupportedAlgorithm(name)) if name == algorithm
+            ));
+        }
+    }
+
+    #[cfg(feature = "crypto-rustcrypto")]
+    #[test]
+    fn imported_localized_keys_round_trip_effective_privacy_material() {
+        let id = "provisioning-engine";
+        for protocol in [
+            PrivProtocol::Des,
+            PrivProtocol::Des3,
+            PrivProtocol::Aes256Reeder,
+        ] {
+            let config = UsmConfig::new("user")
+                .auth_priv(
+                    AuthProtocol::Sha1,
+                    b"auth-password",
+                    protocol,
+                    b"privacy-password",
+                )
+                .unwrap();
+            let keys = config.provision_localized_keys(id).unwrap();
+            let (auth_protocol, auth) = keys.authentication();
+            let (privacy_protocol, privacy) = keys.privacy().unwrap();
+            assert_eq!(privacy.len(), protocol.key_len());
+            let mut padded = privacy.to_vec();
+            padded.extend([9; 4]);
+            let imported = LocalizedUsmKeys::from_bytes(
+                Bytes::copy_from_slice(keys.engine_id()),
+                (auth_protocol, auth.to_vec()),
+                Some((privacy_protocol, padded)),
+                CryptoBackend::RustCrypto,
+            )
+            .unwrap();
+            assert_eq!(imported.authentication(), keys.authentication());
+            assert_eq!(imported.privacy(), keys.privacy());
+            let user = UsmUser::new("user").with_localized_keys(imported).unwrap();
+            assert!(
+                user.supports_outbound_credentials(&config, id.as_bytes())
+                    .unwrap()
+            );
+            assert!(matches!(
+                user.derive_keys(b"other-engine"),
+                Err(CryptoError::LocalizedEngineMismatch)
+            ));
+        }
     }
 }

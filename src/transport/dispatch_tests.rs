@@ -493,23 +493,29 @@ async fn client_decode_policy_is_independent_of_strict_command_policy() {
 
 #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
 fn secured_agent(id: &'static [u8]) -> crate::agent::AgentBuilder {
-    agent(id)
-        .usm_user("noauth", Ok)
-        .unwrap()
-        .usm_user("auth", |u| {
-            u.auth(crate::AuthProtocol::Sha256, b"shared-auth-password")
-        })
-        .unwrap()
-        .usm_user("priv", |u| {
-            u.auth_priv(
-                crate::AuthProtocol::Sha256,
-                b"shared-auth-password",
-                crate::PrivProtocol::Aes128,
-                b"shared-priv-password",
-            )
-        })
-        .unwrap()
+    secured_agent_with_remotes(id, &[])
 }
+
+#[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
+fn secured_agent_with_remotes(
+    id: &'static [u8],
+    remotes: &[&'static [u8]],
+) -> crate::agent::AgentBuilder {
+    let authenticated = std::iter::once(id)
+        .chain(remotes.iter().copied())
+        .flat_map(|engine| {
+            ["auth", "priv"].map(|name| {
+                crate::UsmUserEntry::localized(
+                    name,
+                    security(name).provision_localized_keys(engine).unwrap(),
+                )
+            })
+        });
+    let entries = std::iter::once(crate::UsmUserEntry::new(crate::UsmUser::new("noauth")))
+        .chain(authenticated);
+    agent(id).security_context(crate::UsmSecurityContext::new(entries).unwrap())
+}
+
 #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
 fn security(name: &str) -> crate::UsmConfig {
     let config = crate::UsmConfig::new(name.to_owned());
@@ -595,12 +601,90 @@ async fn shared_v3_discovery_get_and_inform_at_every_security_level() {
 
 #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
 #[tokio::test]
+async fn localized_inform_discovery_allows_colliding_commands() {
+    use crate::message::V3Message;
+
+    let source = secured_agent(b"command-engine").spawn().await.unwrap();
+    let sink = secured_agent(b"inform-engine").spawn().await.unwrap();
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let keys = security("auth")
+        .provision_localized_keys("inform-engine")
+        .unwrap();
+    let originator = source
+        .notification_peer(
+            "receiver".try_into().unwrap(),
+            endpoint(&source)
+                .handle(peer.local_addr().unwrap())
+                .unwrap(),
+            crate::NotificationCredentials::v3(
+                None,
+                Some(crate::NotificationUsm::localized("auth", keys)),
+            ),
+        )
+        .unwrap();
+    let pending = tokio::spawn(async move {
+        originator
+            .send_inform(&crate::notification::oids::cold_start(), 1, vec![])
+            .await
+    });
+    let (discovery, source_address) = receive(&peer).await;
+    let msg_id = V3Message::decode(discovery.clone(), crate::DecodeConfig::DEFAULT)
+        .unwrap()
+        .value
+        .msg_id();
+    let get = secured(
+        crate::Pdu::get_request(42, &[get_oid()]),
+        msg_id,
+        source.engine_id(),
+        &security("auth"),
+    );
+    peer.send_to(&get, source_address).await.unwrap();
+    let (response, _) = receive(&peer).await;
+    let response = V3Message::decode(response, crate::DecodeConfig::DEFAULT)
+        .unwrap()
+        .value
+        .into_pdu()
+        .unwrap();
+    assert_eq!(response.pdu_type(), crate::PduType::Response);
+    assert_eq!(response.request_id(), 42);
+    assert_eq!(
+        response.varbinds()[0].value,
+        Value::OctetString(source.engine_id().to_vec().into())
+    );
+
+    // Relay discovery and time synchronization until the sink acknowledges the Inform.
+    let sink_address = sink.bound_addresses()[0].local_addr;
+    let mut request = discovery;
+    loop {
+        peer.send_to(&request, sink_address).await.unwrap();
+        let (reply, _) = receive(&peer).await;
+        let response = V3Message::decode(reply.clone(), crate::DecodeConfig::DEFAULT)
+            .unwrap()
+            .value;
+        peer.send_to(&reply, source_address).await.unwrap();
+        if response.pdu().unwrap().pdu_type() == crate::PduType::Response {
+            break;
+        }
+        assert_eq!(response.pdu().unwrap().pdu_type(), crate::PduType::Report);
+        (request, _) = receive(&peer).await;
+    }
+    let outcome = pending.await.unwrap();
+    assert!(
+        matches!(outcome.status, crate::SinkStatus::Succeeded),
+        "{outcome:?}"
+    );
+    source.shutdown().await.unwrap();
+    sink.shutdown().await.unwrap();
+}
+
+#[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
+#[tokio::test]
 async fn encrypted_collisions_select_commands_informs_and_remote_traps_without_consuming_exchange()
 {
     const COLLISION_ID: i32 = 77;
     const REMOTE_ENGINE: &[u8] = b"remote-response-engine";
 
-    let mut service = secured_agent(b"collision-local-engine")
+    let mut service = secured_agent_with_remotes(b"collision-local-engine", &[REMOTE_ENGINE])
         .spawn()
         .await
         .unwrap();
@@ -752,12 +836,19 @@ async fn failed_client_security_never_reenters_application_or_publishes_reports(
 }
 
 #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
+fn enrolled_trap_sender(id: &'static str) -> crate::UsmSecurityContext {
+    let keys = security("priv").provision_localized_keys(id).unwrap();
+    crate::UsmSecurityContext::new([crate::UsmUserEntry::localized("priv", keys)]).unwrap()
+}
+
+#[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
 #[tokio::test]
 async fn ambiguous_usm_credentials_are_rejected_after_discovery_before_authenticated_send() {
     use crate::message::V3Message;
     use crate::v3::{UsmSecurityParams, encode::encode_v3_report};
 
-    let service = secured_agent(b"ambiguous-credentials")
+    let service = agent(b"ambiguous-credentials")
+        .security_context(enrolled_trap_sender("ambiguous-remote-engine"))
         .spawn()
         .await
         .unwrap();
@@ -1105,7 +1196,11 @@ async fn root_abort_ends_attached_consumer_and_pending_exchange() {
 #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
 #[tokio::test]
 async fn failed_remote_trap_keeps_remote_authority_security_processing() {
-    let mut service = secured_agent(b"remote-trap-failure").spawn().await.unwrap();
+    let mut service = agent(b"remote-trap-failure")
+        .security_context(enrolled_trap_sender("remote-trap-engine"))
+        .spawn()
+        .await
+        .unwrap();
     let notifications = service.take_notifications().unwrap();
     let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let mut trap = secured(
@@ -1223,7 +1318,8 @@ async fn replaced_credentials_preserve_udp_application_collisions_and_reject_old
     for encrypted in [false, true] {
         let name = if encrypted { "priv" } else { "auth" };
         let entry = |password: &[u8]| {
-            crate::UsmUserEntry::new(
+            crate::UsmUserEntry::for_engine(
+                "replacement-collision-engine",
                 crate::UsmUser::new(name.to_owned())
                     .auth_priv(
                         crate::AuthProtocol::Sha256,
@@ -1231,8 +1327,11 @@ async fn replaced_credentials_preserve_udp_application_collisions_and_reject_old
                         crate::PrivProtocol::Aes128,
                         b"shared-priv-password",
                     )
+                    .unwrap()
+                    .localize("replacement-collision-engine")
                     .unwrap(),
             )
+            .unwrap()
         };
         let config = |password: &[u8]| {
             let config = crate::UsmConfig::new(name.to_owned());

@@ -82,7 +82,7 @@ async fn shared_udp_observes_commands_sink_sends_and_inform_acknowledgements_onc
         .notification_sink(
             NotificationSinkId::new("remote").unwrap(),
             NotificationTarget::shared_udp(0, remote.bound_addresses()[0].local_addr.to_string()),
-            Auth::v2c("public"),
+            async_snmp::NotificationCredentials::v2c("public"),
         )
         .inform_retry(Retry::none())
         .inform_timeout(WAIT)

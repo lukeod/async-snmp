@@ -81,6 +81,7 @@ use crate::v3::{
 use crate::value::Value;
 use crate::varbind::VarBind;
 use crate::version::{CommunityVersion, Version};
+use bytes::Bytes;
 use response_shape::{RequestShape, classify};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -173,9 +174,15 @@ struct ClientEngine {
     generation: Arc<()>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DiscoveryKey {
+    target: SocketAddr,
+    expected_engine_id: Option<Bytes>,
+}
+
 #[derive(Debug)]
 pub(crate) struct DiscoveryCoordinator {
-    flights: Mutex<HashMap<SocketAddr, Arc<DiscoveryFlight>>>,
+    flights: Mutex<HashMap<DiscoveryKey, Arc<DiscoveryFlight>>>,
 }
 
 impl DiscoveryCoordinator {
@@ -185,7 +192,9 @@ impl DiscoveryCoordinator {
         }
     }
 
-    fn lock_flights(&self) -> std::sync::MutexGuard<'_, HashMap<SocketAddr, Arc<DiscoveryFlight>>> {
+    fn lock_flights(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<DiscoveryKey, Arc<DiscoveryFlight>>> {
         match self.flights.lock() {
             Ok(flights) => flights,
             Err(poisoned) => {
@@ -197,25 +206,25 @@ impl DiscoveryCoordinator {
         }
     }
 
-    pub(crate) fn acquire(&self, target: SocketAddr) -> (Arc<DiscoveryFlight>, bool) {
+    fn acquire(&self, key: &DiscoveryKey) -> (Arc<DiscoveryFlight>, bool) {
         let mut flights = self.lock_flights();
-        match flights.get(&target) {
+        match flights.get(key) {
             Some(flight) => (Arc::clone(flight), false),
             None => {
                 let flight = Arc::new(DiscoveryFlight::new());
-                flights.insert(target, Arc::clone(&flight));
+                flights.insert(key.clone(), Arc::clone(&flight));
                 (flight, true)
             }
         }
     }
 
-    pub(crate) fn remove(&self, target: SocketAddr, flight: &Arc<DiscoveryFlight>) {
+    fn remove(&self, key: &DiscoveryKey, flight: &Arc<DiscoveryFlight>) {
         let mut flights = self.lock_flights();
         if flights
-            .get(&target)
+            .get(key)
             .is_some_and(|current| Arc::ptr_eq(current, flight))
         {
-            flights.remove(&target);
+            flights.remove(key);
         }
     }
 

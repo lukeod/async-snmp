@@ -41,14 +41,14 @@ async fn attached_receiver_exposes_only_sources_that_serve_its_role() {
                 UdpEndpoint::builder().bind("127.0.0.1:0"),
                 udp_peer.local_addr().unwrap().to_string(),
             ),
-            Auth::v2c("public"),
+            async_snmp::NotificationCredentials::v2c("public"),
         )
         .notification_sink(
             id("dedicated-tcp"),
             NotificationTarget::tcp(
                 TcpTransport::builder().target(sink_peer.local_addr().unwrap()),
             ),
-            Auth::v2c("public"),
+            async_snmp::NotificationCredentials::v2c("public"),
         )
         .notifications(NotificationReceiver::builder())
         .spawn()
@@ -121,7 +121,7 @@ async fn shared_wildcard_udp_commands_and_notifications_use_one_port() {
         .notification_sink(
             id("shared"),
             NotificationTarget::shared_udp(0, target.to_string()),
-            Auth::v2c("public"),
+            async_snmp::NotificationCredentials::v2c("public"),
         )
         .inform_retry(Retry::none())
         .inform_timeout(WAIT)
@@ -188,7 +188,7 @@ async fn v1_udp_traps_use_the_sink_source_address_and_port() {
                     UdpEndpoint::builder().bind(bind),
                     receiver.bound_addresses()[0].local_addr.to_string(),
                 ),
-                Auth::v1("public"),
+                async_snmp::NotificationCredentials::v1("public"),
             )
             .spawn()
             .await
@@ -251,7 +251,7 @@ async fn dedicated_udp_and_tcp_are_prepared_and_mixed_fanout_preserves_order() {
                     .target(tcp.bound_addresses()[0].local_addr)
                     .max_message_size(256 * 1024),
             ),
-            Auth::v2c("public"),
+            async_snmp::NotificationCredentials::v2c("public"),
         )
         .notification_sink(
             id("udp"),
@@ -261,7 +261,7 @@ async fn dedicated_udp_and_tcp_are_prepared_and_mixed_fanout_preserves_order() {
                     .max_message_size(4096),
                 udp.bound_addresses()[0].local_addr.to_string(),
             ),
-            Auth::v2c("public"),
+            async_snmp::NotificationCredentials::v2c("public"),
         )
         .inform_timeout(WAIT)
         .inform_retry(Retry::none())
@@ -329,7 +329,11 @@ async fn accepted_and_connected_sessions_send_both_directions_and_never_reconnec
     let mut client_events = client.take_notifications().unwrap();
     let connected = client.tcp_sessions()[0].clone();
     let outbound = client
-        .notification_peer(id("connected"), connected.clone(), Auth::v2c("public"))
+        .notification_peer(
+            id("connected"),
+            connected.clone(),
+            async_snmp::NotificationCredentials::v2c("public"),
+        )
         .unwrap();
     assert!(matches!(
         outbound.send_inform(&cold(), 1, vec![]).await.status,
@@ -345,7 +349,11 @@ async fn accepted_and_connected_sessions_send_both_directions_and_never_reconnec
         .find(|p| Some(p.session_id()) == event.receive_info.session_id())
         .unwrap();
     let reverse = server
-        .notification_peer(id("accepted"), accepted.clone(), Auth::v2c("public"))
+        .notification_peer(
+            id("accepted"),
+            accepted.clone(),
+            async_snmp::NotificationCredentials::v2c("public"),
+        )
         .unwrap();
     assert_eq!(reverse.summary().session_id(), Some(accepted.session_id()));
     for inform in [false, true] {
@@ -396,7 +404,7 @@ async fn dropping_final_handle_stops_shared_sink_root_and_owned_child_drivers() 
         .notification_sink(
             id("shared"),
             NotificationTarget::shared_udp(0, sink.local_addr().unwrap().to_string()),
-            Auth::v2c("public"),
+            async_snmp::NotificationCredentials::v2c("public"),
         )
         .notification_sink(
             id("dedicated"),
@@ -404,7 +412,7 @@ async fn dropping_final_handle_stops_shared_sink_root_and_owned_child_drivers() 
                 UdpEndpoint::builder().bind("127.0.0.1:0"),
                 sink.local_addr().unwrap().to_string(),
             ),
-            Auth::v2c("public"),
+            async_snmp::NotificationCredentials::v2c("public"),
         )
         .inform_timeout(Duration::from_millis(20))
         .inform_retry(Retry::none())
@@ -434,12 +442,12 @@ async fn unpolled_drop_closes_prepared_children_and_disables_notifications() {
         .notification_sink(
             id("tcp"),
             NotificationTarget::tcp(TcpTransport::builder().target(listener.local_addr().unwrap())),
-            Auth::v2c("public"),
+            async_snmp::NotificationCredentials::v2c("public"),
         )
         .notification_sink(
             id("udp"),
             NotificationTarget::udp(UdpEndpoint::builder().bind("127.0.0.1:0"), "127.0.0.1:9"),
-            Auth::v2c("public"),
+            async_snmp::NotificationCredentials::v2c("public"),
         )
         .prepare()
         .await
@@ -480,7 +488,7 @@ async fn failed_sink_preparation_releases_prior_tcp_and_udp_resources() {
         .notification_sink(
             id("tcp"),
             NotificationTarget::tcp(TcpTransport::builder().target(listener.local_addr().unwrap())),
-            Auth::v2c("public"),
+            async_snmp::NotificationCredentials::v2c("public"),
         )
         .notification_sink(
             id("invalid"),
@@ -488,7 +496,7 @@ async fn failed_sink_preparation_releases_prior_tcp_and_udp_resources() {
                 UdpEndpoint::builder().from_socket(connected),
                 addr.to_string(),
             ),
-            Auth::v2c("public"),
+            async_snmp::NotificationCredentials::v2c("public"),
         )
         .prepare()
         .await;
@@ -528,7 +536,7 @@ async fn runner_abort_wakes_pending_informs_and_blocks_external_peer_traps() {
         .notification_sink(
             id("external"),
             NotificationTarget::peer(peer),
-            Auth::v2c("public"),
+            async_snmp::NotificationCredentials::v2c("public"),
         )
         .inform_timeout(Duration::from_secs(60))
         .inform_retry(Retry::none())
@@ -589,22 +597,6 @@ async fn shared_v3_notifications_keep_trap_and_inform_authority_separate() {
     };
     let sink_engine = make_engine(b"sink-authority");
     let local_engine = make_engine(b"originator-authority");
-    let mut receiver = NotificationReceiver::builder()
-        .bind("127.0.0.1:0")
-        .authoritative_engine(sink_engine.clone())
-        .admit_all_notifications()
-        .usm_user("user", |u| {
-            u.auth_priv(
-                AuthProtocol::Sha256,
-                b"auth-password",
-                PrivProtocol::Aes128,
-                b"priv-password",
-            )
-        })
-        .unwrap()
-        .spawn()
-        .await
-        .unwrap();
     let security = UsmConfig::new("user")
         .auth_priv(
             AuthProtocol::Sha256,
@@ -612,6 +604,24 @@ async fn shared_v3_notifications_keep_trap_and_inform_authority_separate() {
             PrivProtocol::Aes128,
             b"priv-password",
         )
+        .unwrap();
+    let mut receiver = NotificationReceiver::builder()
+        .bind("127.0.0.1:0")
+        .authoritative_engine(sink_engine.clone())
+        .admit_all_notifications()
+        .security_context(
+            async_snmp::UsmSecurityContext::new(
+                [sink_engine.engine_id(), local_engine.engine_id()].map(|id| {
+                    async_snmp::UsmUserEntry::localized(
+                        "user",
+                        security.provision_localized_keys(id.to_vec()).unwrap(),
+                    )
+                }),
+            )
+            .unwrap(),
+        )
+        .spawn()
+        .await
         .unwrap();
     let agent = Agent::builder()
         .bind("127.0.0.1:0")
@@ -622,14 +632,28 @@ async fn shared_v3_notifications_keep_trap_and_inform_authority_separate() {
                 b"auth-password",
                 PrivProtocol::Aes128,
                 b"priv-password",
-            )
+            )?
+            .localize(local_engine.engine_id().to_vec())
         })
         .unwrap()
         .allow_all_access()
         .notification_sink(
             id("private"),
             NotificationTarget::shared_udp(0, receiver.bound_addresses()[0].local_addr.to_string()),
-            security.clone(),
+            async_snmp::NotificationCredentials::v3(
+                Some(async_snmp::NotificationUsm::localized(
+                    security.username().clone(),
+                    security
+                        .provision_localized_keys(local_engine.engine_id().to_vec())
+                        .unwrap(),
+                )),
+                Some(async_snmp::NotificationUsm::localized(
+                    security.username().clone(),
+                    security
+                        .provision_localized_keys(sink_engine.engine_id().to_vec())
+                        .unwrap(),
+                )),
+            ),
         )
         .inform_retry(Retry::none())
         .inform_timeout(WAIT)
@@ -707,7 +731,7 @@ async fn selected_udp_retransmissions_keep_port_and_stream_cancellation_stops_re
         .notification_sink(
             id("retry"),
             NotificationTarget::shared_udp(0, socket.local_addr().unwrap().to_string()),
-            Auth::v2c("public"),
+            async_snmp::NotificationCredentials::v2c("public"),
         )
         .inform_timeout(Duration::from_millis(100))
         .inform_retry(Retry::fixed(10, Duration::from_millis(10)).unwrap())
@@ -751,7 +775,7 @@ async fn selected_peer_send_capacity_is_applied_to_traps() {
                 UdpEndpoint::builder().bind("127.0.0.1:0").send_capacity(16),
                 target.local_addr().unwrap().to_string(),
             ),
-            Auth::v2c("public"),
+            async_snmp::NotificationCredentials::v2c("public"),
         )
         .spawn()
         .await
@@ -784,7 +808,7 @@ async fn shared_sink_resolves_using_selected_listener_family_and_rejects_tcp_ind
                     receiver.bound_addresses()[0].local_addr.port()
                 ),
             ),
-            Auth::v2c("public"),
+            async_snmp::NotificationCredentials::v2c("public"),
         )
         .inform_timeout(WAIT)
         .inform_retry(Retry::none())
@@ -813,7 +837,7 @@ async fn shared_sink_resolves_using_selected_listener_family_and_rejects_tcp_ind
             .notification_sink(
                 id("wrong-kind"),
                 NotificationTarget::shared_udp(0, "127.0.0.1:9"),
-                Auth::v2c("public")
+                async_snmp::NotificationCredentials::v2c("public")
             )
             .prepare()
             .await
@@ -838,7 +862,7 @@ async fn tcp_traps_and_informs_exceed_udp_capacity() {
                     .target(receiver.bound_addresses()[0].local_addr)
                     .max_message_size(256 * 1024),
             ),
-            Auth::v2c("public"),
+            async_snmp::NotificationCredentials::v2c("public"),
         )
         .inform_timeout(WAIT)
         .inform_retry(Retry::none())

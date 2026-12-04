@@ -185,7 +185,7 @@ impl CommandProcessorBuilder {
             response_send_timeout: crate::client::DEFAULT_SEND_TIMEOUT,
             shutdown_policy: AgentShutdownPolicy::Drain,
             notification_fanout_limit: 32,
-        });
+        })?;
         let lease = Arc::new(ApplicationLease {
             inner: inner.clone(),
         });
@@ -550,9 +550,11 @@ pub(super) struct ApplicationConfig {
     pub notification_fanout_limit: usize,
 }
 
-pub(super) fn prepare_application(mut config: ApplicationConfig) -> Arc<AgentInner> {
+pub(super) fn prepare_application(mut config: ApplicationConfig) -> Result<Arc<AgentInner>> {
     let local_engine = config.local_engine;
-    let security_context = config.security_context;
+    let security_context = config
+        .security_context
+        .attach(&local_engine, false, false)?;
     let state = Arc::new(AgentState {
         local_engine,
         max_message_size: config.max_message_size,
@@ -590,7 +592,7 @@ pub(super) fn prepare_application(mut config: ApplicationConfig) -> Arc<AgentInn
         .handlers
         .sort_by_key(|h| std::cmp::Reverse(h.prefix.len()));
 
-    Arc::new(AgentInner {
+    Ok(Arc::new(AgentInner {
         command_stop: config.command_stop,
         command_admission_gate: std::sync::Mutex::new(()),
         task_changed: Arc::new(tokio::sync::Notify::new()),
@@ -625,5 +627,5 @@ pub(super) fn prepare_application(mut config: ApplicationConfig) -> Arc<AgentInn
         receive_errors: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
         #[cfg(test)]
         receive_attempts: Arc::new(AtomicU32::new(0)),
-    })
+    }))
 }

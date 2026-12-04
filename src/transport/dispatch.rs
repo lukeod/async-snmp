@@ -78,11 +78,12 @@ impl DispatchRoles {
         // Discovery has no authoritative engine ID for selecting a USM user.
         if let Some(context) = &registration.classification_security
             && let Some(engine_id) = &context.engine_id
-            && let Some(user) = self
-                .security_context
-                .snapshot()
-                .lookup(engine_id, context.usm.username())
-            && !user.supports_outbound_credentials(&context.usm)?
+            && let Some(user) = self.security_context.lookup(
+                &self.security_context.snapshot(),
+                engine_id,
+                context.usm.username(),
+            )
+            && !user.supports_outbound_credentials(&context.usm, engine_id)?
         {
             return Err(Error::Config("shared endpoint USM identity has conflicting client credentials; use a distinct identity or endpoint".into()).boxed());
         }
@@ -435,15 +436,7 @@ impl DispatchRoles {
                 community_pdu_class(message, envelope)
             }
             Version::V3 => {
-                // Capture the selected credentials before any fallible decode.
-                // Failed parsing/security classification must retain the same
-                // snapshot when the application performs ordered USM processing.
-                let mut prepared = Box::new(crate::v3::prepared::PreparedV3::selected(
-                    message.bytes.clone(),
-                    decode,
-                    self.security_context.snapshot(),
-                ));
-                let result = (|| {
+                let decoded = (|| {
                     let raw = RawV3Message::decode_bounded_with_target(
                         message.bytes.clone(),
                         message.reply.limits.receive.accepted(),
@@ -456,6 +449,28 @@ impl DispatchRoles {
                         source,
                         decode,
                     )?;
+                    Ok((raw, usm))
+                })();
+                // Keep the selected credentials even when classification fails.
+                let (users, clock) = match &decoded {
+                    Ok((raw, usm)) => self.security_context.select_input(
+                        &usm.value.engine_id,
+                        &usm.value.username,
+                        raw.value
+                            .global_data
+                            .msg_flags
+                            .security_level
+                            .requires_auth(),
+                    ),
+                    Err(_) => (self.security_context.snapshot(), None),
+                };
+                let mut prepared = Box::new(crate::v3::prepared::PreparedV3::selected(
+                    message.bytes.clone(),
+                    decode,
+                    users,
+                ));
+                prepared.remote_clock = clock;
+                let result = decoded.and_then(|(raw, usm)| {
                     prepared.raw = Some(raw);
                     prepared.usm = Some(usm);
                     self.classify_v3(
@@ -467,7 +482,7 @@ impl DispatchRoles {
                         buffers,
                         &mut prepared,
                     )
-                })();
+                });
                 message.prepared = Some(prepared);
                 result
             }
@@ -505,9 +520,12 @@ impl DispatchRoles {
         prepared.client_conflict = *client_context
             && registration
                 .and_then(|registration| registration.classification_security.as_ref())
-                .zip(users.lookup(&usm.engine_id, &usm.username))
+                .zip(
+                    self.security_context
+                        .lookup(users, &usm.engine_id, &usm.username),
+                )
                 .map(|(context, user)| {
-                    user.supports_outbound_credentials(&context.usm)
+                    user.supports_outbound_credentials(&context.usm, &usm.engine_id)
                         .map(|same| !same)
                 })
                 .transpose()?
@@ -521,7 +539,10 @@ impl DispatchRoles {
             }
             return class;
         }
-        let (keys, identity) = if let Some(user) = users.lookup(&usm.engine_id, &usm.username) {
+        let (keys, identity) = if let Some(user) =
+            self.security_context
+                .lookup(users, &usm.engine_id, &usm.username)
+        {
             (user.derive_keys(&usm.engine_id), user.credential_identity())
         } else if let Some(config) = registration
             .and_then(|r| r.classification_security.as_ref())

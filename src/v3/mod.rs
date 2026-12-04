@@ -27,7 +27,7 @@
 //! [`ReceiveCapacityRegistration`]; the engine MIB reports the minimum.
 //!
 //! [`UsmSecurityContext`] independently shares immutable credential snapshots and
-//! bounded remote-engine timeliness. [`UsmUserEntry::for_engine`] selects an exact
+//! remote-engine timeliness for enrolled senders. [`UsmUserEntry::for_engine`] selects an exact
 //! authoritative-engine-ID/username binding before a [`UsmUserEntry::new`] default,
 //! with no default fallback after exact-entry security failure. Atomic
 //! [`UsmSecurityContext::replace_users`] validates before publication and preserves
@@ -38,7 +38,8 @@
 //!
 //! Cargo features determine which crypto backends are available. Each
 //! [`UsmConfig`] or [`UsmUser`] selects a backend; RustCrypto remains the
-//! default when both backends are enabled.
+//! default when both backends are enabled. Provision [`LocalizedUsmKeys`] off-device
+//! for managed command responders, notification receivers and agent sinks.
 
 #[cfg(not(any(feature = "crypto-rustcrypto", feature = "crypto-fips")))]
 #[doc(hidden)]
@@ -96,7 +97,7 @@ pub use authoritative::{
 pub use config::DerivedKeys;
 #[cfg(not(any(feature = "crypto-rustcrypto", feature = "crypto-fips")))]
 pub(crate) use config::DerivedKeys;
-pub use config::{UsmConfig, UsmUser};
+pub use config::{LocalizedUsmKeys, UsmConfig, UsmUser};
 pub use crypto::{CryptoBackend, CryptoError, CryptoResult};
 pub use engine::report_oids;
 pub use engine::{

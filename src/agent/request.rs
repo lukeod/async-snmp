@@ -1402,6 +1402,7 @@ mod tests {
             .engine_id(engine_id.clone())
             .usm_user("keyed-user", |user| {
                 user.auth(AuthProtocol::Sha256, b"auth-password")
+                    .and_then(|user| user.localize(engine_id.clone()))
             })
             .unwrap()
             .handler(oid!(1, 3, 6, 1, 4, 1, 99999), callbacks.clone())
@@ -1442,6 +1443,7 @@ mod tests {
             .engine_id(engine_id.clone())
             .usm_user("keyed-user", |user| {
                 user.auth(AuthProtocol::Sha256, b"auth-password")
+                    .and_then(|user| user.localize(engine_id.clone()))
             })
             .unwrap()
             .handler(oid!(1, 3, 6, 1, 4, 1, 99999), callbacks.clone())
@@ -1771,6 +1773,7 @@ mod tests {
                 .des_salt_state(DesSaltState::with_last_salt_for_test(boots, last_salt))
                 .usm_user(username.clone(), |user| {
                     user.auth_priv(auth, auth_password, PrivProtocol::Des, priv_password)
+                        .and_then(|user| user.localize(engine_id.clone()))
                 })
                 .unwrap()
                 .max_message_size(local_limit)
@@ -2130,6 +2133,7 @@ mod tests {
             .engine_id(engine_id.clone())
             .usm_user("trapuser", |u| {
                 u.auth(AuthProtocol::Sha1, b"authpass12345678")
+                    .and_then(|user| user.localize(engine_id.clone()))
             })
             .unwrap()
             .allow_all_access()
@@ -2177,6 +2181,7 @@ mod tests {
             .engine_id(engine_id.clone())
             .usm_user("trapuser", |u| {
                 u.auth(AuthProtocol::Sha1, b"authpass12345678")
+                    .and_then(|user| user.localize(engine_id.clone()))
             })
             .unwrap()
             .allow_all_access()

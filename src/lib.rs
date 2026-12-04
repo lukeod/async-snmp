@@ -645,10 +645,10 @@ pub mod mib_support;
 pub use agent::{
     Agent, AgentBuilder, AgentControl, AgentRunner, AgentShutdownPolicy, AgentStatus, BuiltinMib,
     CommandControl, CommandProcessor, CommandProcessorBuilder, CommandResponse,
-    DuplicateVacmAccessEntry, NotificationOutcome, NotificationPeer, NotificationSendStream,
-    NotificationSinkId, NotificationSinkIdError, NotificationSinkSummary, NotificationTarget,
-    PreparedAgent, RunningAgent, SinkOutcome, SinkSkipReason, SinkStatus, VacmAccessIndex,
-    VacmBuilder, VacmConfig, VacmSecurityModel, View,
+    DuplicateVacmAccessEntry, NotificationCredentials, NotificationOutcome, NotificationPeer,
+    NotificationSendStream, NotificationSinkId, NotificationSinkIdError, NotificationSinkSummary,
+    NotificationTarget, NotificationUsm, PreparedAgent, RunningAgent, SinkOutcome, SinkSkipReason,
+    SinkStatus, VacmAccessIndex, VacmBuilder, VacmConfig, VacmSecurityModel, View,
 };
 pub use client::{
     Auth, BulkResponse, Client, ClientBuilder, ClientConfig, DEFAULT_CONSTRUCTION_TIMEOUT,
@@ -708,10 +708,10 @@ pub use v3::{
     AuthProtocol, AuthoritativeEngine, AuthoritativeEnginePersistenceError,
     AuthoritativeEnginePersistenceOperation, CryptoBackend, CryptoError, CryptoResult,
     DesSaltPersistenceError, DesSaltPersistenceOperation, DesSaltState, DesSaltStateError,
-    DiscoveredEngine, EngineCache, LocalEngine, LocalEngineHealth, ParseProtocolError,
-    PersistedAuthoritativeEngine, PersistedDesSaltState, PrivProtocol, ReceiveCapacityRegistration,
-    UsmConfig, UsmFailure, UsmSecurityContext, UsmStatsSnapshot, UsmUser, UsmUserEntry,
-    generate_engine_id,
+    DiscoveredEngine, EngineCache, LocalEngine, LocalEngineHealth, LocalizedUsmKeys,
+    ParseProtocolError, PersistedAuthoritativeEngine, PersistedDesSaltState, PrivProtocol,
+    ReceiveCapacityRegistration, UsmConfig, UsmFailure, UsmSecurityContext, UsmStatsSnapshot,
+    UsmUser, UsmUserEntry, generate_engine_id,
 };
 #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
 pub use v3::{LocalizedKey, MasterKey, MasterKeys};

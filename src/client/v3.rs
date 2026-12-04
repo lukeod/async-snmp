@@ -27,11 +27,13 @@ use std::time::Instant;
 use tracing::{Span, instrument};
 
 use super::{Client, ClientEngine, DecodedResponse, ResponseMetadata};
-use super::{DiscoveredState, DiscoveryCoordinator, DiscoveryFlight, DiscoveryOutcome};
+use super::{
+    DiscoveredState, DiscoveryCoordinator, DiscoveryFlight, DiscoveryKey, DiscoveryOutcome,
+};
 
 struct DiscoveryLeaderGuard {
     coordinator: Arc<DiscoveryCoordinator>,
-    target: SocketAddr,
+    key: DiscoveryKey,
     flight: Arc<DiscoveryFlight>,
     completed: bool,
 }
@@ -41,7 +43,7 @@ impl Drop for DiscoveryLeaderGuard {
         if self.completed {
             return;
         }
-        self.coordinator.remove(self.target, &self.flight);
+        self.coordinator.remove(&self.key, &self.flight);
         self.flight.complete.notify_waiters();
     }
 }
@@ -121,6 +123,23 @@ fn check_and_update_engine_timeliness(
 
 // V3-specific Client implementation
 impl<T: RequestTransport> Client<T> {
+    fn verify_provisioned_engine(&self, engine_id: &[u8]) -> Result<()> {
+        if self
+            .inner
+            .config
+            .usm_config()
+            .and_then(crate::UsmConfig::localized_engine_id)
+            .is_some_and(|expected| expected != engine_id)
+        {
+            return Err(Error::Config(
+                "discovered authoritative engine differs from the provisioned USM key binding"
+                    .into(),
+            )
+            .boxed());
+        }
+        Ok(())
+    }
+
     /// Ensure engine ID is discovered for V3 operations.
     #[instrument(level = "debug", skip(self), fields(snmp.target = %self.peer_addr()))]
     pub(super) async fn ensure_engine_discovered(&self) -> Result<ResponseMetadata> {
@@ -144,18 +163,31 @@ impl<T: RequestTransport> Client<T> {
 
             if let Some(cache) = &self.inner.engine_cache
                 && let Some(cached_state) = cache.get(&self.peer_addr())
+                && self
+                    .verify_provisioned_engine(cached_state.engine_id())
+                    .is_ok()
             {
                 tracing::debug!(target: "async_snmp::client", "using cached engine state");
                 self.install_discovered_state(cached_state, &ResponseMetadata::default())?;
                 return Ok(ResponseMetadata::default());
             }
 
-            let (flight, leader) = self.inner.discovery_coordinator.acquire(self.peer_addr());
+            // A localized key binding constrains which Reports the flight can accept.
+            let key = DiscoveryKey {
+                target: self.peer_addr(),
+                expected_engine_id: self
+                    .inner
+                    .config
+                    .usm_config()
+                    .and_then(crate::UsmConfig::localized_engine_id)
+                    .map(Bytes::copy_from_slice),
+            };
+            let (flight, leader) = self.inner.discovery_coordinator.acquire(&key);
 
             if leader {
                 let mut guard = DiscoveryLeaderGuard {
                     coordinator: Arc::clone(&self.inner.discovery_coordinator),
-                    target: self.peer_addr(),
+                    key,
                     flight: Arc::clone(&flight),
                     completed: false,
                 };
@@ -190,9 +222,7 @@ impl<T: RequestTransport> Client<T> {
                         .map(|()| discovered.metadata),
                     Err(error) => Err(error),
                 };
-                self.inner
-                    .discovery_coordinator
-                    .remove(self.peer_addr(), &flight);
+                self.inner.discovery_coordinator.remove(&guard.key, &flight);
                 guard.completed = true;
                 flight.complete.notify_waiters();
                 return participant_result;
@@ -304,6 +334,7 @@ impl<T: RequestTransport> Client<T> {
 
         if let Some(cache) = &self.inner.engine_cache
             && let Some(state) = cache.get(&self.peer_addr())
+            && self.verify_provisioned_engine(state.engine_id()).is_ok()
         {
             return Ok(DiscoveredState {
                 state,
@@ -317,6 +348,8 @@ impl<T: RequestTransport> Client<T> {
         } else {
             discovery.engine_state
         };
+        self.verify_provisioned_engine(state.engine_id())
+            .map_err(|error| error.with_prior_response_metadata(&discovery.metadata))?;
         tracing::debug!(target: "async_snmp::client", { snmp.engine_id = %hex::Bytes(state.engine_id()), snmp.msg_max_size = state.msg_max_size().as_usize() }, "discovered engine identity");
         Ok(DiscoveredState {
             state,
@@ -346,11 +379,13 @@ impl<T: RequestTransport> Client<T> {
         }
 
         let install_result: Result<ClientEngine> = (|| {
+            self.verify_provisioned_engine(state.engine_id())?;
             let state = if let Some(cache) = &self.inner.engine_cache {
                 cache.insert_state(self.peer_addr(), state)
             } else {
                 state
             };
+            self.verify_provisioned_engine(state.engine_id())?;
             let security = self
                 .inner
                 .config
@@ -681,6 +716,7 @@ impl<T: RequestTransport> Client<T> {
             return Err(malformed());
         }
 
+        self.verify_provisioned_engine(&usm.engine_id)?;
         Ok(DiscoveryResponse {
             engine_state: EngineState::from_discovery(discovered),
             metadata: ResponseMetadata::from_received(
@@ -2641,6 +2677,58 @@ mod tests {
 
         fn send_capacity(&self) -> usize {
             usize::MAX
+        }
+    }
+
+    #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
+    #[tokio::test]
+    async fn discovery_isolates_incompatible_localized_engine_bindings() {
+        for compatible_engine_id in [None, Some("shared-engine")] {
+            let target = SocketAddr::from((Ipv4Addr::LOCALHOST, 161));
+            let cache = Arc::new(EngineCache::new());
+            let release = Arc::new(tokio::sync::Semaphore::new(0));
+            let transport = GatedDiscoveryTransport {
+                peer: target,
+                calls: Arc::new(AtomicUsize::new(0)),
+                entered: Arc::new(tokio::sync::Notify::new()),
+                release: Arc::clone(&release),
+            };
+            let make_client = |engine_id| {
+                let usm = UsmConfig::new("user");
+                let usm = match engine_id {
+                    None => usm,
+                    Some(engine_id) => {
+                        let keys = usm
+                            .auth(crate::AuthProtocol::Sha256, "user-authentication")
+                            .unwrap()
+                            .provision_localized_keys(engine_id)
+                            .unwrap();
+                        UsmConfig::localized("user", keys)
+                    }
+                };
+                let config = ClientConfig {
+                    auth: crate::Auth::Usm(usm),
+                    request_timeout: Duration::from_secs(1),
+                    retry: crate::client::Retry::none(),
+                    ..ClientConfig::default()
+                };
+                Client::with_engine_cache(transport.clone(), config, Arc::clone(&cache)).unwrap()
+            };
+            let pinned = make_client(Some("other-engine"));
+            let compatible = make_client(compatible_engine_id);
+            let pinned_result = pinned.ensure_engine_discovered();
+            let compatible_result = compatible.ensure_engine_discovered();
+            tokio::pin!(pinned_result, compatible_result);
+            assert!(futures::poll!(pinned_result.as_mut()).is_pending());
+            assert!(futures::poll!(compatible_result.as_mut()).is_pending());
+
+            release.add_permits(2);
+            pinned_result.await.unwrap_err();
+            compatible_result.await.unwrap();
+            assert!(pinned.inner.engine.read().unwrap().is_none());
+            assert!(compatible.inner.engine.read().unwrap().is_some());
+            assert_eq!(transport.calls.load(Ordering::Relaxed), 2);
+            assert_eq!(cache.discovery_coordinator.flight_count(), 0);
         }
     }
 

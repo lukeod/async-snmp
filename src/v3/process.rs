@@ -10,8 +10,8 @@
 #[cfg(test)]
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 
@@ -29,10 +29,8 @@ use crate::oid::Oid;
 use crate::pdu::PduType;
 use crate::v3::auth::verify_message;
 use crate::v3::encode::encode_v3_report;
-use crate::v3::recency_map::RecencyMap;
 use crate::v3::{
-    EngineState, LocalizedKey, UsmSecurityParams, in_authoritative_time_window, report_oids,
-    validate_engine_id,
+    LocalizedKey, UsmSecurityParams, in_authoritative_time_window, report_oids, validate_engine_id,
 };
 
 /// RFC 3414 usmStats counters, shared by every receiving role.
@@ -152,22 +150,9 @@ pub(crate) enum V3Role<'a> {
     /// its own engine ID (informs) use Step 7a; messages under a remote
     /// authoritative engine ID (traps) use Step 7b against per-engine state
     /// seeded from the first authenticated message.
-    Receiver {
-        remote_engines: &'a Mutex<RemoteEngineTable>,
-    },
+    Receiver(&'a super::UsmSecurityContext),
     /// An endpoint answering discovery before selecting an application.
     Unclaimed,
-}
-
-pub(crate) type RemoteEngineTable = RecencyMap<Bytes, EngineState>;
-
-impl V3Role<'_> {
-    fn remote_engines(&self) -> &Mutex<RemoteEngineTable> {
-        match self {
-            Self::Receiver { remote_engines } => remote_engines,
-            _ => unreachable!("authoritative role rejected a foreign engine ID"),
-        }
-    }
 }
 
 /// Local engine identity, user table, and counters for USM processing.
@@ -253,6 +238,13 @@ pub(crate) fn process_prepared_v3_inbound(
     let source = ctx.source;
     let mut prepared = prepared.filter(|p| p.matches(&data));
 
+    let prepared_users = match (role, prepared.as_deref()) {
+        (V3Role::Receiver(context), Some(packet)) if packet.selected_users.is_some() => {
+            Some(context.users_for_input(&data, Some(packet))?)
+        }
+        _ => None,
+    };
+
     let decode = match prepared.as_mut() {
         Some(prepared) => prepared.decode_raw(
             data.clone(),
@@ -317,6 +309,21 @@ pub(crate) fn process_prepared_v3_inbound(
         return Ok(V3Inbound::Ignored);
     }
     let engine_is_valid = validate_engine_id(&usm_params.engine_id).is_ok();
+    // Socketless receivers select after header decoding. A classified input
+    // already carries the same per-engine binding selected with its credentials.
+    let selected = match role {
+        V3Role::Receiver(context) if prepared_users.is_none() => Some(context.select_input(
+            &usm_params.engine_id,
+            &usm_params.username,
+            !engine_is_local && security_level.requires_auth(),
+        )),
+        _ => None,
+    };
+    let users = selected
+        .as_ref()
+        .map(|(users, _)| users)
+        .or(prepared_users.as_ref())
+        .or(ctx.usm_users.as_ref());
     let mut prefix = match &msg.msg_data {
         RawMsgData::Plaintext { data, offset } => {
             PduPrefix::read(data.clone(), *offset, source).ok()
@@ -328,9 +335,12 @@ pub(crate) fn process_prepared_v3_inbound(
     // even when the result will be an authoritative-engine mismatch. Any work
     // here is speculative until the ordered USM path below publishes its result.
     let lookup_user = || {
-        ctx.usm_users
-            .as_ref()?
-            .lookup(&usm_params.engine_id, &usm_params.username)
+        let users = users?;
+        if engine_is_local {
+            users.lookup_local(&usm_params.engine_id, &usm_params.username)
+        } else {
+            users.lookup(&usm_params.engine_id, &usm_params.username)
+        }
     };
     let mut crypto = None;
     let mut user = None;
@@ -339,7 +349,7 @@ pub(crate) fn process_prepared_v3_inbound(
             .as_mut()
             .and_then(|prepared| prepared.crypto.take());
         let mixed_foreign =
-            engine_is_valid && !engine_is_local && matches!(role, V3Role::Receiver { .. });
+            engine_is_valid && !engine_is_local && matches!(role, V3Role::Receiver(_));
         if engine_is_valid && (mixed_foreign || crypto.is_some()) {
             user = lookup_user();
             crypto = crypto.filter(|crypto| {
@@ -414,9 +424,13 @@ pub(crate) fn process_prepared_v3_inbound(
         tracing::debug!(target: "async_snmp::v3", { snmp.source = %source, length = usm_params.engine_id.len() }, "invalid engine ID");
         return fail(UsmFailure::UnknownEngineIds, None, prefix);
     }
-    if !engine_is_local && (!matches!(role, V3Role::Receiver { .. }) || reportable(prefix)) {
-        tracing::debug!(target: "async_snmp::v3", { snmp.source = %source }, "engine ID mismatch");
-        return fail(UsmFailure::UnknownEngineIds, None, prefix);
+    if !engine_is_local {
+        let accepts_remote = matches!((role, users), (V3Role::Receiver(context), Some(users))
+            if context.accepts_remote_engine(users, &usm_params.engine_id));
+        if reportable(prefix) || !accepts_remote {
+            tracing::debug!(target: "async_snmp::v3", { snmp.source = %source }, "engine ID mismatch");
+            return fail(UsmFailure::UnknownEngineIds, None, prefix);
+        }
     }
 
     // RFC 3414 Section 3.2 Step 4: the user must exist in the local user
@@ -516,42 +530,15 @@ pub(crate) fn process_prepared_v3_inbound(
                 return fail(UsmFailure::NotInTimeWindows, Some(auth_key), report_prefix);
             }
         } else if prefix.is_some_and(|prefix| prefix.kind == PduType::TrapV2) {
-            let remote_engines = role.remote_engines();
-            // Step 7b: the sender is the authoritative engine (traps sent
-            // under the sender's engine ID), checked against per-engine
-            // state seeded from the first authenticated message.
-            //
-            // Copy the engine ID out of the received datagram so a stored
-            // entry does not pin the whole packet buffer.
-            let engine_key = Bytes::copy_from_slice(&usm_params.engine_id);
+            // Step 7b uses the clock bound to this input's authoritative engine.
             let timely = {
-                let mut engines = remote_engines
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let update = |state: &mut EngineState| {
-                    let timely = state.check_and_update_timeliness(
-                        usm_params.engine_boots,
-                        usm_params.engine_time,
-                    );
-                    let updated_at = state
-                        .last_authenticated_update_at()
-                        .expect("remote engine state retains authenticated time");
-                    let estimated = (!timely).then(|| state.estimated_boots_time());
-                    ((timely, estimated), updated_at)
-                };
-                let result = engines.update(&engine_key, update);
-                let (timely, estimated) = if let Some(result) = result {
-                    result
-                } else {
-                    let mut state = EngineState::new(
-                        engine_key.clone(),
-                        usm_params.engine_boots,
-                        usm_params.engine_time,
-                    );
-                    let (result, updated_at) = update(&mut state);
-                    engines.insert(engine_key, state, updated_at);
-                    result
-                };
+                let clock = selected
+                    .as_ref()
+                    .and_then(|(_, clock)| clock.as_ref())
+                    .or_else(|| prepared.as_ref().and_then(|p| p.remote_clock.as_ref()))
+                    .expect("authenticated remote Trap selected its engine clock");
+                let (timely, estimated) =
+                    clock.check(usm_params.engine_boots, usm_params.engine_time);
                 if !timely {
                     let (our_boots, our_time) =
                         estimated.expect("untimely message records estimated time");
@@ -664,10 +651,21 @@ mod tests {
 
     fn test_ctx<'a>(
         engine_id: &'a Bytes,
-        usm_users: &'a HashMap<Bytes, UsmUser>,
+        usm_users: &HashMap<Bytes, UsmUser>,
         stats: &'a UsmStats,
         mpd: Option<MpdCounters<'a>>,
     ) -> V3LocalContext<'a> {
+        let users = usm_users.values().cloned().map(|user| {
+            if user.auth_protocol().is_some() {
+                super::super::UsmUserEntry::for_engine(
+                    engine_id.clone(),
+                    user.localize(engine_id.clone()).unwrap(),
+                )
+                .unwrap()
+            } else {
+                super::super::UsmUserEntry::new(user)
+            }
+        });
         V3LocalContext {
             engine_id,
             engine_boots: 7,
@@ -678,7 +676,9 @@ mod tests {
             decode_config: crate::DecodeConfig::default(),
             outbound_limit: 8192,
             usm_users: Some(
-                super::super::UsmSecurityContext::from_prepared(usm_users.clone()).snapshot(),
+                super::super::UsmSecurityContext::new(users)
+                    .unwrap()
+                    .snapshot(),
             ),
             stats,
             mpd,
@@ -996,10 +996,9 @@ mod tests {
             b"",
             b"",
         );
-        let remote_engines = Mutex::new(RemoteEngineTable::new(16));
-        let role = V3Role::Receiver {
-            remote_engines: &remote_engines,
-        };
+        let security =
+            super::super::UsmSecurityContext::from_prepared(users.clone(), true).unwrap();
+        let role = V3Role::Receiver(&security);
 
         let outcome = process_v3_inbound(data, &ctx, &role).unwrap();
         assert!(matches!(
@@ -1009,7 +1008,14 @@ mod tests {
                 report: None,
             }
         ));
-        assert!(remote_engines.lock().unwrap().is_empty());
+        assert!(
+            security
+                .remote_engines()
+                .lock()
+                .unwrap()
+                .discovered
+                .is_empty()
+        );
         assert_eq!(stats.unknown_engine_ids.load(Ordering::Relaxed), 0);
         assert_eq!(stats.unknown_usernames.load(Ordering::Relaxed), 1);
         assert_eq!(stats.unsupported_sec_levels.load(Ordering::Relaxed), 0);
@@ -1225,11 +1231,10 @@ mod tests {
         )]);
         let engine_id = local_engine_id();
         let stats = UsmStats::default();
-        let ctx = test_ctx(&engine_id, &users, &stats, None);
-        let engines = Mutex::new(RemoteEngineTable::new(1));
-        let role = V3Role::Receiver {
-            remote_engines: &engines,
-        };
+        let ctx = test_ctx(&engine_id, &HashMap::new(), &stats, None);
+        let security_context =
+            super::super::UsmSecurityContext::from_prepared(users, true).unwrap();
+        let role = V3Role::Receiver(&security_context);
         let trap = crate::NotificationPdu::trap_v2(
             crate::Version::V3,
             42,
@@ -1592,10 +1597,9 @@ mod tests {
         let users = HashMap::new();
         let stats = UsmStats::default();
         let ctx = test_ctx(&engine_id, &users, &stats, None);
-        let remote_engines = Mutex::new(RemoteEngineTable::new(16));
-        let receiver = V3Role::Receiver {
-            remote_engines: &remote_engines,
-        };
+        let security =
+            super::super::UsmSecurityContext::from_prepared(users.clone(), true).unwrap();
+        let receiver = V3Role::Receiver(&security);
 
         for invalid in [
             b"abcd".as_slice(),
@@ -1612,7 +1616,14 @@ mod tests {
                 assert_eq!(failure, UsmFailure::UnknownEngineIds);
             }
         }
-        assert!(remote_engines.lock().unwrap().is_empty());
+        assert!(
+            security
+                .remote_engines()
+                .lock()
+                .unwrap()
+                .discovered
+                .is_empty()
+        );
         assert_eq!(stats.unknown_usernames.load(Ordering::Relaxed), 0);
         assert_eq!(stats.unknown_engine_ids.load(Ordering::Relaxed), 8);
     }
@@ -1645,10 +1656,9 @@ mod tests {
         };
         assert_eq!(failure, UsmFailure::UnknownEngineIds);
 
-        let remote_engines = Mutex::new(RemoteEngineTable::new(16));
-        let role = V3Role::Receiver {
-            remote_engines: &remote_engines,
-        };
+        let security =
+            super::super::UsmSecurityContext::from_prepared(users.clone(), true).unwrap();
+        let role = V3Role::Receiver(&security);
         let outcome = process_v3_inbound(data, &ctx, &role).unwrap();
         assert!(
             matches!(outcome, V3Inbound::Message(_)),

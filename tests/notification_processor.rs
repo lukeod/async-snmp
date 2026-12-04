@@ -431,6 +431,48 @@ fn selected_peer_routes_by_pdu_type_when_reportable_flag_disagrees() {
     assert_eq!(local.usm_stats().unknown_usernames, 1);
 }
 
+#[test]
+fn managed_traps_check_engine_enrollment_before_username() {
+    let local = engine();
+    let enrolled = "enrolled-engine";
+    let users =
+        UsmSecurityContext::new(
+            [UsmUserEntry::for_engine(enrolled, UsmUser::new("user")).unwrap()],
+        )
+        .unwrap();
+    let processor = NotificationProcessor::builder()
+        .local_engine(local.clone())
+        .security_context(users)
+        .admit_all_notifications()
+        .build()
+        .unwrap();
+    let trap = NotificationPdu::trap_v2(
+        Version::V3,
+        42,
+        100,
+        &async_snmp::notification::oids::cold_start(),
+        vec![],
+    )
+    .unwrap()
+    .into_raw();
+
+    for (engine_id, username, expected) in [
+        ("unknown-engine", "user", UsmFailure::UnknownEngineIds),
+        (enrolled, "unknown", UsmFailure::UnknownUserNames),
+    ] {
+        let wire = v3(engine_id.as_bytes(), username, trap.clone(), false);
+        let result = processor
+            .process(input(wire, ProcessingLimits::UDP, false))
+            .unwrap();
+        assert!(
+            matches!(result, NotificationProcessResult::UsmFailed { failure, report: None } if failure == expected),
+            "{result:?}"
+        );
+    }
+    assert_eq!(local.usm_stats().unknown_engine_ids, 1);
+    assert_eq!(local.usm_stats().unknown_usernames, 1);
+}
+
 #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
 #[tokio::test]
 async fn caller_owned_udp_defers_two_auth_priv_informs_until_persistence() {
@@ -457,7 +499,11 @@ async fn caller_owned_udp_defers_two_auth_priv_informs_until_persistence() {
                 password,
             )
             .unwrap();
-        let entry = UsmUserEntry::for_engine(engine.engine_id().to_vec(), user).unwrap();
+        let entry = UsmUserEntry::for_engine(
+            engine.engine_id().to_vec(),
+            user.localize(engine.engine_id().to_vec()).unwrap(),
+        )
+        .unwrap();
         UsmSecurityContext::new([entry]).unwrap()
     });
     let processors = contexts.clone().map(|context| {

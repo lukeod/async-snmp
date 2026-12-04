@@ -151,9 +151,13 @@ impl NotificationProcessorBuilder {
                 LocalEngine::from_prepared(None, crate::v3::generate_engine_id()?, 1, None, None)
             }
         };
+        let security_context =
+            self.security_context
+                .unwrap_or_default()
+                .attach(&local_engine, true, true)?;
         Ok(NotificationProcessor::configured(
             local_engine,
-            self.security_context.unwrap_or_default(),
+            security_context,
             self.communities,
             self.varbind_validation,
             self.max_message_size,
@@ -728,10 +732,6 @@ impl NotificationProcessor {
     fn v3_inbound(&self, input: ProcessingInput) -> Result<V3Inbound> {
         let (packet, limits) = input.into_parts();
         let (data, info, prepared) = packet.into_prepared();
-        let users = self
-            .inner
-            .security_context
-            .users_for_input(&data, prepared.as_deref())?;
         let engine = &self.inner.local_engine;
         let state = &engine.inner;
         let (boots, time) = crate::v3::local::unpack_boots_time(
@@ -747,7 +747,7 @@ impl NotificationProcessor {
             accepted_receive_size: limits.receive().accepted(),
             decode_config: self.inner.decode_config,
             outbound_limit: self.inner.max_message_size.min(limits.send()),
-            usm_users: Some(users),
+            usm_users: None,
             stats: &state.usm_stats,
             mpd: Some(MpdCounters {
                 invalid_msgs: &state.snmp_invalid_msgs,
@@ -755,9 +755,7 @@ impl NotificationProcessor {
             }),
             source: info.peer_addr(),
         };
-        let role = V3Role::Receiver {
-            remote_engines: self.inner.security_context.remote_engines(),
-        };
+        let role = V3Role::Receiver(&self.inner.security_context);
         process_prepared_v3_inbound(data, &context, &role, prepared)
     }
 }

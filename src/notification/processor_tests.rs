@@ -106,7 +106,12 @@ fn deferred_response_uses_current_clock_and_retains_selected_credentials() {
     let user = UsmUser::new("user")
         .auth(crate::AuthProtocol::Sha256, b"old-password")
         .unwrap();
-    let context = UsmSecurityContext::new([UsmUserEntry::new(user)]).unwrap();
+    let context = UsmSecurityContext::new([UsmUserEntry::for_engine(
+        local.engine_id().to_vec(),
+        user.localize(local.engine_id().to_vec()).unwrap(),
+    )
+    .unwrap()])
+    .unwrap();
     let processor = NotificationProcessor::builder()
         .local_engine(local.clone())
         .security_context(context.clone())
@@ -120,11 +125,15 @@ fn deferred_response_uses_current_clock_and_retains_selected_credentials() {
     let original = received.bytes().clone();
     let pending = response(processor.process(received).unwrap());
     context
-        .replace_users([UsmUserEntry::new(
+        .replace_users([UsmUserEntry::for_engine(
+            local.engine_id().to_vec(),
             UsmUser::new("user")
                 .auth(crate::AuthProtocol::Sha256, b"new-password")
+                .unwrap()
+                .localize(local.engine_id().to_vec())
                 .unwrap(),
-        )])
+        )
+        .unwrap()])
         .unwrap();
     local
         .authoritative_engine()
@@ -179,7 +188,8 @@ fn deferred_response_uses_current_clock_and_retains_selected_credentials() {
 fn deferred_des_response_observes_missing_removed_and_replaced_sender_state() {
     let local = engine();
     let state = DesSaltState::install(|_| Ok::<_, Infallible>(())).unwrap();
-    let context = UsmSecurityContext::new([UsmUserEntry::new(
+    let context = UsmSecurityContext::new([UsmUserEntry::for_engine(
+        local.engine_id().to_vec(),
         UsmUser::new("user")
             .auth_priv(
                 crate::AuthProtocol::Sha1,
@@ -187,8 +197,11 @@ fn deferred_des_response_observes_missing_removed_and_replaced_sender_state() {
                 PrivProtocol::Des,
                 b"privacy-password",
             )
+            .unwrap()
+            .localize(local.engine_id().to_vec())
             .unwrap(),
-    )])
+    )
+    .unwrap()])
     .unwrap();
     let security = crate::UsmConfig::new("user")
         .auth_priv(
@@ -264,7 +277,7 @@ fn deferred_des_response_observes_missing_removed_and_replaced_sender_state() {
 
 #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
 #[test]
-fn lower_security_notification_does_not_initialize_unused_aes_state() {
+fn notification_processor_provisions_aes_before_selecting_privacy_users() {
     let authoritative = AuthoritativeEngine::for_test(b"unused-notification-aes".as_slice(), 1);
     let local = LocalEngine::from_prepared(
         Some(authoritative),
@@ -273,7 +286,8 @@ fn lower_security_notification_does_not_initialize_unused_aes_state() {
         None,
         None,
     );
-    let context = UsmSecurityContext::new([UsmUserEntry::new(
+    let context = UsmSecurityContext::new([UsmUserEntry::for_engine(
+        local.engine_id().to_vec(),
         UsmUser::new("user")
             .auth_priv(
                 crate::AuthProtocol::Sha256,
@@ -281,8 +295,11 @@ fn lower_security_notification_does_not_initialize_unused_aes_state() {
                 PrivProtocol::Aes128,
                 b"privacy-password",
             )
+            .unwrap()
+            .localize(local.engine_id().to_vec())
             .unwrap(),
-    )])
+    )
+    .unwrap()])
     .unwrap();
     let processor = NotificationProcessor::builder()
         .local_engine(local.clone())
@@ -299,7 +316,7 @@ fn lower_security_notification_does_not_initialize_unused_aes_state() {
             .unwrap(),
     );
     assert!(!ordinary_bytes(pending).is_empty());
-    assert!(local.salt_counter().is_none());
+    assert!(local.salt_counter().is_some());
 }
 
 #[test]

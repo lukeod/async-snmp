@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Authenticated USM users on managed agents and notification receivers require
+  final keys bound to the authoritative engine ID. Provision them off-device
+  from passwords or master keys and deploy only the final keys. Restarts reuse
+  keys for a stable engine ID. An engine ID change requires new keys.
+  Shared tables replace credentials atomically and retain the timeliness
+  baseline for an enrolled Trap engine throughout continuous authorization.
+  Managing receivers can opt into bounded discovery for arbitrary Trap senders.
+- Agent notification targets use `NotificationCredentials`. Configure final
+  sender-localized Trap keys and receiver-localized Inform keys independently.
+  `NotificationSinkSummary` exposes both security levels. Update exhaustive
+  `SinkSkipReason` matches for `OperationNotConfigured`.
+
 ### Fixed
 
 - SNMPv2c and SNMPv3 agents check that SET replies have room for the largest

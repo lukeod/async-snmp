@@ -526,7 +526,7 @@ async fn shared_udp_sink_enables_exchanges_only_on_its_listener() {
         .notification_sink(
             crate::NotificationSinkId::new("selected").unwrap(),
             crate::NotificationTarget::shared_udp(2, destination.to_string()),
-            Auth::v2c("public"),
+            crate::NotificationCredentials::v2c("public"),
         )
         .inform_retry(Retry::none())
         .inform_timeout(Duration::from_secs(2))
@@ -629,23 +629,29 @@ async fn partial_notification_setup_failure_releases_owned_sources() {
 
 #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
 fn secured_agent(id: &'static [u8]) -> crate::agent::AgentBuilder {
-    agent(id)
-        .usm_user("noauth", Ok)
-        .unwrap()
-        .usm_user("auth", |u| {
-            u.auth(crate::AuthProtocol::Sha256, b"shared-auth-password")
-        })
-        .unwrap()
-        .usm_user("priv", |u| {
-            u.auth_priv(
-                crate::AuthProtocol::Sha256,
-                b"shared-auth-password",
-                crate::PrivProtocol::Aes128,
-                b"shared-priv-password",
-            )
-        })
-        .unwrap()
+    secured_agent_with_remotes(id, &[])
 }
+
+#[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
+fn secured_agent_with_remotes(
+    id: &'static [u8],
+    remotes: &[&'static [u8]],
+) -> crate::agent::AgentBuilder {
+    let authenticated = std::iter::once(id)
+        .chain(remotes.iter().copied())
+        .flat_map(|engine| {
+            ["auth", "priv"].map(|name| {
+                crate::UsmUserEntry::localized(
+                    name,
+                    security(name).provision_localized_keys(engine).unwrap(),
+                )
+            })
+        });
+    let entries = std::iter::once(crate::UsmUserEntry::new(crate::UsmUser::new("noauth")))
+        .chain(authenticated);
+    agent(id).security_context(crate::UsmSecurityContext::new(entries).unwrap())
+}
+
 #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
 fn security(name: &str) -> crate::UsmConfig {
     let config = crate::UsmConfig::new(name.to_owned());
@@ -697,7 +703,7 @@ async fn encrypted_collision_preserves_role_and_failure_ownership() {
     const COLLISION_ID: i32 = 77;
     const REMOTE_ENGINE: &[u8] = b"tcp-remote-engine";
 
-    let mut service = secured_agent(b"tcp-secured-collision")
+    let mut service = secured_agent_with_remotes(b"tcp-secured-collision", &[REMOTE_ENGINE])
         .listener(ListenerSource::tcp("127.0.0.1:0"))
         .spawn()
         .await
@@ -780,7 +786,7 @@ async fn v3_bidirectional_commands_traps_and_informs_use_one_accepted_connected_
         .spawn()
         .await
         .unwrap();
-    let mut b = secured_agent(b"tcp-v3-connector")
+    let mut b = secured_agent_with_remotes(b"tcp-v3-connector", &[b"tcp-remote-trap-sender"])
         .session(TcpTransport::builder().target(a.bound_addresses()[0].local_addr))
         .spawn()
         .await
@@ -825,7 +831,7 @@ async fn v3_bidirectional_commands_traps_and_informs_use_one_accepted_connected_
 
 #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
 #[tokio::test]
-async fn shared_discovery_allows_exact_usm_bindings_with_conflicting_defaults() {
+async fn shared_discovery_selects_exact_usm_bindings_across_local_and_remote_engines() {
     const REMOTE_ENGINE: &[u8] = b"shared-discovery-remote";
     let remote = secured_agent(REMOTE_ENGINE)
         .listener(ListenerSource::udp("127.0.0.1:0"))
@@ -839,8 +845,20 @@ async fn shared_discovery_allows_exact_usm_bindings_with_conflicting_defaults() 
             .unwrap()
     };
     let context = crate::UsmSecurityContext::new([
-        crate::UsmUserEntry::new(user(b"different-auth-password")),
-        crate::UsmUserEntry::for_engine(REMOTE_ENGINE, user(b"shared-auth-password")).unwrap(),
+        crate::UsmUserEntry::for_engine(
+            "shared-discovery-local",
+            user(b"different-auth-password")
+                .localize("shared-discovery-local")
+                .unwrap(),
+        )
+        .unwrap(),
+        crate::UsmUserEntry::for_engine(
+            REMOTE_ENGINE,
+            user(b"shared-auth-password")
+                .localize(REMOTE_ENGINE.to_vec())
+                .unwrap(),
+        )
+        .unwrap(),
     ])
     .unwrap();
     let local = agent(b"shared-discovery-local")
@@ -879,28 +897,28 @@ async fn shared_discovery_allows_exact_usm_bindings_with_conflicting_defaults() 
 #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
 #[tokio::test]
 async fn standalone_v3_tcp_and_udp_listeners_share_engine_and_full_queue_allows_reports() {
+    use crate::{UsmSecurityContext, UsmUser, UsmUserEntry};
+    let mut entries = vec![UsmUserEntry::new(UsmUser::new("noauth"))];
+    for engine_id in [
+        "tcp-collector-engine",
+        "tcp-standalone-trapper",
+        "previous-collector-engine",
+    ] {
+        for name in ["auth", "priv"] {
+            entries.push(UsmUserEntry::localized(
+                name,
+                security(name).provision_localized_keys(engine_id).unwrap(),
+            ));
+        }
+    }
     let mut collector = NotificationReceiver::builder()
+        .security_context(UsmSecurityContext::new(entries).unwrap())
         .client_exchanges(true)
         .queue_capacity(1)
         .listener(ListenerSource::udp("127.0.0.1:0"))
         .listener(ListenerSource::tcp("127.0.0.1:0"))
         .authoritative_engine(engine(b"tcp-collector-engine"))
         .admit_all_notifications()
-        .usm_user("noauth", Ok)
-        .unwrap()
-        .usm_user("auth", |u| {
-            u.auth(crate::AuthProtocol::Sha256, b"shared-auth-password")
-        })
-        .unwrap()
-        .usm_user("priv", |u| {
-            u.auth_priv(
-                crate::AuthProtocol::Sha256,
-                b"shared-auth-password",
-                crate::PrivProtocol::Aes128,
-                b"shared-priv-password",
-            )
-        })
-        .unwrap()
         .spawn()
         .await
         .unwrap();

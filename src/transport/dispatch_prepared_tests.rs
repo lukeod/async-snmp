@@ -16,16 +16,16 @@ fn security(password: &[u8]) -> crate::UsmConfig {
         .unwrap()
 }
 fn user(password: &[u8]) -> UsmUser {
-    let mut user = UsmUser::new("prepared-user")
-        .auth_priv(
-            crate::AuthProtocol::Sha256,
-            password,
-            crate::PrivProtocol::Aes128,
-            b"prepared-privacy",
+    UsmUser::new("prepared-user")
+        .with_localized_keys(
+            security(password)
+                .provision_localized_keys("prepared-engine")
+                .unwrap(),
         )
-        .unwrap();
-    user.validate_and_precompute().unwrap();
-    user
+        .unwrap()
+}
+fn entry(password: &[u8]) -> crate::UsmUserEntry {
+    crate::UsmUserEntry::for_engine("prepared-engine", user(password)).unwrap()
 }
 async fn message() -> ReceivedMessage {
     message_with(
@@ -90,7 +90,11 @@ fn context<'a>(
         accepted_receive_size: crate::UDP_RECEIVE_LIMITS.accepted(),
         decode_config: config,
         outbound_limit: 8192,
-        usm_users: Some(crate::UsmSecurityContext::from_prepared(users.clone()).snapshot()),
+        usm_users: Some(
+            crate::UsmSecurityContext::from_prepared(users.clone(), false)
+                .unwrap()
+                .snapshot(),
+        ),
         stats,
         mpd: None,
         source: "127.0.0.1:9999".parse().unwrap(),
@@ -105,7 +109,7 @@ async fn prepared_application_reuses_crypto_with_policy_and_budget_fallbacks() {
     let roles = DispatchRoles::new(
         None,
         None,
-        crate::UsmSecurityContext::from_prepared(users.clone()),
+        crate::UsmSecurityContext::from_prepared(users.clone(), false).unwrap(),
         false,
         1,
     );
@@ -177,7 +181,7 @@ async fn udp_command_admission_accounts_for_optional_plaintext() {
     let roles = DispatchRoles::new(
         None,
         None,
-        crate::UsmSecurityContext::from_prepared(users.clone()),
+        crate::UsmSecurityContext::from_prepared(users.clone(), false).unwrap(),
         false,
         1,
     );
@@ -233,7 +237,7 @@ async fn prepared_evidence_does_not_cross_credentials_or_replaced_input() {
     let roles = DispatchRoles::new(
         None,
         None,
-        crate::UsmSecurityContext::from_prepared(users.clone()),
+        crate::UsmSecurityContext::from_prepared(users.clone(), false).unwrap(),
         false,
         1,
     );
@@ -294,7 +298,7 @@ async fn strict_application_rejects_cached_compatible_suffix_before_security_pub
     let roles = DispatchRoles::new(
         None,
         None,
-        crate::UsmSecurityContext::from_prepared(users.clone()),
+        crate::UsmSecurityContext::from_prepared(users.clone(), false).unwrap(),
         false,
         1,
     );
@@ -347,8 +351,7 @@ async fn credential_selection_survives_success_and_failed_auth_classification() 
         } else {
             b"different-authentication".as_slice()
         };
-        let security_context =
-            crate::UsmSecurityContext::new([crate::UsmUserEntry::new(user(old_password))]).unwrap();
+        let security_context = crate::UsmSecurityContext::new([entry(old_password)]).unwrap();
         let old = security_context.snapshot();
         let roles = DispatchRoles::new(None, None, security_context.clone(), false, 1);
         let mut message = message().await;
@@ -369,7 +372,7 @@ async fn credential_selection_survives_success_and_failed_auth_classification() 
                 b"prepared-authentication".as_slice()
             };
             security_context
-                .replace_users([crate::UsmUserEntry::new(user(next_password))])
+                .replace_users([entry(next_password)])
                 .unwrap();
             let (input, _) = message.into_processing().unwrap();
             let (packet, _) = input.into_parts();
@@ -403,10 +406,8 @@ async fn credential_selection_survives_success_and_failed_auth_classification() 
 
 #[tokio::test]
 async fn malformed_v3_selection_survives_without_decoded_headers_or_crypto() {
-    let security_context = crate::UsmSecurityContext::new([crate::UsmUserEntry::new(user(
-        b"prepared-authentication",
-    ))])
-    .unwrap();
+    let security_context =
+        crate::UsmSecurityContext::new([entry(b"prepared-authentication")]).unwrap();
     let old = security_context.snapshot();
     let roles = DispatchRoles::new(None, None, security_context.clone(), false, 1);
     let mut message = message().await;
@@ -459,10 +460,8 @@ async fn replacement_preserves_colliding_application_pdus_and_rejects_old_client
                     .unwrap()
             }
         };
-        let security_context = crate::UsmSecurityContext::new([crate::UsmUserEntry::new(user(
-            b"prepared-authentication",
-        ))])
-        .unwrap();
+        let security_context =
+            crate::UsmSecurityContext::new([entry(b"prepared-authentication")]).unwrap();
         let roles = DispatchRoles::new(None, None, security_context.clone(), true, 1);
         let registration = crate::RequestRegistration::v3(
             9,
@@ -474,7 +473,7 @@ async fn replacement_preserves_colliding_application_pdus_and_rejects_old_client
         );
         roles.validate_registration(&registration).unwrap();
         security_context
-            .replace_users([crate::UsmUserEntry::new(user(b"different-authentication"))])
+            .replace_users([entry(b"different-authentication")])
             .unwrap();
         assert!(roles.validate_registration(&registration).is_err());
         let trap = crate::pdu::NotificationPdu::trap_v2(
