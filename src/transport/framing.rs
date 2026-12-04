@@ -9,6 +9,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
+use crate::ber::length::{MAX_BER_LENGTH_OCTETS, decode_length, length_octet_count};
 use crate::{DecodeError, DecodeErrorKind, Error, Result};
 
 /// Partition a fixed total during preparation. Input retention must never consume
@@ -154,7 +155,7 @@ impl BerFramer {
         reader: &mut R,
         peer: SocketAddr,
     ) -> Result<Option<ReceivedFrame>> {
-        let mut header = [0u8; 6];
+        let mut header = [0u8; 2 + MAX_BER_LENGTH_OCTETS];
         if reader
             .read(&mut header[..1])
             .await
@@ -184,26 +185,10 @@ impl BerFramer {
         }
         let header_deadline = Instant::now() + self.header_timeout;
         read_until(reader, &mut header[1..2], peer, header_deadline).await?;
-        let (header_len, content_len) = if header[1] < 0x80 {
-            (2, header[1] as usize)
-        } else if header[1] == 0x80 {
-            return Err(decode(peer, 1, DecodeErrorKind::IndefiniteLength));
-        } else {
-            let octets = (header[1] & 0x7f) as usize;
-            if octets > 4 {
-                return Err(decode(peer, 1, DecodeErrorKind::LengthTooLong { octets }));
-            }
-            read_until(reader, &mut header[2..2 + octets], peer, header_deadline).await?;
-            let content = header[2..2 + octets]
-                .iter()
-                .try_fold(0usize, |length, &byte| {
-                    length
-                        .checked_mul(256)
-                        .and_then(|v| v.checked_add(byte as usize))
-                })
-                .ok_or_else(|| decode(peer, 1, DecodeErrorKind::IntegerOverflow))?;
-            (2 + octets, content)
-        };
+        let octets = length_octet_count(header[1]).map_err(|kind| decode(peer, 1, kind))?;
+        let header_len = 2 + octets;
+        read_until(reader, &mut header[2..header_len], peer, header_deadline).await?;
+        let (content_len, _) = decode_length(&header[1..header_len], 1, Some(peer))?;
         let total = header_len
             .checked_add(content_len)
             .ok_or_else(|| decode(peer, 1, DecodeErrorKind::IntegerOverflow))?;
@@ -330,6 +315,89 @@ fn decode(peer: SocketAddr, offset: usize, kind: DecodeErrorKind) -> Box<Error> 
 mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn maximum_frame_size_includes_all_encoded_length_octets() {
+        let mut frame = vec![0; 2 + MAX_BER_LENGTH_OCTETS];
+        frame[0] = 0x30;
+        frame[1] = 0xfe;
+        *frame.last_mut().unwrap() = 2;
+        frame.extend_from_slice(&[5, 0]);
+        let total = frame.len();
+        let peer = "127.0.0.1:161".parse().unwrap();
+        for maximum in [total, total - 1] {
+            let mut input = frame.as_slice();
+            let budget = Arc::new(Semaphore::new(maximum));
+            let mut framer = BerFramer::new(
+                maximum,
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                budget.clone(),
+            );
+            let result = framer.next(&mut input, peer).await;
+            if maximum == total {
+                let received = result.unwrap().unwrap();
+                assert_eq!(received.bytes.as_ref(), frame);
+                assert_eq!(budget.available_permits(), 0);
+                assert!(input.is_empty());
+            } else {
+                assert!(matches!(*result.unwrap_err(), Error::Decode(error)
+                    if error.kind == DecodeErrorKind::MessageTooLarge { size: total, maximum }));
+                assert_eq!(budget.available_permits(), maximum);
+                assert_eq!(input, &[5, 0]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn total_frame_size_overflow_is_rejected_before_allocation() {
+        let mut header = [u8::MAX; 2 + size_of::<usize>()];
+        header[0] = 0x30;
+        header[1] = 0x80 | size_of::<usize>() as u8;
+        let mut input = header.as_slice();
+        let budget = Arc::new(Semaphore::new(1024));
+        let error = BerFramer::new(
+            1024,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            budget.clone(),
+        )
+        .next(&mut input, "127.0.0.1:161".parse().unwrap())
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            *error,
+            Error::Decode(error) if error.kind == DecodeErrorKind::IntegerOverflow
+        ));
+        assert_eq!(budget.available_permits(), 1024);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn trickled_long_header_has_one_absolute_deadline() {
+        let (mut reader, mut writer) = tokio::io::duplex(128);
+        let budget = Arc::new(Semaphore::new(1024));
+        let task = tokio::spawn(async move {
+            BerFramer::new(1024, Duration::from_secs(1), Duration::from_secs(1), budget)
+                .next(&mut reader, "127.0.0.1:161".parse().unwrap())
+                .await
+        });
+
+        writer.write_all(&[0x30]).await.unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(600)).await;
+        writer.write_all(&[0xfe, 0x00]).await.unwrap();
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished());
+
+        tokio::time::advance(Duration::from_millis(600)).await;
+        tokio::task::yield_now().await;
+        assert!(task.is_finished());
+        let error = task.await.unwrap().unwrap_err();
+        assert!(matches!(
+            *error,
+            Error::Network { source, .. } if source.kind() == std::io::ErrorKind::TimedOut
+        ));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn inbound_budget_pause_does_not_consume_body_progress_deadline() {

@@ -56,32 +56,62 @@ async fn unrepresentable_connect_deadline_starts_no_connection() {
 }
 
 #[tokio::test]
-async fn test_tcp_long_length_form() {
+async fn tcp_accepts_a_maximum_width_ber_length_and_the_following_frame() {
+    use crate::message::CommunityMessage;
+
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server_addr = listener.local_addr().unwrap();
-
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        let mut request = [0u8; 31];
-        socket.read_exact(&mut request).await.unwrap();
-
-        // Encode the otherwise ordinary 29-byte response content using the
-        // BER long form so correlation still sees a complete SNMP frame.
-        let response = build_response_with_id(1);
-        let mut long_form = vec![0x30, 0x81, response[1]];
-        long_form.extend_from_slice(&response[2..]);
-        socket.write_all(&long_form).await.unwrap();
+        for id in [1, 2] {
+            let request = read_ber_message(&mut socket, server_addr, DEFAULT_MAX_MESSAGE_SIZE)
+                .await
+                .unwrap();
+            assert_eq!(extract_request_id(&request), Some(id));
+            let response =
+                CommunityMessage::v2c("public", crate::pdu::Pdu::response(id, 0, 0, vec![]))
+                    .unwrap()
+                    .encode()
+                    .unwrap();
+            if id == 1 {
+                let mut long_form = vec![0; 128];
+                long_form[0] = 0x30;
+                long_form[1] = 0xfe;
+                long_form[127] = response[1];
+                long_form.extend_from_slice(&response[2..]);
+                socket.write_all(&long_form).await.unwrap();
+            } else {
+                socket.write_all(&response).await.unwrap();
+            }
+        }
     });
 
     let transport = TcpTransport::connect(server_addr).await.unwrap();
-    let registration = RequestRegistration::test_unchecked(1, Duration::from_secs(5));
-    let (response, _) = transport
-        .request(&build_request_with_id(1), registration)
-        .await
-        .unwrap();
-
-    assert_eq!(response.len(), 32);
-    assert_eq!(&response[..3], &[0x30, 0x81, 0x1d]);
+    for id in [1, 2] {
+        let registration = RequestRegistration::community(
+            id,
+            deadline_after(Duration::from_secs(5)),
+            crate::CommunityVersion::V2c,
+            "public",
+            crate::CommunityResponsePolicy::Exact,
+        )
+        .with_decode_config(crate::DecodeConfig::STRICT);
+        let response = transport
+            .request_with(build_request_with_id(id).into(), registration, |packet| {
+                let data = packet.into_parts().0;
+                let decoded = CommunityMessage::decode(data.clone(), crate::DecodeConfig::STRICT)?;
+                assert_eq!(decoded.value.pdu().standard().unwrap().request_id(), id);
+                Ok(Candidate::Accept(data))
+            })
+            .await
+            .unwrap();
+        if id == 1 {
+            assert_eq!(&response[..2], &[0x30, 0xfe]);
+            assert_eq!(response.len(), 128 + usize::from(response[127]));
+        } else {
+            assert!(response[1] < 0x80);
+        }
+    }
     server.await.unwrap();
 }
 
@@ -570,17 +600,13 @@ async fn test_read_ber_message_rejects_indefinite_length() {
 }
 
 #[tokio::test]
-async fn test_read_ber_message_rejects_length_encoding_too_long() {
+async fn test_read_ber_message_rejects_reserved_length_octet() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server_addr = listener.local_addr().unwrap();
 
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        // 0x85 = long form, 5 trailing length octets (> 4-octet cap).
-        socket
-            .write_all(&[0x30, 0x85, 0x00, 0x00, 0x00, 0x00, 0x00])
-            .await
-            .unwrap();
+        socket.write_all(&[0x30, 0xff]).await.unwrap();
     });
 
     let mut client = TcpStream::connect(server_addr).await.unwrap();
@@ -591,14 +617,11 @@ async fn test_read_ber_message_rejects_length_encoding_too_long() {
     .await
     .expect("read_ber_message should not hang");
 
+    let error = result.unwrap_err();
     assert!(
-        result.is_err(),
-        "Should reject length encoding over 4 octets"
-    );
-    let err = result.unwrap_err();
-    assert!(
-        matches!(*err, Error::Decode(_)),
-        "Expected Decode error, got: {err:?}"
+        matches!(&*error, Error::Decode(error)
+            if error.offset == 1 && error.kind == crate::DecodeErrorKind::InvalidLength),
+        "Expected invalid-length Decode error, got: {error:?}"
     );
 
     server.await.unwrap();
@@ -1175,7 +1198,7 @@ async fn invalid_complete_message_is_skipped_and_framing_failure_is_terminal() {
 
 #[tokio::test]
 async fn idle_has_no_timeout_but_partial_header_and_body_do() {
-    for partial in [vec![0x30], vec![0x30, 0x03, 0x01]] {
+    for partial in [vec![0x30], vec![0x30, 0xfe, 0x00], vec![0x30, 0x03, 0x01]] {
         let (prepared, mut peer) = pair(
             TcpTransport::builder()
                 .header_timeout(Duration::from_millis(20))

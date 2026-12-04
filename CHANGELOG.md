@@ -39,8 +39,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   senders look up the route to their target. Use `Client::send_v1_trap` with a
   `TrapV1Notification` to set explicit header fields.
 
+- `DecodeErrorKind::LengthTooLong` is removed. Match `InvalidLength` for the
+  reserved `0xff` length lead octet and `IntegerOverflow` for lengths that
+  exceed the platform's representable range.
+
 ### Fixed
 
+- BER decoding, message correlation, and TCP framing accept definite-long
+  lengths with up to 126 octets after the lead octet. TCP receive limits count
+  the complete encoded frame.
 - SNMPv3 commands and notifications with no registered application increment
   `snmpUnknownPDUHandlers`. Commands with an undeclared context name increment
   `snmpUnknownContexts` before VACM. Confirmed PDUs receive a Report when it fits.

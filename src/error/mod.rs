@@ -84,7 +84,7 @@ pub enum DecodeErrorKind {
     InvalidLength,
     /// Indefinite-length BER is unsupported by SNMP.
     IndefiniteLength,
-    /// An encoded integer cannot fit its BER intermediate representation.
+    /// An encoded integer or length cannot fit its BER intermediate representation.
     IntegerOverflow,
     /// An integer violates an ASN.1 field constraint.
     IntegerOutOfRange {
@@ -134,11 +134,6 @@ pub enum DecodeErrorKind {
     InvalidIpAddressLength {
         /// Received content length.
         length: usize,
-    },
-    /// A BER long-form length uses too many length octets.
-    LengthTooLong {
-        /// Number of length octets.
-        octets: usize,
     },
     /// A Counter64 encoding uses too many content octets.
     Integer64TooLong {
@@ -248,9 +243,6 @@ impl std::fmt::Display for DecodeErrorKind {
             Self::InvalidNull => f.write_str("NULL with non-zero length"),
             Self::InvalidIpAddressLength { length } => {
                 write!(f, "IP address must be 4 bytes, got {length}")
-            }
-            Self::LengthTooLong { octets } => {
-                write!(f, "length encoding too long ({octets} octets)")
             }
             Self::Integer64TooLong { length } => write!(f, "integer64 too long: {length} bytes"),
             Self::TlvOverflow => f.write_str("TLV extends past end of data"),

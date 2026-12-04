@@ -3,7 +3,7 @@
 //! Length encoding follows X.690 Section 8.1.3:
 //! - Short form: Single byte, bit 8=0, value 0-127
 //! - Long form: Initial byte (bit 8=1, bits 7-1=count), followed by length bytes
-//! - Indefinite form (0x80): Rejected per net-snmp behavior
+//! - Indefinite form (0x80) and reserved lead octet (0xff): Rejected
 
 use std::net::SocketAddr;
 
@@ -161,35 +161,60 @@ pub fn encode_length(len: usize) -> Result<([u8; 5], usize)> {
     }
 }
 
-/// Parse a BER length from a byte slice, returning `Some((length, bytes_consumed))`.
+/// Largest number of subsequent octets in a definite-long BER length.
+pub(crate) const MAX_BER_LENGTH_OCTETS: usize = 126;
+
+/// Return the number of length octets following the lead octet.
+#[cfg_attr(all(test, async_snmp_no_panic), inline(always))]
+pub(crate) fn length_octet_count(first: u8) -> std::result::Result<usize, DecodeErrorKind> {
+    match first {
+        0x00..=0x7f => Ok(0),
+        0x80 => Err(DecodeErrorKind::IndefiniteLength),
+        0xff => Err(DecodeErrorKind::InvalidLength),
+        _ => Ok(usize::from(first & 0x7f)),
+    }
+}
+
+/// Decode the length field alone. Errors carry an offset into the field.
+#[cfg_attr(all(test, async_snmp_no_panic), inline(always))]
+fn decode_length_field(
+    data: &[u8],
+) -> std::result::Result<(usize, usize), (usize, DecodeErrorKind)> {
+    let (&first, remaining) = data
+        .split_first()
+        .ok_or((0, DecodeErrorKind::TruncatedData))?;
+    let octets = length_octet_count(first).map_err(|kind| (0, kind))?;
+    if octets == 0 {
+        return Ok((usize::from(first), 1));
+    }
+
+    let consumed = 1 + octets;
+    let (length, _) = remaining.split_at_checked(octets).ok_or((
+        0,
+        DecodeErrorKind::InsufficientData {
+            needed: consumed,
+            available: data.len(),
+        },
+    ))?;
+    let mut len: usize = 0;
+    for (index, &octet) in length.iter().enumerate() {
+        len = len
+            .checked_mul(256)
+            .and_then(|value| value.checked_add(usize::from(octet)))
+            .ok_or((index + 1, DecodeErrorKind::IntegerOverflow))?;
+    }
+
+    Ok((len, consumed))
+}
+
+/// Parse a BER length from a complete enclosing input.
 ///
-/// Returns `None` if the data is empty, uses indefinite form, or contains an
-/// invalid or unsupported encoding. This is the infallible variant for contexts
-/// that use `Option`-based error handling rather than `Result`.
+/// Returns `Some((length, bytes_consumed))` if both the length field and its
+/// declared content fit the enclosing bytes.
 #[cfg_attr(all(test, async_snmp_no_panic), inline(always))]
 pub(crate) fn parse_ber_length(data: &[u8]) -> Option<(usize, usize)> {
-    let (&first, remaining) = data.split_first()?;
-
-    if first < 0x80 {
-        let len = usize::from(first);
-        return (len <= remaining.len()).then_some((len, 1));
-    }
-
-    // Reject indefinite form and lengths with more than eight octets.
-    let num_octets = usize::from(first & 0x7F);
-    if !(1..=8).contains(&num_octets) {
-        return None;
-    }
-    let (length, content) = remaining.split_at_checked(num_octets)?;
-
-    let mut len: usize = 0;
-    for &octet in length {
-        len = len.checked_mul(256)?.checked_add(usize::from(octet))?;
-    }
-
-    // The declared content must fit the enclosing input. Callers can therefore
-    // use checked offsets without a second, contradictory global size policy.
-    (len <= content.len()).then_some((len, 1 + num_octets))
+    let (len, consumed) = decode_length_field(data).ok()?;
+    (len <= data.get(consumed..)?.len()).then_some((len, consumed))
 }
 
 /// Decode a length from bytes, returning (length, `bytes_consumed`)
@@ -211,67 +236,13 @@ pub(crate) fn decode_length_with_origin(
     origin: DecodeErrorOrigin,
     target: Option<SocketAddr>,
 ) -> Result<(usize, usize)> {
-    let failure = |offset, kind| {
+    decode_length_field(data).map_err(|(relative_offset, kind)| {
+        let offset = base_offset.saturating_add(relative_offset);
+        tracing::debug!(target: "async_snmp::ber", { snmp.offset = %offset, %kind }, "invalid BER length");
         let mut error = DecodeError::with_origin(origin, offset, kind);
         error.peer = target;
         Error::Decode(error).boxed()
-    };
-
-    if data.is_empty() {
-        tracing::debug!(target: "async_snmp::ber", { snmp.offset = %base_offset, kind = %DecodeErrorKind::TruncatedData }, "truncated data: unexpected end of input in length");
-        return Err(failure(base_offset, DecodeErrorKind::TruncatedData));
-    }
-
-    let first = data[0];
-
-    if first == 0x80 {
-        // Indefinite length - rejected per net-snmp behavior
-        tracing::debug!(target: "async_snmp::ber", { snmp.offset = %base_offset, kind = %DecodeErrorKind::IndefiniteLength }, "indefinite length encoding not supported");
-        return Err(failure(base_offset, DecodeErrorKind::IndefiniteLength));
-    }
-
-    if first & 0x80 == 0 {
-        // Short form
-        Ok((first as usize, 1))
-    } else {
-        // Long form
-        let num_octets = (first & 0x7F) as usize;
-
-        if num_octets == 0 {
-            tracing::debug!(target: "async_snmp::ber", { snmp.offset = %base_offset, kind = %DecodeErrorKind::InvalidLength }, "invalid length encoding: zero octets in long form");
-            return Err(failure(base_offset, DecodeErrorKind::InvalidLength));
-        }
-
-        if num_octets > 8 {
-            // Net-snmp on 64-bit rejects > sizeof(long) = 8 length octets.
-            tracing::debug!(target: "async_snmp::ber", { snmp.offset = %base_offset, kind = %DecodeErrorKind::LengthTooLong { octets: num_octets } }, "length encoding too long");
-            return Err(failure(
-                base_offset,
-                DecodeErrorKind::LengthTooLong { octets: num_octets },
-            ));
-        }
-
-        if data.len() < 1 + num_octets {
-            tracing::debug!(target: "async_snmp::ber", { snmp.offset = %base_offset, kind = %DecodeErrorKind::InsufficientData { needed: 1 + num_octets, available: data.len() } }, "truncated data in length field");
-            return Err(failure(
-                base_offset,
-                DecodeErrorKind::InsufficientData {
-                    needed: 1 + num_octets,
-                    available: data.len(),
-                },
-            ));
-        }
-
-        let mut len: usize = 0;
-        for i in 0..num_octets {
-            len = len
-                .checked_mul(256)
-                .and_then(|value| value.checked_add(data[1 + i] as usize))
-                .ok_or_else(|| failure(base_offset + i + 1, DecodeErrorKind::IntegerOverflow))?;
-        }
-
-        Ok((len, 1 + num_octets))
-    }
+    })
 }
 
 #[cfg(test)]
@@ -425,27 +396,54 @@ mod tests {
     }
 
     #[test]
-    fn test_long_form_5_to_8_byte_length_accepted() {
-        // Net-snmp on 64-bit allows up to sizeof(long)=8 length octets.
-        // Non-minimal 5-byte encoding of length 5.
-        let result = decode_length(&[0x85, 0x00, 0x00, 0x00, 0x00, 0x05], 0, None);
-        assert_eq!(result.unwrap(), (5, 6));
+    fn decode_length_accepts_zero_padded_long_forms_through_126_octets() {
+        for octets in [5, 8, 9, MAX_BER_LENGTH_OCTETS] {
+            let mut field = vec![0; octets + 1];
+            field[0] = 0x80 | octets as u8;
+            field[octets] = 1;
+            assert_eq!(decode_length(&field, 0, None).unwrap(), (1, octets + 1));
+            assert_eq!(parse_ber_length(&field), None);
+            field.push(0x42);
+            assert_eq!(parse_ber_length(&field), Some((1, octets + 1)));
 
-        // 8-byte encoding of length 1.
-        let result = decode_length(
-            &[0x88, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01],
-            0,
-            None,
-        );
-        assert_eq!(result.unwrap(), (1, 9));
+            let mut value = vec![crate::ber::tag::universal::OCTET_STRING];
+            value.extend_from_slice(&field);
+            let mut decoder = crate::ber::Decoder::from_slice(&value)
+                .with_decode_config(crate::DecodeConfig::STRICT);
+            assert_eq!(decoder.read_octet_string().unwrap().as_ref(), &[0x42]);
+            assert!(decoder.is_empty());
+        }
+    }
 
-        // 9 bytes (> 8) must still be rejected.
-        let result = decode_length(
-            &[0x89, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01],
-            0,
-            None,
-        );
-        assert!(result.is_err());
+    #[test]
+    fn length_errors_preserve_bounds_and_offsets() {
+        let mut overflowing = vec![0; MAX_BER_LENGTH_OCTETS + 1];
+        overflowing[0] = 0xfe;
+        let significant_octets = size_of::<usize>() + 1;
+        overflowing[MAX_BER_LENGTH_OCTETS + 1 - significant_octets] = 1;
+        let peer = "127.0.0.1:161".parse().unwrap();
+        for (field, expected_offset, expected_kind) in [
+            (&[0x80][..], 11, DecodeErrorKind::IndefiniteLength),
+            (&[0xff][..], 11, DecodeErrorKind::InvalidLength),
+            (
+                &[0xfe, 0][..],
+                11,
+                DecodeErrorKind::InsufficientData {
+                    needed: 127,
+                    available: 2,
+                },
+            ),
+            (
+                &overflowing,
+                11 + MAX_BER_LENGTH_OCTETS,
+                DecodeErrorKind::IntegerOverflow,
+            ),
+        ] {
+            assert_eq!(parse_ber_length(field), None);
+            let error = decode_length(field, 11, Some(peer)).unwrap_err();
+            assert!(matches!(*error, Error::Decode(error)
+                if error.offset == expected_offset && error.kind == expected_kind && error.peer == Some(peer)));
+        }
     }
 
     #[test]

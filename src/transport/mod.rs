@@ -1676,12 +1676,76 @@ mod extract_tests {
         );
     }
 
+    fn padded_length_tlv(tag: u8, contents: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0; 11];
+        bytes[0] = tag;
+        bytes[1] = 0x89;
+        bytes[10] = u8::try_from(contents.len()).unwrap();
+        bytes.extend_from_slice(contents);
+        bytes
+    }
+
+    #[test]
+    fn correlation_accepts_zero_padded_lengths_at_each_community_layer() {
+        let mut pdu = padded_length_tlv(0x02, &[0x30, 0x39]);
+        pdu.extend_from_slice(&[0x02, 0x01, 0, 0x02, 0x01, 0, 0x30, 0]);
+        let mut message = padded_length_tlv(0x02, &[1]);
+        message.extend(padded_length_tlv(0x04, b"public"));
+        message.extend(padded_length_tlv(0xa2, &pdu));
+        let packet = padded_length_tlv(0x30, &message);
+
+        assert_eq!(extract_request_id(&packet), Some(12345));
+        assert_eq!(
+            registration_for(Version::V2c)
+                .with_decode_config(DecodeConfig::STRICT)
+                .evaluate_response_identity(&packet, true),
+            ResponseIdentity::Match,
+        );
+        assert!(
+            crate::message::CommunityMessage::decode(packet.into(), DecodeConfig::STRICT).is_ok()
+        );
+    }
+
+    #[test]
+    fn correlation_accepts_zero_padded_lengths_in_v3_msg_global_data() {
+        let mut global = padded_length_tlv(0x02, &[0x30, 0x39]);
+        global.extend_from_slice(&[0x02, 2, 0x20, 0, 0x04, 1, 0, 0x02, 1, 3]);
+        let mut message = padded_length_tlv(0x02, &[3]);
+        message.extend(padded_length_tlv(0x30, &global));
+        let usm = crate::v3::UsmSecurityParams::new("long-ber-engine", 1, 0, "user")
+            .unwrap()
+            .encode()
+            .unwrap();
+        message.extend(padded_length_tlv(0x04, &usm));
+        let scoped = crate::message::ScopedPdu::new(
+            "long-ber-engine",
+            "",
+            crate::Pdu::response(12345, 0, 0, vec![]),
+        );
+        message.extend(scoped.encode_to_bytes().unwrap());
+        let packet = padded_length_tlv(0x30, &message);
+
+        assert_eq!(extract_request_id(&packet), Some(12345));
+        for config in [DecodeConfig::DEFAULT, DecodeConfig::STRICT] {
+            assert_eq!(
+                registration_for(Version::V3)
+                    .with_decode_config(config)
+                    .evaluate_response_identity(&packet, true),
+                ResponseIdentity::Match,
+            );
+            let decoded =
+                crate::message::V3Message::decode(Bytes::copy_from_slice(&packet), config).unwrap();
+            assert_eq!(decoded.value.msg_id(), 12345);
+        }
+    }
+
     #[test]
     fn malformed_truncated_and_oversized_envelopes_never_correlate() {
         let malformed_packets: &[&[u8]] = &[
             &[],
             &[0x31, 0x00],
             &[0x30, 0x80],
+            &[0x30, 0xff],
             &[0x30, 0x05, 0x02, 0x01, 0x01],
             &[0x30, 0x88, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
             &[0x30, 0x84, 0x7f, 0xff, 0xff, 0xff, 0x02, 0x01, 0x01],
