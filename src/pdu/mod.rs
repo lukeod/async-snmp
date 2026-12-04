@@ -2,6 +2,8 @@
 //!
 //! PDUs represent the different SNMP operations.
 
+use std::net::Ipv4Addr;
+
 use crate::ber::{Decoder, EncodeBuf, tag};
 use crate::error::internal::DecodeErrorKind;
 use crate::error::{Error, ErrorStatus, Result};
@@ -414,6 +416,15 @@ pub struct ResponsePdu {
 pub struct NotificationPdu {
     version: Version,
     pdu: Pdu,
+}
+
+/// Source of the SNMPv1 `agent-addr` field when translating a notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrapV1Address {
+    /// Use the originator's local IPv4 address, or `Ipv4Addr::UNSPECIFIED`.
+    Originator(Ipv4Addr),
+    /// Use the incoming `snmpTrapAddress.0` IPv4 value, or `0.0.0.0`.
+    Proxy,
 }
 
 /// A validated outbound SNMPv1 Trap PDU.
@@ -1618,22 +1629,16 @@ impl NotificationPdu {
 
     /// Convert this v2/v3 notification to a validated SNMPv1 Trap.
     ///
-    /// Implements RFC 3584 Section 3.2. `default_addr` is used when the
-    /// notification has no `snmpTrapAddress.0` varbind.
+    /// Implements RFC 3584 Section 3.2. Choose an originator or proxy address
+    /// rule. Additional bindings, including `snmpTrapAddress.0`, are copied
+    /// into the Trap.
     ///
     /// # Errors
     ///
     /// Returns an error when the notification contains a `Counter64`, its trap
     /// OID cannot be represented by the v1 fields, or the derived enterprise
     /// and copied varbinds do not form an encodable SNMPv1 Trap.
-    pub fn to_v1_trap(&self, default_addr: [u8; 4]) -> Result<TrapV1Notification> {
-        self.to_v1_trap_with(|| default_addr)
-    }
-
-    pub(crate) fn to_v1_trap_with(
-        &self,
-        default_addr: impl FnOnce() -> [u8; 4],
-    ) -> Result<TrapV1Notification> {
+    pub fn to_v1_trap(&self, address: TrapV1Address) -> Result<TrapV1Notification> {
         use crate::notification::oids;
 
         if self
@@ -1679,14 +1684,17 @@ impl NotificationPdu {
             ));
         };
 
-        let agent_addr = self.pdu.varbinds[2..]
-            .iter()
-            .find(|varbind| varbind.oid == oids::snmp_trap_address())
-            .and_then(|varbind| match varbind.value {
-                Value::IpAddress(address) => Some(address),
-                _ => None,
-            })
-            .unwrap_or_else(default_addr);
+        let agent_addr = match address {
+            TrapV1Address::Originator(local) => local.octets(),
+            TrapV1Address::Proxy => self.pdu.varbinds[2..]
+                .iter()
+                .find(|varbind| varbind.oid == oids::snmp_trap_address())
+                .and_then(|varbind| match varbind.value {
+                    Value::IpAddress(address) => Some(address),
+                    _ => None,
+                })
+                .unwrap_or(Ipv4Addr::UNSPECIFIED.octets()),
+        };
 
         TrapV1Notification::new(
             enterprise,
@@ -2281,6 +2289,7 @@ impl From<TrapV1Notification> for TrapV1Pdu {
 
 #[cfg(test)]
 mod tests {
+    use super::TrapV1Address::{Originator, Proxy};
     use super::*;
     use crate::DecodeConfig;
     use crate::oid;
@@ -2292,7 +2301,7 @@ mod tests {
         }
     }
 
-    fn to_v1_trap(pdu: &Pdu, address: [u8; 4]) -> Result<TrapV1Pdu> {
+    fn to_v1_trap(pdu: &Pdu, address: TrapV1Address) -> Result<TrapV1Pdu> {
         Ok(NotificationPdu::try_from_raw(Version::V2c, pdu.clone())?
             .to_v1_trap(address)?
             .into_raw())
@@ -3567,7 +3576,7 @@ mod tests {
             )],
         );
 
-        let trap = to_v1_trap(&pdu, [10, 0, 0, 1]).unwrap();
+        let trap = to_v1_trap(&pdu, Originator(Ipv4Addr::new(10, 0, 0, 1))).unwrap();
 
         assert_eq!(trap.generic_trap, GenericTrap::LinkDown);
         assert_eq!(trap.specific_trap, 0);
@@ -3582,7 +3591,7 @@ mod tests {
     fn test_v2_to_v1_enterprise_specific_trap() {
         let pdu = Pdu::trap_v2(1, 100, &oid!(1, 3, 6, 1, 4, 1, 9999, 1, 2, 0, 42), vec![]);
 
-        let trap = to_v1_trap(&pdu, [0, 0, 0, 0]).unwrap();
+        let trap = to_v1_trap(&pdu, Originator(Ipv4Addr::UNSPECIFIED)).unwrap();
 
         assert_eq!(trap.generic_trap, GenericTrap::EnterpriseSpecific);
         assert_eq!(trap.specific_trap, 42);
@@ -3596,7 +3605,7 @@ mod tests {
         // enterprise is snmpTrapOID with only the last sub-id removed.
         let pdu = Pdu::trap_v2(1, 200, &oid!(1, 3, 6, 1, 4, 1, 9999, 1, 42), vec![]);
 
-        let trap = to_v1_trap(&pdu, [0, 0, 0, 0]).unwrap();
+        let trap = to_v1_trap(&pdu, Originator(Ipv4Addr::UNSPECIFIED)).unwrap();
 
         assert_eq!(trap.generic_trap, GenericTrap::EnterpriseSpecific);
         assert_eq!(trap.specific_trap, 42);
@@ -3610,12 +3619,16 @@ mod tests {
         for trap_oid in [oid!(0, 1), oid!(0, 0, 1)] {
             let notification =
                 NotificationPdu::trap_v2(Version::V2c, 1, 100, &trap_oid, vec![]).unwrap();
-            assert!(notification.to_v1_trap([0, 0, 0, 0]).is_err());
+            assert!(
+                notification
+                    .to_v1_trap(Originator(Ipv4Addr::UNSPECIFIED))
+                    .is_err()
+            );
         }
 
         let boundary = NotificationPdu::trap_v2(Version::V2c, 1, 100, &oid!(0, 0, 0, 1), vec![])
             .unwrap()
-            .to_v1_trap([0, 0, 0, 0])
+            .to_v1_trap(Originator(Ipv4Addr::UNSPECIFIED))
             .unwrap();
         assert_eq!(boundary.enterprise(), &oid!(0, 0));
     }
@@ -3634,7 +3647,7 @@ mod tests {
         for arc in [0u32, 7, 9] {
             let pdu = Pdu::trap_v2(1, 100, &oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, arc), vec![]);
 
-            let trap = to_v1_trap(&pdu, [0, 0, 0, 0]).unwrap();
+            let trap = to_v1_trap(&pdu, Originator(Ipv4Addr::UNSPECIFIED)).unwrap();
 
             assert_eq!(trap.generic_trap, GenericTrap::EnterpriseSpecific);
             assert_eq!(trap.specific_trap, i32::try_from(arc).unwrap());
@@ -3643,7 +3656,7 @@ mod tests {
     }
 
     #[test]
-    fn test_v2_to_v1_extracts_trap_address() {
+    fn v2_to_v1_trap_address_depends_on_translation_role() {
         use crate::notification::oids;
         use crate::value::Value;
         use crate::varbind::VarBind;
@@ -3658,12 +3671,24 @@ mod tests {
             )],
         );
 
-        let trap = to_v1_trap(&pdu, [0, 0, 0, 0]).unwrap();
-        assert_eq!(trap.agent_addr, [192, 168, 1, 1]);
-        // RFC 3584 Section 3.2 rule (6): only sysUpTime.0 and snmpTrapOID.0
-        // are excluded; snmpTrapAddress.0 is retained in the varbinds
-        assert_eq!(trap.varbinds.len(), 1);
-        assert_eq!(trap.varbinds[0].oid, oids::snmp_trap_address());
+        for (address, expected) in [
+            (Proxy, [192, 168, 1, 1]),
+            (
+                Originator(Ipv4Addr::LOCALHOST),
+                Ipv4Addr::LOCALHOST.octets(),
+            ),
+            (Originator(Ipv4Addr::UNSPECIFIED), [0; 4]),
+        ] {
+            let trap = to_v1_trap(&pdu, address).unwrap();
+            assert_eq!(trap.agent_addr, expected);
+            assert_eq!(trap.varbinds, pdu.varbinds[2..]);
+        }
+
+        let mut invalid_address = pdu;
+        invalid_address.varbinds[2].value = Value::Integer(1);
+        let proxied = to_v1_trap(&invalid_address, Proxy).unwrap();
+        assert_eq!(proxied.agent_addr, [0; 4]);
+        assert_eq!(proxied.varbinds, invalid_address.varbinds[2..]);
     }
 
     #[test]
@@ -3682,7 +3707,7 @@ mod tests {
             )],
         );
 
-        let trap = to_v1_trap(&pdu, [0, 0, 0, 0]).unwrap();
+        let trap = to_v1_trap(&pdu, Originator(Ipv4Addr::UNSPECIFIED)).unwrap();
         // Standard trap should use the enterprise from snmpTrapEnterprise.0
         assert_eq!(trap.enterprise, oid!(1, 3, 6, 1, 4, 1, 9999));
         // RFC 3584 Section 3.2 rule (6): only sysUpTime.0 and snmpTrapOID.0
@@ -3707,14 +3732,14 @@ mod tests {
         );
 
         // Counter64 in any varbind means the trap cannot be represented in V1
-        assert!(to_v1_trap(&pdu, [0, 0, 0, 0]).is_err());
+        assert!(to_v1_trap(&pdu, Originator(Ipv4Addr::UNSPECIFIED)).is_err());
     }
 
     #[test]
     fn test_v2_to_v1_too_few_varbinds() {
         let pdu = Pdu::standard(crate::pdu::StandardPduType::TrapV2, 1, 0, 0, vec![]);
 
-        assert!(to_v1_trap(&pdu, [0, 0, 0, 0]).is_err());
+        assert!(to_v1_trap(&pdu, Originator(Ipv4Addr::UNSPECIFIED)).is_err());
     }
 
     #[test]
@@ -3725,7 +3750,7 @@ mod tests {
         // Enterprise-specific traps preserve enterprise and specific_trap
         // through the OID encoding (enterprise.0.specific_trap), so these
         // fields survive a non-proxy v1->v2->v1 roundtrip. agent_addr is
-        // lost (comes from default_addr on the v1 side).
+        // lost because proxy translation needs snmpTrapAddress.0.
         let original = TrapV1Pdu::new(
             oid!(1, 3, 6, 1, 4, 1, 9999, 1, 2),
             [192, 168, 1, 1],
@@ -3739,7 +3764,7 @@ mod tests {
         );
 
         let v2 = original.to_v2_pdu().unwrap();
-        let restored = to_v1_trap(v2.as_raw(), [0, 0, 0, 0]).unwrap();
+        let restored = to_v1_trap(v2.as_raw(), Proxy).unwrap();
 
         assert_eq!(restored.enterprise, original.enterprise);
         assert_eq!(restored.generic_trap, original.generic_trap);
@@ -3755,7 +3780,7 @@ mod tests {
     fn test_v1_v2_roundtrip_standard_trap() {
         // Standard trap roundtrip preserves generic_trap and time_stamp.
         // Without proxy varbinds, enterprise falls back to snmpTraps and
-        // agent_addr comes from default_addr.
+        // agent_addr comes from the originator's address.
         let original = TrapV1Pdu::new(
             oid!(1, 3, 6, 1, 4, 1, 9999),
             [10, 0, 0, 1],
@@ -3766,12 +3791,12 @@ mod tests {
         );
 
         let v2 = original.to_v2_pdu().unwrap();
-        let restored = to_v1_trap(v2.as_raw(), [10, 0, 0, 1]).unwrap();
+        let restored = to_v1_trap(v2.as_raw(), Originator(Ipv4Addr::new(10, 0, 0, 1))).unwrap();
 
         assert_eq!(restored.generic_trap, GenericTrap::WarmStart);
         assert_eq!(restored.specific_trap, 0);
         assert_eq!(restored.time_stamp, 500);
-        assert_eq!(restored.agent_addr, [10, 0, 0, 1]); // from default_addr
+        assert_eq!(restored.agent_addr, [10, 0, 0, 1]); // originator address
         // Enterprise falls back to snmpTraps without snmpTrapEnterprise.0
         assert_eq!(restored.enterprise, oid!(1, 3, 6, 1, 6, 3, 1, 1, 5));
     }
@@ -3796,7 +3821,7 @@ mod tests {
 
         for (trap_oid, expected_generic) in traps {
             let pdu = Pdu::trap_v2(1, 100, &trap_oid, vec![]);
-            let v1 = to_v1_trap(&pdu, [0, 0, 0, 0]).unwrap();
+            let v1 = to_v1_trap(&pdu, Originator(Ipv4Addr::UNSPECIFIED)).unwrap();
             assert_eq!(v1.generic_trap, expected_generic, "Failed for {trap_oid:?}");
             assert_eq!(v1.specific_trap, 0);
         }

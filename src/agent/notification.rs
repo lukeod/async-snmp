@@ -6,7 +6,7 @@
 use std::fmt;
 use std::fmt::Write;
 use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -23,7 +23,7 @@ use crate::error::{Error, Result};
 use crate::handler::SecurityModel;
 use crate::message::{CommunityMessage, SecurityLevel};
 use crate::oid::Oid;
-use crate::pdu::NotificationPdu;
+use crate::pdu::{NotificationPdu, TrapV1Address};
 use crate::transport::BuiltinTransport;
 use crate::v3::{LocalizedUsmKeys, UsmConfig};
 use crate::varbind::VarBind;
@@ -501,31 +501,6 @@ impl TrapSink {
         }
     }
 
-    fn local_ipv4_addr(&self) -> Option<[u8; 4]> {
-        let local = self.summary.local_addr.ip().to_canonical();
-        if let IpAddr::V4(address) = local
-            && !address.is_unspecified()
-        {
-            return Some(address.octets());
-        }
-        if !local.is_unspecified() || self.summary.transport != crate::TransportKind::Udp {
-            return None;
-        }
-
-        let IpAddr::V4(target) = self.summary.dest.ip().to_canonical() else {
-            return None;
-        };
-        // Connecting a separate UDP socket selects a route without sending a
-        // datagram or changing the originator endpoint's peer or source port.
-        let probe = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
-        let _ = probe.set_broadcast(true);
-        probe.connect((target, self.summary.dest.port())).ok()?;
-        match probe.local_addr().ok()?.ip() {
-            IpAddr::V4(address) if !address.is_unspecified() => Some(address.octets()),
-            _ => None,
-        }
-    }
-
     /// Get or create the cached inform client for this sink.
     async fn get_or_create_inform_client(
         &self,
@@ -897,10 +872,10 @@ impl super::Agent {
     /// fire-and-forget and remote receipt is not confirmed.
     ///
     /// V1 trap sinks receive a converted v1 trap (RFC 3584 Section 3.2).
-    /// A valid `snmpTrapAddress.0` supplies `agent-addr`. Otherwise the agent
-    /// uses the sink's concrete local IPv4 address, including mapped IPv4. A
-    /// wildcard UDP sink targeting IPv4 does a best-effort lookup of the
-    /// ordinary route on a separate socket and sends on its original endpoint.
+    /// The agent uses the sink's local IPv4 address for `agent-addr` and copies
+    /// a supplied `snmpTrapAddress.0` as a varbind. A wildcard UDP sink
+    /// targeting IPv4 does a best-effort lookup of the ordinary route on a
+    /// separate socket and sends on its original endpoint.
     /// Socket-specific routing options can affect the actual source. If no IPv4
     /// address is available, the field is `0.0.0.0`.
     /// For a V3 sink, this Agent is authoritative and sends its persisted
@@ -1214,7 +1189,8 @@ impl super::Agent {
                 version: CommunityVersion::V1,
                 community,
             } => {
-                let trap = pdu.to_v1_trap_with(|| sink.local_ipv4_addr().unwrap_or_default())?;
+                let address = TrapV1Address::Originator(sink.peer.notification_source_ipv4());
+                let trap = pdu.to_v1_trap(address)?;
                 CommunityMessage::v1_trap(community.clone(), trap.into_raw())?.encode()
             }
             NotificationCredentials::Community {

@@ -32,6 +32,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   all targets and for the SNMPv3 wire scope. Use the `send_*_in_context`
   methods to select a named context when sending.
 
+- `NotificationPdu::to_v1_trap` takes `TrapV1Address::Originator(local_ipv4)`
+  or `TrapV1Address::Proxy`. Proxy translation reads `snmpTrapAddress.0` or
+  uses `0.0.0.0`. High-level client and agent senders use the selected local
+  IPv4 address and preserve `snmpTrapAddress.0` as a varbind. Wildcard UDP
+  senders look up the route to their target. Use `Client::send_v1_trap` with a
+  `TrapV1Notification` to set explicit header fields.
+
 ### Fixed
 
 - SNMPv3 commands and notifications with no registered application increment

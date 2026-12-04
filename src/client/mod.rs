@@ -73,7 +73,9 @@ impl Client<UdpHandle> {
 use crate::error::{Error, ErrorStatus, Result};
 use crate::message::{CommunityMessage, Message, SecurityLevel};
 use crate::oid::Oid;
-use crate::pdu::{GetBulkPdu, NotificationPdu, Pdu, PduType, RequestPdu, TrapV1Notification};
+use crate::pdu::{
+    GetBulkPdu, NotificationPdu, Pdu, PduType, RequestPdu, TrapV1Address, TrapV1Notification,
+};
 use crate::transport::{Candidate, RequestTransport, UdpHandle, UdpStats};
 use crate::v3::{
     DerivedKeys, DesSaltState, EngineCache, EngineState, PrivProtocol, SaltCounter, UsmConfig,
@@ -1242,9 +1244,10 @@ impl<T: RequestTransport> Client<T> {
     ///
     /// For V1 clients: constructs a `TrapV1` PDU. The `trap_oid` is reverse-mapped
     /// to v1 `generic_trap/specific_trap/enterprise` fields per RFC 3584 Section 3.2.
-    /// The `agent_addr` is set from the transport's local IPv4 address, or `[0,0,0,0]`
-    /// if the local address is IPv6. Use [`send_v1_trap`](Self::send_v1_trap) for
-    /// explicit control over v1 fields.
+    /// The transport selects the local IPv4 address for `agent_addr` or uses
+    /// `0.0.0.0` if unavailable. Built-in wildcard UDP performs a best-effort
+    /// route lookup. A supplied `snmpTrapAddress.0` is copied as a varbind.
+    /// Use [`send_v1_trap`](Self::send_v1_trap) for explicit control over v1 fields.
     ///
     /// For V2c/V3 clients: constructs a `TrapV2` PDU with the mandatory sysUpTime.0
     /// and snmpTrapOID.0 prefix.
@@ -1265,16 +1268,12 @@ impl<T: RequestTransport> Client<T> {
         varbinds: Vec<VarBind>,
     ) -> Result<()> {
         if self.inner.config.version() == Version::V1 {
-            // Build a v2-style PDU and convert to v1.
-            // Per RFC 3584 Section 3, use the local IPv4 address as agent_addr.
-            let local_ip = match self.inner.transport.local_addr().ip() {
-                std::net::IpAddr::V4(v4) => v4.octets(),
-                std::net::IpAddr::V6(_) => [0, 0, 0, 0],
-            };
             // request_id is unused in the v1 wire format, use 0 to avoid
             // wasting a slot in the request_id sequence.
             let pdu = NotificationPdu::trap_v2(Version::V2c, 0, uptime, trap_oid, varbinds)?;
-            return self.send_v1_trap(pdu.to_v1_trap(local_ip)?).await;
+            let address =
+                TrapV1Address::Originator(self.inner.transport.notification_source_ipv4());
+            return self.send_v1_trap(pdu.to_v1_trap(address)?).await;
         }
 
         let request_id = self.next_request_id();

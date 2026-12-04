@@ -6,7 +6,7 @@ use async_snmp::{
     SinkStatus, TcpTransport, TransportKind, UdpEndpoint, Value, VarBind, Version, oid,
 };
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -172,61 +172,76 @@ async fn shared_wildcard_udp_commands_and_notifications_use_one_port() {
 
 #[tokio::test]
 async fn v1_udp_traps_use_the_sink_source_address_and_port() {
-    for bind in [
-        "0.0.0.0:0",
+    for (bind, target) in [
+        ("0.0.0.0:0", "127.0.0.1:0"),
+        ("127.0.0.1:0", "127.0.0.1:0"),
         #[cfg(target_os = "linux")]
-        "[::]:0",
+        ("[::]:0", "127.0.0.1:0"),
         #[cfg(target_os = "linux")]
-        "[::ffff:127.0.0.1]:0",
+        ("[::ffff:127.0.0.1]:0", "127.0.0.1:0"),
+        #[cfg(target_os = "linux")]
+        ("[::]:0", "[::1]:0"),
     ] {
-        let mut receiver = NotificationReceiver::spawn("127.0.0.1:0").await.unwrap();
+        let mut receiver = NotificationReceiver::spawn(target).await.unwrap();
+        let destination = receiver.bound_addresses()[0].local_addr;
         let agent = Agent::builder()
             .bind("127.0.0.1:0")
             .notification_sink(
                 id("udp"),
-                NotificationTarget::udp(
-                    UdpEndpoint::builder().bind(bind),
-                    receiver.bound_addresses()[0].local_addr.to_string(),
-                ),
+                NotificationTarget::udp(UdpEndpoint::builder().bind(bind), destination.to_string()),
                 async_snmp::NotificationCredentials::v1("public"),
             )
             .spawn()
             .await
             .unwrap();
-        let source_port = agent
-            .notification_sinks()
-            .next()
-            .unwrap()
-            .local_addr()
-            .port();
+        let summary = agent.notification_sinks().next().unwrap();
+        let source_port = summary.local_addr().port();
+        let peer = agent
+            .notification_peer(
+                id("runtime"),
+                agent
+                    .udp_endpoint(summary.endpoint_id())
+                    .unwrap()
+                    .handle(destination)
+                    .unwrap(),
+                async_snmp::NotificationCredentials::v1("public"),
+            )
+            .unwrap();
+        let expected_header = match destination.ip() {
+            IpAddr::V4(addr) => addr.octets(),
+            IpAddr::V6(_) => [0; 4],
+        };
 
-        for explicit in [None, Some([192, 0, 2, 1])] {
-            let varbinds = explicit
-                .into_iter()
-                .map(|address| {
-                    VarBind::new(
-                        async_snmp::notification::oids::snmp_trap_address(),
-                        Value::IpAddress(address),
-                    )
-                })
-                .collect();
-            let outcome = agent.send_trap(&cold(), 0, varbinds).await;
-            assert!(outcome.all_succeeded(), "{bind}: {outcome:?}");
+        let trap_address = VarBind::new(
+            async_snmp::notification::oids::snmp_trap_address(),
+            Value::IpAddress([192, 0, 2, 1]),
+        );
+        for runtime in [false, true] {
+            let outcome = if runtime {
+                peer.send_trap(&cold(), 0, vec![trap_address.clone()]).await
+            } else {
+                agent
+                    .send_trap(&cold(), 0, vec![trap_address.clone()])
+                    .await
+                    .into_sinks()
+                    .remove(0)
+            };
+            assert!(
+                matches!(outcome.status, SinkStatus::Succeeded),
+                "{bind}: {outcome:?}"
+            );
             let event = tokio::time::timeout(WAIT, receiver.recv())
                 .await
                 .unwrap()
                 .unwrap();
             let source = event.receive_info.peer_addr();
-            assert_eq!(source.port(), source_port, "{bind}");
-            assert_eq!(source.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST), "{bind}");
+            assert_eq!(source.port(), source_port, "{bind} -> {target}");
+            assert_eq!(source.ip(), destination.ip(), "{bind} -> {target}");
             let Notification::TrapV1 { trap, .. } = event.notification else {
                 panic!("expected an SNMPv1 trap from {bind}");
             };
-            assert_eq!(
-                trap.agent_addr(),
-                explicit.unwrap_or(Ipv4Addr::LOCALHOST.octets()),
-                "{bind}"
-            );
+            assert_eq!(trap.agent_addr(), expected_header, "{bind} -> {target}");
+            assert_eq!(trap.varbinds(), std::slice::from_ref(&trap_address));
         }
 
         agent.shutdown().await.unwrap();

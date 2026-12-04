@@ -3,7 +3,7 @@ use crate::error::Result;
 use crate::message_size::ReceiveLimits;
 #[cfg(test)]
 use bytes::Bytes;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 /// A runtime-selected library-maintained transport.
@@ -117,6 +117,13 @@ impl RequestTransport for BuiltinTransport {
         match self {
             Self::Udp(transport) => transport.local_addr(),
             Self::Tcp(transport) => transport.local_addr(),
+        }
+    }
+
+    fn notification_source_ipv4(&self) -> Ipv4Addr {
+        match self {
+            Self::Udp(transport) => transport.notification_source_ipv4(),
+            Self::Tcp(transport) => transport.notification_source_ipv4(),
         }
     }
 

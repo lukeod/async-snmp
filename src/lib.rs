@@ -692,7 +692,8 @@ pub use notification::{
 pub use oid::Oid;
 pub use pdu::{
     ErrorIndex, GenericTrap, GetBulkPdu, NotificationPdu, OutboundErrorStatus, OutboundPdu, Pdu,
-    PduBody, PduType, RequestPdu, ResponsePdu, StandardPduType, TrapV1Notification, TrapV1Pdu,
+    PduBody, PduType, RequestPdu, ResponsePdu, StandardPduType, TrapV1Address, TrapV1Notification,
+    TrapV1Pdu,
 };
 pub use transport::{
     BoundListener, BuiltinTransport, Candidate, CommunityResponsePolicy,

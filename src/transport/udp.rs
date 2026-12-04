@@ -76,7 +76,7 @@ use crate::message_size::{ReceiveLimits, UDP_RECEIVE_BUFFER_SIZE};
 use crate::udp_responder::UdpResponder;
 use crate::util::bind_udp_socket;
 use bytes::Bytes;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::UdpSocket;
@@ -1174,6 +1174,16 @@ impl RequestTransport for UdpHandle {
         self.inner.local_addr
     }
 
+    fn notification_source_ipv4(&self) -> Ipv4Addr {
+        match self.inner.local_addr.ip().to_canonical() {
+            IpAddr::V4(address) if !address.is_unspecified() && !address.is_multicast() => address,
+            address if address.is_unspecified() => {
+                udp_route_ipv4(self.target).unwrap_or(Ipv4Addr::UNSPECIFIED)
+            }
+            _ => Ipv4Addr::UNSPECIFIED,
+        }
+    }
+
     fn receive_limits(&self) -> ReceiveLimits {
         self.inner.receive_limits
     }
@@ -1184,6 +1194,21 @@ impl RequestTransport for UdpHandle {
 
     fn is_reliable(&self) -> bool {
         false
+    }
+}
+
+fn udp_route_ipv4(peer: SocketAddr) -> Option<Ipv4Addr> {
+    let IpAddr::V4(target) = peer.ip().to_canonical() else {
+        return None;
+    };
+    // Probe the ordinary route without sending a datagram or changing the
+    // originator endpoint's peer, source port, or socket configuration.
+    let probe = StdUdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    let _ = probe.set_broadcast(true);
+    probe.connect((target, peer.port())).ok()?;
+    match probe.local_addr().ok()?.ip() {
+        IpAddr::V4(address) => Some(address),
+        IpAddr::V6(_) => None,
     }
 }
 
@@ -1270,6 +1295,37 @@ impl UdpHandle {
 mod tests {
     use super::*;
     use crate::{Auth, Client, Retry, oid};
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn adopted_multicast_bind_without_explicit_source_leaves_trap_source_unspecified() {
+        let multicast = Ipv4Addr::new(239, 255, 63, 19);
+        let sender = UdpSocket::bind((multicast, 0)).await.unwrap();
+        let (endpoint, _runner) = UdpEndpoint::builder()
+            .from_socket(sender)
+            .prepare()
+            .await
+            .unwrap()
+            .into_parts();
+        let handle = endpoint.handle(SocketAddr::from((multicast, 162))).unwrap();
+        assert_eq!(handle.notification_source_ipv4(), Ipv4Addr::UNSPECIFIED);
+    }
+
+    #[tokio::test]
+    async fn notification_route_selection_preserves_the_wildcard_bind_address() {
+        let service = UdpEndpoint::builder()
+            .bind("0.0.0.0:0")
+            .spawn()
+            .await
+            .unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let handle = service.handle(peer.local_addr().unwrap()).unwrap();
+        let bound = service.local_addr();
+        assert!(bound.ip().is_unspecified());
+        assert_eq!(handle.local_addr(), bound);
+        assert_eq!(handle.notification_source_ipv4(), Ipv4Addr::LOCALHOST);
+        assert_eq!(handle.local_addr(), bound);
+    }
 
     #[tokio::test]
     async fn bounded_registration_admission_retains_retry_window_and_honors_deadline() {

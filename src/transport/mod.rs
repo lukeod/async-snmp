@@ -75,7 +75,7 @@ use crate::version::{CommunityVersion, Version};
 use bytes::Bytes;
 use std::collections::BTreeSet;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -671,6 +671,18 @@ pub trait RequestTransport: Send + Sync {
 
     /// Local bind address.
     fn local_addr(&self) -> SocketAddr;
+
+    /// IPv4 address to put in an originated SNMPv1 Trap header.
+    ///
+    /// The default uses the bound IPv4 address, including IPv4-mapped IPv6,
+    /// and returns `0.0.0.0` when no IPv4 address is available. Transports
+    /// with a wildcard bind can override this to select a source for the peer.
+    fn notification_source_ipv4(&self) -> Ipv4Addr {
+        match self.local_addr().ip().to_canonical() {
+            IpAddr::V4(address) => address,
+            IpAddr::V6(_) => Ipv4Addr::UNSPECIFIED,
+        }
+    }
 
     /// Allocate the next request ID.
     ///

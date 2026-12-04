@@ -1,4 +1,5 @@
 use std::convert::Infallible;
+use std::net::Ipv4Addr;
 
 use async_snmp::message::{CommunityMessage, MsgFlags, MsgGlobalData, ScopedPdu, V3Message};
 use async_snmp::v3::UsmSecurityParams;
@@ -6,8 +7,8 @@ use async_snmp::{
     AuthoritativeEngine, DecodeConfig, EncodedInformResponse, EndpointId, LocalEngine, MessageSize,
     Notification, NotificationPdu, NotificationProcessResult, NotificationProcessor,
     ProcessingInput, ProcessingLimits, ReceiveLimits, ReceivedMessageInfo, ReceivedPacket,
-    SecurityLevel, SessionId, UsmFailure, UsmSecurityContext, UsmUser, UsmUserEntry, Value,
-    VarBind, Version, oid,
+    SecurityLevel, SessionId, TrapV1Address, UsmFailure, UsmSecurityContext, UsmUser, UsmUserEntry,
+    Value, VarBind, Version, oid,
 };
 use bytes::Bytes;
 
@@ -134,7 +135,10 @@ fn public_processor_build_process_and_encode_require_no_tokio_runtime() {
     .unwrap();
     let v1 = CommunityMessage::v1_trap(
         "public",
-        trap.clone().to_v1_trap([192, 0, 2, 2]).unwrap().into_raw(),
+        trap.clone()
+            .to_v1_trap(TrapV1Address::Originator(Ipv4Addr::new(192, 0, 2, 2)))
+            .unwrap()
+            .into_raw(),
     )
     .unwrap()
     .encode()

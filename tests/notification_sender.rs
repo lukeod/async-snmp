@@ -639,6 +639,7 @@ async fn v3_inform_send_receive() {
 #[tokio::test]
 async fn v1_trap_send_receive() {
     use async_snmp::pdu::GenericTrap;
+    use std::net::{IpAddr, Ipv4Addr};
 
     let mut receiver = NotificationReceiver::spawn("127.0.0.1:0").await.unwrap();
     let recv_addr = receiver.bound_addresses()[0].local_addr;
@@ -650,21 +651,33 @@ async fn v1_trap_send_receive() {
 
     // send_trap auto-converts the v2 trap_oid to v1 fields
     let trap_oid = oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 3); // linkDown
-    client.send_trap(&trap_oid, 5000, vec![]).await.unwrap();
+    let trap_address = VarBind::new(
+        async_snmp::notification::oids::snmp_trap_address(),
+        Value::IpAddress([192, 0, 2, 1]),
+    );
+    client
+        .send_trap(&trap_oid, 5000, vec![trap_address.clone()])
+        .await
+        .unwrap();
 
-    let notification = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+    let received = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
         .await
         .expect("timeout waiting for v1 trap")
-        .unwrap()
-        .notification;
+        .unwrap();
+    assert_eq!(
+        received.receive_info.peer_addr().ip(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    );
 
-    match notification {
+    match received.notification {
         Notification::TrapV1 {
             community, trap, ..
         } => {
             assert!(community.matches(b"public"));
+            assert_eq!(trap.agent_addr(), Ipv4Addr::LOCALHOST.octets());
             assert_eq!(trap.generic_trap(), GenericTrap::LinkDown);
             assert_eq!(trap.time_stamp(), 5000);
+            assert_eq!(trap.varbinds(), [trap_address]);
         }
         other => panic!("expected TrapV1, got {other:?}"),
     }
@@ -682,16 +695,17 @@ async fn v1_trap_send_v1_trap_explicit() {
         .await
         .unwrap();
 
+    let trap_address = VarBind::new(
+        async_snmp::notification::oids::snmp_trap_address(),
+        Value::IpAddress([192, 0, 2, 1]),
+    );
     let trap = TrapV1Notification::new(
         oid!(1, 3, 6, 1, 4, 1, 9999),
         [10, 0, 0, 1],
         GenericTrap::EnterpriseSpecific,
         42,
         99999,
-        vec![VarBind::new(
-            oid!(1, 3, 6, 1, 2, 1, 1, 1, 0),
-            Value::from("hello"),
-        )],
+        vec![trap_address.clone()],
     )
     .unwrap();
     client.send_v1_trap(trap).await.unwrap();
@@ -712,7 +726,7 @@ async fn v1_trap_send_v1_trap_explicit() {
             assert_eq!(trap.generic_trap(), GenericTrap::EnterpriseSpecific);
             assert_eq!(trap.specific_trap(), 42);
             assert_eq!(trap.time_stamp(), 99999);
-            assert_eq!(trap.varbinds().len(), 1);
+            assert_eq!(trap.varbinds(), [trap_address]);
         }
         other => panic!("expected TrapV1, got {other:?}"),
     }
