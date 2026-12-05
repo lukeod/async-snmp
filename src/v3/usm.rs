@@ -18,7 +18,7 @@ use bytes::Bytes;
 use std::net::SocketAddr;
 
 use crate::ber::{Decoder, EncodeBuf};
-use crate::compatibility::DecodeConfig;
+use crate::compatibility::{DecodeConfig, HeaderWarnings};
 use crate::error::internal::DecodeErrorKind;
 use crate::error::{Error, Result};
 use crate::message::{DecodeOutcome, SecurityLevel};
@@ -262,10 +262,21 @@ impl UsmSecurityParams {
         target: SocketAddr,
         config: DecodeConfig,
     ) -> Result<DecodeOutcome<Self>> {
+        Self::decode_header(data, base_offset, target, config, HeaderWarnings::Emit)
+    }
+
+    pub(crate) fn decode_header(
+        data: Bytes,
+        base_offset: usize,
+        target: SocketAddr,
+        config: DecodeConfig,
+        warnings: HeaderWarnings,
+    ) -> Result<DecodeOutcome<Self>> {
         #[cfg(test)]
         crate::v3::prepared::test_counts::record(|counts| counts.usm += 1);
         let anomalies = std::cell::RefCell::new(Vec::new());
         let mut decoder = Decoder::with_context(data, base_offset, Some(target))
+            .with_header_warnings(warnings)
             .with_decode_config(config)
             .with_anomaly_sink(&anomalies);
         let params = Self::decode_from(&mut decoder)?;

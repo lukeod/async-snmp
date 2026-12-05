@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 
 use super::length::decode_length_with_origin;
 use super::tag;
-use crate::compatibility::{DecodeAnomaly, DecodeConfig};
+use crate::compatibility::{DecodeAnomaly, DecodeConfig, HeaderWarnings};
 use crate::error::internal::{DecodeErrorKind, DecodeErrorOrigin};
 use crate::error::{DecodeError, Error, Result};
 use crate::oid::Oid;
@@ -21,6 +21,7 @@ pub struct Decoder<'a> {
     origin: DecodeErrorOrigin,
     peer: Option<SocketAddr>,
     config: DecodeConfig,
+    header_warnings: HeaderWarnings,
     anomalies: Option<&'a RefCell<Vec<DecodeAnomaly>>>,
 }
 
@@ -34,6 +35,7 @@ impl Decoder<'static> {
             origin: DecodeErrorOrigin::Packet,
             peer: None,
             config: DecodeConfig::default(),
+            header_warnings: HeaderWarnings::Emit,
             anomalies: None,
         }
     }
@@ -64,6 +66,7 @@ impl Decoder<'static> {
             origin,
             peer,
             config: DecodeConfig::default(),
+            header_warnings: HeaderWarnings::Emit,
             anomalies: None,
         }
     }
@@ -87,8 +90,21 @@ impl<'a> Decoder<'a> {
             origin: self.origin,
             peer: self.peer,
             config: self.config,
+            header_warnings: self.header_warnings,
             anomalies: Some(anomalies),
         }
+    }
+
+    pub(crate) fn with_header_warnings(mut self, warnings: HeaderWarnings) -> Self {
+        self.header_warnings = warnings;
+        self
+    }
+
+    pub(crate) fn record_header_anomaly(&self, anomaly: DecodeAnomaly) {
+        if self.header_warnings == HeaderWarnings::Emit {
+            anomaly.warn_header(self.peer);
+        }
+        self.record_anomaly(anomaly);
     }
 
     pub(crate) fn record_anomaly(&self, anomaly: DecodeAnomaly) {
@@ -110,6 +126,7 @@ impl<'a> Decoder<'a> {
             origin,
             peer: self.peer,
             config: self.config,
+            header_warnings: self.header_warnings,
             anomalies: self.anomalies,
         }
     }
@@ -378,8 +395,7 @@ impl<'a> Decoder<'a> {
             ));
         }
         if observe {
-            tracing::warn!(target: "async_snmp::ber", anomaly = "redundant_integer_sign_octets", original_length = len, canonical_length, "accepted redundant integer sign octets");
-            self.record_anomaly(DecodeAnomaly::RedundantIntegerSignOctets {
+            self.record_header_anomaly(DecodeAnomaly::RedundantIntegerSignOctets {
                 original_length: len,
                 canonical_length,
             });
@@ -565,15 +581,7 @@ impl<'a> Decoder<'a> {
         let len = self.expect_tag(expected_tag)?;
         let content_offset = self.base_offset.saturating_add(self.offset);
         let content = self.read_bytes(len)?;
-        Ok(Decoder {
-            data: content,
-            offset: 0,
-            base_offset: content_offset,
-            origin: self.origin,
-            peer: self.peer,
-            config: self.config,
-            anomalies: self.anomalies,
-        })
+        Ok(self.decoder_for_same_origin(content, content_offset))
     }
 
     /// Read an IP address.
@@ -605,15 +613,7 @@ impl<'a> Decoder<'a> {
     pub fn sub_decoder(&mut self, len: usize) -> Result<Decoder<'a>> {
         let content_offset = self.base_offset.saturating_add(self.offset);
         let content = self.read_bytes(len)?;
-        Ok(Decoder {
-            data: content,
-            offset: 0,
-            base_offset: content_offset,
-            origin: self.origin,
-            peer: self.peer,
-            config: self.config,
-            anomalies: self.anomalies,
-        })
+        Ok(self.decoder_for_same_origin(content, content_offset))
     }
 
     /// Returns the underlying bytes for the entire buffer.

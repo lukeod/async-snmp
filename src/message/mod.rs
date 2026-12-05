@@ -63,8 +63,7 @@ pub(crate) fn finalize_envelope(
 
     // Stable event and field names let callers observe anomalies through
     // tracing even if they discard the returned metadata.
-    tracing::warn!(target: "async_snmp::message", anomaly = "trailing_bytes", trailing_bytes, peer = ?root.peer(), "accepted trailing bytes after SNMP message");
-    root.record_anomaly(DecodeAnomaly::TrailingBytes {
+    root.record_header_anomaly(DecodeAnomaly::TrailingBytes {
         original_length: trailing_bytes,
         canonical_length: 0,
     });

@@ -23,7 +23,7 @@ use bytes::Bytes;
 use std::net::SocketAddr;
 
 use crate::ber::{Decoder, EncodeBuf};
-use crate::compatibility::DecodeConfig;
+use crate::compatibility::{DecodeConfig, HeaderWarnings};
 use crate::error::internal::{DecodeErrorKind, DecodeErrorOrigin};
 use crate::error::{DecodeError, Error, Result};
 use crate::message::{DecodeOutcome, finalize_envelope};
@@ -766,7 +766,7 @@ impl RawV3Message {
     /// Decode the unprocessed outer V3 envelope and retain accepted anomalies.
     pub fn decode(data: Bytes, config: DecodeConfig) -> Result<DecodeOutcome<Self>> {
         let input_len = data.len();
-        Self::decode_bounded(data, input_len, None, config)
+        Self::decode_bounded(data, input_len, None, config, HeaderWarnings::Emit)
     }
 
     pub(crate) fn decode_bounded_with_target(
@@ -775,14 +775,15 @@ impl RawV3Message {
         target: SocketAddr,
         config: DecodeConfig,
     ) -> Result<DecodeOutcome<Self>> {
-        Self::decode_bounded(data, maximum, Some(target), config)
+        Self::decode_bounded(data, maximum, Some(target), config, HeaderWarnings::Emit)
     }
 
-    fn decode_bounded(
+    pub(crate) fn decode_bounded(
         data: Bytes,
         maximum: usize,
         peer: Option<SocketAddr>,
         config: DecodeConfig,
+        warnings: HeaderWarnings,
     ) -> Result<DecodeOutcome<Self>> {
         #[cfg(test)]
         crate::v3::prepared::test_counts::record(|counts| counts.raw += 1);
@@ -799,6 +800,7 @@ impl RawV3Message {
         }
         let anomalies = std::cell::RefCell::new(Vec::new());
         let mut decoder = Decoder::with_optional_peer(data, peer)
+            .with_header_warnings(warnings)
             .with_decode_config(config)
             .with_anomaly_sink(&anomalies);
         let mut seq = decoder.read_sequence()?;

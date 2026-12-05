@@ -106,6 +106,9 @@ impl PreparedV3 {
             && wire.len() <= maximum
             && let Some(raw) = self.raw.take()
         {
+            for anomaly in &raw.anomalies {
+                anomaly.warn_header(Some(source));
+            }
             return Ok(raw);
         }
         RawV3Message::decode_bounded_with_target(wire, maximum, source, config)
@@ -119,6 +122,9 @@ impl PreparedV3 {
         if self.config == config
             && let Some(usm) = self.usm.take()
         {
+            for anomaly in &usm.anomalies {
+                anomaly.warn_header(Some(source));
+            }
             return Ok(usm);
         }
         UsmSecurityParams::decode_with_context(

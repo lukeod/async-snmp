@@ -135,6 +135,33 @@ pub enum DecodeAnomaly {
     },
 }
 
+/// Shared dispatch retains header anomalies until the receiving role selects its policy.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeaderWarnings {
+    Emit,
+    Defer,
+}
+
+impl DecodeAnomaly {
+    /// The outer SNMPv3 envelope and USM fields can encounter these two deviations.
+    pub(crate) fn warn_header(&self, peer: Option<std::net::SocketAddr>) {
+        match self {
+            Self::RedundantIntegerSignOctets {
+                original_length,
+                canonical_length,
+            } => {
+                tracing::warn!(target: "async_snmp::ber", anomaly = "redundant_integer_sign_octets", original_length, canonical_length, "accepted redundant integer sign octets");
+            }
+            Self::TrailingBytes {
+                original_length, ..
+            } => {
+                tracing::warn!(target: "async_snmp::message", anomaly = "trailing_bytes", trailing_bytes = original_length, ?peer, "accepted trailing bytes after SNMP message");
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Configuration for bounded, unambiguous receive compatibility.
 ///
 /// [`Default`] accepts value-preserving numeric BER deviations. Numeric overflow

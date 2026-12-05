@@ -375,6 +375,131 @@ async fn prepared_evidence_does_not_cross_credentials_or_replaced_input() {
     }
 }
 #[tokio::test]
+async fn only_the_receiving_role_warns_about_v3_header_anomalies() {
+    let engine = Bytes::from_static(b"prepared-engine");
+    let name = Bytes::from_static(b"prepared-user");
+    let users = HashMap::from([(name.clone(), UsmUser::new(name.clone()))]);
+    let roles = DispatchRoles::new(
+        None,
+        None,
+        crate::UsmSecurityContext::from_prepared(users.clone(), false).unwrap(),
+        false,
+        1,
+    );
+    let mut targeted = crate::DecodeConfig::STRICT;
+    targeted.redundant_integer_sign_octets = true;
+    targeted.trailing_bytes = true;
+    for config in [
+        crate::DecodeConfig::DEFAULT,
+        targeted,
+        crate::DecodeConfig::STRICT,
+    ] {
+        let mut message = message_with(
+            crate::Pdu::get_request(42, &[]),
+            crate::UsmConfig::new(name.clone()),
+        )
+        .await;
+        let mut bytes = message.bytes.to_vec();
+        // Pad the version and USM engineTime independently, then append a datagram suffix.
+        assert!(bytes[1] < 126);
+        assert_eq!(&bytes[2..5], &[2, 1, 3]);
+        bytes.splice(2..5, [2, 3, 0, 0, 3]);
+        bytes[1] += 2;
+        let time = bytes
+            .windows(4)
+            .position(|tlv| tlv == [2, 2, 3, 0xe8])
+            .unwrap();
+        bytes[time + 2..time + 4].copy_from_slice(&[0, 7]);
+        bytes.push(0);
+        message.bytes = bytes.into();
+
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(log.reopen().unwrap())
+            .finish();
+        let result = tracing::subscriber::with_default(subscriber, || {
+            let envelope = CorrelationEnvelope::parse(&message.bytes);
+            let mut buffers = Arc::new(Semaphore::new(8192))
+                .try_acquire_many_owned(message.bytes.len() as u32)
+                .unwrap()
+                .into();
+            assert_eq!(
+                roles
+                    .classify(&mut message, None, envelope, &mut false, &mut buffers)
+                    .unwrap(),
+                Some(PduType::GetRequest)
+            );
+            assert_eq!(
+                log.as_file().metadata().unwrap().len(),
+                0,
+                "classification emitted a warning"
+            );
+
+            let stats = UsmStats::default();
+            let ctx = context(&engine, &users, &stats, config);
+            process_prepared_v3_inbound(
+                message.bytes,
+                &ctx,
+                &V3Role::Authoritative,
+                message.prepared,
+            )
+        });
+        let warnings = std::fs::read_to_string(log.path()).unwrap();
+        if config == crate::DecodeConfig::STRICT {
+            assert!(matches!(*result.err().unwrap(), Error::Decode(_)));
+            assert!(warnings.is_empty(), "{warnings}");
+        } else {
+            let V3Inbound::Message(inbound) = result.unwrap() else {
+                panic!("expected accepted request")
+            };
+            use crate::DecodeAnomaly::{RedundantIntegerSignOctets, TrailingBytes};
+            assert_eq!(
+                inbound.decode_anomalies,
+                [
+                    RedundantIntegerSignOctets {
+                        original_length: 3,
+                        canonical_length: 1
+                    },
+                    RedundantIntegerSignOctets {
+                        original_length: 2,
+                        canonical_length: 1
+                    },
+                    TrailingBytes {
+                        original_length: 1,
+                        canonical_length: 0
+                    },
+                ]
+            );
+            let entries: Vec<_> = warnings.lines().collect();
+            assert_eq!(entries.len(), 3, "{warnings}");
+            for length in [2, 3] {
+                assert!(
+                    entries.iter().any(|entry| {
+                        entry.contains("async_snmp::ber")
+                            && entry.contains("anomaly=\"redundant_integer_sign_octets\"")
+                            && entry.contains(&format!("original_length={length}"))
+                            && entry.contains("canonical_length=1")
+                    }),
+                    "{warnings}"
+                );
+            }
+            assert!(
+                entries.iter().any(|entry| {
+                    entry.contains("async_snmp::message")
+                        && entry.contains("anomaly=\"trailing_bytes\"")
+                        && entry.contains("trailing_bytes=1")
+                        && entry.contains("peer=Some(127.0.0.1:9999)")
+                }),
+                "{warnings}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn strict_application_rejects_cached_compatible_suffix_before_security_publication() {
     let users = HashMap::from([(
         Bytes::from_static(b"prepared-user"),

@@ -437,17 +437,19 @@ impl DispatchRoles {
             }
             Version::V3 => {
                 let decoded = (|| {
-                    let raw = RawV3Message::decode_bounded_with_target(
+                    let raw = RawV3Message::decode_bounded(
                         message.bytes.clone(),
                         message.reply.limits.receive.accepted(),
-                        source,
+                        Some(source),
                         decode,
+                        crate::compatibility::HeaderWarnings::Defer,
                     )?;
-                    let usm = UsmSecurityParams::decode_with_context(
+                    let usm = UsmSecurityParams::decode_header(
                         raw.value.security_params.clone(),
                         raw.value.security_params_offset,
                         source,
                         decode,
+                        crate::compatibility::HeaderWarnings::Defer,
                     )?;
                     Ok((raw, usm))
                 })();
