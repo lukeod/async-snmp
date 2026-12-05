@@ -101,6 +101,91 @@ fn context<'a>(
     }
 }
 #[tokio::test]
+async fn classifier_selects_a_clock_only_for_remote_authority() {
+    let password = b"prepared-authentication";
+    let context =
+        crate::UsmSecurityContext::with_remote_engine_limit([entry(password)], 1).unwrap();
+    let engine = |id: &'static str| {
+        crate::LocalEngine::new(crate::AuthoritativeEngine::for_test(id, 7)).unwrap()
+    };
+    let dispatcher = |engine: &crate::LocalEngine| {
+        DispatchRoles::new(
+            None,
+            None,
+            context.attach(engine, false, true).unwrap(),
+            true,
+            1,
+        )
+    };
+    let local = dispatcher(&engine("prepared-engine"));
+    let receiving_engine = engine("receiving-engine");
+    let receiver = dispatcher(&receiving_engine);
+    let registration = RequestRegistration::v3(
+        9,
+        tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+    );
+    let classify = |roles: &DispatchRoles, message: &mut ReceivedMessage| {
+        let mut buffers = Arc::new(Semaphore::new(8192))
+            .try_acquire_many_owned(message.bytes.len() as u32)
+            .unwrap()
+            .into();
+        let envelope = CorrelationEnvelope::parse(&message.bytes);
+        let mut client_context = true;
+        let class = roles
+            .classify(
+                message,
+                Some(&registration),
+                envelope,
+                &mut client_context,
+                &mut buffers,
+            )
+            .unwrap();
+        (class, client_context)
+    };
+    let trap = crate::Pdu::trap_v2(42, 0, &crate::notification::oids::cold_start(), vec![]);
+    for (roles, pdu, remote) in [
+        (&local, crate::Pdu::get_request(42, &[]), false),
+        (&receiver, trap.clone(), true),
+    ] {
+        let expected = pdu.pdu_type();
+        let mut message = message_with(pdu, security(password)).await;
+        assert_eq!(classify(roles, &mut message).0, Some(expected));
+        assert_eq!(message.prepared.unwrap().remote_clock.is_some(), remote);
+    }
+
+    // A remote-only discovery credential leaves this candidate opaque at
+    // the originating engine. A public exchange validator can pass the
+    // original packet to another processor that shares the context.
+    let default = UsmUser::new("prepared-user")
+        .auth_priv(
+            crate::AuthProtocol::Sha256,
+            password,
+            crate::PrivProtocol::Aes128,
+            b"prepared-privacy",
+        )
+        .unwrap();
+    context
+        .replace_users([crate::UsmUserEntry::new(default)])
+        .unwrap();
+    let processor = crate::NotificationProcessor::builder()
+        .local_engine(receiving_engine)
+        .security_context(context.clone())
+        .admit_all_notifications()
+        .build()
+        .unwrap();
+    let mut message = message_with(trap, security(password)).await;
+    assert_eq!(classify(&local, &mut message), (None, true));
+    assert!(message.prepared.as_ref().unwrap().remote_clock.is_some());
+    context.replace_users([]).unwrap();
+    let input =
+        crate::ProcessingInput::new(message.into_packet(), crate::ProcessingLimits::UDP).unwrap();
+    assert!(matches!(
+        processor.process(input).unwrap(),
+        crate::NotificationProcessResult::Accepted(_)
+    ));
+}
+
+#[tokio::test]
 async fn prepared_application_reuses_crypto_with_policy_and_budget_fallbacks() {
     let users = HashMap::from([(
         Bytes::from_static(b"prepared-user"),

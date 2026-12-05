@@ -453,15 +453,26 @@ impl DispatchRoles {
                 })();
                 // Keep the selected credentials even when classification fails.
                 let (users, clock) = match &decoded {
-                    Ok((raw, usm)) => self.security_context.select_input(
-                        &usm.value.engine_id,
-                        &usm.value.username,
-                        raw.value
-                            .global_data
-                            .msg_flags
-                            .security_level
-                            .requires_auth(),
-                    ),
+                    Ok((raw, usm)) => {
+                        let engine = &usm.value.engine_id;
+                        let username = &usm.value.username;
+                        self.security_context
+                            .select_input(engine, username, |users| {
+                                if !raw.value.security_level().requires_auth() {
+                                    return false;
+                                }
+                                if !self.security_context.is_local_engine(engine) {
+                                    return true;
+                                }
+                                // An opaque exchange candidate can be handed to a processor
+                                // on another engine. Only there can a discovery default
+                                // authenticate a Trap under this attachment's local ID.
+                                registration.is_some()
+                                    && self.security_context.trap_engine_discovery_enabled()
+                                    && matches!(raw.value.msg_data, RawMsgData::Encrypted(_))
+                                    && users.lookup_local(engine, username).is_none()
+                            })
+                    }
                     Err(_) => (self.security_context.snapshot(), None),
                 };
                 let mut prepared = Box::new(crate::v3::prepared::PreparedV3::selected(

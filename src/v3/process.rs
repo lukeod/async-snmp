@@ -418,7 +418,7 @@ pub(crate) fn process_prepared_v3_inbound(
         V3Role::Receiver(context) if prepared_users.is_none() => Some(context.select_input(
             &usm_params.engine_id,
             &usm_params.username,
-            !engine_is_local && security_level.requires_auth(),
+            |_| !engine_is_local && security_level.requires_auth(),
         )),
         _ => None,
     };

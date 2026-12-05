@@ -378,17 +378,19 @@ impl UsmSecurityContext {
         })
     }
 
+    pub(crate) fn is_local_engine(&self, engine: &[u8]) -> bool {
+        self.attachment
+            .as_ref()
+            .is_some_and(|attachment| attachment.engine.engine_id() == engine)
+    }
+
     pub(crate) fn lookup<'a>(
         &self,
         users: &'a UsmUsers,
         engine: &[u8],
         username: &[u8],
     ) -> Option<&'a UsmUser> {
-        if self
-            .attachment
-            .as_ref()
-            .is_some_and(|attachment| attachment.engine.engine_id() == engine)
-        {
+        if self.is_local_engine(engine) {
             users.lookup_local(engine, username)
         } else {
             users.lookup(engine, username)
@@ -422,11 +424,11 @@ impl UsmSecurityContext {
         &self,
         id: &Bytes,
         username: &[u8],
-        remote_auth: bool,
+        needs_remote_clock: impl FnOnce(&UsmUsers) -> bool,
     ) -> (Arc<UsmUsers>, Option<Arc<InputClock>>) {
         let state = self.inner.state.read().unwrap();
         let users = state.users.clone();
-        if !remote_auth
+        if !needs_remote_clock(&users)
             || validate_engine_id(id).is_err()
             || users
                 .lookup(id, username)
@@ -898,7 +900,12 @@ mod tests {
             .unwrap()
         };
         let context = UsmSecurityContext::with_remote_engine_limit([default()], 1).unwrap();
-        let select = || context.select_input(&id, b"shared-user", true).1.unwrap();
+        let select = || {
+            context
+                .select_input(&id, b"shared-user", |_| true)
+                .1
+                .unwrap()
+        };
         let discovery = select();
         assert!(discovery.check(1, 1000).0);
         context.replace_users([exact()]).unwrap();
@@ -959,7 +966,7 @@ mod tests {
             1,
         )
         .unwrap();
-        let (_, discovery) = context.select_input(&id, b"shared-user", true);
+        let (_, discovery) = context.select_input(&id, b"shared-user", |_| true);
         let discovery = discovery.unwrap();
         let localized = user(b"authentication-password")
             .localize(id.clone())
@@ -1000,7 +1007,12 @@ mod tests {
         let second = Bytes::from_static(b"remote-two");
         let context =
             UsmSecurityContext::with_remote_engine_limit([default(), exact(&first)], 1).unwrap();
-        let select = |id: &Bytes| context.select_input(id, b"shared-user", true).1.unwrap();
+        let select = |id: &Bytes| {
+            context
+                .select_input(id, b"shared-user", |_| true)
+                .1
+                .unwrap()
+        };
         assert!(select(&second).check(1, 1000).0);
         assert!(select(&first).check(2, 2000).0);
         drop(select(&Bytes::from_static(b"remote-three")));
