@@ -65,6 +65,11 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 ///   multiple registrations of the same handler may therefore overlap
 /// - Use [`OidTable`](super::OidTable) to simplify sorted OID management
 ///
+/// The command processor holds read access across GET, GETNEXT, and GETBULK
+/// callbacks. A callback that waits for another command on the same processor
+/// can deadlock. A queued SET waits for the outer retrieval to finish and
+/// blocks any nested retrieval from starting.
+///
 /// # Error handling
 ///
 /// Both methods return [`HandlerResult`], so `?` works on any error type
