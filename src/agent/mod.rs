@@ -215,11 +215,11 @@ use crate::transport::udp_error::UdpRecvErrorBackoff;
 #[cfg(test)]
 use crate::transport::udp_error::{UdpRecvErrorClass, classify_udp_recv_error};
 use crate::util::{
-    EmptyCommunityPolicy, PreparedAuthoritativeUsm, ValidatedAuthoritativeUsm, bind_udp_socket,
-    community_matches, validate_authoritative_usm_deferred,
+    EmptyCommunityPolicy, PreparedAuthoritativeEngine, ValidatedAuthoritativeEngine,
+    bind_udp_socket, community_matches,
 };
 use crate::v3::SaltCounter;
-use crate::v3::{AuthoritativeEngine, DesSaltState, LocalEngineHealth, PrivProtocol, UsmUser};
+use crate::v3::{AuthoritativeEngine, DesSaltState, LocalEngineHealth, PrivProtocol, UsmUserEntry};
 use crate::value::Value;
 use crate::varbind::VarBind;
 use crate::version::Version;
@@ -671,7 +671,7 @@ pub struct AgentBuilder {
     notifications: Option<crate::notification::NotificationReceiverBuilder>,
     bind_addr: String,
     communities: Vec<crate::Community>,
-    usm_users: HashMap<Bytes, UsmUser>,
+    usm_users: Vec<UsmUserEntry>,
     security_context: Option<crate::UsmSecurityContext>,
     command_contexts: HashSet<Bytes>,
     handlers: Vec<RegisteredHandler>,
@@ -726,8 +726,8 @@ struct ValidatedAgentBuilder {
     notifications: Option<crate::notification::ValidatedNotificationRole>,
     bind_addr: SocketAddr,
     communities: Vec<crate::Community>,
-    usm: ValidatedAuthoritativeUsm,
-    security_context: Option<crate::UsmSecurityContext>,
+    engine: ValidatedAuthoritativeEngine,
+    security_context: crate::UsmSecurityContext,
     local_engine: Option<crate::LocalEngine>,
     command_contexts: HashSet<Bytes>,
     handlers: Vec<RegisteredHandler>,
@@ -886,7 +886,7 @@ impl AgentBuilder {
             notifications: None,
             bind_addr: "0.0.0.0:161".to_string(),
             communities: Vec::new(),
-            usm_users: HashMap::new(),
+            usm_users: Vec::new(),
             security_context: None,
             command_contexts: HashSet::new(),
             handlers: Vec::new(),
@@ -1014,18 +1014,19 @@ impl AgentBuilder {
         self
     }
 
-    /// Add an SNMPv3 user for the Agent's local engine.
+    /// Register an inbound SNMPv3 user.
     ///
-    /// The user returned by `configure` must have the supplied `username`.
-    ///
-    /// Authenticated users require final keys provisioned for this engine ID.
-    /// For a shared table or for enrolled Trap senders use
-    /// [`Self::security_context`].
+    /// Authenticated entries use final keys bound to the local engine for
+    /// commands and Informs, or to the sender's engine for Traps delivered
+    /// to an [attached receiver](Self::notifications). Distinct engines may
+    /// share a username. Preparation rejects duplicate bindings and validates
+    /// entries as a managed [`crate::UsmSecurityContext`].
+    /// Use [`Self::security_context`] to share a table or replace users at runtime.
     ///
     /// # Example
     ///
     /// ```rust,no_run
-    /// use async_snmp::{Agent, AuthProtocol, AuthoritativeEngine, UsmConfig};
+    /// use async_snmp::{Agent, AuthProtocol, AuthoritativeEngine, UsmConfig, UsmUserEntry};
     /// use std::convert::Infallible;
     ///
     /// # async fn example() -> Result<(), Box<async_snmp::Error>> {
@@ -1039,28 +1040,17 @@ impl AgentBuilder {
     /// let agent = Agent::builder()
     ///     .bind("0.0.0.0:1161")
     ///     .authoritative_engine(engine)
-    ///     .usm_user("monitor", |user| user.with_localized_keys(keys)).unwrap()
+    ///     .usm_user(UsmUserEntry::localized("monitor", keys))
     ///     .allow_all_access()
     ///     .spawn()
     ///     .await?;
     /// # Ok(())
     /// # }
     /// ```
-    pub fn usm_user<F>(
-        mut self,
-        username: impl Into<Bytes>,
-        configure: F,
-    ) -> crate::CryptoResult<Self>
-    where
-        F: FnOnce(UsmUser) -> crate::CryptoResult<UsmUser>,
-    {
-        let username_bytes: Bytes = username.into();
-        let config = UsmUser::configure_for_registration(&username_bytes, configure)?;
-        if config.auth_protocol().is_some() && config.localized_engine_id().is_none() {
-            return Err(crate::CryptoError::LocalizedKeysRequired);
-        }
-        self.usm_users.insert(username_bytes, config);
-        Ok(self)
+    #[must_use]
+    pub fn usm_user(mut self, entry: UsmUserEntry) -> Self {
+        self.usm_users.push(entry);
+        self
     }
 
     /// Register a named SNMPv3 command context served by the configured handlers.
@@ -1732,18 +1722,13 @@ impl AgentBuilder {
             ingress.drops.clone(),
         )?);
 
-        let PreparedAuthoritativeUsm {
-            users: usm_users,
+        let PreparedAuthoritativeEngine {
             authoritative_engine,
             engine_id,
             engine_boots,
         } = {
             construction.check(ConstructionStage::Prepare, None, None)?;
-            config.usm.prepare(generate_engine_id)?
-        };
-        let security_context = match config.security_context {
-            Some(context) => context,
-            None => crate::UsmSecurityContext::from_prepared(usm_users, false)?,
+            config.engine.prepare(generate_engine_id)?
         };
         let local_engine = match config.local_engine {
             Some(engine) => {
@@ -1769,7 +1754,7 @@ impl AgentBuilder {
             PreparedListener::register_receive_capacities(&mut listeners, &local_engine);
         let inner = command::prepare_application(command::ApplicationConfig {
             local_engine,
-            security_context,
+            security_context: config.security_context,
             communities: config.communities,
             handlers: config.handlers,
             set_handler: config.set_handler,
@@ -1971,56 +1956,26 @@ impl AgentBuilder {
             .authoritative_engine
             .as_ref()
             .map_or(&[][..], |engine| engine.engine_id());
-        if self
-            .usm_users
-            .values()
-            .any(|user| user.localized_engine_id().is_some_and(|id| id != local_id))
-        {
-            return Err(Error::Config(
-                "USM user keys belong to a different authoritative engine".into(),
-            )
-            .boxed());
-        }
-        let context_users = if let Some(context) = &self.security_context {
-            context.validate_for_command()?;
-            Some(context.snapshot())
-        } else {
-            None
+        let security_context = match self.security_context {
+            Some(context) => context,
+            None => crate::UsmSecurityContext::new(self.usm_users)?,
         };
-        let uses_des = self
-            .usm_users
-            .values()
-            .chain(
-                context_users
-                    .iter()
-                    .flat_map(|users| users.local_values(local_id)),
-            )
-            .any(|security| {
-                security
-                    .priv_protocol()
-                    .is_some_and(PrivProtocol::is_des_family)
-            })
-            || self
-                .trap_sinks
-                .iter()
-                .any(|(_, _, auth)| auth.uses_privacy(PrivProtocol::is_des_family));
-        let uses_aes = self
-            .usm_users
-            .values()
-            .chain(
-                context_users
-                    .iter()
-                    .flat_map(|users| users.local_values(local_id)),
-            )
-            .any(|security| {
-                security
-                    .priv_protocol()
-                    .is_some_and(|protocol| !protocol.is_des_family())
-            })
-            || self
-                .trap_sinks
-                .iter()
-                .any(|(_, _, auth)| auth.uses_privacy(|p| !p.is_des_family()));
+        security_context.validate_for_command()?;
+        let users = security_context.snapshot();
+        let uses_des = users.local_values(local_id).any(|user| {
+            user.priv_protocol()
+                .is_some_and(PrivProtocol::is_des_family)
+        }) || self
+            .trap_sinks
+            .iter()
+            .any(|(_, _, auth)| auth.uses_privacy(PrivProtocol::is_des_family));
+        let uses_aes = users.local_values(local_id).any(|user| {
+            user.priv_protocol()
+                .is_some_and(|protocol| !protocol.is_des_family())
+        }) || self
+            .trap_sinks
+            .iter()
+            .any(|(_, _, auth)| auth.uses_privacy(|p| !p.is_des_family()));
         if uses_des && self.des_salt_state.is_none() {
             return Err(Error::Config(
                 "durable DES sender state is required for DES/3DES agent roles".into(),
@@ -2042,12 +1997,11 @@ impl AgentBuilder {
         for (_, _, auth) in &mut self.trap_sinks {
             auth.validate(local_id)?;
         }
-        let usm = validate_authoritative_usm_deferred(
-            self.usm_users,
+        let engine = ValidatedAuthoritativeEngine::new(
             self.authoritative_engine,
             requires_authoritative_engine,
-            "invalid USM user configuration",
             "authoritative engine state is required for SNMPv3 agent roles",
+            true,
         )?;
 
         let bind_addr = self.bind_addr.parse().map_err(|_| {
@@ -2118,8 +2072,8 @@ impl AgentBuilder {
             notifications,
             bind_addr,
             communities: self.communities,
-            usm,
-            security_context: self.security_context,
+            engine,
+            security_context,
             local_engine: self.local_engine,
             handlers: self.handlers,
             set_handler: self.set_handler,
@@ -5524,8 +5478,7 @@ mod tests {
             .bind("127.0.0.1:0")
             .community("public")
             .engine_id(engine_id.to_vec())
-            .usm_user("user", Ok)
-            .unwrap()
+            .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new("user")))
             .read_handler(
                 prefix.clone(),
                 Arc::new(OversizedOctetStringHandler {
@@ -5650,8 +5603,7 @@ mod tests {
                     b"handler-drop-engine".to_vec(),
                     1,
                 ))
-                .usm_user("user", Ok)
-                .unwrap()
+                .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new("user")))
                 .without_builtin_handlers()
                 .allow_all_access()
                 .read_handler(root.clone(), handler)
@@ -6014,16 +5966,19 @@ mod tests {
                 b"handler-drop-engine".to_vec(),
                 1,
             ))
-            .usm_user("user", |u| {
-                u.auth_priv(
-                    crate::AuthProtocol::Sha256,
-                    b"authentication-password",
-                    crate::PrivProtocol::Aes128,
-                    b"privacy-password",
-                )
-                .and_then(|user| user.localize(b"handler-drop-engine".as_slice()))
-            })
-            .unwrap()
+            .usm_user(crate::UsmUserEntry::localized(
+                "user",
+                crate::UsmConfig::new("user")
+                    .auth_priv(
+                        crate::AuthProtocol::Sha256,
+                        b"authentication-password",
+                        crate::PrivProtocol::Aes128,
+                        b"privacy-password",
+                    )
+                    .unwrap()
+                    .provision_localized_keys(b"handler-drop-engine".as_slice())
+                    .unwrap(),
+            ))
             .read_handler(root.clone(), Arc::new(CountingDropHandler(calls.clone())))
             .prepare()
             .await
@@ -7576,8 +7531,7 @@ mod tests {
         let (agent, _runner, _) = Agent::builder()
             .bind("127.0.0.1:0")
             .community(b"public")
-            .usm_user("user", Ok)
-            .unwrap()
+            .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new("user")))
             .authoritative_engine(engine.clone())
             .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(TestHandler))
             .without_builtin_handlers()
@@ -7662,8 +7616,7 @@ mod tests {
 
         let result = Agent::builder()
             .bind("not a socket address")
-            .usm_user("user", Ok)
-            .unwrap()
+            .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new("user")))
             .prepare()
             .await;
         let error = result.err().expect("missing Agent policy must fail");
@@ -7740,8 +7693,7 @@ mod tests {
     async fn test_v3_agent_requires_authoritative_engine_before_bind() {
         let result = Agent::builder()
             .bind("not a socket address")
-            .usm_user("user", Ok)
-            .unwrap()
+            .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new("user")))
             .allow_all_access()
             .prepare()
             .await;
@@ -7779,7 +7731,7 @@ mod tests {
 
     #[tokio::test]
     async fn trap_engine_discovery_context_is_rejected_before_agent_setup() {
-        let context = crate::UsmSecurityContext::with_remote_engine_limit([], 1).unwrap();
+        let context = crate::UsmSecurityContext::with_trap_engine_discovery([], 1).unwrap();
         let engine = AuthoritativeEngine::with_rollover_persistence_failure_for_test(
             b"test-agent-engine".to_vec(),
         );
@@ -7898,8 +7850,7 @@ mod tests {
     async fn test_invalid_usm_user_is_rejected_before_bind() {
         let result = Agent::builder()
             .bind("not a socket address")
-            .usm_user("", Ok)
-            .unwrap()
+            .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new("")))
             .allow_all_access()
             .prepare()
             .await;
@@ -8143,24 +8094,6 @@ mod tests {
         assert_eq!(bind_calls.load(Ordering::Relaxed), 0);
     }
 
-    #[cfg(not(any(feature = "crypto-rustcrypto", feature = "crypto-fips")))]
-    #[test]
-    fn unavailable_usm_backend_is_reported_by_user_configuration() {
-        let error = Agent::builder()
-            .bind("127.0.0.1:0")
-            .authoritative_engine(AuthoritativeEngine::for_test(
-                b"test-agent-engine".to_vec(),
-                1,
-            ))
-            .usm_user("authenticated", |user| {
-                user.auth(crate::AuthProtocol::Sha256, b"authentication-password")
-            })
-            .err()
-            .expect("user configuration must reject the unavailable backend");
-
-        assert_eq!(error, crate::CryptoError::BackendUnavailable);
-    }
-
     #[tokio::test]
     async fn occupied_bind_precedes_dns_and_entropy() {
         let occupied = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -8254,16 +8187,19 @@ mod tests {
                 b"test-agent-engine".to_vec(),
                 1,
             ))
-            .usm_user("private", |user| {
-                user.auth_priv(
-                    crate::AuthProtocol::Sha256,
-                    b"authentication-password",
-                    crate::PrivProtocol::Aes128,
-                    b"privacy-password",
-                )
-                .and_then(|user| user.localize(b"test-agent-engine".as_slice()))
-            })
-            .unwrap()
+            .usm_user(crate::UsmUserEntry::localized(
+                "private",
+                crate::UsmConfig::new("private")
+                    .auth_priv(
+                        crate::AuthProtocol::Sha256,
+                        b"authentication-password",
+                        crate::PrivProtocol::Aes128,
+                        b"privacy-password",
+                    )
+                    .unwrap()
+                    .provision_localized_keys(b"test-agent-engine".as_slice())
+                    .unwrap(),
+            ))
             .allow_all_access()
             .prepare_with_dependencies(
                 |addr, recv_buffer_size| bind_udp_socket(addr, recv_buffer_size, None, false),

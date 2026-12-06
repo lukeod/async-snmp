@@ -1063,8 +1063,7 @@ mod tests {
         let (agent, _runner, _) = Agent::builder()
             .bind("127.0.0.1:0")
             .engine_id(engine_id.clone())
-            .usm_user("noauthuser", Ok)
-            .unwrap()
+            .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new("noauthuser")))
             .allow_all_access()
             .prepare()
             .await
@@ -1159,8 +1158,7 @@ mod tests {
             .bind("127.0.0.1:0")
             .community(b"public")
             .engine_id(BULK_ENGINE_ID.to_vec())
-            .usm_user("bulkuser", Ok)
-            .unwrap()
+            .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new("bulkuser")))
             .max_message_size(max_message_size)
             .read_handler(
                 oid!(1, 3, 6, 1, 4, 1, 99999),
@@ -1481,8 +1479,7 @@ mod tests {
         let (agent, _runner, _) = Agent::builder()
             .bind("127.0.0.1:0")
             .engine_id(engine_id.clone())
-            .usm_user("noauthuser", Ok)
-            .unwrap()
+            .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new("noauthuser")))
             .allow_all_access()
             .decode_config(crate::DecodeConfig::STRICT)
             .prepare()
@@ -1507,8 +1504,7 @@ mod tests {
         let (agent, _runner, _) = Agent::builder()
             .bind("127.0.0.1:0")
             .engine_id(engine_id.clone())
-            .usm_user("noauthuser", Ok)
-            .unwrap()
+            .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new("noauthuser")))
             .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), callbacks.clone())
             .set_handler(callbacks.clone())
             .allow_all_access()
@@ -1545,8 +1541,7 @@ mod tests {
         let (agent, _runner, _) = Agent::builder()
             .bind("127.0.0.1:0")
             .engine_id(engine_id.clone())
-            .usm_user("noauthuser", Ok)
-            .unwrap()
+            .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new("noauthuser")))
             .allow_all_access()
             .prepare()
             .await
@@ -1585,8 +1580,7 @@ mod tests {
         let (agent, _runner, _) = Agent::builder()
             .bind("127.0.0.1:0")
             .engine_id(engine_id.clone())
-            .usm_user("noauthuser", Ok)
-            .unwrap()
+            .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new("noauthuser")))
             .allow_all_access()
             .prepare()
             .await
@@ -1620,11 +1614,14 @@ mod tests {
         let (agent, _runner, _) = Agent::builder()
             .bind("127.0.0.1:0")
             .engine_id(engine_id.clone())
-            .usm_user("keyed-user", |user| {
-                user.auth(AuthProtocol::Sha256, b"auth-password")
-                    .and_then(|user| user.localize(engine_id.clone()))
-            })
-            .unwrap()
+            .usm_user(crate::UsmUserEntry::localized(
+                "keyed-user",
+                crate::UsmConfig::new("keyed-user")
+                    .auth(AuthProtocol::Sha256, b"auth-password")
+                    .unwrap()
+                    .provision_localized_keys(engine_id.clone())
+                    .unwrap(),
+            ))
             .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), callbacks.clone())
             .set_handler(callbacks.clone())
             .allow_all_access()
@@ -1662,11 +1659,14 @@ mod tests {
         let (agent, _runner, _) = Agent::builder()
             .bind("127.0.0.1:0")
             .engine_id(engine_id.clone())
-            .usm_user("keyed-user", |user| {
-                user.auth(AuthProtocol::Sha256, b"auth-password")
-                    .and_then(|user| user.localize(engine_id.clone()))
-            })
-            .unwrap()
+            .usm_user(crate::UsmUserEntry::localized(
+                "keyed-user",
+                crate::UsmConfig::new("keyed-user")
+                    .auth(AuthProtocol::Sha256, b"auth-password")
+                    .unwrap()
+                    .provision_localized_keys(engine_id.clone())
+                    .unwrap(),
+            ))
             .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), callbacks.clone())
             .set_handler(callbacks.clone())
             .vacm(|vacm| {
@@ -1719,8 +1719,7 @@ mod tests {
         let (agent, _runner, _) = Agent::builder()
             .bind("127.0.0.1:0")
             .engine_id(b"\x80\x00\x00\x00\x01agenteng".to_vec())
-            .usm_user("user", Ok)
-            .unwrap()
+            .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new("user")))
             .vacm(|vacm| vacm)
             .prepare()
             .await
@@ -1822,8 +1821,9 @@ mod tests {
                     .bind("127.0.0.1:0")
                     .community(b"public")
                     .engine_id(engine_id.to_vec())
-                    .usm_user(username.clone(), Ok)
-                    .unwrap()
+                    .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new(
+                        username.clone(),
+                    )))
                     .max_message_size(limit)
                     .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), callbacks.clone())
                     .set_handler(callbacks.clone())
@@ -2008,11 +2008,14 @@ mod tests {
                 .engine_id(engine_id.to_vec())
                 .engine_boots(boots)
                 .des_salt_state(DesSaltState::with_last_salt_for_test(boots, last_salt))
-                .usm_user(username.clone(), |user| {
-                    user.auth_priv(auth, auth_password, PrivProtocol::Des, priv_password)
-                        .and_then(|user| user.localize(engine_id.clone()))
-                })
-                .unwrap()
+                .usm_user(crate::UsmUserEntry::localized(
+                    username.clone(),
+                    crate::UsmConfig::new(username.clone())
+                        .auth_priv(auth, auth_password, PrivProtocol::Des, priv_password)
+                        .unwrap()
+                        .provision_localized_keys(engine_id.clone())
+                        .unwrap(),
+                ))
                 .max_message_size(local_limit)
                 .set_handler(handler.clone())
                 .without_builtin_handlers()
@@ -2193,8 +2196,9 @@ mod tests {
             let (agent, _runner, _) = Agent::builder()
                 .bind("127.0.0.1:0")
                 .engine_id(engine_id.to_vec())
-                .usm_user(username.clone(), Ok)
-                .unwrap()
+                .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new(
+                    username.clone(),
+                )))
                 .max_message_size(limit)
                 .set_handler(handler.clone())
                 .without_builtin_handlers()
@@ -2754,8 +2758,7 @@ mod tests {
         let (agent, _runner, _) = Agent::builder()
             .bind("127.0.0.1:0")
             .engine_id(engine_id.clone())
-            .usm_user("noauthuser", Ok)
-            .unwrap()
+            .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new("noauthuser")))
             .allow_all_access()
             .prepare()
             .await
@@ -2790,8 +2793,7 @@ mod tests {
         let (agent, _runner, _) = Agent::builder()
             .bind("127.0.0.1:0")
             .engine_id(engine_id.clone())
-            .usm_user("noauthuser", Ok)
-            .unwrap()
+            .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new("noauthuser")))
             .allow_all_access()
             .prepare()
             .await
@@ -2835,11 +2837,14 @@ mod tests {
         let (agent, _runner, _) = Agent::builder()
             .bind("127.0.0.1:0")
             .engine_id(engine_id.clone())
-            .usm_user("trapuser", |u| {
-                u.auth(AuthProtocol::Sha1, b"authpass12345678")
-                    .and_then(|user| user.localize(engine_id.clone()))
-            })
-            .unwrap()
+            .usm_user(crate::UsmUserEntry::localized(
+                "trapuser",
+                crate::UsmConfig::new("trapuser")
+                    .auth(AuthProtocol::Sha1, b"authpass12345678")
+                    .unwrap()
+                    .provision_localized_keys(engine_id.clone())
+                    .unwrap(),
+            ))
             .allow_all_access()
             .prepare()
             .await
@@ -2883,11 +2888,14 @@ mod tests {
         let (agent, _runner, _) = Agent::builder()
             .bind("127.0.0.1:0")
             .engine_id(engine_id.clone())
-            .usm_user("trapuser", |u| {
-                u.auth(AuthProtocol::Sha1, b"authpass12345678")
-                    .and_then(|user| user.localize(engine_id.clone()))
-            })
-            .unwrap()
+            .usm_user(crate::UsmUserEntry::localized(
+                "trapuser",
+                crate::UsmConfig::new("trapuser")
+                    .auth(AuthProtocol::Sha1, b"authpass12345678")
+                    .unwrap()
+                    .provision_localized_keys(engine_id.clone())
+                    .unwrap(),
+            ))
             .allow_all_access()
             .prepare()
             .await

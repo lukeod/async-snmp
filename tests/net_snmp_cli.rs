@@ -247,23 +247,30 @@ async fn v3_commands_discover_and_secure_udp_and_tcp() {
         return;
     }
     let agent = command_builder()
-        .usm_user("noAuthNoPriv", Ok)
-        .unwrap()
-        .usm_user("authNoPriv", |u| {
-            u.auth(AuthProtocol::Sha256, b"authpassword123")
-                .and_then(|user| user.localize(engine().engine_id().to_vec()))
-        })
-        .unwrap()
-        .usm_user("authPriv", |u| {
-            u.auth_priv(
-                AuthProtocol::Sha256,
-                b"authpassword123",
-                PrivProtocol::Aes128,
-                b"privpassword123",
-            )
-            .and_then(|user| user.localize(engine().engine_id().to_vec()))
-        })
-        .unwrap()
+        .usm_user(async_snmp::UsmUserEntry::new(async_snmp::UsmUser::new(
+            "noAuthNoPriv",
+        )))
+        .usm_user(async_snmp::UsmUserEntry::localized(
+            "authNoPriv",
+            async_snmp::UsmConfig::new("authNoPriv")
+                .auth(AuthProtocol::Sha256, b"authpassword123")
+                .unwrap()
+                .provision_localized_keys(engine().engine_id().to_vec())
+                .unwrap(),
+        ))
+        .usm_user(async_snmp::UsmUserEntry::localized(
+            "authPriv",
+            async_snmp::UsmConfig::new("authPriv")
+                .auth_priv(
+                    AuthProtocol::Sha256,
+                    b"authpassword123",
+                    PrivProtocol::Aes128,
+                    b"privpassword123",
+                )
+                .unwrap()
+                .provision_localized_keys(engine().engine_id().to_vec())
+                .unwrap(),
+        ))
         .spawn()
         .await
         .unwrap();

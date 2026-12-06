@@ -106,22 +106,3 @@ fn backend_capability_is_absent_without_crypto() {
         CryptoError::BackendNotCompiled(async_snmp::CryptoBackend::RustCrypto)
     );
 }
-
-#[cfg(feature = "agent")]
-#[test]
-fn agent_rejects_authenticated_user_before_build() {
-    let result = async_snmp::Agent::builder().usm_user("authenticated", |user| {
-        user.auth(AuthProtocol::Sha256, "authpassword")
-    });
-
-    assert!(matches!(result, Err(CryptoError::BackendUnavailable)));
-}
-
-#[test]
-fn notification_receiver_rejects_authenticated_user_before_build() {
-    let result = async_snmp::NotificationReceiver::builder().usm_user("authenticated", |user| {
-        user.auth(AuthProtocol::Sha256, "authpassword")
-    });
-
-    assert!(matches!(result, Err(CryptoError::BackendUnavailable)));
-}

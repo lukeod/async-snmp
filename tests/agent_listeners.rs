@@ -436,23 +436,30 @@ async fn v3_discovery_authentication_and_privacy_across_udp_tcp() {
     let agent = Agent::builder()
         .authoritative_engine(engine())
         .allow_all_access()
-        .usm_user("noauth", Ok)
-        .unwrap()
-        .usm_user("auth", |u| {
-            u.auth(AuthProtocol::Sha256, b"authpassword123")
-                .and_then(|user| user.localize(engine().engine_id().to_vec()))
-        })
-        .unwrap()
-        .usm_user("priv", |u| {
-            u.auth_priv(
-                AuthProtocol::Sha256,
-                b"authpassword123",
-                PrivProtocol::Aes128,
-                b"privpassword123",
-            )
-            .and_then(|user| user.localize(engine().engine_id().to_vec()))
-        })
-        .unwrap()
+        .usm_user(async_snmp::UsmUserEntry::new(async_snmp::UsmUser::new(
+            "noauth",
+        )))
+        .usm_user(async_snmp::UsmUserEntry::localized(
+            "auth",
+            async_snmp::UsmConfig::new("auth")
+                .auth(AuthProtocol::Sha256, b"authpassword123")
+                .unwrap()
+                .provision_localized_keys(engine().engine_id().to_vec())
+                .unwrap(),
+        ))
+        .usm_user(async_snmp::UsmUserEntry::localized(
+            "priv",
+            async_snmp::UsmConfig::new("priv")
+                .auth_priv(
+                    AuthProtocol::Sha256,
+                    b"authpassword123",
+                    PrivProtocol::Aes128,
+                    b"privpassword123",
+                )
+                .unwrap()
+                .provision_localized_keys(engine().engine_id().to_vec())
+                .unwrap(),
+        ))
         .listener(ListenerSource::udp("127.0.0.1:0"))
         .listener(ListenerSource::tcp("127.0.0.1:0"))
         .spawn()

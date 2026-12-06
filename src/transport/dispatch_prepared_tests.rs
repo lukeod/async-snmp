@@ -27,6 +27,15 @@ fn user(password: &[u8]) -> UsmUser {
 fn entry(password: &[u8]) -> crate::UsmUserEntry {
     crate::UsmUserEntry::for_engine("prepared-engine", user(password)).unwrap()
 }
+fn managed_context(users: &HashMap<Bytes, UsmUser>) -> crate::UsmSecurityContext {
+    crate::UsmSecurityContext::new(users.values().map(|user| match user.localized_engine_id() {
+        Some(id) => {
+            crate::UsmUserEntry::for_engine(Bytes::copy_from_slice(id), user.clone()).unwrap()
+        }
+        None => crate::UsmUserEntry::new(user.clone()),
+    }))
+    .unwrap()
+}
 async fn message() -> ReceivedMessage {
     message_with(
         crate::Pdu::get_request(42, &[]),
@@ -90,11 +99,7 @@ fn context<'a>(
         accepted_receive_size: crate::UDP_RECEIVE_LIMITS.accepted(),
         decode_config: config,
         outbound_limit: 8192,
-        usm_users: Some(
-            crate::UsmSecurityContext::from_prepared(users.clone(), false)
-                .unwrap()
-                .snapshot(),
-        ),
+        usm_users: Some(managed_context(users).snapshot()),
         stats,
         mpd: None,
         source: "127.0.0.1:9999".parse().unwrap(),
@@ -104,7 +109,7 @@ fn context<'a>(
 async fn classifier_selects_a_clock_only_for_remote_authority() {
     let password = b"prepared-authentication";
     let context =
-        crate::UsmSecurityContext::with_remote_engine_limit([entry(password)], 1).unwrap();
+        crate::UsmSecurityContext::with_trap_engine_discovery([entry(password)], 1).unwrap();
     let engine = |id: &'static str| {
         crate::LocalEngine::new(crate::AuthoritativeEngine::for_test(id, 7)).unwrap()
     };
@@ -191,13 +196,7 @@ async fn prepared_application_reuses_crypto_with_policy_and_budget_fallbacks() {
         Bytes::from_static(b"prepared-user"),
         user(b"prepared-authentication"),
     )]);
-    let roles = DispatchRoles::new(
-        None,
-        None,
-        crate::UsmSecurityContext::from_prepared(users.clone(), false).unwrap(),
-        false,
-        1,
-    );
+    let roles = DispatchRoles::new(None, None, managed_context(&users), false, 1);
     let engine = Bytes::from_static(b"prepared-engine");
     for (config, retain_plaintext) in [
         (crate::DecodeConfig::DEFAULT, true),
@@ -263,13 +262,7 @@ async fn udp_command_admission_accounts_for_optional_plaintext() {
         Bytes::from_static(b"prepared-user"),
         user(b"prepared-authentication"),
     )]);
-    let roles = DispatchRoles::new(
-        None,
-        None,
-        crate::UsmSecurityContext::from_prepared(users.clone(), false).unwrap(),
-        false,
-        1,
-    );
+    let roles = DispatchRoles::new(None, None, managed_context(&users), false, 1);
     for retain_plaintext in [false, true] {
         let mut message = message().await;
         let mut classifier: super::super::framing::BufferPermits = Arc::new(Semaphore::new(8192))
@@ -319,13 +312,7 @@ async fn prepared_evidence_does_not_cross_credentials_or_replaced_input() {
         Bytes::from_static(b"prepared-user"),
         user(b"different-authentication"),
     )]);
-    let roles = DispatchRoles::new(
-        None,
-        None,
-        crate::UsmSecurityContext::from_prepared(users.clone(), false).unwrap(),
-        false,
-        1,
-    );
+    let roles = DispatchRoles::new(None, None, managed_context(&users), false, 1);
     let engine = Bytes::from_static(b"prepared-engine");
     for replace_input in [false, true] {
         let mut message = message().await;
@@ -379,13 +366,7 @@ async fn only_the_receiving_role_warns_about_v3_header_anomalies() {
     let engine = Bytes::from_static(b"prepared-engine");
     let name = Bytes::from_static(b"prepared-user");
     let users = HashMap::from([(name.clone(), UsmUser::new(name.clone()))]);
-    let roles = DispatchRoles::new(
-        None,
-        None,
-        crate::UsmSecurityContext::from_prepared(users.clone(), false).unwrap(),
-        false,
-        1,
-    );
+    let roles = DispatchRoles::new(None, None, managed_context(&users), false, 1);
     let mut targeted = crate::DecodeConfig::STRICT;
     targeted.redundant_integer_sign_octets = true;
     targeted.trailing_bytes = true;
@@ -505,13 +486,7 @@ async fn strict_application_rejects_cached_compatible_suffix_before_security_pub
         Bytes::from_static(b"prepared-user"),
         user(b"prepared-authentication"),
     )]);
-    let roles = DispatchRoles::new(
-        None,
-        None,
-        crate::UsmSecurityContext::from_prepared(users.clone(), false).unwrap(),
-        false,
-        1,
-    );
+    let roles = DispatchRoles::new(None, None, managed_context(&users), false, 1);
     let mut message = message().await;
     let mut bytes = message.bytes.to_vec();
     bytes.extend_from_slice(b"suffix");

@@ -53,16 +53,19 @@ fn secure_builder(engine_id: &[u8]) -> async_snmp::agent::AgentBuilder {
             })
             .unwrap(),
         )
-        .usm_user("benchmark", |user| {
-            user.auth_priv(
-                AuthProtocol::Sha256,
-                AUTH_PASSWORD,
-                PrivProtocol::Aes128,
-                PRIV_PASSWORD,
-            )
-            .and_then(|user| user.localize(engine_id.to_vec()))
-        })
-        .unwrap()
+        .usm_user(async_snmp::UsmUserEntry::localized(
+            "benchmark",
+            async_snmp::UsmConfig::new("benchmark")
+                .auth_priv(
+                    AuthProtocol::Sha256,
+                    AUTH_PASSWORD,
+                    PrivProtocol::Aes128,
+                    PRIV_PASSWORD,
+                )
+                .unwrap()
+                .provision_localized_keys(engine_id.to_vec())
+                .unwrap(),
+        ))
         .allow_all_access()
 }
 

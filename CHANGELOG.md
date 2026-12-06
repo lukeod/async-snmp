@@ -47,6 +47,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Shared tables replace credentials atomically and retain the timeliness
   baseline for an enrolled Trap engine throughout continuous authorization.
   Managing receivers can opt into bounded discovery for arbitrary Trap senders.
+- Pass a `UsmUserEntry` to `usm_user(entry)` on either builder. Use
+  `UsmUserEntry::localized` for final keys or `UsmUserEntry::new` for a
+  default user. Preparation accepts distinct engine bindings for one username
+  and rejects duplicate bindings. Remove `CryptoError::UsmUsernameMismatch`
+  and `CryptoError::LocalizedKeysRequired` from exhaustive matches. Replace
+  `UsmSecurityContext::with_remote_engine_limit`
+  with `new(users)` for managed contexts or `with_trap_engine_discovery(users, limit)`
+  for receivers that learn remote Trap engines. The limit applies to learned
+  engines. Authenticated exact enrollments keep their clocks separately.
 - Agent notification targets use `NotificationCredentials`. Configure final
   sender-localized Trap keys and receiver-localized Inform keys independently.
   `NotificationSinkSummary` exposes both security levels. Update exhaustive

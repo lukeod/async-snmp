@@ -355,16 +355,19 @@ mod tests {
             .bind("127.0.0.1:0")
             .authoritative_engine(engine.clone())
             .des_salt_state(des_state.clone())
-            .usm_user("testuser", |user| {
-                user.auth_priv(
-                    crate::v3::AuthProtocol::Sha1,
-                    b"auth-password",
-                    crate::v3::PrivProtocol::Des,
-                    b"priv-password",
-                )
-                .and_then(|user| user.localize(b"agent-engine".as_slice()))
-            })
-            .unwrap()
+            .usm_user(crate::UsmUserEntry::localized(
+                "testuser",
+                crate::UsmConfig::new("testuser")
+                    .auth_priv(
+                        crate::v3::AuthProtocol::Sha1,
+                        b"auth-password",
+                        crate::v3::PrivProtocol::Des,
+                        b"priv-password",
+                    )
+                    .unwrap()
+                    .provision_localized_keys(b"agent-engine".as_slice())
+                    .unwrap(),
+            ))
             .allow_all_access()
             .prepare()
             .await

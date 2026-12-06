@@ -6,7 +6,7 @@ use crate::{
     ReceivedPacket, oid,
 };
 #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
-use crate::{UsmSecurityContext, UsmUserEntry};
+use crate::{UsmSecurityContext, UsmUser, UsmUserEntry};
 #[cfg(feature = "crypto-rustcrypto")]
 use std::convert::Infallible;
 
@@ -567,7 +567,8 @@ fn deferred_response_width_growth_falls_back_to_too_big() {
     let authoritative = local.authoritative_engine().unwrap();
     authoritative.set_elapsed_for_test(127);
     let context =
-        crate::UsmSecurityContext::new([crate::UsmUserEntry::new(UsmUser::new("user"))]).unwrap();
+        crate::UsmSecurityContext::new([crate::UsmUserEntry::new(crate::UsmUser::new("user"))])
+            .unwrap();
     let processor = NotificationProcessor::builder()
         .local_engine(local.clone())
         .security_context(context)

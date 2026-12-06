@@ -227,16 +227,19 @@ async fn agent_captures_complete_v3_contexts_at_every_security_level() {
         .bind("127.0.0.1:0")
         .authoritative_engine(engine)
         .command_context(CONTEXT_NAME)
-        .usm_user(USERNAME, |user| {
-            user.auth_priv(
-                AuthProtocol::Sha256,
-                AUTH_PASSWORD,
-                PrivProtocol::Aes128,
-                PRIV_PASSWORD,
-            )
-            .and_then(|user| user.localize(b"context-test-engine".as_slice()))
-        })
-        .unwrap()
+        .usm_user(async_snmp::UsmUserEntry::localized(
+            USERNAME,
+            async_snmp::UsmConfig::new(USERNAME)
+                .auth_priv(
+                    AuthProtocol::Sha256,
+                    AUTH_PASSWORD,
+                    PrivProtocol::Aes128,
+                    PRIV_PASSWORD,
+                )
+                .unwrap()
+                .provision_localized_keys(b"context-test-engine".as_slice())
+                .unwrap(),
+        ))
         .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), capture.clone())
         .without_builtin_handlers()
         .vacm(|vacm| {

@@ -26,7 +26,10 @@ use async_snmp::notification::{
     Notification, NotificationAdmissionDecision, NotificationAdmissionInfo, NotificationReceiver,
     oids,
 };
-use async_snmp::{AuthProtocol, AuthoritativeEngine, PrivProtocol, SecurityLevel};
+use async_snmp::{
+    AuthProtocol, AuthoritativeEngine, PrivProtocol, SecurityLevel, UsmConfig, UsmUser,
+    UsmUserEntry,
+};
 use std::net::SocketAddr;
 
 #[tokio::main]
@@ -70,24 +73,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let engine = AuthoritativeEngine::install(b"example-receiver-engine".to_vec(), |_| {
         Ok::<(), std::convert::Infallible>(())
     })?;
+    // Trap discovery uses a password to derive keys for each sender's engine.
+    let trap_user = UsmUser::new("trapuser").auth_priv(
+        AuthProtocol::Sha1,
+        b"authpass123",
+        PrivProtocol::Aes128,
+        b"privpass123",
+    )?;
+    // Inform credentials are bound to the receiver's authoritative engine.
+    let inform_keys = UsmConfig::new("readonly")
+        .auth(AuthProtocol::Sha256, b"readonlypass")?
+        .provision_localized_keys(engine.engine_id().to_vec())?;
     let authenticated_receiver = NotificationReceiver::builder()
         .discover_trap_engines(true)
         .bind("0.0.0.0:1163")
-        .authoritative_engine(engine.clone())
-        // Trap discovery uses a password to derive keys for each sender's engine.
-        .usm_user("trapuser", |u| {
-            u.auth_priv(
-                AuthProtocol::Sha1,
-                b"authpass123",
-                PrivProtocol::Aes128,
-                b"privpass123",
-            )
-        })?
-        // Inform credentials are bound to the receiver's authoritative engine.
-        .usm_user("readonly", |u| {
-            u.auth(AuthProtocol::Sha256, b"readonlypass")?
-                .localize(engine.engine_id().to_vec())
-        })?
+        .authoritative_engine(engine)
+        .usm_user(UsmUserEntry::new(trap_user))
+        .usm_user(UsmUserEntry::localized("readonly", inform_keys))
         // This policy runs after USM processing and notification-prefix
         // validation, before Inform sizing. Keep it bounded and non-blocking.
         // Keyed users can also match at noAuthNoPriv, so require authentication.

@@ -153,17 +153,6 @@ impl UsmUser {
         }
     }
 
-    pub(crate) fn configure_for_registration(
-        username: &Bytes,
-        configure: impl FnOnce(Self) -> CryptoResult<Self>,
-    ) -> CryptoResult<Self> {
-        let user = configure(Self::new(username.clone()))?;
-        if user.username() != username {
-            return Err(CryptoError::UsmUsernameMismatch);
-        }
-        Ok(user)
-    }
-
     /// Add password-backed authentication capability.
     pub fn auth(
         mut self,

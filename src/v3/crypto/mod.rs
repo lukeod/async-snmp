@@ -23,8 +23,6 @@ pub enum CryptoError {
     InvalidLocalizedEngineId,
     /// Provisioning final keys requires authentication credentials.
     MissingAuthenticationKey,
-    /// A managed role requires final engine-bound credentials.
-    LocalizedKeysRequired,
     /// No cryptographic backend was compiled into the crate.
     ///
     /// `noAuthNoPriv` remains available without a backend, but configuring
@@ -52,8 +50,6 @@ pub enum CryptoError {
     /// RFC 3414 Section 11.2 requires passwords of at least 8 octets, and
     /// net-snmp rejects shorter passwords with `USM_PASSWORDTOOSHORT`.
     PasswordTooShort,
-    /// The configured USM user has a different username from the registration name.
-    UsmUsernameMismatch,
     /// The USM username is outside the RFC 3414 range of 1 through 32 octets.
     InvalidUsmUsernameLength {
         /// Supplied username length in octets.
@@ -75,7 +71,6 @@ impl std::fmt::Display for CryptoError {
                 f,
                 "USM authentication is required to provision localized keys"
             ),
-            Self::LocalizedKeysRequired => write!(f, "managed USM roles require localized keys"),
             Self::BackendUnavailable => write!(f, "no crypto backend is enabled"),
             Self::BackendNotCompiled(backend) => {
                 write!(f, "cryptographic backend {backend:?} is not compiled")
@@ -95,10 +90,6 @@ impl std::fmt::Display for CryptoError {
             Self::PasswordTooShort => write!(
                 f,
                 "password is shorter than the RFC 3414 minimum of 8 octets"
-            ),
-            Self::UsmUsernameMismatch => write!(
-                f,
-                "configured USM username differs from the registration name"
             ),
             Self::InvalidUsmUsernameLength { length } => write!(
                 f,

@@ -1172,8 +1172,11 @@ mod tests {
             b"",
             b"",
         );
-        let security =
-            super::super::UsmSecurityContext::from_prepared(users.clone(), true).unwrap();
+        let security = crate::UsmSecurityContext::with_trap_engine_discovery(
+            [],
+            crate::v3::DEFAULT_REMOTE_ENGINE_LIMIT,
+        )
+        .unwrap();
         let role = V3Role::Receiver(&security);
 
         let outcome = process_v3_inbound(data, &ctx, &role).unwrap();
@@ -1409,8 +1412,11 @@ mod tests {
         let engine_id = local_engine_id();
         let stats = UsmStats::default();
         let ctx = test_ctx(&engine_id, &HashMap::new(), &stats, None);
-        let security_context =
-            super::super::UsmSecurityContext::from_prepared(users, true).unwrap();
+        let security_context = crate::UsmSecurityContext::with_trap_engine_discovery(
+            users.into_values().map(crate::UsmUserEntry::new),
+            crate::v3::DEFAULT_REMOTE_ENGINE_LIMIT,
+        )
+        .unwrap();
         let role = V3Role::Receiver(&security_context);
         let trap = crate::NotificationPdu::trap_v2(
             crate::Version::V3,
@@ -1785,8 +1791,11 @@ mod tests {
         let users = HashMap::new();
         let stats = UsmStats::default();
         let ctx = test_ctx(&engine_id, &users, &stats, None);
-        let security =
-            super::super::UsmSecurityContext::from_prepared(users.clone(), true).unwrap();
+        let security = crate::UsmSecurityContext::with_trap_engine_discovery(
+            [],
+            crate::v3::DEFAULT_REMOTE_ENGINE_LIMIT,
+        )
+        .unwrap();
         let receiver = V3Role::Receiver(&security);
 
         for invalid in [
@@ -1844,8 +1853,11 @@ mod tests {
         };
         assert_eq!(failure, UsmFailure::UnknownEngineIds);
 
-        let security =
-            super::super::UsmSecurityContext::from_prepared(users.clone(), true).unwrap();
+        let security = crate::UsmSecurityContext::with_trap_engine_discovery(
+            [crate::UsmUserEntry::new(UsmUser::new("user"))],
+            crate::v3::DEFAULT_REMOTE_ENGINE_LIMIT,
+        )
+        .unwrap();
         let role = V3Role::Receiver(&security);
         let outcome = process_v3_inbound(data, &ctx, &role).unwrap();
         assert!(

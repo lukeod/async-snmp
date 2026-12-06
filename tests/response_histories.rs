@@ -170,8 +170,9 @@ mod v3_batch {
                     .receive_capacity(RECEIVE_CAPACITY),
             ))
             .authoritative_engine(engine)
-            .usm_user("monitor", Ok)
-            .unwrap()
+            .usm_user(async_snmp::UsmUserEntry::new(async_snmp::UsmUser::new(
+                "monitor",
+            )))
             .allow_all_access()
             .spawn()
             .await

@@ -660,16 +660,19 @@ async fn shared_v3_notifications_keep_trap_and_inform_authority_separate() {
         .bind("127.0.0.1:0")
         .authoritative_engine(local_engine.clone())
         .client_exchanges(true)
-        .usm_user("user", |u| {
-            u.auth_priv(
-                AuthProtocol::Sha256,
-                b"auth-password",
-                PrivProtocol::Aes128,
-                b"priv-password",
-            )?
-            .localize(local_engine.engine_id().to_vec())
-        })
-        .unwrap()
+        .usm_user(async_snmp::UsmUserEntry::localized(
+            "user",
+            async_snmp::UsmConfig::new("user")
+                .auth_priv(
+                    AuthProtocol::Sha256,
+                    b"auth-password",
+                    PrivProtocol::Aes128,
+                    b"priv-password",
+                )
+                .unwrap()
+                .provision_localized_keys(local_engine.engine_id().to_vec())
+                .unwrap(),
+        ))
         .vacm(|v| {
             v.group("notifications", SecurityModel::V2c, "community-notify")
                 .group("user", SecurityModel::Usm, "secured")

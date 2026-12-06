@@ -52,7 +52,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let engine = engine::load(&state)?;
     let make_context = |password: &[u8]| -> Result<UsmSecurityContext, Box<dyn std::error::Error>> {
         let user = UsmUser::new("collector").auth(AuthProtocol::Sha256, password)?;
-        Ok(UsmSecurityContext::with_remote_engine_limit(
+        Ok(UsmSecurityContext::with_trap_engine_discovery(
             [
                 // Exact local binding for Informs; explicit default for remote traps.
                 UsmUserEntry::for_engine(

@@ -1525,16 +1525,19 @@ mod tests {
             .bind("127.0.0.1:0")
             .authoritative_engine(receiver_engine)
             .des_salt_state(receiver_des_state)
-            .usm_user("informuser", |u| {
-                u.auth_priv(
-                    AuthProtocol::Sha1,
-                    b"auth-password",
-                    PrivProtocol::Des,
-                    b"priv-password",
-                )?
-                .localize("receiver-inform-health")
-            })
-            .unwrap()
+            .usm_user(crate::UsmUserEntry::localized(
+                "informuser",
+                crate::UsmConfig::new("informuser")
+                    .auth_priv(
+                        AuthProtocol::Sha1,
+                        b"auth-password",
+                        PrivProtocol::Des,
+                        b"priv-password",
+                    )
+                    .unwrap()
+                    .provision_localized_keys("receiver-inform-health")
+                    .unwrap(),
+            ))
             .admit_all_notifications()
             .spawn()
             .await
@@ -1634,16 +1637,19 @@ mod tests {
             .bind("127.0.0.1:0")
             .authoritative_engine(receiver_engine)
             .des_salt_state(receiver_des)
-            .usm_user("user", |u| {
-                u.auth_priv(
-                    AuthProtocol::Sha1,
-                    b"authentication",
-                    PrivProtocol::Des,
-                    b"privacy-password",
-                )?
-                .localize("cached-inform-receiver")
-            })
-            .unwrap()
+            .usm_user(crate::UsmUserEntry::localized(
+                "user",
+                crate::UsmConfig::new("user")
+                    .auth_priv(
+                        AuthProtocol::Sha1,
+                        b"authentication",
+                        PrivProtocol::Des,
+                        b"privacy-password",
+                    )
+                    .unwrap()
+                    .provision_localized_keys("cached-inform-receiver")
+                    .unwrap(),
+            ))
             .admit_all_notifications()
             .spawn()
             .await

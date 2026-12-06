@@ -475,11 +475,14 @@ async fn v3_trap_send_receive() {
         .authoritative_engine(test_authoritative_engine(
             b"test-trap-receiver-engine".to_vec(),
         ))
-        .usm_user("trapuser", |u| {
-            u.auth(AuthProtocol::Sha256, b"authpass12345678")?
-                .localize(shared_engine.engine_id().to_vec())
-        })
-        .unwrap()
+        .usm_user(async_snmp::UsmUserEntry::localized(
+            "trapuser",
+            async_snmp::UsmConfig::new("trapuser")
+                .auth(AuthProtocol::Sha256, b"authpass12345678")
+                .unwrap()
+                .provision_localized_keys(shared_engine.engine_id().to_vec())
+                .unwrap(),
+        ))
         .admit_all_notifications()
         .spawn()
         .await
@@ -533,16 +536,19 @@ async fn v3_inform_send_receive() {
     let mut receiver = NotificationReceiver::builder()
         .bind("127.0.0.1:0")
         .authoritative_engine(engine.clone())
-        .usm_user("informuser", |u| {
-            u.auth_priv(
-                AuthProtocol::Sha256,
-                b"authpass12345678",
-                PrivProtocol::Aes128,
-                b"privpass12345678",
-            )?
-            .localize(engine.engine_id().to_vec())
-        })
-        .unwrap()
+        .usm_user(async_snmp::UsmUserEntry::localized(
+            "informuser",
+            async_snmp::UsmConfig::new("informuser")
+                .auth_priv(
+                    AuthProtocol::Sha256,
+                    b"authpass12345678",
+                    PrivProtocol::Aes128,
+                    b"privpass12345678",
+                )
+                .unwrap()
+                .provision_localized_keys(engine.engine_id().to_vec())
+                .unwrap(),
+        ))
         .admit_all_notifications()
         .spawn()
         .await
@@ -782,11 +788,14 @@ async fn v3_trap_without_local_engine_returns_error() {
     let receiver = NotificationReceiver::builder()
         .bind("127.0.0.1:0")
         .authoritative_engine(engine.clone())
-        .usm_user("user", |u| {
-            u.auth(AuthProtocol::Sha256, b"authpass12345678")?
-                .localize(engine.engine_id().to_vec())
-        })
-        .unwrap()
+        .usm_user(async_snmp::UsmUserEntry::localized(
+            "user",
+            async_snmp::UsmConfig::new("user")
+                .auth(AuthProtocol::Sha256, b"authpass12345678")
+                .unwrap()
+                .provision_localized_keys(engine.engine_id().to_vec())
+                .unwrap(),
+        ))
         .admit_all_notifications()
         .spawn()
         .await
@@ -1044,11 +1053,14 @@ async fn agent_v3_trap_to_sink() {
         .authoritative_engine(test_authoritative_engine(
             b"agent-trap-receiving-engine".to_vec(),
         ))
-        .usm_user("trapuser", |u| {
-            u.auth(AuthProtocol::Sha256, b"authpass12345678")?
-                .localize(engine.engine_id().to_vec())
-        })
-        .unwrap()
+        .usm_user(async_snmp::UsmUserEntry::localized(
+            "trapuser",
+            async_snmp::UsmConfig::new("trapuser")
+                .auth(AuthProtocol::Sha256, b"authpass12345678")
+                .unwrap()
+                .provision_localized_keys(engine.engine_id().to_vec())
+                .unwrap(),
+        ))
         .admit_all_notifications()
         .spawn()
         .await
@@ -1059,11 +1071,14 @@ async fn agent_v3_trap_to_sink() {
         .bind("127.0.0.1:0")
         .community(b"public")
         .authoritative_engine(engine)
-        .usm_user("trapuser", |u| {
-            u.auth(AuthProtocol::Sha256, b"authpass12345678")?
-                .localize(b"agent-trap-test-engine".as_slice())
-        })
-        .unwrap()
+        .usm_user(async_snmp::UsmUserEntry::localized(
+            "trapuser",
+            async_snmp::UsmConfig::new("trapuser")
+                .auth(AuthProtocol::Sha256, b"authpass12345678")
+                .unwrap()
+                .provision_localized_keys(b"agent-trap-test-engine".as_slice())
+                .unwrap(),
+        ))
         .notification_sink(
             NotificationSinkId::new("v3").unwrap(),
             async_snmp::NotificationTarget::shared_udp(0, recv_addr.to_string()),
@@ -1478,11 +1493,14 @@ async fn pinned_inform_rejects_a_different_discovered_engine() {
         .bind("127.0.0.1:0")
         .authoritative_engine(actual.clone())
         .admit_all_notifications()
-        .usm_user("user", |user| {
-            user.auth(AuthProtocol::Sha256, "authpass12345678")?
-                .localize(actual.engine_id().to_vec())
-        })
-        .unwrap()
+        .usm_user(async_snmp::UsmUserEntry::localized(
+            "user",
+            async_snmp::UsmConfig::new("user")
+                .auth(AuthProtocol::Sha256, "authpass12345678")
+                .unwrap()
+                .provision_localized_keys(actual.engine_id().to_vec())
+                .unwrap(),
+        ))
         .spawn()
         .await
         .unwrap();

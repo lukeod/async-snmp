@@ -260,14 +260,15 @@ impl UsmSecurityContext {
         Self::new_inner(users, DEFAULT_REMOTE_ENGINE_LIMIT, false)
     }
 
-    /// Enable explicit managing receiver discovery with a nonzero cache limit.
+    /// Create a notification receiver context with Trap engine discovery and
+    /// a nonzero limit on learned engines.
     ///
     /// Default users may use passwords or master keys to authenticate Traps
     /// from previously unknown remote engines. Authenticated local Informs
     /// require an exact entry. When the discovery cache is full, the
     /// least-recently-updated discovered engine is evicted. Exact authenticated
     /// enrollments pin their clocks outside the cache. Managed commands use [`Self::new`].
-    pub fn with_remote_engine_limit(
+    pub fn with_trap_engine_discovery(
         users: impl IntoIterator<Item = UsmUserEntry>,
         limit: usize,
     ) -> Result<Self> {
@@ -324,14 +325,6 @@ impl UsmSecurityContext {
         clocks.replace(&state.users, &mut users);
         state.users = Arc::new(users);
         Ok(())
-    }
-
-    pub(crate) fn from_prepared(users: HashMap<Bytes, UsmUser>, discovery: bool) -> Result<Self> {
-        let entries = users.into_values().map(|user| {
-            let engine_id = user.localized_engine_id().map(Bytes::copy_from_slice);
-            UsmUserEntry { engine_id, user }
-        });
-        Self::new_inner(entries, DEFAULT_REMOTE_ENGINE_LIMIT, discovery)
     }
 
     pub(crate) fn trap_engine_discovery_enabled(&self) -> bool {
@@ -667,7 +660,22 @@ mod tests {
         assert!(old.lookup(b"engine-one", b"old").is_some());
         assert!(context.snapshot().lookup(b"engine-one", b"old").is_none());
         assert!(context.snapshot().lookup(b"engine-one", b"new").is_some());
-        assert!(UsmSecurityContext::with_remote_engine_limit([], 0).is_err());
+        assert!(UsmSecurityContext::with_trap_engine_discovery([], 0).is_err());
+    }
+
+    #[test]
+    fn default_users_are_validated_in_username_octet_order() {
+        for (first, second) in [
+            (Bytes::from(vec![1; 34]), Bytes::from(vec![2; 33])),
+            (Bytes::new(), Bytes::from(vec![b'z'; 33])),
+        ] {
+            let expected = format!("got {}", first.len());
+            for names in [[first.clone(), second.clone()], [second, first]] {
+                let entries = names.map(|name| UsmUserEntry::new(UsmUser::new(name)));
+                let error = UsmSecurityContext::new(entries).unwrap_err();
+                assert!(error.to_string().contains(&expected), "{error}");
+            }
+        }
     }
 
     #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
@@ -737,7 +745,7 @@ mod tests {
     #[test]
     fn authentication_failure_for_exact_entry_does_not_try_valid_default() {
         use super::super::process::{UsmFailure, V3Inbound};
-        let context = UsmSecurityContext::with_remote_engine_limit(
+        let context = UsmSecurityContext::with_trap_engine_discovery(
             [
                 UsmUserEntry::new(user(b"authentication-password")),
                 UsmUserEntry::for_engine(
@@ -771,12 +779,12 @@ mod tests {
     #[test]
     fn remote_timeliness_survives_user_replacement_and_is_isolated_per_context() {
         use super::super::process::V3Inbound;
-        let context = UsmSecurityContext::with_remote_engine_limit(
+        let context = UsmSecurityContext::with_trap_engine_discovery(
             [UsmUserEntry::new(user(b"authentication-password"))],
             DEFAULT_REMOTE_ENGINE_LIMIT,
         )
         .unwrap();
-        let independent = UsmSecurityContext::with_remote_engine_limit(
+        let independent = UsmSecurityContext::with_trap_engine_discovery(
             [UsmUserEntry::new(user(b"authentication-password"))],
             DEFAULT_REMOTE_ENGINE_LIMIT,
         )
@@ -807,7 +815,7 @@ mod tests {
     #[test]
     fn configured_remote_engine_bound_eviction_is_shared_by_context_clones() {
         use super::super::process::V3Inbound;
-        let context = UsmSecurityContext::with_remote_engine_limit(
+        let context = UsmSecurityContext::with_trap_engine_discovery(
             [UsmUserEntry::new(user(b"authentication-password"))],
             1,
         )
@@ -848,7 +856,8 @@ mod tests {
         };
         let first = || entry("remote-one", b"authentication-password");
         let other = || entry("remote-two", b"authentication-password");
-        let context = UsmSecurityContext::with_remote_engine_limit([first(), other()], 1).unwrap();
+        let context =
+            UsmSecurityContext::with_trap_engine_discovery([first(), other()], 1).unwrap();
         let engine = crate::LocalEngine::new(super::super::AuthoritativeEngine::for_test(
             b"local-engine".as_slice(),
             1,
@@ -899,7 +908,7 @@ mod tests {
             )
             .unwrap()
         };
-        let context = UsmSecurityContext::with_remote_engine_limit([default()], 1).unwrap();
+        let context = UsmSecurityContext::with_trap_engine_discovery([default()], 1).unwrap();
         let select = || {
             context
                 .select_input(&id, b"shared-user", |_| true)
@@ -961,7 +970,7 @@ mod tests {
     #[test]
     fn first_authenticated_update_after_promotion_uses_the_pinned_clock() {
         let id = Bytes::from_static(b"remote-one");
-        let context = UsmSecurityContext::with_remote_engine_limit(
+        let context = UsmSecurityContext::with_trap_engine_discovery(
             [UsmUserEntry::new(user(b"authentication-password"))],
             1,
         )
@@ -1006,7 +1015,7 @@ mod tests {
         let first = Bytes::from_static(b"remote-one");
         let second = Bytes::from_static(b"remote-two");
         let context =
-            UsmSecurityContext::with_remote_engine_limit([default(), exact(&first)], 1).unwrap();
+            UsmSecurityContext::with_trap_engine_discovery([default(), exact(&first)], 1).unwrap();
         let select = |id: &Bytes| {
             context
                 .select_input(id, b"shared-user", |_| true)

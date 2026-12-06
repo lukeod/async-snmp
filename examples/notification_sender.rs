@@ -16,7 +16,7 @@ use async_snmp::v3::AuthoritativeEngine;
 use async_snmp::varbind::VarBind;
 use async_snmp::{
     Auth, AuthProtocol, Client, LocalEngine, NotificationSinkId, PrivProtocol, SecurityLevel,
-    Value, oid,
+    UsmConfig, UsmUserEntry, Value, oid,
 };
 use std::time::Duration;
 
@@ -37,19 +37,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // concrete Error + Send + Sync callback failures.
     let engine =
         AuthoritativeEngine::install(engine_id, |_| Ok::<(), std::convert::Infallible>(()))?;
+    let keys = UsmConfig::new("v3user")
+        .auth_priv(
+            AuthProtocol::Sha256,
+            b"authpass12345678",
+            PrivProtocol::Aes128,
+            b"privpass12345678",
+        )?
+        .provision_localized_keys(engine.engine_id().to_vec())?;
+    let user = UsmUserEntry::localized("v3user", keys);
     let mut receiver = NotificationReceiver::builder()
         .bind("127.0.0.1:0")
         .authoritative_engine(engine.clone())
-        .usm_user("v3user", |u| {
-            u.auth_priv(
-                AuthProtocol::Sha256,
-                b"authpass12345678",
-                PrivProtocol::Aes128,
-                b"privpass12345678",
-            )?
-            .localize(engine.engine_id().to_vec())
-        })
-        .unwrap()
+        .usm_user(user.clone())
         // This local example also receives cleartext SNMPv2c messages. For
         // SNMPv3, require authentication because configured keyed users also
         // support spoofable noAuthNoPriv input.
@@ -97,16 +97,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .bind("127.0.0.1:0")
         .community(b"public")
         .authoritative_engine(engine.clone())
-        .usm_user("v3user", |u| {
-            u.auth_priv(
-                AuthProtocol::Sha256,
-                b"authpass12345678",
-                PrivProtocol::Aes128,
-                b"privpass12345678",
-            )?
-            .localize(engine.engine_id().to_vec())
-        })
-        .unwrap()
+        .usm_user(user)
         // Configure a sink. The agent sends each notification to all sinks.
         .notification_sink(
             NotificationSinkId::new("local-receiver").unwrap(),
@@ -155,7 +146,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sender_engine = LocalEngine::new(engine)?;
     let v3_client = Client::builder(
         recv_addr.to_string(),
-        async_snmp::UsmConfig::new("v3user").auth(AuthProtocol::Sha256, "authpass12345678")?,
+        UsmConfig::new("v3user").auth(AuthProtocol::Sha256, "authpass12345678")?,
     )
     .local_engine(sender_engine)
     .connect()
@@ -168,7 +159,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("--- Client: sending SNMPv3 Inform ---");
     let v3_priv_client = Client::builder(
         recv_addr.to_string(),
-        async_snmp::UsmConfig::new("v3user").auth_priv(
+        UsmConfig::new("v3user").auth_priv(
             AuthProtocol::Sha256,
             "authpass12345678",
             PrivProtocol::Aes128,

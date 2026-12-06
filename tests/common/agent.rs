@@ -10,7 +10,7 @@ use async_snmp::handler::MibHandler;
 use async_snmp::v3::{
     AuthProtocol, AuthoritativeEngine, DesSaltState, PrivProtocol, generate_engine_id,
 };
-use async_snmp::{Agent, Oid, Value, oid};
+use async_snmp::{Agent, Oid, UsmConfig, UsmUser, UsmUserEntry, Value, oid};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -274,26 +274,31 @@ impl TestAgentBuilder {
         if !self.usm_users.is_empty() {
             let engine_id = generate_engine_id().unwrap();
             for user in &self.usm_users {
-                builder = builder
-                    .usm_user(user.username.clone(), |u| match (&user.auth, &user.priv_) {
-                        (
-                            Some((auth_protocol, auth_password)),
-                            Some((priv_protocol, priv_password)),
-                        ) => u
-                            .auth_priv(
-                                *auth_protocol,
-                                auth_password,
-                                *priv_protocol,
-                                priv_password,
-                            )?
-                            .localize(engine_id.clone()),
-                        (Some((auth_protocol, auth_password)), None) => u
-                            .auth(*auth_protocol, auth_password)?
-                            .localize(engine_id.clone()),
-                        (None, None) => Ok(u),
-                        (None, Some(_)) => panic!("test USM privacy requires authentication"),
-                    })
-                    .unwrap();
+                let config = UsmConfig::new(user.username.clone());
+                let config = match (&user.auth, &user.priv_) {
+                    (
+                        Some((auth_protocol, auth_password)),
+                        Some((priv_protocol, priv_password)),
+                    ) => Some(
+                        config
+                            .auth_priv(*auth_protocol, auth_password, *priv_protocol, priv_password)
+                            .unwrap(),
+                    ),
+                    (Some((auth_protocol, auth_password)), None) => {
+                        Some(config.auth(*auth_protocol, auth_password).unwrap())
+                    }
+                    (None, None) => None,
+                    (None, Some(_)) => panic!("test USM privacy requires authentication"),
+                };
+                let entry = if let Some(config) = config {
+                    UsmUserEntry::localized(
+                        user.username.clone(),
+                        config.provision_localized_keys(engine_id.clone()).unwrap(),
+                    )
+                } else {
+                    UsmUserEntry::new(UsmUser::new(user.username.clone()))
+                };
+                builder = builder.usm_user(entry);
             }
             let engine =
                 AuthoritativeEngine::install(engine_id, |_| Ok::<(), std::convert::Infallible>(()))

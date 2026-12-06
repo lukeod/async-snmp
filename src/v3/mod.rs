@@ -81,6 +81,7 @@ pub(crate) mod process;
 pub use process::{UsmFailure, UsmStatsSnapshot};
 mod recency_map;
 pub(crate) mod security;
+pub(crate) use security::DEFAULT_REMOTE_ENGINE_LIMIT;
 pub use security::{UsmSecurityContext, UsmUserEntry};
 mod report;
 mod usm;

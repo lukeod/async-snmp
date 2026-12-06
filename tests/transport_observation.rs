@@ -263,8 +263,9 @@ async fn shared_discovery_provenance_does_not_duplicate_physical_receipts() {
         .bind("127.0.0.1:0")
         .authoritative_engine(engine)
         .allow_all_access()
-        .usm_user("user", Ok)
-        .unwrap()
+        .usm_user(async_snmp::UsmUserEntry::new(async_snmp::UsmUser::new(
+            "user",
+        )))
         .spawn()
         .await
         .unwrap();

@@ -17,23 +17,6 @@ fn engine(id: &[u8]) -> AuthoritativeEngine {
     .unwrap()
 }
 
-#[test]
-fn registered_usm_user_must_match_the_supplied_username() {
-    let name = bytes::Bytes::from_static(b"user\xff");
-    let other = bytes::Bytes::from_static(b"user\xfe");
-
-    assert!(matches!(
-        Agent::builder().usm_user(name.clone(), |_| Ok(UsmUser::new(other.clone()))),
-        Err(async_snmp::CryptoError::UsmUsernameMismatch)
-    ));
-    assert!(matches!(
-        NotificationReceiver::builder().usm_user(name.clone(), |_| Ok(UsmUser::new(other))),
-        Err(async_snmp::CryptoError::UsmUsernameMismatch)
-    ));
-    assert!(Agent::builder().usm_user(name.clone(), Ok).is_ok());
-    assert!(NotificationReceiver::builder().usm_user(name, Ok).is_ok());
-}
-
 #[tokio::test]
 async fn explicit_empty_contexts_require_engine_and_application_policy() {
     let context = UsmSecurityContext::default();
@@ -81,8 +64,7 @@ async fn explicit_empty_contexts_require_engine_and_application_policy() {
     );
     let error = Agent::builder()
         .security_context(context.clone())
-        .usm_user("user", Ok)
-        .unwrap()
+        .usm_user(UsmUserEntry::new(UsmUser::new("user")))
         .prepare()
         .await
         .err()
@@ -92,8 +74,7 @@ async fn explicit_empty_contexts_require_engine_and_application_policy() {
     );
     let error = NotificationReceiver::builder()
         .security_context(context)
-        .usm_user("user", Ok)
-        .unwrap()
+        .usm_user(UsmUserEntry::new(UsmUser::new("user")))
         .prepare()
         .await
         .err()
@@ -104,11 +85,46 @@ async fn explicit_empty_contexts_require_engine_and_application_policy() {
 }
 
 #[tokio::test]
+async fn duplicate_inline_entries_fail_before_binding_on_both_builders() {
+    let default = UsmUserEntry::new(UsmUser::new("user"));
+    let exact = UsmUserEntry::for_engine("remote-engine", UsmUser::new("user")).unwrap();
+    for entry in [default, exact] {
+        let error = Agent::builder()
+            .bind("not an address")
+            .authoritative_engine(engine(b"local-engine"))
+            .allow_all_access()
+            .usm_user(entry.clone())
+            .usm_user(entry.clone())
+            .prepare()
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(*error, Error::Config(ref message) if message.contains("duplicate USM engine/user binding"))
+        );
+
+        let error = NotificationReceiver::builder()
+            .bind("not an address")
+            .authoritative_engine(engine(b"local-engine"))
+            .admit_all_notifications()
+            .usm_user(entry.clone())
+            .usm_user(entry)
+            .prepare()
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(*error, Error::Config(ref message) if message.contains("duplicate USM engine/user binding"))
+        );
+    }
+}
+
+#[tokio::test]
 async fn trap_engine_discovery_follows_shared_context_configuration() {
     for (context, discovery) in [
         (UsmSecurityContext::default(), false),
         (
-            UsmSecurityContext::with_remote_engine_limit([], 1).unwrap(),
+            UsmSecurityContext::with_trap_engine_discovery([], 1).unwrap(),
             true,
         ),
     ] {
@@ -219,6 +235,125 @@ fn user(password: &[u8]) -> UsmUser {
     UsmUser::new("same-user")
         .auth(async_snmp::AuthProtocol::Sha256, password)
         .unwrap()
+}
+
+#[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
+#[tokio::test]
+async fn inline_receivers_select_same_username_for_traps_and_informs_by_engine() {
+    use async_snmp::{
+        AuthProtocol, LocalEngine, NotificationAcknowledgement, PrivProtocol, UsmConfig,
+    };
+
+    const LOCAL: &str = "notification-receiver";
+    const REMOTE: &str = "notification-sender";
+    const USER: &str = "same-user";
+    let inform_auth = UsmConfig::new(USER)
+        .auth_priv(
+            AuthProtocol::Sha256,
+            b"inform-authentication",
+            PrivProtocol::Aes128,
+            b"inform-privacy",
+        )
+        .unwrap();
+    let trap_auth = UsmConfig::new(USER)
+        .auth(AuthProtocol::Sha256, b"trap-authentication")
+        .unwrap();
+    let inform_entry =
+        UsmUserEntry::localized(USER, inform_auth.provision_localized_keys(LOCAL).unwrap());
+    let trap_entry =
+        UsmUserEntry::localized(USER, trap_auth.provision_localized_keys(REMOTE).unwrap());
+
+    let send = |address: std::net::SocketAddr| {
+        let inform_auth = inform_auth.clone();
+        let trap_auth = trap_auth.clone();
+        async move {
+            let trap = oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1);
+            let sender = LocalEngine::new(engine(REMOTE.as_bytes())).unwrap();
+            let client = Client::builder(address.to_string(), trap_auth)
+                .local_engine(sender.clone())
+                .connect()
+                .await
+                .unwrap();
+            client.send_trap(&trap, 1, vec![]).await.unwrap();
+
+            let client = Client::builder(address.to_string(), inform_auth)
+                .local_engine(sender)
+                .retry(Retry::none())
+                .request_timeout(WAIT)
+                .connect()
+                .await
+                .unwrap();
+            client.send_inform(&trap, 2, vec![]).await.unwrap();
+        }
+    };
+
+    let check = |mut events: Vec<async_snmp::ReceivedNotification>| {
+        events.sort_by_key(|event| {
+            !matches!(event.inform_ack, NotificationAcknowledgement::NotRequired)
+        });
+        assert!(matches!(
+            events[0].inform_ack,
+            NotificationAcknowledgement::NotRequired
+        ));
+        assert!(matches!(
+            events[1].inform_ack,
+            NotificationAcknowledgement::Completed(InformAckOutcome::Sent)
+        ));
+        for (event, expected_engine) in events.into_iter().zip([REMOTE, LOCAL]) {
+            let v3 = event.wire_identity.v3.unwrap();
+            assert_eq!(
+                v3.authoritative_engine_id.as_ref(),
+                expected_engine.as_bytes()
+            );
+            assert_eq!(v3.username.as_ref(), USER.as_bytes());
+        }
+    };
+
+    let mut receiver = NotificationReceiver::builder()
+        .bind("127.0.0.1:0")
+        .authoritative_engine(engine(LOCAL.as_bytes()))
+        .usm_user(inform_entry.clone())
+        .usm_user(trap_entry.clone())
+        .admit_all_notifications()
+        .spawn()
+        .await
+        .unwrap();
+    send(receiver.bound_addresses()[0].local_addr).await;
+    let mut events = Vec::new();
+    for _ in 0..2 {
+        events.push(
+            tokio::time::timeout(WAIT, receiver.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    check(events);
+    receiver.shutdown().await.unwrap();
+
+    let mut agent = Agent::builder()
+        .bind("127.0.0.1:0")
+        .authoritative_engine(engine(LOCAL.as_bytes()))
+        .usm_user(trap_entry)
+        .usm_user(inform_entry)
+        .allow_all_access()
+        .notifications(NotificationReceiver::builder().admit_all_notifications())
+        .spawn()
+        .await
+        .unwrap();
+    let mut notifications = agent.take_notifications().unwrap();
+    send(agent.bound_addresses()[0].local_addr).await;
+    let mut events = Vec::new();
+    for _ in 0..2 {
+        events.push(
+            tokio::time::timeout(WAIT, notifications.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    check(events);
+    agent.shutdown().await.unwrap();
 }
 
 #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
@@ -347,6 +482,64 @@ async fn replacement_can_add_aes_after_empty_context_preparation() {
         async_snmp::NotificationAcknowledgement::Completed(InformAckOutcome::Sent)
     ));
     agent.shutdown().await.unwrap();
+}
+
+#[cfg(feature = "crypto-rustcrypto")]
+#[tokio::test]
+async fn inline_des_entries_require_sender_state_only_on_their_local_engine() {
+    use async_snmp::{AuthProtocol, PrivProtocol, UsmConfig};
+
+    const LOCAL: &str = "des-local-engine";
+    const REMOTE: &str = "des-remote-engine";
+    let credential = UsmConfig::new("des-user")
+        .auth_priv(
+            AuthProtocol::Sha256,
+            b"authentication-password",
+            PrivProtocol::Des,
+            b"privacy-password",
+        )
+        .unwrap();
+    let entry = |engine| {
+        UsmUserEntry::localized(
+            "des-user",
+            credential.provision_localized_keys(engine).unwrap(),
+        )
+    };
+    let agent = |entry| {
+        Agent::builder()
+            .bind("127.0.0.1:0")
+            .authoritative_engine(engine(LOCAL.as_bytes()))
+            .usm_user(entry)
+            .allow_all_access()
+            .notifications(NotificationReceiver::builder().admit_all_notifications())
+    };
+    let receiver = |entry| {
+        NotificationReceiver::builder()
+            .bind("127.0.0.1:0")
+            .authoritative_engine(engine(LOCAL.as_bytes()))
+            .usm_user(entry)
+            .admit_all_notifications()
+    };
+    assert!(agent(entry(REMOTE)).prepare().await.is_ok());
+    assert!(receiver(entry(REMOTE)).prepare().await.is_ok());
+    let error = agent(entry(LOCAL))
+        .bind("not an address")
+        .prepare()
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(*error, Error::Config(ref message) if message.contains("durable DES sender state"))
+    );
+    let error = receiver(entry(LOCAL))
+        .bind("not an address")
+        .prepare()
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(*error, Error::Config(ref message) if message.contains("durable DES sender state"))
+    );
 }
 
 #[cfg(feature = "crypto-rustcrypto")]
