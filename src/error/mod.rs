@@ -46,6 +46,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use crate::oid::Oid;
+use crate::pdu::ErrorIndex;
 use crate::v3::ReportStatus;
 
 /// Result type alias using the library's boxed Error type.
@@ -529,6 +530,41 @@ impl std::fmt::Display for ErrorKind {
     }
 }
 
+/// How the error-index of an [`Error::Snmp`] relates to the transmitted request.
+///
+/// For batched requests, the index is local to the individual request PDU.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SnmpErrorLocation {
+    /// The peer sent index zero, identifying no individual binding.
+    Unindexed,
+    /// The peer identified a binding in the transmitted request.
+    Binding {
+        /// One-based position in that request.
+        index: ErrorIndex,
+        /// Name of the binding at that position.
+        oid: Box<Oid>,
+    },
+    /// The peer sent a negative index or one beyond the transmitted request.
+    Invalid {
+        /// Signed index received from the peer.
+        raw: i32,
+        /// Number of variable bindings in the transmitted request PDU.
+        request_len: usize,
+    },
+}
+
+impl SnmpErrorLocation {
+    /// Return the peer's signed error-index exactly as received.
+    #[must_use]
+    pub const fn raw_index(&self) -> i32 {
+        match self {
+            Self::Unindexed => 0,
+            Self::Binding { index, .. } => index.get() as i32,
+            Self::Invalid { raw, .. } => *raw,
+        }
+    }
+}
+
 /// The main error type for all async-snmp operations.
 ///
 /// Covers network, protocol, authentication, and configuration failures.
@@ -670,12 +706,12 @@ pub enum Error {
     },
 
     /// SNMP protocol error from agent.
-    #[error("SNMP error from {target}: {status} at index {index}")]
+    #[error("SNMP error from {target}: {status} at index {}", location.raw_index())]
     Snmp {
         target: SocketAddr,
         status: ErrorStatus,
-        index: u32,
-        oid: Option<Box<Oid>>,
+        /// Attribution of the peer's error-index to the transmitted request.
+        location: SnmpErrorLocation,
         /// Accepted deviations in all messages consumed by the exchange before
         /// this response-derived protocol error.
         metadata: Box<crate::client::ResponseMetadata>,
@@ -1218,8 +1254,10 @@ mod tests {
                 Error::Snmp {
                     target,
                     status: ErrorStatus::GenErr,
-                    index: 1,
-                    oid: Some(Box::new(Oid::from_slice(&[1, 3, 6, 1]))),
+                    location: SnmpErrorLocation::Binding {
+                        index: ErrorIndex::new(1, 1).unwrap(),
+                        oid: Box::new(Oid::from_slice(&[1, 3, 6, 1])),
+                    },
                     metadata: Box::new(crate::client::ResponseMetadata::default()),
                 },
                 ErrorKind::Snmp,
@@ -1391,7 +1429,6 @@ mod tests {
     #[test]
     fn error_size_budget() {
         // Error size should stay bounded to avoid bloating Result types.
-        // The largest variant is Error::Snmp which contains Option<Oid>.
         assert!(
             std::mem::size_of::<Error>() <= 128,
             "Error size {} exceeds 128-byte budget",

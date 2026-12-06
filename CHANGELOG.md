@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `Error::Snmp` exposes a single `location: SnmpErrorLocation` in place of
+  `index` and `oid`. Match `Binding { index, oid }` for a one-based position
+  and OID from the transmitted request, including the failing chunk of a
+  batched GET or GETNEXT. `Unindexed` represents zero. `Invalid` retains
+  a negative or out-of-range index and the request binding count.
+  `location.raw_index()` returns the signed wire index in every case.
 - Match `Error::Timeout(timeout)` through `Error::exchange_source()`. Use
   `Timeout` accessors for the target, elapsed time and retry attempts started.
   `timeout.rejections()` provides a count and one typed observation when the

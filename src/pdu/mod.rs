@@ -362,7 +362,7 @@ impl TryFrom<ErrorStatus> for OutboundErrorStatus {
     }
 }
 
-/// A one-based variable-binding index for an outbound error response.
+/// A checked, one-based variable-binding position identified by an error response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ErrorIndex(std::num::NonZeroU32);
 
@@ -385,6 +385,13 @@ impl ErrorIndex {
             ));
         }
         Ok(Self(index))
+    }
+
+    /// Resolve an incoming signed index against the transmitted request.
+    pub(crate) fn resolve(raw: i32, request: &[VarBind]) -> Option<(Self, &VarBind)> {
+        let index = std::num::NonZeroU32::new(u32::try_from(raw).ok()?)?;
+        let binding = request.get(usize::try_from(index.get() - 1).ok()?)?;
+        Some((Self(index), binding))
     }
 
     /// Return the one-based wire value.

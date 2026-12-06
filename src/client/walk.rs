@@ -1933,8 +1933,7 @@ mod tests {
         let terminal = Arc::new(Error::Snmp {
             target,
             status: ErrorStatus::GenErr,
-            index: 1,
-            oid: None,
+            location: crate::SnmpErrorLocation::Unindexed,
             metadata: Box::new(ResponseMetadata::from_received(
                 crate::ReceivedMessageInfo::udp(
                     crate::EndpointId::new(),

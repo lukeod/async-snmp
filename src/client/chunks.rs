@@ -48,6 +48,10 @@ pub struct FixedCardinalityChunkError {
     /// Number of response bindings produced by successful leaves.
     pub completed_response_count: usize,
     /// Exact wire-level leaf range whose request failed.
+    ///
+    /// For a [binding-specific SNMP error](crate::SnmpErrorLocation::Binding),
+    /// index 1 identifies the OID at `failed_request_range.start` in the
+    /// caller's input. Each transmitted request starts counting at 1.
     pub failed_request_range: Range<usize>,
     /// Original request, protocol, response-shape, or transport failure.
     #[source]
@@ -335,6 +339,7 @@ mod tests {
         Echo,
         EchoWithSuffix(usize),
         Response(Vec<VarBind>),
+        GenErr { index: i32, varbinds: Vec<VarBind> },
         TooBig,
         TooBigWithSuffix(usize),
         Fail,
@@ -428,6 +433,12 @@ mod tests {
                         Pdu::response(pending.request_id, 0, 0, varbinds)
                     }
                     Action::Response(varbinds) => Pdu::response(pending.request_id, 0, 0, varbinds),
+                    Action::GenErr { index, varbinds } => Pdu::response(
+                        pending.request_id,
+                        ErrorStatus::GenErr.as_i32(),
+                        index,
+                        varbinds,
+                    ),
                     Action::TooBig | Action::TooBigWithSuffix(_) => Pdu::response(
                         pending.request_id,
                         ErrorStatus::TooBig.as_i32(),
@@ -675,6 +686,56 @@ mod tests {
         );
         let aggregate = aggregate_client.get_many(&test_oids(4)).await.unwrap();
         assert_eq!(trailing_lengths(&aggregate.metadata), [1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn split_get_error_identifies_the_binding_in_the_failed_child() {
+        let oids = test_oids(4);
+        let actions = [
+            Action::TooBigWithSuffix(1),
+            Action::EchoWithSuffix(2),
+            Action::GenErr {
+                index: 1,
+                varbinds: vec![VarBind::null(oids[0].clone())],
+            },
+        ];
+        let stream_client = client(
+            ScriptTransport::new(actions.clone()),
+            4,
+            ResponseShapePolicy::Strict,
+        );
+        let mut stream = stream_client.get_many_chunks(&oids).unwrap();
+        let left = stream.next().await.unwrap().unwrap();
+        assert_eq!(left.request_range, 0..2);
+        assert_eq!(trailing_lengths(&left.response.metadata), [1, 2]);
+
+        let right = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(right.failed_request_range, 2..4);
+        let leaf_metadata = right.source.response_metadata().unwrap();
+        assert_eq!(leaf_metadata.received_messages.len(), 1);
+
+        let aggregate_client = client(
+            ScriptTransport::new(actions),
+            4,
+            ResponseShapePolicy::Strict,
+        );
+        let aggregate = aggregate_client.get_many(&oids).await.unwrap_err();
+        for error in [&right.source, &aggregate] {
+            assert!(
+                matches!(
+                    error.as_ref(),
+                    Error::Snmp {
+                        status: ErrorStatus::GenErr,
+                        location: crate::SnmpErrorLocation::Binding { index, oid },
+                        ..
+                    } if index.get() == 1 && **oid == oids[2]
+                ),
+                "{error:?}"
+            );
+        }
+        let metadata = aggregate.response_metadata().unwrap();
+        assert_eq!(metadata.received_messages.len(), 3);
+        assert_eq!(trailing_lengths(metadata), [1, 2]);
     }
 
     #[tokio::test]

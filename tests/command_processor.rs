@@ -1589,9 +1589,9 @@ async fn two_binding_set_commits_via_both_builders_and_retains_duplicate_positio
         error.exchange_source(),
         Error::Snmp {
             status: ErrorStatus::WrongType,
-            index: 2,
+            location: async_snmp::SnmpErrorLocation::Binding { index, oid },
             ..
-        }
+        } if index.get() == 2 && **oid == object()
     ));
     assert_eq!(*managed_handler.values.lock().unwrap(), [30, 40]);
     assert_eq!(managed_handler.calls.load(Ordering::SeqCst), 2);
@@ -1863,7 +1863,7 @@ async fn manager_receives_terminal_failure_for_transaction_wide_rollback() {
             .await
             .unwrap_err();
         assert!(
-            matches!(error.exchange_source(), Error::Snmp { status, index: 0, oid: None, .. } if *status == expected)
+            matches!(error.exchange_source(), Error::Snmp { status, location: async_snmp::SnmpErrorLocation::Unindexed, .. } if *status == expected)
         );
         let response = client.get_many(&[object(), object_two()]).await.unwrap();
         assert_eq!(response.varbinds[0].value, Value::Integer(10));

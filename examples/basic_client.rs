@@ -16,7 +16,7 @@
 //! docker run --rm -p 11161:161/udp async-snmp-test:latest
 //! ```
 
-use async_snmp::{Auth, Client, Error, ErrorStatus, Retry, Value, oid};
+use async_snmp::{Auth, Client, Error, ErrorStatus, Retry, SnmpErrorLocation, Value, oid};
 use std::time::Duration;
 
 #[tokio::main]
@@ -193,11 +193,17 @@ fn handle_error(operation: &str, error: &Error) {
     match error.exchange_source() {
         // Report an SNMP error-status returned by the agent.
         Error::Snmp {
-            status, index, oid, ..
+            status, location, ..
         } => {
-            println!("{operation} failed: SNMP error {status:?} at index {index}");
-            if let Some(oid) = oid {
-                println!("  Problematic OID: {oid}");
+            println!("{operation} failed: SNMP error {status:?}");
+            match location {
+                SnmpErrorLocation::Binding { index, oid } => {
+                    println!("  Request binding {}: {oid}", index.get());
+                }
+                SnmpErrorLocation::Invalid { raw, request_len } => {
+                    println!("  Invalid error-index {raw} for {request_len} request bindings");
+                }
+                SnmpErrorLocation::Unindexed => {}
             }
 
             // Provide guidance for selected error-status values.

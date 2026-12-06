@@ -10,7 +10,7 @@ use async_snmp::v3::{AuthProtocol, DiscoveredEngine, PrivProtocol, ReportStatus,
 use async_snmp::{
     Auth, Client, ClientConfig, CommunityVersion, DecodeConfig, DecodeErrorKind, DecodeErrorOrigin,
     EngineCache, Error, ErrorKind, ErrorStatus, MasterKeys, ReceiveLimits, RejectionReason,
-    RejectionStage, Retry, TransportKind, UsmConfig, Value, VarBind, oid,
+    RejectionStage, Retry, SnmpErrorLocation, TransportKind, UsmConfig, Value, VarBind, oid,
 };
 use bytes::Bytes;
 use common::v3::{
@@ -704,9 +704,12 @@ async fn rejected_candidate_then_valid_set_error_is_accepted_without_resend() {
                 let rejected = V3ReplyBuilder::response_to(request, &response_engine)
                     .context_name("wrong-context")
                     .build()?;
+                let mut echo = request.scoped_pdu.as_ref().unwrap().pdu.varbinds().to_vec();
+                echo.reverse();
                 let accepted = V3ReplyBuilder::response_to(request, &response_engine)
                     .error_status(ErrorStatus::WrongType.as_i32())
                     .error_index(2)
+                    .varbinds(echo)
                     .build()?;
                 Ok(vec![rejected, accepted])
             }),
@@ -717,21 +720,30 @@ async fn rejected_candidate_then_valid_set_error_is_accepted_without_resend() {
     let log = transport.log();
     let client = custom_client(transport, level, Some("requested-context"));
 
+    let second_oid = oid!(1, 3, 6, 1, 2, 1, 1, 6, 0);
     let error = client
         .set_many(&[
             (oid!(1, 3, 6, 1, 2, 1, 1, 4, 0), Value::Integer(7)),
-            (oid!(1, 3, 6, 1, 2, 1, 1, 6, 0), Value::Integer(8)),
+            (second_oid.clone(), Value::Integer(8)),
         ])
         .await
         .unwrap_err();
-    assert!(matches!(
-        *error,
-        Error::Snmp {
-            status: ErrorStatus::WrongType,
-            index: 2,
-            ..
-        }
-    ));
+    let Error::Snmp {
+        status: ErrorStatus::WrongType,
+        location: SnmpErrorLocation::Binding { index, oid },
+        metadata,
+        ..
+    } = error.as_ref()
+    else {
+        panic!("expected indexed wrongType, got {error:?}");
+    };
+    assert_eq!(index.get(), 2);
+    assert_eq!(oid.as_ref(), &second_oid);
+    let [discovery, response] = metadata.received_messages.as_slice() else {
+        panic!("expected the discovery Report and accepted Response");
+    };
+    assert_eq!(discovery.pdu_type, async_snmp::PduType::Report);
+    assert_eq!(response.pdu_type, async_snmp::PduType::Response);
     assert_eq!(log.len(), 2, "candidate rejection must not resend");
 }
 
@@ -1099,6 +1111,47 @@ async fn v3_inform_missing_scope_fails_before_discovery() {
         .await;
     assert!(matches!(result, Err(error) if matches!(*error, async_snmp::Error::Config(_))));
     assert_eq!(log.len(), 0);
+}
+
+#[tokio::test]
+async fn v3_inform_error_identifies_generated_trap_oid_binding() {
+    let level = SecurityLevel::AuthNoPriv;
+    let engine = engine_for(level);
+    let transport = ScriptedTransport::new(
+        engine.clone(),
+        vec![
+            discovery_step(engine.clone()),
+            ScriptStep::reply(move |request| {
+                V3ReplyBuilder::response_to(request, &engine)
+                    .error_status(ErrorStatus::GenErr.as_i32())
+                    .error_index(2)
+                    .varbinds(vec![])
+                    .build()
+            }),
+        ],
+        100,
+        true,
+    );
+    let client = custom_client(transport, level, None);
+    let scope =
+        async_snmp::NotificationScope::new("inform-originating-engine", "notify-context").unwrap();
+    let error = client
+        .send_inform_with_scope(&scope, &oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1), 0, vec![])
+        .await
+        .unwrap_err();
+    let Error::Snmp {
+        status: ErrorStatus::GenErr,
+        location: SnmpErrorLocation::Binding { index, oid },
+        ..
+    } = error.as_ref()
+    else {
+        panic!("expected indexed genErr, got {error:?}");
+    };
+    assert_eq!(index.get(), 2);
+    assert_eq!(
+        oid.as_ref(),
+        &async_snmp::notification::oids::snmp_trap_oid()
+    );
 }
 
 #[tokio::test]

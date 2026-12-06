@@ -71,11 +71,12 @@ impl Client<UdpHandle> {
         self.inner.transport.stats()
     }
 }
-use crate::error::{Error, ErrorStatus, Result};
+use crate::error::{Error, ErrorStatus, Result, SnmpErrorLocation};
 use crate::message::{CommunityMessage, Message, SecurityLevel};
 use crate::oid::Oid;
 use crate::pdu::{
-    GetBulkPdu, NotificationPdu, Pdu, PduType, RequestPdu, TrapV1Address, TrapV1Notification,
+    ErrorIndex, GetBulkPdu, NotificationPdu, Pdu, PduType, RequestPdu, TrapV1Address,
+    TrapV1Notification,
 };
 use crate::transport::{RequestTransport, UdpHandle, UdpStats};
 use crate::v3::{
@@ -99,35 +100,6 @@ pub use walk::{
     OidOrdering, WalkCollection, WalkError, WalkItem, WalkMetadataStream, WalkMethod, WalkOptions,
     WalkStream,
 };
-
-// ============================================================================
-// Shared helpers
-// ============================================================================
-
-/// Convert a PDU carrying an SNMP error status to an `Error::Snmp`.
-///
-/// The `error_index` field is 1-based; 0 means the error applies to the whole PDU.
-pub(crate) fn pdu_to_snmp_error(
-    pdu: &Pdu,
-    target: SocketAddr,
-    metadata: ResponseMetadata,
-) -> Box<Error> {
-    debug_assert!(pdu.is_error());
-    let (status, index) = pdu.error_fields().expect("SNMP error response PDU layout");
-    let oid = usize::try_from(index)
-        .ok()
-        .and_then(|idx| idx.checked_sub(1))
-        .and_then(|idx| pdu.varbinds.get(idx))
-        .map(|vb| Box::new(vb.oid.clone()));
-    Error::Snmp {
-        target,
-        status: ErrorStatus::from_i32(status),
-        index: index.try_into().unwrap_or(0),
-        oid,
-        metadata: Box::new(metadata),
-    }
-    .boxed()
-}
 
 // ============================================================================
 // Default configuration constants
@@ -160,6 +132,43 @@ pub struct Client<T: RequestTransport = UdpHandle> {
 pub(super) struct DecodedResponse {
     pub(super) pdu: Pdu,
     pub(super) metadata: ResponseMetadata,
+}
+
+impl DecodedResponse {
+    fn finish(self, target: SocketAddr, request_varbinds: &[VarBind]) -> Result<Self> {
+        let (status, raw) = self.pdu.error_fields().expect("response PDU layout");
+        tracing::debug!(target: "async_snmp::client", {
+            snmp.pdu_type = ?self.pdu.pdu_type(),
+            snmp.varbind_count = self.pdu.varbinds.len(),
+            snmp.error_status = status,
+            snmp.error_index = raw,
+        }, "received {} response", self.pdu.pdu_type());
+        if status == 0 {
+            return Ok(self);
+        }
+
+        // RFC 3416 §4.2.4 assigns positions in the corresponding request PDU.
+        let location = if raw == 0 {
+            SnmpErrorLocation::Unindexed
+        } else if let Some((index, binding)) = ErrorIndex::resolve(raw, request_varbinds) {
+            SnmpErrorLocation::Binding {
+                index,
+                oid: Box::new(binding.oid.clone()),
+            }
+        } else {
+            SnmpErrorLocation::Invalid {
+                raw,
+                request_len: request_varbinds.len(),
+            }
+        };
+        Err(Error::Snmp {
+            target,
+            status: ErrorStatus::from_i32(status),
+            location,
+            metadata: Box::new(self.metadata),
+        }
+        .boxed())
+    }
 }
 
 impl<T: RequestTransport> Clone for Client<T> {
@@ -894,15 +903,6 @@ impl<T: RequestTransport> Client<T> {
             };
             match result {
                 Ok(response) => {
-                    if response.pdu.is_error() {
-                        Span::current()
-                            .record("snmp.elapsed_ms", start.elapsed().as_millis() as u64);
-                        return Err(pdu_to_snmp_error(
-                            &response.pdu,
-                            self.peer_addr(),
-                            response.metadata,
-                        ));
-                    }
                     Span::current().record("snmp.elapsed_ms", start.elapsed().as_millis() as u64);
                     return Ok(response);
                 }
@@ -955,10 +955,8 @@ impl<T: RequestTransport> Client<T> {
         let data = message.encode()?;
         let response = self.send_and_recv(request_id, data).await?;
 
-        let (error_status, error_index) = response.pdu.error_fields().expect("response PDU layout");
-        tracing::debug!(target: "async_snmp::client", { snmp.pdu_type = ?response.pdu.pdu_type(), snmp.varbind_count = response.pdu.varbinds.len(), snmp.error_status = error_status, snmp.error_index = error_index }, "received {} response", response.pdu.pdu_type());
-
-        Ok(response)
+        let request = message.pdu().standard().expect("standard request PDU");
+        response.finish(self.peer_addr(), &request.varbinds)
     }
 
     fn apply_response_shape_policy(
@@ -1649,6 +1647,51 @@ mod tests {
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn error_location_uses_the_signed_index_and_the_request_bindings() {
+        let target = "127.0.0.1:161".parse().unwrap();
+        let request = [
+            VarBind::null(oid!(1, 3, 6, 1, 1)),
+            VarBind::null(oid!(1, 3, 6, 1, 2)),
+        ];
+        let echo = [
+            request[1].clone(),
+            request[0].clone(),
+            VarBind::null(oid!(1, 3, 6, 1, 3)),
+        ];
+        let binding = |index, offset: usize| SnmpErrorLocation::Binding {
+            index: ErrorIndex::new(index, request.len()).unwrap(),
+            oid: Box::new(request[offset].oid.clone()),
+        };
+        let invalid = |raw| SnmpErrorLocation::Invalid {
+            raw,
+            request_len: request.len(),
+        };
+        for (raw, response_bindings, expected) in [
+            (0, &echo[..], SnmpErrorLocation::Unindexed),
+            (-1, &echo[..], invalid(-1)),
+            (i32::MIN, &echo[..], invalid(i32::MIN)),
+            (1, &echo[..2], binding(1, 0)),
+            (2, &[], binding(2, 1)),
+            (3, &echo[..], invalid(3)),
+        ] {
+            let response = DecodedResponse {
+                pdu: Pdu::response(1, 99, raw, response_bindings.to_vec()),
+                metadata: ResponseMetadata::default(),
+            };
+            let error = response.finish(target, &request).unwrap_err();
+            let Error::Snmp {
+                status, location, ..
+            } = *error
+            else {
+                panic!("expected SNMP error for index {raw}, got {error:?}");
+            };
+            assert_eq!(status, ErrorStatus::Unknown(99));
+            assert_eq!(location.raw_index(), raw);
+            assert_eq!(location, expected);
+        }
+    }
 
     // -------------------------------------------------------------------------
     // Mock transport that returns a response with a configurable number of

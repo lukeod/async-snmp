@@ -1614,28 +1614,13 @@ impl<T: RequestTransport> Client<T> {
                         .with_prior_response_metadata(&exchange_metadata));
                     }
 
-                    let (error_status, error_index) =
-                        response_pdu.error_fields().expect("response PDU layout");
-                    tracing::debug!(target: "async_snmp::client", { snmp.pdu_type = ?response_pdu.pdu_type(), snmp.varbind_count = response_pdu.varbinds.len(), snmp.error_status = error_status, snmp.error_index = error_index }, "received V3 {} response", response_pdu.pdu_type());
-
                     exchange_metadata.append(message_metadata);
-
-                    // Check for SNMP error
-                    if response_pdu.is_error() {
-                        Span::current()
-                            .record("snmp.elapsed_ms", start.elapsed().as_millis() as u64);
-                        return Err(super::pdu_to_snmp_error(
-                            &response_pdu,
-                            self.peer_addr(),
-                            exchange_metadata,
-                        ));
-                    }
-
                     Span::current().record("snmp.elapsed_ms", start.elapsed().as_millis() as u64);
-                    return Ok(DecodedResponse {
+                    return DecodedResponse {
                         pdu: response_pdu,
                         metadata: exchange_metadata,
-                    });
+                    }
+                    .finish(self.peer_addr(), &pdu.varbinds);
                 }
                 Err(e) if matches!(*e, Error::Timeout(_)) => {
                     // A spoofable compatibility tuple is authorized for one
@@ -4050,8 +4035,7 @@ mod tests {
         for error in share_discovery_failure(|target| Error::Snmp {
             target,
             status: crate::ErrorStatus::GenErr,
-            index: 0,
-            oid: None,
+            location: crate::SnmpErrorLocation::Unindexed,
             metadata: Box::default(),
         })
         .await
