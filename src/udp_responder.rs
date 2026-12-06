@@ -345,6 +345,10 @@ impl UdpResponder {
         Self::from_setup_result(socket, result)
     }
 
+    pub(crate) fn without_packet_info(socket: UdpSocket) -> Self {
+        Self::with_socket(Some(socket), false)
+    }
+
     fn from_setup_result(socket: UdpSocket, result: io::Result<()>) -> Self {
         if let Err(error) = &result {
             tracing::warn!(
