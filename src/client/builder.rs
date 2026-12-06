@@ -487,7 +487,8 @@ impl ClientBuilder {
     /// the boots/time tuple for one authenticated corrected packet. The tuple
     /// is not written to live or shared trusted state. Only a subsequent
     /// authenticated, correlated, fully matched Response can advance trusted
-    /// time normally.
+    /// time normally. After a correction, another unauthenticated time-window
+    /// Report leaves the request open for a verified reply.
     ///
     /// Enabling this weakens spoof resistance: an attacker able to inject a
     /// matching Report can choose the time fields on one outbound authenticated

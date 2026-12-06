@@ -2,6 +2,7 @@
 
 use super::DecodeError;
 use crate::TransportKind;
+use crate::v3::ReportStatus;
 use std::fmt;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -90,7 +91,8 @@ impl RejectionSummary {
         self.count
     }
 
-    /// The latest rejection in the best available HMAC verification class.
+    /// The latest rejection in the highest available class. Prefers a verified
+    /// HMAC, then an unverified credential Report, then any other rejection.
     #[must_use]
     pub const fn representative(&self) -> &Rejection {
         &self.representative
@@ -99,7 +101,7 @@ impl RejectionSummary {
     pub(crate) fn record(summary: &mut Option<Self>, rejection: Rejection) {
         if let Some(summary) = summary {
             summary.count = summary.count.saturating_add(1);
-            if rejection.hmac_verified || !summary.representative.hmac_verified {
+            if rejection.priority() >= summary.representative.priority() {
                 summary.representative = rejection;
             }
         } else {
@@ -124,6 +126,17 @@ pub struct Rejection {
 }
 
 impl Rejection {
+    fn priority(&self) -> (bool, bool) {
+        (
+            self.hmac_verified,
+            matches!(
+                self.reason,
+                RejectionReason::UnverifiedUnknownUserName { .. }
+                    | RejectionReason::UnverifiedWrongDigest { .. }
+            ),
+        )
+    }
+
     /// The stage at which the client decided to reject the candidate.
     #[must_use]
     pub const fn stage(&self) -> RejectionStage {
@@ -248,6 +261,12 @@ pub enum RejectionReason {
     ContextNameMismatch,
     /// The Report did not have the required shape or status.
     InvalidReport,
+    /// A correlated unknown-user Report without a verified HMAC, retained as
+    /// timeout evidence while the request stays open.
+    UnverifiedUnknownUserName { counter: u32 },
+    /// A correlated wrong-digest Report without a verified HMAC, retained as
+    /// timeout evidence while the request stays open.
+    UnverifiedWrongDigest { counter: u32 },
 }
 
 impl fmt::Display for RejectionReason {
@@ -273,6 +292,14 @@ impl fmt::Display for RejectionReason {
             Self::ContextEngineMismatch => "scoped context engine mismatch",
             Self::ContextNameMismatch => "scoped context name mismatch",
             Self::InvalidReport => "invalid Report for this exchange",
+            Self::UnverifiedUnknownUserName { counter } => {
+                let status = ReportStatus::UnknownUserName { counter: *counter };
+                return write!(f, "unverified Report: {status}");
+            }
+            Self::UnverifiedWrongDigest { counter } => {
+                let status = ReportStatus::WrongDigest { counter: *counter };
+                return write!(f, "unverified Report: {status}");
+            }
         };
         f.write_str(reason)
     }
@@ -334,6 +361,26 @@ mod tests {
         let summary = summary.unwrap();
         assert_eq!(summary.count(), u32::MAX);
         assert_eq!(summary.representative(), &rejection(true, 41));
+    }
+
+    #[test]
+    fn representative_preserves_latest_credential_hint_ahead_of_other_unverified_rejections() {
+        let mut unknown_user = rejection(false, 37);
+        unknown_user.reason = RejectionReason::UnverifiedUnknownUserName { counter: 7 };
+        let mut wrong_digest = rejection(false, 38);
+        wrong_digest.reason = RejectionReason::UnverifiedWrongDigest { counter: 8 };
+        let mut summary = None;
+        for observation in [unknown_user, wrong_digest.clone(), rejection(false, 39)] {
+            RejectionSummary::record(&mut summary, observation);
+        }
+        assert_eq!(summary.as_ref().unwrap().representative(), &wrong_digest);
+
+        let verified = rejection(true, 40);
+        RejectionSummary::record(&mut summary, verified.clone());
+        RejectionSummary::record(&mut summary, wrong_digest);
+        let summary = summary.unwrap();
+        assert_eq!(summary.count(), 5);
+        assert_eq!(summary.representative(), &verified);
     }
 
     #[test]

@@ -652,9 +652,7 @@ async fn managed_notification_listener_sends_missing_handler_reports() {
             // matching remains enforced by the same client on normal requests.
             assert!(
                 matches!(*error, async_snmp::Error::Report { ref status, .. }
-                    if **status == async_snmp::v3::ReportStatus::Other {
-                        oid: target.clone(), value: Value::Counter32(counter),
-                    }
+                    if **status == async_snmp::v3::ReportStatus::UnknownPduHandler { counter }
                 ),
                 "{error:?}"
             );

@@ -2356,6 +2356,181 @@ async fn v3_unauthenticated_time_report_compatibility_is_explicit() {
     assert_eq!(log.len(), 2, "a disabled path must not send a correction");
 }
 
+#[tokio::test(start_paused = true)]
+async fn v3_unauthenticated_credential_reports_are_unverified_timeout_evidence() {
+    let level = SecurityLevel::AuthNoPriv;
+    for allow_time_correction in [false, true] {
+        for (oid, reason) in [
+            (
+                report_oids::unknown_user_names(),
+                RejectionReason::UnverifiedUnknownUserName { counter: 17 },
+            ),
+            (
+                report_oids::wrong_digests(),
+                RejectionReason::UnverifiedWrongDigest { counter: 17 },
+            ),
+        ] {
+            let engine = engine_for(level);
+            let report_engine = engine.clone();
+            let transport = ScriptedTransport::new(
+                engine.clone(),
+                vec![
+                    discovery_step(engine.clone()),
+                    ScriptStep::reply(move |request| {
+                        V3ReplyBuilder::report_to(request, &report_engine, oid, 17)
+                            .engine_boots(99)
+                            .engine_time(543)
+                            .build()
+                    }),
+                    response_step(engine, "authenticated response"),
+                ],
+                407,
+                false,
+            )
+            .wait_after_rejection();
+            let log = transport.log();
+            let client = custom_client_with_compatibility(
+                transport,
+                level,
+                Some("requested-context"),
+                allow_time_correction,
+            );
+            let object = oid!(1, 3, 6, 1, 2, 1, 1, 1, 0);
+            let start = tokio::time::Instant::now();
+            let error = client.get(&object).await.unwrap_err();
+            let Error::Timeout(timeout) = error.exchange_source() else {
+                panic!("expected a timeout with Report evidence, got {error}");
+            };
+            assert!(start.elapsed() >= LOOPBACK_TIMEOUT);
+            let summary = timeout.rejections().unwrap();
+            assert_eq!(summary.count(), 1);
+            assert_eq!(timeout.retries(), 0);
+            assert_eq!(
+                error.response_metadata().unwrap().received_messages.len(),
+                1
+            );
+            let rejection = summary.representative();
+            assert_eq!(rejection.stage(), RejectionStage::Correlation);
+            assert!(!rejection.hmac_verified());
+            assert_eq!(rejection.reason(), &reason);
+            assert!(timeout.to_string().contains("unverified Report"));
+            assert_eq!(log.len(), 2);
+
+            let response = client.get(&object).await.unwrap();
+            assert_eq!(
+                response.varbinds[0].value.as_str(),
+                Some("authenticated response")
+            );
+            let requests = log.snapshot();
+            let usm = &requests[2].usm;
+            assert_eq!((usm.engine_boots(), usm.engine_time()), (0, 0));
+            assert_eq!(requests[2].authentication_valid, Some(true));
+        }
+    }
+}
+
+#[tokio::test]
+async fn v3_unauthenticated_reports_leave_the_exchange_open_for_a_verified_response() {
+    let level = SecurityLevel::AuthPriv;
+    let engine = engine_for(level);
+    let reply_engine = engine.clone();
+    let peer = ScriptedV3Peer::udp(
+        engine.clone(),
+        vec![
+            discovery_step(engine),
+            ScriptStep::replies(move |request| {
+                Ok(vec![
+                    V3ReplyBuilder::report_to(
+                        request,
+                        &reply_engine,
+                        report_oids::wrong_digests(),
+                        2,
+                    )
+                    .build()?,
+                    V3ReplyBuilder::report_to(
+                        request,
+                        &reply_engine,
+                        report_oids::unsupported_sec_levels(),
+                        3,
+                    )
+                    .build()?,
+                    V3ReplyBuilder::response_to(request, &reply_engine).build()?,
+                ])
+            }),
+        ],
+    )
+    .await;
+    let log = peer.log();
+    let client = Client::builder(peer.addr(), auth_for(level))
+        .request_timeout(LOOPBACK_TIMEOUT)
+        .retry(Retry::none())
+        .allow_unauthenticated_v3_time_correction(true)
+        .connect()
+        .await
+        .unwrap();
+    let response = client.get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)).await.unwrap();
+    let received = &response.metadata.received_messages;
+    assert_eq!(received.len(), 2);
+    assert_eq!(received[1].pdu_type, async_snmp::PduType::Response);
+    assert_eq!(log.len(), 2);
+    peer.finish().await.unwrap();
+}
+
+#[tokio::test]
+async fn v3_unauthenticated_credential_report_evidence_requires_shape_and_correlation() {
+    let level = SecurityLevel::AuthNoPriv;
+    let engine = engine_for(level);
+    for reason in [
+        RejectionReason::InvalidReport,
+        RejectionReason::UnexpectedMessageId,
+        RejectionReason::AuthoritativeEngineMismatch,
+        RejectionReason::SecurityNameMismatch,
+    ] {
+        let report_engine = engine.clone();
+        let expected = reason.clone();
+        let step = ScriptStep::reply(move |request| {
+            let report = V3ReplyBuilder::report_to(
+                request,
+                &report_engine,
+                report_oids::unknown_user_names(),
+                2,
+            );
+            match reason {
+                RejectionReason::InvalidReport => report.error_status(1),
+                RejectionReason::UnexpectedMessageId => {
+                    report.msg_id(request.global_data.msg_id().wrapping_add(1))
+                }
+                RejectionReason::AuthoritativeEngineMismatch => {
+                    report.engine_id(Bytes::from_static(b"\x80\x00\x7e\xd9\x05different-engine"))
+                }
+                RejectionReason::SecurityNameMismatch => {
+                    report.username(Bytes::from_static(b"different-user"))
+                }
+                _ => unreachable!(),
+            }
+            .build()
+        });
+        let transport = ScriptedTransport::new(
+            engine.clone(),
+            vec![discovery_step(engine.clone()), step],
+            408,
+            false,
+        );
+        let client = custom_client_with_compatibility(transport, level, None, true);
+        let error = client
+            .get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0))
+            .await
+            .unwrap_err();
+        let Error::Timeout(timeout) = error.exchange_source() else {
+            panic!("expected timeout after rejecting the candidate, got {error}");
+        };
+        assert_eq!(
+            timeout.rejections().unwrap().representative().reason(),
+            &expected
+        );
+    }
+}
+
 #[tokio::test]
 async fn v3_udp_unauthenticated_time_report_gets_packet_local_correction() {
     let level = SecurityLevel::AuthPriv;
@@ -2655,66 +2830,51 @@ async fn v3_failed_packet_local_correction_preserves_authenticated_time() {
 }
 
 #[tokio::test]
-async fn v3_repeated_unauthenticated_time_report_is_typed_and_bounded() {
+async fn v3_unauthenticated_time_report_after_correction_keeps_waiting() {
     let level = SecurityLevel::AuthNoPriv;
-    let engine = engine_for(level);
-    let first_report_engine = engine.clone();
-    let second_report_engine = engine.clone();
-    let transport = ScriptedTransport::new(
-        engine.clone(),
-        vec![
-            discovery_step(engine),
-            ScriptStep::reply(move |request| {
-                let report = V3ReplyBuilder::report_to(
-                    request,
-                    &first_report_engine,
-                    report_oids::not_in_time_windows(),
-                    4,
-                )
-                .build()?;
-                let mut report = report.to_vec();
-                report.push(0xb1);
-                Ok(Bytes::from(report))
-            }),
-            ScriptStep::reply(move |request| {
-                let report = V3ReplyBuilder::report_to(
-                    request,
-                    &second_report_engine,
-                    report_oids::not_in_time_windows(),
-                    5,
-                )
-                .build()?;
-                let mut report = report.to_vec();
-                report.extend_from_slice(&[0xb2, 0xb2]);
-                Ok(Bytes::from(report))
-            }),
-        ],
-        187,
-        false,
-    );
-    let log = transport.log();
-    let client = custom_client_with_compatibility(transport, level, None, true);
+    for first_report_level in [SecurityLevel::NoAuthNoPriv, SecurityLevel::AuthNoPriv] {
+        let engine = engine_for(level);
+        let first_report_engine = engine.clone();
+        let corrected_reply_engine = engine.clone();
+        let transport = ScriptedTransport::new(
+            engine.clone(),
+            vec![
+                discovery_step(engine),
+                ScriptStep::reply(move |request| {
+                    V3ReplyBuilder::report_to(
+                        request,
+                        &first_report_engine,
+                        report_oids::not_in_time_windows(),
+                        4,
+                    )
+                    .security_level(first_report_level)
+                    .build()
+                }),
+                ScriptStep::replies(move |request| {
+                    Ok(vec![
+                        V3ReplyBuilder::report_to(
+                            request,
+                            &corrected_reply_engine,
+                            report_oids::not_in_time_windows(),
+                            5,
+                        )
+                        .build()?,
+                        V3ReplyBuilder::response_to(request, &corrected_reply_engine).build()?,
+                    ])
+                }),
+            ],
+            187,
+            false,
+        );
+        let log = transport.log();
+        let client = custom_client_with_compatibility(transport, level, None, true);
 
-    let err = client
-        .get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0))
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        &*err,
-        async_snmp::Error::Report { status, metadata, .. }
-            if matches!(status.as_ref(), ReportStatus::NotInTimeWindow { counter: 5 })
-                && metadata.decode_anomalies().cloned().collect::<Vec<_>>() == vec![
-                    async_snmp::DecodeAnomaly::TrailingBytes {
-                        original_length: 1,
-                        canonical_length: 0,
-                    },
-                    async_snmp::DecodeAnomaly::TrailingBytes {
-                        original_length: 2,
-                        canonical_length: 0,
-                    },
-                ]
-    ));
-    assert_eq!(log.len(), 3, "only one compatibility packet is allowed");
+        let response = client.get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)).await.unwrap();
+        let received = &response.metadata.received_messages;
+        assert_eq!(received.len(), 3);
+        assert_eq!(received[2].pdu_type, async_snmp::PduType::Response);
+        assert_eq!(log.len(), 3, "only one corrected request is allowed");
+    }
 }
 
 #[tokio::test]
@@ -3151,7 +3311,7 @@ async fn v3_terminal_reports_preserve_known_and_unknown_status() {
     let engine = engine_for(level);
     let digest_engine = engine.clone();
     let other_engine = engine.clone();
-    let other_oid = oid!(1, 3, 6, 1, 6, 3, 12, 1, 5, 0);
+    let other_oid = oid!(1, 3, 6, 1, 6, 3, 12, 1, 5, 1);
     let expected_other_oid = other_oid.clone();
     let transport = ScriptedTransport::new(
         engine.clone(),

@@ -339,8 +339,7 @@ async fn agent_captures_complete_v3_contexts_at_every_security_level() {
         let error = client.get(&test_oid()).await.unwrap_err();
         assert!(
             matches!(*error, async_snmp::Error::Report { ref status, .. }
-                if matches!(status.as_ref(), async_snmp::v3::ReportStatus::Other { oid, .. }
-                    if *oid == oid!(1, 3, 6, 1, 6, 3, 12, 1, 5, 0))
+                if matches!(status.as_ref(), async_snmp::v3::ReportStatus::UnknownContext { .. })
             ),
             "{error:?}"
         );

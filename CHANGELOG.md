@@ -14,6 +14,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `timeout.rejections()` provides a count and one typed observation when the
   client rejected response candidates. Custom request transports construct
   plain timeouts with `Timeout::new`.
+- Authenticated SNMPv3 exchanges keep waiting for a verified reply after a
+  correlated unauthenticated unknown-user or wrong-digest Report. Read
+  `RejectionReason::UnverifiedUnknownUserName` or `UnverifiedWrongDigest` from
+  timeout rejection evidence for these credential hints. The unauthenticated
+  time-correction opt-in applies only to time-window Reports and permits one
+  corrected send per exchange. Further unauthenticated time-window Reports
+  leave the corrected request open for a verified reply.
+- `ReportStatus::UnknownContext` and `ReportStatus::UnknownPduHandler` now
+  identify `snmpUnknownContexts.0` and `snmpUnknownPDUHandlers.0` Reports.
+  Update matches that used `ReportStatus::Other` for these OIDs.
 - Ordinary SNMPv3 discovery failures use `Error::SharedOperation` for the
   initiator and every waiter that receives the published outcome. The shared
   source retains original I/O details, response metadata and rejection

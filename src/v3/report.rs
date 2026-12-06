@@ -21,7 +21,11 @@ pub enum ReportStatus {
     WrongDigest { counter: u32 },
     /// Scoped-PDU decryption failed.
     DecryptionError { counter: u32 },
-    /// A non-USM or otherwise unrecognized Report status.
+    /// No application is registered to handle the scoped PDU.
+    UnknownPduHandler { counter: u32 },
+    /// The scoped context is unknown.
+    UnknownContext { counter: u32 },
+    /// An unrecognized Report status.
     Other { oid: Oid, value: Value },
 }
 
@@ -44,6 +48,10 @@ impl std::fmt::Display for ReportStatus {
             Self::DecryptionError { counter } => {
                 write!(f, "decryption error (counter {counter})")
             }
+            Self::UnknownPduHandler { counter } => {
+                write!(f, "unknown PDU handler (counter {counter})")
+            }
+            Self::UnknownContext { counter } => write!(f, "unknown context (counter {counter})"),
             Self::Other { oid, .. } => write!(f, "unrecognized Report status {oid}"),
         }
     }
@@ -57,8 +65,8 @@ pub struct MalformedReport;
 /// Classify an SNMPv3 Report PDU after security processing and message correlation.
 ///
 /// A valid Report has zero error status/index and exactly one varbind. Standard
-/// USM report objects must carry a `Counter32`; unknown report objects preserve
-/// their value in [`ReportStatus::Other`].
+/// Report objects recognized by this classifier must carry a `Counter32`.
+/// Unknown report objects preserve their value in [`ReportStatus::Other`].
 pub fn classify_report(pdu: &Pdu) -> Result<ReportStatus, MalformedReport> {
     if pdu.pdu_type() != PduType::Report || pdu.error_fields() != Some((0, 0)) {
         return Err(MalformedReport);
@@ -90,6 +98,14 @@ pub fn classify_report(pdu: &Pdu) -> Result<ReportStatus, MalformedReport> {
         })
     } else if varbind.oid == report_oids::decryption_errors() {
         Some(ReportStatus::DecryptionError {
+            counter: counter32(&varbind.value)?,
+        })
+    } else if varbind.oid == report_oids::unknown_pdu_handlers() {
+        Some(ReportStatus::UnknownPduHandler {
+            counter: counter32(&varbind.value)?,
+        })
+    } else if varbind.oid == report_oids::unknown_contexts() {
+        Some(ReportStatus::UnknownContext {
             counter: counter32(&varbind.value)?,
         })
     } else {
@@ -125,7 +141,7 @@ mod tests {
     }
 
     #[test]
-    fn classifies_every_standard_usm_status() {
+    fn classifies_each_recognized_standard_status() {
         let cases = [
             (
                 report_oids::unsupported_sec_levels(),
@@ -151,19 +167,31 @@ mod tests {
                 report_oids::decryption_errors(),
                 ReportStatus::DecryptionError { counter: 7 },
             ),
+            (
+                report_oids::unknown_pdu_handlers(),
+                ReportStatus::UnknownPduHandler { counter: 7 },
+            ),
+            (
+                report_oids::unknown_contexts(),
+                ReportStatus::UnknownContext { counter: 7 },
+            ),
         ];
 
         for (oid, expected) in cases {
             assert_eq!(
-                classify_report(&report(oid, Value::Counter32(7))),
+                classify_report(&report(oid.clone(), Value::Counter32(7))),
                 Ok(expected)
+            );
+            assert_eq!(
+                classify_report(&report(oid, Value::Integer(7))),
+                Err(MalformedReport)
             );
         }
     }
 
     #[test]
     fn preserves_unknown_report_status() {
-        let oid = oid!(1, 3, 6, 1, 6, 3, 12, 1, 5, 0);
+        let oid = oid!(1, 3, 6, 1, 6, 3, 12, 1, 5, 1);
         assert_eq!(
             classify_report(&report(oid.clone(), Value::Integer(9))),
             Ok(ReportStatus::Other {
@@ -199,8 +227,5 @@ mod tests {
             Value::Counter32(2),
         ));
         assert_eq!(classify_report(&multiple), Err(MalformedReport));
-
-        let wrong_type = report(report_oids::not_in_time_windows(), Value::Integer(1));
-        assert_eq!(classify_report(&wrong_type), Err(MalformedReport));
     }
 }

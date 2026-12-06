@@ -133,7 +133,7 @@ pub fn validate_engine_id(engine_id: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// USM statistics OIDs used in Report PDUs.
+/// Statistics OIDs used in Report PDUs.
 pub mod report_oids {
     use crate::Oid;
     use crate::oid;
@@ -172,6 +172,18 @@ pub mod report_oids {
     #[must_use]
     pub fn decryption_errors() -> Oid {
         oid!(1, 3, 6, 1, 6, 3, 15, 1, 1, 6, 0)
+    }
+
+    /// 1.3.6.1.6.3.11.2.1.3.0 - snmpUnknownPDUHandlers
+    #[must_use]
+    pub fn unknown_pdu_handlers() -> Oid {
+        oid!(1, 3, 6, 1, 6, 3, 11, 2, 1, 3, 0)
+    }
+
+    /// 1.3.6.1.6.3.12.1.5.0 - snmpUnknownContexts
+    #[must_use]
+    pub fn unknown_contexts() -> Oid {
+        oid!(1, 3, 6, 1, 6, 3, 12, 1, 5, 0)
     }
 }
 

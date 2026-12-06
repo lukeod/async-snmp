@@ -51,6 +51,7 @@ impl Drop for DiscoveryLeaderGuard {
 
 struct EncodedV3Request {
     data: Bytes,
+    request_id: i32,
     authoritative_engine_id: Bytes,
     context_engine_id: Bytes,
     context_name: Bytes,
@@ -107,6 +108,7 @@ struct ValidatedV3Response {
     usm: UsmSecurityParams,
     received_level: SecurityLevel,
     scoped_pdu: ScopedPdu,
+    report: Option<ReportStatus>,
     authenticated_generation: Option<Arc<()>>,
     decode_anomalies: Vec<crate::DecodeAnomaly>,
 }
@@ -855,12 +857,13 @@ impl<T: RequestTransport> Client<T> {
         Ok(EncodedV3Request {
             authoritative_engine_id: engine.state.engine_id().clone(),
             data: Bytes::from(data),
+            request_id: pdu.request_id,
             context_engine_id: context_engine_id.clone(),
             context_name: context_name.clone(),
         })
     }
 
-    /// Apply the received USM identity, capability, and authentication policy.
+    /// Check USM identity, capability, and authentication at the received level.
     ///
     /// The cached localized keys are valid only for the configured security
     /// name and discovered authoritative engine. Bind the received parameters
@@ -904,11 +907,6 @@ impl<T: RequestTransport> Client<T> {
         let generation = Arc::clone(&engine.generation);
 
         if !received_level.requires_auth() {
-            if security.security_level().requires_auth()
-                && !self.inner.config.allow_unauthenticated_v3_time_correction
-            {
-                return Err(reject(RejectionReason::SecurityLevelMismatch));
-            }
             return Ok(generation);
         }
 
@@ -1068,13 +1066,13 @@ impl<T: RequestTransport> Client<T> {
         packet: crate::ReceivedPacket,
         msg_ids: &BTreeSet<i32>,
         request: &EncodedV3Request,
-        expected_pdu_id: i32,
         expected_level: SecurityLevel,
+        allow_unauthenticated_time_correction: bool,
         rejections: &mut Rejections,
     ) -> Result<Candidate<ValidatedV3Response>> {
         let (response_data, info, prepared) = packet.into_prepared();
         let source = info.peer_addr();
-        let mut context = CandidateContext::new(info, Some(expected_pdu_id));
+        let mut context = CandidateContext::new(info, Some(request.request_id));
         let inspect = || {
             let mut prepared = prepared.filter(|p| p.matches(&response_data));
             let decoded = self.decode_candidate_envelope(
@@ -1170,13 +1168,35 @@ impl<T: RequestTransport> Client<T> {
                 return Err(reject(RejectionReason::UnexpectedMessageId));
             }
 
-            // RFC 3412 §7.2 step 12 correlates ordinary Responses to the
-            // request's USM authority and scoped context after USM processing.
-            if scoped_pdu.pdu.pdu_type() == PduType::Report {
-                if classify_report(&scoped_pdu.pdu).is_err() {
-                    return Err(reject(RejectionReason::InvalidReport));
+            let unauthenticated = !received_level.requires_auth() && expected_level.requires_auth();
+            let report = if scoped_pdu.pdu.pdu_type() == PduType::Report {
+                let status = classify_report(&scoped_pdu.pdu)
+                    .map_err(|_| reject(RejectionReason::InvalidReport))?;
+                if unauthenticated {
+                    // Reports use the outer msgID for correlation (RFC 3412
+                    // §7.2 steps 10–11). Also bind the USM authority to this
+                    // request in case discovery has replaced the live engine.
+                    if usm.engine_id != request.authoritative_engine_id {
+                        return Err(reject(RejectionReason::AuthoritativeEngineMismatch));
+                    }
+                    match status {
+                        ReportStatus::UnknownUserName { counter } => {
+                            return Err(reject(RejectionReason::UnverifiedUnknownUserName {
+                                counter,
+                            }));
+                        }
+                        ReportStatus::WrongDigest { counter } => {
+                            return Err(reject(RejectionReason::UnverifiedWrongDigest { counter }));
+                        }
+                        ReportStatus::NotInTimeWindow { .. }
+                            if allow_unauthenticated_time_correction => {}
+                        _ => return Err(reject(RejectionReason::SecurityLevelMismatch)),
+                    }
                 }
+                Some(status)
             } else {
+                // RFC 3412 §7.2 step 12 also correlates ordinary Responses
+                // to the request's USM authority, context and security level.
                 if received_level != expected_level {
                     return Err(reject(RejectionReason::SecurityLevelMismatch));
                 }
@@ -1186,16 +1206,18 @@ impl<T: RequestTransport> Client<T> {
                 if scoped_pdu.pdu.pdu_type() != PduType::Response {
                     return Err(reject(RejectionReason::UnexpectedPduType));
                 }
-                if scoped_pdu.pdu.request_id != expected_pdu_id {
+                if scoped_pdu.pdu.request_id != request.request_id {
                     return Err(reject(RejectionReason::UnexpectedRequestId));
                 }
-            }
+                None
+            };
 
             Ok(ValidatedV3Response {
                 info,
                 usm,
                 received_level,
                 scoped_pdu,
+                report,
                 authenticated_generation: received_level
                     .requires_auth()
                     .then_some(validated_generation),
@@ -1278,6 +1300,8 @@ impl<T: RequestTransport> Client<T> {
         };
         let mut timeout_retries = 0;
         let mut correction_used = false;
+        let allow_unauthenticated_time_correction =
+            self.inner.config.allow_unauthenticated_v3_time_correction;
         let mut packet_local_engine_time = None;
         let mut pdu = pdu;
         // Retransmissions retain prior msgIDs and transport admission for the
@@ -1363,8 +1387,8 @@ impl<T: RequestTransport> Client<T> {
                             packet,
                             &window.msg_ids,
                             &request,
-                            pdu.request_id,
                             security_level,
+                            allow_unauthenticated_time_correction && !correction_used,
                             &mut rejections,
                         )
                     },
@@ -1449,19 +1473,7 @@ impl<T: RequestTransport> Client<T> {
                         }
                     }
 
-                    // Report action begins only after USM processing and exact
-                    // outer-msgID correlation. Strict classification prevents
-                    // an OID hidden in a malformed/multi-status Report from
-                    // triggering a corrected send.
-                    if scoped_pdu.pdu.pdu_type() == PduType::Report {
-                        let status = classify_report(&scoped_pdu.pdu).map_err(|_| {
-                            Error::MalformedResponse {
-                                target: self.peer_addr(),
-                            }
-                            .boxed()
-                            .with_prior_response_metadata(&exchange_metadata)
-                        })?;
-
+                    if let Some(status) = validated.report {
                         exchange_metadata.append(message_metadata);
 
                         if matches!(status, ReportStatus::NotInTimeWindow { .. })
@@ -1483,17 +1495,14 @@ impl<T: RequestTransport> Client<T> {
                         if matches!(status, ReportStatus::NotInTimeWindow { .. })
                             && received_level == SecurityLevel::NoAuthNoPriv
                             && security_level.requires_auth()
-                            && self.inner.config.allow_unauthenticated_v3_time_correction
-                            && response_usm.auth_params.is_empty()
-                            && response_usm.priv_params.is_empty()
-                            && !correction_used
                         {
                             // Compatibility for devices that violate RFC 3414
                             // Step 7(a) by returning this Report without HMAC.
                             // Identity, username, source policy, msgID, and exact
-                            // Report shape have all been checked. The untrusted
-                            // tuple is consumed by one authenticated packet and
-                            // is never installed into live or cache state.
+                            // Report shape and correction availability have all
+                            // been checked. The untrusted tuple is consumed by
+                            // one authenticated packet and is never installed
+                            // into live or cache state.
                             correction_used = true;
                             packet_local_engine_time = Some(PacketLocalEngineTime {
                                 engine_id: response_usm.engine_id.clone(),
@@ -1506,10 +1515,8 @@ impl<T: RequestTransport> Client<T> {
                             continue;
                         }
 
-                        // Credential failures, unknown statuses, disabled or
-                        // repeated unauthenticated time Reports, and repeated
-                        // authenticated time Reports are typed terminal
-                        // protocol outcomes, never timeouts.
+                        // Accepted Reports that cannot trigger correction
+                        // become typed terminal protocol outcomes.
                         return Err(Error::Report {
                             target: self.peer_addr(),
                             status: Box::new(status),
@@ -1656,8 +1663,8 @@ impl<T: RequestTransport> Client<T> {
             }
         }
 
-        // Only transport timeouts reach loop exhaustion. Reports always take a
-        // protocol transition or return their typed terminal outcome.
+        // Accepted Reports take a protocol transition or return their typed
+        // terminal outcome. Rejected Reports can appear in timeout evidence.
         let elapsed = start.elapsed();
         Span::current().record("snmp.elapsed_ms", elapsed.as_millis() as u64);
         let (request_id, message_id) = last_handoff.unzip();
@@ -1908,8 +1915,8 @@ mod tests {
                         packet,
                         &BTreeSet::from([9]),
                         &request,
-                        42,
                         SecurityLevel::AuthPriv,
+                        false,
                         &mut rejections,
                     )
                     .unwrap()

@@ -434,12 +434,10 @@ async fn v3_command_role_reports_unregistered_engine_and_pdu_type_after_usm() {
         assert!(scoped.context_name.is_empty());
         assert_eq!(scoped.pdu.request_id(), request_id);
         assert_eq!(decoded.msg_id(), 71);
+        assert_eq!(scoped.pdu.varbinds()[0].oid, pdu_handler_oid);
         assert_eq!(
             async_snmp::v3::classify_report(&scoped.pdu).unwrap(),
-            async_snmp::v3::ReportStatus::Other {
-                oid: pdu_handler_oid.clone(),
-                value: Value::Counter32(counter),
-            }
+            async_snmp::v3::ReportStatus::UnknownPduHandler { counter }
         );
     }
 
@@ -549,12 +547,10 @@ async fn named_context_existence_precedes_vacm_and_set_preflight() {
             .value;
         let scoped = decoded.scoped_pdu().unwrap();
         assert_eq!(scoped.context_name, name);
+        assert_eq!(scoped.pdu.varbinds()[0].oid, unknown_oid);
         assert_eq!(
             async_snmp::v3::classify_report(&scoped.pdu).unwrap(),
-            async_snmp::v3::ReportStatus::Other {
-                oid: unknown_oid.clone(),
-                value: Value::Counter32(counter)
-            }
+            async_snmp::v3::ReportStatus::UnknownContext { counter }
         );
     }
     let name = Bytes::from_static(b"tenants/undeclared");
@@ -610,10 +606,7 @@ async fn named_context_existence_precedes_vacm_and_set_preflight() {
     assert_eq!(scoped.pdu.request_id(), request_id);
     assert_eq!(
         async_snmp::v3::classify_report(&scoped.pdu).unwrap(),
-        async_snmp::v3::ReportStatus::Other {
-            oid: oid!(1, 3, 6, 1, 6, 3, 11, 2, 1, 3, 0),
-            value: Value::Counter32(1),
-        }
+        async_snmp::v3::ReportStatus::UnknownPduHandler { counter: 1 }
     );
     assert_eq!(state.gets.load(Ordering::SeqCst), 0);
     let reply = processor

@@ -213,13 +213,13 @@ impl DispatchFailure {
         let (counter, oid, context_name) = match self {
             Self::UnknownPduHandler => (
                 &engine.inner.snmp_unknown_pdu_handlers,
-                crate::oid!(1, 3, 6, 1, 6, 3, 11, 2, 1, 3, 0),
+                super::report_oids::unknown_pdu_handlers(),
                 Bytes::new(),
             ),
             #[cfg(feature = "agent")]
             Self::UnknownContext => (
                 &engine.inner.snmp_unknown_contexts,
-                crate::oid!(1, 3, 6, 1, 6, 3, 12, 1, 5, 0),
+                super::report_oids::unknown_contexts(),
                 inbound.scoped_pdu.context_name.clone(),
             ),
         };

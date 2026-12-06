@@ -338,7 +338,11 @@
 //! correlate. Stable request-id reuse is a deliberate RFC 3414 Section 11.1
 //! interoperability deviation. One authenticated time-window Report may cause
 //! a corrected request with fresh message and PDU IDs independently of timeout
-//! retry policy. Other or repeated Reports are terminal.
+//! retry policy. In an authenticated exchange, correlated unauthenticated
+//! unknown-user and wrong-digest Reports can appear in timeout diagnostics as
+//! [`RejectionReason::UnverifiedUnknownUserName`] or
+//! [`RejectionReason::UnverifiedWrongDigest`]. The request stays open for a
+//! verified reply, and these Reports have no effect on USM state or retry policy.
 //!
 //! [`EngineCache`] maps target addresses to discovered identities while sharing
 //! trusted time by authoritative engine ID. Cache TTL expiry affects future
