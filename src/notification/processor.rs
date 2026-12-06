@@ -233,6 +233,32 @@ pub enum NotificationProcessResult {
     RemoteNotInTimeWindow,
 }
 
+pub(super) struct NotificationOutcome {
+    pub(super) result: NotificationProcessResult,
+    pub(super) request_id: Option<i32>,
+    pub(super) message_id: Option<i32>,
+}
+
+impl NotificationOutcome {
+    fn with_reply_ids(
+        result: NotificationProcessResult,
+        request_id: Option<i32>,
+        message_id: Option<i32>,
+    ) -> Self {
+        Self {
+            result,
+            request_id,
+            message_id,
+        }
+    }
+}
+
+impl From<NotificationProcessResult> for NotificationOutcome {
+    fn from(result: NotificationProcessResult) -> Self {
+        Self::with_reply_ids(result, None, None)
+    }
+}
+
 /// Why the receiver filtered an input before notification delivery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -256,7 +282,7 @@ fn reject_notification(
     request_id: Option<i32>,
     message_id: Option<i32>,
     reason: NotificationRejection,
-) -> NotificationProcessResult {
+) -> NotificationOutcome {
     if reason == NotificationRejection::PolicyPanicked {
         tracing::error!(target: "async_snmp::notification", stage = "admission", ?reason, peer = %info.peer_addr(), transport = ?info.transport(), request_id, message_id, "notification admission policy panicked");
     } else {
@@ -266,7 +292,7 @@ fn reject_notification(
         };
         tracing::debug!(target: "async_snmp::notification", stage, ?reason, peer = %info.peer_addr(), transport = ?info.transport(), request_id, message_id, "notification rejected");
     }
-    NotificationProcessResult::Rejected(reason)
+    NotificationProcessResult::Rejected(reason).into()
 }
 
 /// One accepted notification and its original complete-message metadata.
@@ -559,6 +585,14 @@ impl NotificationProcessor {
     /// Send Reports and `tooBig` replies from the result on the incoming route.
     /// An accepted Inform carries an [`InformResponse`] for deferred encoding.
     pub fn process(&self, input: ProcessingInput) -> Result<NotificationProcessResult> {
+        self.process_with_reply_ids(input)
+            .map(|outcome| outcome.result)
+    }
+
+    pub(super) fn process_with_reply_ids(
+        &self,
+        input: ProcessingInput,
+    ) -> Result<NotificationOutcome> {
         let info = input.info();
         let trace_data =
             tracing::enabled!(target: "async_snmp::notification", tracing::Level::DEBUG)
@@ -584,7 +618,7 @@ impl NotificationProcessor {
         identity: NotificationWireIdentity,
         response: Option<InformResponse>,
         failed_reply_ids: &mut Option<(Option<i32>, Option<i32>)>,
-    ) -> Result<NotificationProcessResult> {
+    ) -> Result<NotificationOutcome> {
         if let Some(policy) = &self.inner.admission_policy {
             let pdu_class = if response.is_some() {
                 NotificationPduClass::Inform
@@ -621,23 +655,28 @@ impl NotificationProcessor {
                     ));
                 })?
         {
-            return Ok(NotificationProcessResult::InformTooBig { response });
+            return Ok(NotificationOutcome::with_reply_ids(
+                NotificationProcessResult::InformTooBig { response },
+                identity.request_id,
+                identity.v3.as_ref().map(|v3| v3.msg_id),
+            ));
         }
-        Ok(NotificationProcessResult::Accepted(Box::new(
-            ProcessedNotification {
+        Ok(
+            NotificationProcessResult::Accepted(Box::new(ProcessedNotification {
                 notification,
                 receive_info: info,
                 wire_identity: identity,
                 inform_response: response,
-            },
-        )))
+            }))
+            .into(),
+        )
     }
 
     fn process_inner(
         &self,
         input: ProcessingInput,
         failed_reply_ids: &mut Option<(Option<i32>, Option<i32>)>,
-    ) -> Result<NotificationProcessResult> {
+    ) -> Result<NotificationOutcome> {
         let version =
             crate::message::peek_version(input.bytes().clone(), input.info().peer_addr())?;
         if version == Version::V3 {
@@ -652,7 +691,11 @@ impl NotificationProcessor {
                     message_id,
                 } => {
                     tracing::debug!(target: "async_snmp::notification", stage = "security", reason = ?failure, peer = %info.peer_addr(), transport = ?info.transport(), request_id, message_id, "notification security validation failed");
-                    Ok(NotificationProcessResult::UsmFailed { failure, report })
+                    Ok(NotificationOutcome::with_reply_ids(
+                        NotificationProcessResult::UsmFailed { failure, report },
+                        request_id,
+                        Some(message_id),
+                    ))
                 }
                 V3Inbound::ReportConstructionFailed {
                     cause,
@@ -667,7 +710,7 @@ impl NotificationProcessor {
                     message_id,
                 } => {
                     tracing::debug!(target: "async_snmp::notification", stage = "security", reason = "remote_not_in_time_window", peer = %info.peer_addr(), transport = ?info.transport(), request_id, message_id, "notification security validation failed");
-                    Ok(NotificationProcessResult::RemoteNotInTimeWindow)
+                    Ok(NotificationProcessResult::RemoteNotInTimeWindow.into())
                 }
                 V3Inbound::Ignored => Ok(reject_notification(
                     info,
@@ -713,7 +756,11 @@ impl NotificationProcessor {
                                     Some((Some(pdu.request_id), Some(inbound.global_data.msg_id)));
                             })?;
                         tracing::debug!(target: "async_snmp::notification", stage = "receiver", reason = "unknown_pdu_handler", peer = %info.peer_addr(), transport = ?info.transport(), request_id = pdu.request_id, message_id = inbound.global_data.msg_id, "notification rejected");
-                        return Ok(NotificationProcessResult::UnknownPduHandler { report });
+                        return Ok(NotificationOutcome::with_reply_ids(
+                            NotificationProcessResult::UnknownPduHandler { report },
+                            Some(pdu.request_id),
+                            Some(inbound.global_data.msg_id),
+                        ));
                     }
                     let (uptime, trap_oid, varbinds) =
                         extract_notification_varbinds(pdu, self.inner.varbind_validation)?;

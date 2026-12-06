@@ -6082,6 +6082,122 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn protocol_reply_send_failures_log_available_wire_ids() {
+        use crate::message::{MsgFlags, MsgGlobalData, ScopedPdu, V3Message};
+        use crate::pdu::Pdu;
+        use crate::v3::UsmSecurityParams;
+
+        let engine_id = Bytes::from_static(b"reply-failure-engine");
+        let foreign_engine = Bytes::from_static(b"foreign-reply-engine");
+        let user = Bytes::from_static(b"informuser");
+        let receiver = NotificationReceiver::builder()
+            .bind("127.0.0.1:0")
+            .authoritative_engine(AuthoritativeEngine::for_test(engine_id.clone(), 1))
+            .usm_user(user.clone(), Ok)
+            .unwrap()
+            .admit_all_notifications()
+            .max_message_size(256)
+            .spawn()
+            .await
+            .unwrap();
+        let role = receiver.processor();
+        let header = |msg_id, level| {
+            MsgGlobalData::new(
+                msg_id,
+                crate::UDP_RECEIVE_LIMITS.advertised(),
+                MsgFlags::new(level, true),
+            )
+            .unwrap()
+        };
+        let usm = |engine: Bytes| UsmSecurityParams::new(engine, 1, 0, user.clone()).unwrap();
+        let plaintext = |engine: Bytes, msg_id, pdu| {
+            let scoped = ScopedPdu::new(engine.clone(), Bytes::new(), pdu);
+            let params = usm(engine).encode().unwrap();
+            V3Message::new(header(msg_id, SecurityLevel::NoAuthNoPriv), params, scoped)
+                .unwrap()
+                .encode()
+                .unwrap()
+        };
+        let oversized = Pdu::inform_request(
+            67,
+            0,
+            &oids::cold_start(),
+            vec![VarBind::new(
+                oid!(1, 3, 6, 1, 4, 1, 99999, 1),
+                crate::Value::OctetString(Bytes::from(vec![0x44; 512])),
+            )],
+        );
+        let opaque_usm = usm(foreign_engine.clone())
+            .with_auth_placeholder(12)
+            .unwrap()
+            .with_priv_params(Bytes::from_static(&[0; 8]))
+            .unwrap()
+            .encode()
+            .unwrap();
+        let opaque = V3Message::new_with_opaque_encrypted_scoped_pdu(
+            header(84, SecurityLevel::AuthPriv),
+            opaque_usm,
+            Bytes::from_static(&[0; 16]),
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+        let cases = [
+            (build_oversized_v2c_inform(b"public"), Some(1), None),
+            (
+                plaintext(engine_id.clone(), 81, oversized),
+                Some(67),
+                Some(81),
+            ),
+            (
+                plaintext(engine_id, 82, Pdu::get_request(68, &[])),
+                Some(68),
+                Some(82),
+            ),
+            (
+                plaintext(foreign_engine, 83, Pdu::get_request(69, &[])),
+                Some(69),
+                Some(83),
+            ),
+            (opaque, None, Some(84)),
+        ];
+
+        let (log, _guard) = crate::util::capture_traces();
+        let source = "127.0.0.1:9999".parse().unwrap();
+        for (wire, _, _) in &cases {
+            role.inner
+                .response_send_errors
+                .lock()
+                .unwrap()
+                .push_back(std::io::ErrorKind::BrokenPipe.into());
+            let message = role.test_message(wire.clone(), source, None);
+            assert!(matches!(
+                role.process(message).await,
+                lifecycle::NotificationDisposition::Rejected
+            ));
+        }
+        let output = std::fs::read_to_string(log.path()).unwrap();
+        let failures: Vec<_> = output
+            .lines()
+            .filter(|line| line.contains("notification reply failed"))
+            .collect();
+        assert_eq!(failures.len(), cases.len(), "{output}");
+        for (failure, (_, request_id, message_id)) in failures.iter().zip(cases) {
+            for (field, id) in [("request_id", request_id), ("message_id", message_id)] {
+                let prefix = format!("{field}=");
+                let traced = failure
+                    .split_whitespace()
+                    .find_map(|part| part.strip_prefix(&prefix));
+                assert_eq!(
+                    traced.map(|part| part.parse::<i32>().unwrap()),
+                    id,
+                    "{failure}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn v2c_inform_preflight_sizes_original_error_index() {
         use crate::ber::{EncodeBuf, tag};
         use crate::message::CommunityMessage;
