@@ -802,9 +802,8 @@ impl Value {
     /// `SNMPv1` doesn't support Counter64 natively. net-snmp encodes 64-bit
     /// counters inside Opaque for `SNMPv1` compatibility using extension tag
     /// (0x9f) + counter64 type (0x76) + length + big-endian bytes.
-    /// Payloads from one through eight bytes are accepted without enforcing a
-    /// minimal integer representation, but the declared payload must consume
-    /// the complete Opaque value.
+    /// The payload must consume the complete Opaque value. It may contain
+    /// one through eight bytes, or nine bytes with a leading zero sign byte.
     ///
     /// # Examples
     ///
@@ -873,9 +872,8 @@ impl Value {
     /// Extract unsigned 64-bit integer from Opaque value (net-snmp extension).
     ///
     /// Uses extension tag (0x9f) + u64 type (0x7b) + length + big-endian bytes.
-    /// Payloads from one through eight bytes are accepted without enforcing a
-    /// minimal integer representation, but the declared payload must consume
-    /// the complete Opaque value.
+    /// The payload must consume the complete Opaque value. It may contain
+    /// one through eight bytes, or nine bytes with a leading zero sign byte.
     ///
     /// # Examples
     ///
@@ -904,10 +902,14 @@ impl Value {
                 && data[1] == expected_type =>
             {
                 let len = data[2] as usize;
-                if data.len() != 3 + len || len == 0 || len > 8 {
+                if data.len() != 3 + len {
                     return None;
                 }
-                let bytes = &data[3..3 + len];
+                let bytes = match len {
+                    1..=8 => &data[3..],
+                    9 if data[3] == 0 => &data[4..],
+                    _ => return None,
+                };
                 let mut value: u64 = 0;
                 for &byte in bytes {
                     value = (value << 8) | u64::from(byte);
@@ -2329,6 +2331,34 @@ mod tests {
             0x9f, 0x7b, 0x08, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
         ]);
         assert_eq!(Value::Opaque(max).as_opaque_u64(), Some(u64::MAX));
+    }
+
+    #[test]
+    fn opaque_unsigned_accessors_validate_nine_byte_payloads() {
+        for (tag, accessor) in [
+            (
+                0x76,
+                Value::as_opaque_counter64 as fn(&Value) -> Option<u64>,
+            ),
+            (0x7b, Value::as_opaque_u64),
+        ] {
+            for expected in [i64::MAX as u64, 1 << 63, (1 << 63) + 42, u64::MAX] {
+                let mut data = vec![0x9f, tag, 9, 0];
+                data.extend_from_slice(&expected.to_be_bytes());
+                assert_eq!(accessor(&Value::Opaque(Bytes::from(data))), Some(expected));
+            }
+
+            for (declared_len, payload) in [
+                (9, &[0; 8][..]),   // truncated
+                (9, &[0; 10][..]),  // trailing byte
+                (10, &[0; 10][..]), // oversized
+                (9, &[1; 9][..]),   // nonzero ninth byte
+            ] {
+                let mut data = vec![0x9f, tag, declared_len];
+                data.extend_from_slice(payload);
+                assert_eq!(accessor(&Value::Opaque(Bytes::from(data))), None);
+            }
+        }
     }
 
     #[test]
