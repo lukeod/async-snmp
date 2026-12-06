@@ -867,11 +867,11 @@ impl super::Agent {
     ///
     /// V1 trap sinks receive a converted v1 trap (RFC 3584 Section 3.2).
     /// The agent uses the sink's local IPv4 address for `agent-addr` and copies
-    /// a supplied `snmpTrapAddress.0` as a varbind. A wildcard UDP sink
-    /// targeting IPv4 does a best-effort lookup of the ordinary route on a
-    /// separate socket and sends on its original endpoint.
-    /// Socket-specific routing options can affect the actual source. If no IPv4
-    /// address is available, the field is `0.0.0.0`.
+    /// a supplied `snmpTrapAddress.0` as a varbind. Library-bound wildcard UDP
+    /// sockets perform a best-effort route lookup. See
+    /// [`UdpEndpointBuilder::from_socket`](crate::UdpEndpointBuilder::from_socket)
+    /// for source selection on adopted sockets. If no IPv4 address is available,
+    /// the field is `0.0.0.0`.
     /// For a V3 sink, this Agent is authoritative and sends its persisted
     /// engine ID with the current boots/time tuple.
     ///

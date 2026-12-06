@@ -1294,8 +1294,11 @@ impl<T: RequestTransport> Client<T> {
     /// For V1 clients: constructs a `TrapV1` PDU. The `trap_oid` is reverse-mapped
     /// to v1 `generic_trap/specific_trap/enterprise` fields per RFC 3584 Section 3.2.
     /// The transport selects the local IPv4 address for `agent_addr` or uses
-    /// `0.0.0.0` if unavailable. Built-in wildcard UDP performs a best-effort
-    /// route lookup. A supplied `snmpTrapAddress.0` is copied as a varbind.
+    /// `0.0.0.0` if unavailable. Library-bound wildcard UDP sockets perform a
+    /// best-effort route lookup. See
+    /// [`UdpEndpointBuilder::from_socket`](crate::UdpEndpointBuilder::from_socket)
+    /// for source selection on adopted sockets. A supplied `snmpTrapAddress.0`
+    /// is copied as a varbind.
     /// Use [`send_v1_trap`](Self::send_v1_trap) for explicit control over v1 fields.
     ///
     /// For V2c/V3 clients: constructs a `TrapV2` PDU with the mandatory sysUpTime.0

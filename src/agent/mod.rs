@@ -1502,9 +1502,13 @@ impl AgentBuilder {
                 })
                 .await?;
             listeners.push(
-                crate::transport::ListenerSource::udp_socket(socket)
-                    .prepare(tcp.clone())
-                    .await?,
+                crate::ListenerSource::Udp(
+                    crate::UdpEndpoint::builder()
+                        .with_library_bound_socket(socket)
+                        .max_message_size(crate::MAX_UDP_PAYLOAD),
+                )
+                .prepare(tcp.clone())
+                .await?,
             );
         } else {
             for source in config.listeners.drain(..) {

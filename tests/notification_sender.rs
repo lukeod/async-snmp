@@ -1167,14 +1167,14 @@ async fn agent_multiple_sinks() {
 }
 
 #[tokio::test]
-async fn agent_v1_trap_to_sink() {
+async fn agent_v1_trap_to_sink_from_wildcard_bind() {
     use async_snmp::pdu::GenericTrap;
 
     let mut receiver = NotificationReceiver::spawn("127.0.0.1:0").await.unwrap();
     let recv_addr = receiver.bound_addresses()[0].local_addr;
 
     let agent = Agent::builder()
-        .bind("127.0.0.1:0")
+        .bind("0.0.0.0:0")
         .community(b"public")
         .notification_sink(
             NotificationSinkId::new("v1").unwrap(),
@@ -1194,14 +1194,18 @@ async fn agent_v1_trap_to_sink() {
     let notification = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
         .await
         .expect("timeout waiting for v1 agent trap")
-        .unwrap()
-        .notification;
+        .unwrap();
+    assert_eq!(
+        notification.receive_info.peer_addr().ip(),
+        std::net::Ipv4Addr::LOCALHOST
+    );
 
-    match notification {
+    match notification.notification {
         Notification::TrapV1 {
             community, trap, ..
         } => {
             assert!(community.matches(b"public"));
+            assert_eq!(trap.agent_addr(), std::net::Ipv4Addr::LOCALHOST.octets());
             assert_eq!(trap.generic_trap(), GenericTrap::WarmStart);
             assert_eq!(trap.time_stamp(), 1000);
         }

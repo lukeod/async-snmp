@@ -387,6 +387,14 @@ impl UdpResponder {
         drop(self.socket.lock().unwrap().take());
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn ipv4_multicast_source(&self) -> Option<Ipv4Addr> {
+        let socket = self.socket.lock().unwrap();
+        socket2::SockRef::from(socket.as_ref()?)
+            .multicast_if_v4()
+            .ok()
+    }
+
     #[cfg(test)]
     pub(crate) fn test_socket<T>(&self, inspect: impl FnOnce(&UdpSocket) -> T) -> T {
         inspect(self.socket.lock().unwrap().as_ref().unwrap())

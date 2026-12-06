@@ -60,9 +60,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `NotificationPdu::to_v1_trap` takes `TrapV1Address::Originator(local_ipv4)`
   or `TrapV1Address::Proxy`. Proxy translation reads `snmpTrapAddress.0` or
   uses `0.0.0.0`. High-level client and agent senders use the selected local
-  IPv4 address and preserve `snmpTrapAddress.0` as a varbind. Wildcard UDP
-  senders look up the route to their target. Use `Client::send_v1_trap` with a
-  `TrapV1Notification` to set explicit header fields.
+  IPv4 address and preserve `snmpTrapAddress.0` as a varbind. Library-bound
+  UDP sockets with wildcard or multicast binds look up the route to their
+  target. On Linux and Android, an adopted socket with either bind uses its
+  explicit IPv4 multicast source for multicast targets. Other adopted
+  wildcard or multicast cases use `0.0.0.0`. Use
+  `Client::send_v1_trap` with a `TrapV1Notification` to set explicit header
+  fields.
 
 - `DecodeErrorKind::LengthTooLong` is removed. Match `InvalidLength` for the
   reserved `0xff` length lead octet and `IntegerOverflow` for lengths that
