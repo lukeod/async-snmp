@@ -1022,7 +1022,7 @@ impl<T: RequestTransport> Client<T> {
         // meaningful at this layer.
         let elapsed = start.elapsed();
         Span::current().record("snmp.elapsed_ms", elapsed.as_millis() as u64);
-        tracing::debug!(target: "async_snmp::client", { request_id, peer = %self.peer_addr(), ?elapsed, retries }, "request timed out");
+        tracing::debug!(target: "async_snmp::client", { request_id, target = %self.peer_addr(), ?elapsed, retries }, "request timed out");
         Err(rejections.timeout(self.peer_addr(), elapsed, retries))
     }
 
@@ -1070,7 +1070,7 @@ impl<T: RequestTransport> Client<T> {
     ///
     /// Compatible mode preserves every returned binding and describes empty,
     /// excess, or renamed responses in `anomalies`.
-    #[instrument(skip(self), err, fields(snmp.target = %self.peer_addr(), snmp.oid = %oid))]
+    #[instrument(skip(self), fields(snmp.target = %self.peer_addr(), snmp.oid = %oid))]
     pub async fn get(&self, oid: &Oid) -> Result<FixedCardinalityResponse> {
         let request_id = self.next_request_id();
         let pdu = RequestPdu::get(
@@ -1113,7 +1113,7 @@ impl<T: RequestTransport> Client<T> {
     /// # Ok(())
     /// # }
     /// ```
-    #[instrument(skip(self, oids), err, fields(snmp.target = %self.peer_addr(), snmp.oid_count = oids.len()))]
+    #[instrument(skip(self, oids), fields(snmp.target = %self.peer_addr(), snmp.oid_count = oids.len()))]
     pub async fn get_many(&self, oids: &[Oid]) -> Result<FixedCardinalityResponse>
     where
         T: 'static,
@@ -1150,7 +1150,7 @@ impl<T: RequestTransport> Client<T> {
     }
 
     /// GETNEXT for a single OID.
-    #[instrument(skip(self), err, fields(snmp.target = %self.peer_addr(), snmp.oid = %oid))]
+    #[instrument(skip(self), fields(snmp.target = %self.peer_addr(), snmp.oid = %oid))]
     pub async fn get_next(&self, oid: &Oid) -> Result<FixedCardinalityResponse> {
         let request_id = self.next_request_id();
         let pdu = RequestPdu::get_next(
@@ -1193,7 +1193,7 @@ impl<T: RequestTransport> Client<T> {
     /// # Ok(())
     /// # }
     /// ```
-    #[instrument(skip(self, oids), err, fields(snmp.target = %self.peer_addr(), snmp.oid_count = oids.len()))]
+    #[instrument(skip(self, oids), fields(snmp.target = %self.peer_addr(), snmp.oid_count = oids.len()))]
     pub async fn get_next_many(&self, oids: &[Oid]) -> Result<FixedCardinalityResponse>
     where
         T: 'static,
@@ -1213,7 +1213,7 @@ impl<T: RequestTransport> Client<T> {
     }
 
     /// SET a single OID.
-    #[instrument(skip(self, value), err, fields(snmp.target = %self.peer_addr(), snmp.oid = %oid))]
+    #[instrument(skip(self, value), fields(snmp.target = %self.peer_addr(), snmp.oid = %oid))]
     pub async fn set(&self, oid: &Oid, value: Value) -> Result<FixedCardinalityResponse> {
         let request_id = self.next_request_id();
         let requested = [(oid.clone(), value)];
@@ -1254,7 +1254,7 @@ impl<T: RequestTransport> Client<T> {
     /// # Ok(())
     /// # }
     /// ```
-    #[instrument(skip(self, varbinds), err, fields(snmp.target = %self.peer_addr(), snmp.oid_count = varbinds.len()))]
+    #[instrument(skip(self, varbinds), fields(snmp.target = %self.peer_addr(), snmp.oid_count = varbinds.len()))]
     pub async fn set_many(&self, varbinds: &[(Oid, Value)]) -> Result<FixedCardinalityResponse> {
         if varbinds.is_empty() {
             return Ok(FixedCardinalityResponse::empty(
@@ -1534,7 +1534,7 @@ impl<T: RequestTransport> Client<T> {
     /// # Ok(())
     /// # }
     /// ```
-    #[instrument(skip(self, oids), err, fields(
+    #[instrument(skip(self, oids), fields(
         snmp.target = %self.peer_addr(),
         snmp.oid_count = oids.len(),
         snmp.non_repeaters = non_repeaters,
@@ -1892,6 +1892,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn exchange_deadline_caps_retry_backoff_and_late_wakeup() {
+        let (log, _guard) = crate::util::capture_traces();
         let budget = Duration::from_secs(5);
         // Cover a delay capped at the deadline and one that finished earlier
         // but whose exchange was not polled again until the deadline.
@@ -1924,6 +1925,9 @@ mod tests {
             assert_eq!(tokio::time::Instant::now() - started, budget);
             assert_eq!(calls.load(Ordering::Relaxed), 1);
         }
+        let output = std::fs::read_to_string(log.path()).unwrap();
+        assert!(output.contains("request timed out"));
+        assert!(!output.lines().any(|line| line.starts_with("ERROR")));
     }
 
     #[test]

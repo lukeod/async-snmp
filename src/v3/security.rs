@@ -795,7 +795,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             process(&context, &engine, wire(b"remote-one", 800)),
-            V3Inbound::RemoteNotInTimeWindow
+            V3Inbound::RemoteNotInTimeWindow { .. }
         ));
         assert!(matches!(
             process(&independent, &engine, wire(b"remote-one", 800)),
@@ -871,7 +871,7 @@ mod tests {
         ));
         assert!(matches!(
             process(&context, &engine, wire(b"remote-one", 800)),
-            V3Inbound::RemoteNotInTimeWindow
+            V3Inbound::RemoteNotInTimeWindow { .. }
         ));
         context.replace_users([other()]).unwrap();
         context.replace_users([first(), other()]).unwrap();

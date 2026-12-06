@@ -1,5 +1,6 @@
 //! Agent execution and network ownership, separate from retained mutation work.
 use super::*;
+use crate::error::SafeError;
 use crate::transport::ingress::InboundWork;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -396,17 +397,27 @@ impl AgentRunner {
         requests.spawn(phase, async move {
             let InboundWork { message, _admission, _session, _buffers } = work;
             let request = async {
+                let info = message.info;
+                let trace_data = tracing::enabled!(target: "async_snmp::agent", tracing::Level::DEBUG)
+                    .then(|| message.bytes.clone());
                 let (input, reply) = match message.into_processing() {
                     Ok(parts) => parts,
                     Err(error) => {
-                        tracing::debug!(%error, "agent input rejected");
+                        log_command_failure(info, trace_data, &error);
                         return;
                     }
                 };
                 match processor.handle_processing_input_with_lifecycle(input, lifecycle).await {
-                    Ok(Some(response)) => { let _ = processor.send_response(response.bytes, &reply).await; },
+                    Ok(Some(response)) => match response.encoded {
+                        Ok((bytes, outcome)) => {
+                            if let Err(error) = processor.send_response(bytes, &reply).await {
+                                log_reply_failure(info, "send", response.request_id, response.message_id, outcome.as_ref(), &error);
+                            }
+                        }
+                        Err(error) => log_reply_failure(info, "construction", response.request_id, response.message_id, None, &error),
+                    },
                     Ok(None) => {},
-                    Err(error) => tracing::debug!(%error, "agent request rejected"),
+                    Err(error) => log_command_failure(info, trace_data, &error),
                 }
             };
             tokio::pin!(request);
@@ -417,8 +428,48 @@ impl AgentRunner {
     }
 }
 
+fn log_reply_failure(
+    info: crate::ReceivedMessageInfo,
+    stage: &'static str,
+    request_id: Option<i32>,
+    message_id: Option<i32>,
+    outcome: Option<&crate::SetOutcome>,
+    error: &Error,
+) {
+    let (request_id, message_id, outcome, cause) = match error {
+        Error::SetReply(reply) => (
+            Some(reply.request_id()),
+            reply.message_id(),
+            Some(reply.outcome()),
+            reply.cause(),
+        ),
+        _ => (request_id, message_id, outcome, error),
+    };
+    tracing::debug!(target: "async_snmp::agent", stage, cause = %SafeError(cause), set_outcome = outcome.map(tracing::field::display), peer = %info.peer_addr(), transport = ?info.transport(), request_id, message_id, "command reply failed");
+}
+
+fn log_command_failure(info: crate::ReceivedMessageInfo, data: Option<Bytes>, error: &Error) {
+    if let Error::SetReply(_) = error {
+        log_reply_failure(info, "construction", None, None, None, error);
+    } else if let Some(data) = data {
+        let (request_id, message_id) = match error {
+            Error::SetFailed {
+                request_id,
+                message_id,
+                ..
+            } => (Some(*request_id), *message_id),
+            _ => crate::transport::diagnostic_ids(&data),
+        };
+        tracing::debug!(target: "async_snmp::agent", stage = "processing", reason = %SafeError(error), peer = %info.peer_addr(), transport = ?info.transport(), request_id, message_id, "agent request rejected");
+    }
+}
+
 fn log_request_result(result: Option<std::result::Result<(), JoinError>>) {
     if let Some(Err(error)) = result {
-        tracing::debug!(%error, "agent request task terminated");
+        if error.is_panic() {
+            tracing::error!(target: "async_snmp::agent", "agent request task panicked");
+        } else {
+            tracing::trace!(target: "async_snmp::agent", "agent request task cancelled");
+        }
     }
 }

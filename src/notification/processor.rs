@@ -214,7 +214,7 @@ pub enum NotificationProcessResult {
         response: Option<Bytes>,
     },
     /// The input was filtered by notification processing or the admission policy.
-    Rejected,
+    Rejected(NotificationRejection),
     /// MPD found no application registered for the SNMPv3 PDU.
     UnknownPduHandler {
         /// An encoded Report when the PDU class and response size permit one.
@@ -231,6 +231,42 @@ pub enum NotificationProcessResult {
     },
     /// Remote-authoritative timeliness failure; no counter or Report is emitted.
     RemoteNotInTimeWindow,
+}
+
+/// Why the receiver filtered an input before notification delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NotificationRejection {
+    /// The admission policy denied the notification.
+    PolicyDenied,
+    /// The admission policy returned an error.
+    PolicyError,
+    /// The admission policy panicked.
+    PolicyPanicked,
+    /// The community is outside the configured community policy.
+    CommunityMismatch,
+    /// The input does not belong to the notification receiver's role.
+    OutsideRole,
+    /// A confirmed notification selected an authority other than the receiver.
+    WrongAuthoritativeEngine,
+}
+
+fn reject_notification(
+    info: crate::ReceivedMessageInfo,
+    request_id: Option<i32>,
+    message_id: Option<i32>,
+    reason: NotificationRejection,
+) -> NotificationProcessResult {
+    if reason == NotificationRejection::PolicyPanicked {
+        tracing::error!(target: "async_snmp::notification", stage = "admission", ?reason, peer = %info.peer_addr(), transport = ?info.transport(), request_id, message_id, "notification admission policy panicked");
+    } else {
+        let stage = match reason {
+            NotificationRejection::PolicyDenied | NotificationRejection::PolicyError => "admission",
+            _ => "receiver",
+        };
+        tracing::debug!(target: "async_snmp::notification", stage, ?reason, peer = %info.peer_addr(), transport = ?info.transport(), request_id, message_id, "notification rejected");
+    }
+    NotificationProcessResult::Rejected(reason)
 }
 
 /// One accepted notification and its original complete-message metadata.
@@ -523,8 +559,21 @@ impl NotificationProcessor {
     /// Send Reports and `tooBig` replies from the result on the incoming route.
     /// An accepted Inform carries an [`InformResponse`] for deferred encoding.
     pub fn process(&self, input: ProcessingInput) -> Result<NotificationProcessResult> {
-        let result = self.process_inner(input);
+        let info = input.info();
+        let trace_data =
+            tracing::enabled!(target: "async_snmp::notification", tracing::Level::DEBUG)
+                .then(|| input.bytes().clone());
+        let mut failed_reply_ids = None;
+        let result = self.process_inner(input, &mut failed_reply_ids);
         self.inner.local_engine.count_asn_parse_error(&result);
+        if let Err(error) = &result {
+            if let Some((request_id, message_id)) = failed_reply_ids {
+                tracing::debug!(target: "async_snmp::notification", stage = "reply_construction", reason = %crate::error::SafeError(error), peer = %info.peer_addr(), transport = ?info.transport(), request_id, message_id, "notification reply failed");
+            } else if let Some(data) = trace_data {
+                let (request_id, message_id) = crate::transport::diagnostic_ids(&data);
+                tracing::debug!(target: "async_snmp::notification", stage = "processing", reason = %crate::error::SafeError(error), peer = %info.peer_addr(), transport = ?info.transport(), request_id, message_id, "notification rejected");
+            }
+        }
         result
     }
 
@@ -534,6 +583,7 @@ impl NotificationProcessor {
         info: crate::ReceivedMessageInfo,
         identity: NotificationWireIdentity,
         response: Option<InformResponse>,
+        failed_reply_ids: &mut Option<(Option<i32>, Option<i32>)>,
     ) -> Result<NotificationProcessResult> {
         if let Some(policy) = &self.inner.admission_policy {
             let pdu_class = if response.is_some() {
@@ -543,25 +593,33 @@ impl NotificationProcessor {
             };
             let admission =
                 NotificationAdmissionInfo::new(info, &notification, &identity, pdu_class);
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let reason = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 policy.evaluate(&admission)
             })) {
-                Ok(Ok(NotificationAdmissionDecision::Admit)) => {}
+                Ok(Ok(NotificationAdmissionDecision::Admit)) => None,
                 Ok(Ok(NotificationAdmissionDecision::Reject)) => {
-                    return Ok(NotificationProcessResult::Rejected);
+                    Some(NotificationRejection::PolicyDenied)
                 }
-                Ok(Err(error)) => {
-                    tracing::error!(target: "async_snmp::notification", source = %info.peer_addr(), %error, "notification admission policy failed; rejected notification");
-                    return Ok(NotificationProcessResult::Rejected);
-                }
-                Err(_) => {
-                    tracing::error!(target: "async_snmp::notification", source = %info.peer_addr(), "notification admission policy panicked; rejected notification");
-                    return Ok(NotificationProcessResult::Rejected);
-                }
+                Ok(Err(_)) => Some(NotificationRejection::PolicyError),
+                Err(_) => Some(NotificationRejection::PolicyPanicked),
+            };
+            if let Some(reason) = reason {
+                return Ok(reject_notification(
+                    info,
+                    identity.request_id,
+                    identity.v3.as_ref().map(|v3| v3.msg_id),
+                    reason,
+                ));
             }
         }
         if let Some(inform) = &response
-            && let InformResponseSize::Oversized(response) = inform.preflight()?
+            && let InformResponseSize::Oversized(response) =
+                inform.preflight().inspect_err(|_| {
+                    *failed_reply_ids = Some((
+                        identity.request_id,
+                        identity.v3.as_ref().map(|v3| v3.msg_id),
+                    ));
+                })?
         {
             return Ok(NotificationProcessResult::InformTooBig { response });
         }
@@ -575,40 +633,86 @@ impl NotificationProcessor {
         )))
     }
 
-    fn process_inner(&self, input: ProcessingInput) -> Result<NotificationProcessResult> {
+    fn process_inner(
+        &self,
+        input: ProcessingInput,
+        failed_reply_ids: &mut Option<(Option<i32>, Option<i32>)>,
+    ) -> Result<NotificationProcessResult> {
         let version =
             crate::message::peek_version(input.bytes().clone(), input.info().peer_addr())?;
         if version == Version::V3 {
             let info = input.info();
             let limits = input.limits();
+            let wire = input.bytes().clone();
             return match self.v3_inbound(input)? {
-                V3Inbound::Failed { failure, report } => {
+                V3Inbound::Failed {
+                    failure,
+                    report,
+                    request_id,
+                    message_id,
+                } => {
+                    tracing::debug!(target: "async_snmp::notification", stage = "security", reason = ?failure, peer = %info.peer_addr(), transport = ?info.transport(), request_id, message_id, "notification security validation failed");
                     Ok(NotificationProcessResult::UsmFailed { failure, report })
                 }
-                V3Inbound::RemoteNotInTimeWindow => {
+                V3Inbound::ReportConstructionFailed {
+                    cause,
+                    request_id,
+                    message_id,
+                } => {
+                    *failed_reply_ids = Some((request_id, Some(message_id)));
+                    Err(cause)
+                }
+                V3Inbound::RemoteNotInTimeWindow {
+                    request_id,
+                    message_id,
+                } => {
+                    tracing::debug!(target: "async_snmp::notification", stage = "security", reason = "remote_not_in_time_window", peer = %info.peer_addr(), transport = ?info.transport(), request_id, message_id, "notification security validation failed");
                     Ok(NotificationProcessResult::RemoteNotInTimeWindow)
                 }
-                V3Inbound::Ignored => Ok(NotificationProcessResult::Rejected),
+                V3Inbound::Ignored => Ok(reject_notification(
+                    info,
+                    None,
+                    crate::transport::diagnostic_ids(&wire).1,
+                    NotificationRejection::OutsideRole,
+                )),
                 V3Inbound::Message(inbound) => {
                     let scoped = &inbound.scoped_pdu;
                     let pdu = &scoped.pdu;
-                    if matches!(pdu.pdu_type(), PduType::Response | PduType::Report)
-                        || (pdu.is_confirmed()
-                            && inbound.usm_params.engine_id.as_ref()
-                                != self.inner.local_engine.engine_id())
+                    let rejection = if matches!(pdu.pdu_type(), PduType::Response | PduType::Report)
                     {
-                        return Ok(NotificationProcessResult::Rejected);
+                        Some(NotificationRejection::OutsideRole)
+                    } else if pdu.is_confirmed()
+                        && inbound.usm_params.engine_id.as_ref()
+                            != self.inner.local_engine.engine_id()
+                    {
+                        Some(NotificationRejection::WrongAuthoritativeEngine)
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = rejection {
+                        return Ok(reject_notification(
+                            info,
+                            Some(pdu.request_id),
+                            Some(inbound.global_data.msg_id),
+                            reason,
+                        ));
                     }
                     // Trap and Inform registrations accept any scoped engine
                     // and name, independently of the authoritative USM engine.
                     if !matches!(pdu.pdu_type(), PduType::TrapV2 | PduType::InformRequest) {
-                        let report = DispatchFailure::UnknownPduHandler.report(
-                            &self.inner.local_engine,
-                            &inbound,
-                            limits,
-                            self.inner.max_message_size,
-                            info.peer_addr(),
-                        )?;
+                        let report = DispatchFailure::UnknownPduHandler
+                            .report(
+                                &self.inner.local_engine,
+                                &inbound,
+                                limits,
+                                self.inner.max_message_size,
+                                info.peer_addr(),
+                            )
+                            .inspect_err(|_| {
+                                *failed_reply_ids =
+                                    Some((Some(pdu.request_id), Some(inbound.global_data.msg_id)));
+                            })?;
+                        tracing::debug!(target: "async_snmp::notification", stage = "receiver", reason = "unknown_pdu_handler", peer = %info.peer_addr(), transport = ?info.transport(), request_id = pdu.request_id, message_id = inbound.global_data.msg_id, "notification rejected");
                         return Ok(NotificationProcessResult::UnknownPduHandler { report });
                     }
                     let (uptime, trap_oid, varbinds) =
@@ -651,7 +755,13 @@ impl NotificationProcessor {
                     };
                     let response =
                         inform.then(|| self.response(info, limits, InformRequest::V3(inbound)));
-                    self.admit_notification(notification, info, identity, response)
+                    self.admit_notification(
+                        notification,
+                        info,
+                        identity,
+                        response,
+                        failed_reply_ids,
+                    )
                 }
             };
         }
@@ -669,7 +779,12 @@ impl NotificationProcessor {
             community.as_bytes(),
             crate::util::EmptyCommunityPolicy::Allow,
         ) {
-            return Ok(NotificationProcessResult::Rejected);
+            return Ok(reject_notification(
+                info,
+                pdu.standard().map(Pdu::request_id),
+                None,
+                NotificationRejection::CommunityMismatch,
+            ));
         }
         match pdu {
             CommunityPdu::TrapV1(trap) => self.admit_notification(
@@ -685,10 +800,16 @@ impl NotificationProcessor {
                     v3: None,
                 },
                 None,
+                failed_reply_ids,
             ),
             CommunityPdu::Standard(pdu) if version == Version::V2c => {
                 if !matches!(pdu.pdu_type(), PduType::TrapV2 | PduType::InformRequest) {
-                    return Ok(NotificationProcessResult::Rejected);
+                    return Ok(reject_notification(
+                        info,
+                        Some(pdu.request_id),
+                        None,
+                        NotificationRejection::OutsideRole,
+                    ));
                 }
                 let (uptime, trap_oid, varbinds) =
                     extract_notification_varbinds(&pdu, self.inner.varbind_validation)?;
@@ -725,9 +846,15 @@ impl NotificationProcessor {
                         v3: None,
                     },
                     response,
+                    failed_reply_ids,
                 )
             }
-            _ => Ok(NotificationProcessResult::Rejected),
+            CommunityPdu::Standard(pdu) => Ok(reject_notification(
+                info,
+                Some(pdu.request_id),
+                None,
+                NotificationRejection::OutsideRole,
+            )),
         }
     }
 

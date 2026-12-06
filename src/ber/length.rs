@@ -238,7 +238,7 @@ pub(crate) fn decode_length_with_origin(
 ) -> Result<(usize, usize)> {
     decode_length_field(data).map_err(|(relative_offset, kind)| {
         let offset = base_offset.saturating_add(relative_offset);
-        tracing::debug!(target: "async_snmp::ber", { snmp.offset = %offset, %kind }, "invalid BER length");
+        tracing::trace!(target: "async_snmp::ber", { snmp.offset = %offset, %kind }, "invalid BER length");
         let mut error = DecodeError::with_origin(origin, offset, kind);
         error.peer = target;
         Error::Decode(error).boxed()

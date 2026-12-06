@@ -228,21 +228,27 @@ fn community_policy_and_filter_rejection_produce_no_response_capability() {
         .unwrap()
         .encode()
         .unwrap();
-    for processor in [
-        NotificationProcessor::builder()
-            .community("private")
-            .build()
-            .unwrap(),
-        NotificationProcessor::builder()
-            .admission_policy(|_| async_snmp::NotificationAdmissionDecision::Reject)
-            .build()
-            .unwrap(),
+    for (processor, expected) in [
+        (
+            NotificationProcessor::builder()
+                .community("private")
+                .build()
+                .unwrap(),
+            async_snmp::NotificationRejection::CommunityMismatch,
+        ),
+        (
+            NotificationProcessor::builder()
+                .admission_policy(|_| async_snmp::NotificationAdmissionDecision::Reject)
+                .build()
+                .unwrap(),
+            async_snmp::NotificationRejection::PolicyDenied,
+        ),
     ] {
         assert!(matches!(
             processor
                 .process(input(wire.clone(), ProcessingLimits::UDP, false))
                 .unwrap(),
-            NotificationProcessResult::Rejected
+            NotificationProcessResult::Rejected(reason) if reason == expected
         ));
     }
 }

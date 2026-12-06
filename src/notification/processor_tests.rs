@@ -50,6 +50,81 @@ fn ordinary_bytes(pending: InformResponse) -> Bytes {
     bytes
 }
 
+#[test]
+fn socketless_notification_rejections_have_safe_decision_events() {
+    let (log, _guard) = crate::util::capture_traces();
+    let inform = CommunityMessage::v2c("notification-community-secret", pdu(Version::V2c))
+        .unwrap()
+        .encode()
+        .unwrap();
+    let other = CommunityMessage::v2c(
+        "notification-community-secret",
+        crate::Pdu::get_request(43, &[]),
+    )
+    .unwrap()
+    .encode()
+    .unwrap();
+    let denied = NotificationProcessor::builder()
+        .admission_policy(|_| NotificationAdmissionDecision::Reject)
+        .build()
+        .unwrap();
+    let errored = NotificationProcessor::builder()
+        .try_admission_policy(|_: &NotificationAdmissionInfo<'_>| {
+            Err(NotificationAdmissionError::new(
+                "notification-policy-secret",
+            ))
+        })
+        .build()
+        .unwrap();
+    let panicked = NotificationProcessor::builder()
+        .admission_policy(|_| panic!("notification-panic-secret"))
+        .build()
+        .unwrap();
+    let mismatch = NotificationProcessor::builder()
+        .community("configured")
+        .build()
+        .unwrap();
+    let outside = NotificationProcessor::builder().build().unwrap();
+    for (processor, wire, expected) in [
+        (denied, inform.clone(), NotificationRejection::PolicyDenied),
+        (errored, inform.clone(), NotificationRejection::PolicyError),
+        (
+            panicked,
+            inform.clone(),
+            NotificationRejection::PolicyPanicked,
+        ),
+        (mismatch, inform, NotificationRejection::CommunityMismatch),
+        (outside, other, NotificationRejection::OutsideRole),
+    ] {
+        assert!(
+            matches!(processor.process(input(wire, ProcessingLimits::UDP)).unwrap(), NotificationProcessResult::Rejected(reason) if reason == expected)
+        );
+    }
+    let output = std::fs::read_to_string(log.path()).unwrap();
+    for (reason, level, request_id) in [
+        ("PolicyDenied", "DEBUG", "request_id=42"),
+        ("PolicyError", "DEBUG", "request_id=42"),
+        ("PolicyPanicked", "ERROR", "request_id=42"),
+        ("CommunityMismatch", "DEBUG", "request_id=42"),
+        ("OutsideRole", "DEBUG", "request_id=43"),
+    ] {
+        let lines: Vec<_> = output
+            .lines()
+            .filter(|line| line.contains(reason))
+            .collect();
+        let [event] = lines.as_slice() else {
+            panic!("expected one event for {reason}")
+        };
+        assert!(event.contains(level));
+        assert!(event.contains(request_id));
+        assert!(event.contains("transport=Udp"));
+        assert!(event.contains("peer=127.0.0.1:40000"));
+    }
+    assert!(!output.contains("notification-community-secret"));
+    assert!(!output.contains("notification-policy-secret"));
+    assert!(!output.contains("notification-panic-secret"));
+}
+
 fn wire_no_auth(id: &[u8], user: &str) -> Bytes {
     let usm = UsmSecurityParams::new(
         Bytes::copy_from_slice(id),
@@ -79,10 +154,20 @@ fn signed_input(
     security: &crate::UsmConfig,
     des: Option<&DesSaltState>,
 ) -> ProcessingInput {
+    signed_input_for_pdu(local, security, des, &pdu(Version::V3))
+}
+
+#[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
+fn signed_input_for_pdu(
+    local: &LocalEngine,
+    security: &crate::UsmConfig,
+    des: Option<&DesSaltState>,
+    pdu: &crate::Pdu,
+) -> ProcessingInput {
     let (boots, time) = local.current_boots_time().unwrap();
     let keys = security.derive_keys(local.engine_id()).unwrap();
     let encoded = crate::v3::encode::encode_v3_message(
-        &pdu(Version::V3),
+        pdu,
         77,
         local.engine_id(),
         boots,
@@ -97,6 +182,137 @@ fn signed_input(
     )
     .unwrap();
     input(Bytes::from(encoded), ProcessingLimits::UDP)
+}
+
+#[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
+fn assert_reply_construction_failure_trace(output: &str, reason: &str) {
+    let mut failures = output
+        .lines()
+        .filter(|line| line.contains("notification reply failed"));
+    let event = failures
+        .next()
+        .expect("expected a reply construction event");
+    assert!(
+        failures.next().is_none(),
+        "duplicate reply failures: {output}"
+    );
+    for field in [
+        "DEBUG",
+        "stage=\"reply_construction\"",
+        reason,
+        "message_id=77",
+        "request_id=42",
+        "peer=127.0.0.1:40000",
+        "transport=Udp",
+    ] {
+        assert!(event.contains(field), "missing {field}: {event}");
+    }
+    assert!(!output.contains("notification rejected"));
+    assert!(!output.contains("report-user-secret"));
+}
+
+#[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
+fn encrypted_processor(
+    local: &LocalEngine,
+    key_engine_id: &[u8],
+    protocol: crate::PrivProtocol,
+) -> (NotificationProcessor, crate::UsmConfig) {
+    let security = crate::UsmConfig::new("report-user-secret")
+        .auth_priv(
+            crate::AuthProtocol::Sha256,
+            b"report-auth-password",
+            protocol,
+            b"report-privacy-password",
+        )
+        .unwrap();
+    let keys = security
+        .provision_localized_keys(key_engine_id.to_vec())
+        .unwrap();
+    let processor = NotificationProcessor::builder()
+        .local_engine(local.clone())
+        .security_context(
+            UsmSecurityContext::new([UsmUserEntry::localized(security.username().clone(), keys)])
+                .unwrap(),
+        )
+        .admit_all_notifications()
+        .build()
+        .unwrap();
+    (processor, security)
+}
+
+#[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
+#[test]
+fn encrypted_usm_report_construction_failure_retains_ids_and_persistence_error() {
+    let sender = engine();
+    let authoritative =
+        AuthoritativeEngine::with_rollover_persistence_failure_for_test("report-receiver-engine");
+    authoritative.set_elapsed_for_test(0);
+    let receiver = LocalEngine::new(authoritative.clone()).unwrap();
+    let (processor, security) =
+        encrypted_processor(&receiver, sender.engine_id(), crate::PrivProtocol::Aes128);
+    let request = signed_input_for_pdu(&sender, &security, None, &crate::Pdu::get_request(42, &[]));
+    authoritative.set_elapsed_for_test(u64::from(crate::v3::MAX_ENGINE_TIME) + 1);
+    let (log, _guard) = crate::util::capture_traces();
+    let error = processor.process(request).unwrap_err();
+    let persistence = error.authoritative_engine_persistence().unwrap();
+    assert_eq!(
+        persistence.persistence_source().to_string(),
+        "storage unavailable"
+    );
+    assert_eq!(receiver.usm_stats().unknown_engine_ids, 1);
+    let output = std::fs::read_to_string(log.path()).unwrap();
+    assert_reply_construction_failure_trace(&output, "authoritative_engine_persistence");
+    assert!(!output.contains("storage unavailable"));
+}
+
+#[cfg(feature = "crypto-rustcrypto")]
+#[test]
+fn encrypted_mpd_report_construction_failure_retains_ids_and_encoding_error() {
+    let local = engine();
+    let (processor, security) =
+        encrypted_processor(&local, local.engine_id(), crate::PrivProtocol::Des);
+    let sender_salt = DesSaltState::install(|_| Ok::<_, Infallible>(())).unwrap();
+    let request = signed_input_for_pdu(
+        &local,
+        &security,
+        Some(&sender_salt),
+        &crate::Pdu::get_request(42, &[]),
+    );
+    let (log, _guard) = crate::util::capture_traces();
+    let error = processor.process(request).unwrap_err();
+    assert!(
+        matches!(*error, Error::Config(ref cause) if cause.contains("durable DES sender state"))
+    );
+    assert_eq!(local.snmp_unknown_pdu_handlers(), 1);
+    let output = std::fs::read_to_string(log.path()).unwrap();
+    assert_reply_construction_failure_trace(&output, "configuration");
+    assert!(!output.contains("durable DES sender state"));
+}
+
+#[cfg(feature = "crypto-rustcrypto")]
+#[test]
+fn encrypted_inform_too_big_construction_failure_retains_ids_and_encoding_error() {
+    let local = engine();
+    let (processor, security) = encrypted_processor(&local, local.engine_id(), PrivProtocol::Des);
+    let sender_salt = DesSaltState::install(|_| Ok::<_, Infallible>(())).unwrap();
+    let mut inform = pdu(Version::V3);
+    inform.varbinds.push(crate::VarBind::new(
+        oid!(1, 3, 6, 1, 4, 1, 9999, 1, 0),
+        crate::Value::OctetString(Bytes::from(vec![0; 1024])),
+    ));
+    let wire = signed_input_for_pdu(&local, &security, Some(&sender_salt), &inform);
+    let limits = ProcessingLimits::new(crate::UDP_RECEIVE_LIMITS, 484).unwrap();
+    let request = input(wire.bytes().clone(), limits);
+    let (log, _guard) = crate::util::capture_traces();
+
+    let error = processor.process(request).unwrap_err();
+
+    assert!(
+        matches!(*error, Error::Config(ref cause) if cause.contains("durable DES sender state"))
+    );
+    let output = std::fs::read_to_string(log.path()).unwrap();
+    assert_reply_construction_failure_trace(&output, "configuration");
+    assert!(!output.contains("durable DES sender state"));
 }
 
 #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]

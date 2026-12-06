@@ -690,9 +690,9 @@ pub use notification::{
     NotificationAdmissionError, NotificationAdmissionInfo, NotificationAdmissionPolicy,
     NotificationAdmissionResult, NotificationControl, NotificationPduClass,
     NotificationProcessResult, NotificationProcessor, NotificationProcessorBuilder,
-    NotificationReceiver, NotificationReceiverBuilder, NotificationRunner, NotificationScope,
-    NotificationStatus, NotificationVarbindValidation, NotificationWireIdentity, PendingInformAck,
-    PreparedNotificationReceiver, ProcessedNotification, ReceivedNotification,
+    NotificationReceiver, NotificationReceiverBuilder, NotificationRejection, NotificationRunner,
+    NotificationScope, NotificationStatus, NotificationVarbindValidation, NotificationWireIdentity,
+    PendingInformAck, PreparedNotificationReceiver, ProcessedNotification, ReceivedNotification,
     RunningNotificationReceiver, V3NotificationWireIdentity, validate_notification_varbinds,
 };
 pub use oid::Oid;
@@ -702,7 +702,7 @@ pub use pdu::{
     TrapV1Pdu,
 };
 pub use transport::{
-    BoundListener, BuiltinTransport, Candidate, CommunityResponsePolicy,
+    BoundListener, BuiltinTransport, Candidate, CommunityResponsePolicy, CorrelationRejection,
     DEFAULT_OBSERVATION_CAPACITY, EndpointId, ListenerSource, MessageDisposition, ObservationEvent,
     ObservationReceiver, ObservationStats, PreparedTcpSession, PreparedUdpEndpoint,
     ProcessingInput, ProcessingLimits, ReceivedMessageInfo, ReceivedPacket, ReceptionId,

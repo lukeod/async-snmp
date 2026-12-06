@@ -5,8 +5,11 @@
 //! client candidates retain their exchange-specific validation. Failure never tries
 //! another credential context. Application roles on one endpoint share USM users.
 use super::{
-    CorrelationEnvelope, ReceivedMessage, RequestRegistration, TcpSessionSettings,
-    ingress::ApplicationIngress, udp_core::UdpCore,
+    CorrelationEnvelope, CorrelationRejection, MessageDisposition, ReceivedMessage,
+    RequestRegistration, TcpSessionSettings,
+    ingress::ApplicationIngress,
+    trace_correlation_rejection,
+    udp_core::{CandidateRegistration, UdpCore},
 };
 use crate::ber::Decoder;
 use crate::message::{RawMsgData, RawV3Message};
@@ -36,6 +39,32 @@ pub(crate) struct DispatchRoles {
     exchange_bytes: Arc<Semaphore>,
     peer_exchange_bytes: Arc<Mutex<HashMap<SocketAddr, Weak<Semaphore>>>>,
 }
+
+#[derive(Clone, Copy)]
+struct RejectedCorrelation {
+    version: Version,
+    wire_id: i32,
+    reason: CorrelationRejection,
+}
+
+impl RejectedCorrelation {
+    fn trace(
+        self,
+        info: crate::ReceivedMessageInfo,
+        routing: &'static str,
+        disposition: MessageDisposition,
+    ) {
+        trace_correlation_rejection(
+            info,
+            Some(self.version),
+            Some(self.wire_id),
+            self.reason,
+            routing,
+            disposition,
+        );
+    }
+}
+
 impl DispatchRoles {
     pub(crate) fn new(
         commands: Option<ApplicationIngress>,
@@ -114,6 +143,71 @@ impl DispatchRoles {
         peers.insert(peer, Arc::downgrade(&budget));
         Some(budget)
     }
+
+    fn response_candidate(
+        &self,
+        core: &UdpCore,
+        message: &ReceivedMessage,
+        envelope: Option<CorrelationEnvelope>,
+    ) -> (Option<CandidateRegistration>, Option<RejectedCorrelation>) {
+        if self.client_exchanges
+            && let Some(envelope) = envelope
+            && let Some(wire_id) = envelope.request_id(&message.bytes)
+        {
+            return match core.candidate_registration(
+                wire_id,
+                &message.bytes,
+                envelope,
+                message.info,
+            ) {
+                Ok(candidate) => (candidate, None),
+                Err(reason) => (
+                    None,
+                    Some(RejectedCorrelation {
+                        version: envelope.version,
+                        wire_id,
+                        reason,
+                    }),
+                ),
+            };
+        }
+        (None, None)
+    }
+
+    fn observe_unrouted_response(message: &ReceivedMessage, rejected: Option<RejectedCorrelation>) {
+        if let Some(rejected) = rejected {
+            let disposition = MessageDisposition::CorrelationRejected(rejected.reason);
+            rejected.trace(message.info, "discarded", disposition);
+            message.observe(disposition);
+        } else {
+            message.observe(MessageDisposition::Unmatched);
+        }
+    }
+
+    fn reject_client_conflict(message: &ReceivedMessage) {
+        let (request_id, message_id) = super::diagnostic_ids(&message.bytes);
+        let info = message.info;
+        let disposition = MessageDisposition::Rejected;
+        tracing::debug!(target: "async_snmp::transport", stage = "dispatch", reason = "client_credentials_conflict", routing = "discarded", ?disposition, peer = %info.peer_addr(), transport = ?info.transport(), request_id, message_id, "response correlation rejected");
+        message.observe(disposition);
+    }
+
+    fn notification_route(
+        &self,
+        class: Result<Option<PduType>>,
+        has_commands: bool,
+    ) -> Option<&crate::notification::NotificationRole> {
+        match class {
+            Ok(Some(PduType::TrapV1 | PduType::TrapV2 | PduType::InformRequest)) => {
+                self.notifications.as_ref()
+            }
+            Ok(Some(_)) if has_commands => None,
+            Ok(Some(_)) => self.notifications.as_ref(),
+            // Unresolved application security needs the combined local and
+            // remote authority rules. The message is offered to one role.
+            Err(_) | Ok(None) => self.notifications.as_ref().filter(|role| role.is_enabled()),
+        }
+    }
     pub(crate) fn dispatch(
         self: &Arc<Self>,
         mut message: ReceivedMessage,
@@ -142,14 +236,7 @@ impl DispatchRoles {
             }
             return;
         }
-        let registration = if self.client_exchanges {
-            envelope.and_then(|e| {
-                e.request_id(&message.bytes)
-                    .and_then(|id| core.candidate_registration(id, &message.bytes, e, message.info))
-            })
-        } else {
-            None
-        };
+        let (registration, rejected) = self.response_candidate(&core, &message, envelope);
         let candidate = registration.is_some();
         let slots = if candidate {
             &self.exchanges
@@ -162,6 +249,9 @@ impl DispatchRoles {
             &self.application_bytes
         };
         let Ok(slot) = slots.clone().try_acquire_owned() else {
+            if let Some(rejected) = rejected {
+                rejected.trace(message.info, "unselected", MessageDisposition::Overloaded);
+            }
             self.note_udp_overload(&message);
             return;
         };
@@ -169,6 +259,9 @@ impl DispatchRoles {
             .clone()
             .try_acquire_many_owned(message.bytes.len() as u32)
         else {
+            if let Some(rejected) = rejected {
+                rejected.trace(message.info, "unselected", MessageDisposition::Overloaded);
+            }
             self.note_udp_overload(&message);
             return;
         };
@@ -206,7 +299,7 @@ impl DispatchRoles {
                 .as_ref()
                 .is_some_and(|prepared| prepared.client_conflict)
             {
-                message.observe(super::MessageDisposition::Rejected);
+                Self::reject_client_conflict(&message);
                 return;
             }
             let is_response = matches!(class, Ok(Some(PduType::Response | PduType::Report)));
@@ -215,7 +308,7 @@ impl DispatchRoles {
                     core.deliver_candidate(registration, message.into_packet(), buffers);
                 } else {
                     core.note_discarded();
-                    message.observe(super::MessageDisposition::Unmatched);
+                    Self::observe_unrouted_response(&message, rejected);
                 }
                 return;
             }
@@ -251,41 +344,21 @@ impl DispatchRoles {
                 .commands
                 .as_ref()
                 .filter(|commands| commands.is_enabled());
-            match class {
-                Ok(Some(PduType::TrapV1 | PduType::TrapV2 | PduType::InformRequest)) => {
-                    if let Some(processor) = &roles.notifications {
-                        processor.process(message).await;
-                    } else if let Some(commands) = commands {
-                        commands.deliver_udp(message);
-                    } else {
-                        message.observe(super::MessageDisposition::Disabled);
-                    }
-                }
-                Ok(Some(_)) => {
-                    if let Some(commands) = commands {
-                        commands.deliver_udp(message);
-                    } else if let Some(processor) = &roles.notifications {
-                        processor.process(message).await;
-                    } else {
-                        message.observe(super::MessageDisposition::Disabled);
-                    }
-                }
-                // Unresolved application security needs the combined local /
-                // remote authority rules when notifications are registered.
-                // This is one selected context, with no second application try.
-                Err(_) | Ok(None) => {
-                    if let Some(processor) = roles
-                        .notifications
-                        .as_ref()
-                        .filter(|processor| processor.is_enabled())
-                    {
-                        processor.process(message).await;
-                    } else if let Some(commands) = commands {
-                        commands.deliver_udp(message);
-                    } else {
-                        message.observe(super::MessageDisposition::Disabled);
-                    }
-                }
+            let info = message.info;
+            let (routing, disposition) =
+                if let Some(processor) = roles.notification_route(class, commands.is_some()) {
+                    (
+                        "notifications",
+                        processor.process(message).await.message_disposition(),
+                    )
+                } else if let Some(commands) = commands {
+                    ("commands", commands.deliver_udp(message))
+                } else {
+                    message.observe(MessageDisposition::Disabled);
+                    ("unselected", MessageDisposition::Disabled)
+                };
+            if let Some(rejected) = rejected {
+                rejected.trace(info, routing, disposition);
             }
         });
     }
@@ -301,14 +374,7 @@ impl DispatchRoles {
         tasks: &mut JoinSet<()>,
     ) -> Result<()> {
         let envelope = CorrelationEnvelope::parse(&message.bytes);
-        let registration = if self.client_exchanges {
-            envelope.and_then(|e| {
-                e.request_id(&message.bytes)
-                    .and_then(|id| core.candidate_registration(id, &message.bytes, e, message.info))
-            })
-        } else {
-            None
-        };
+        let (registration, rejected) = self.response_candidate(&core, &message, envelope);
         let mut client_context = registration.is_some();
         let class = self.classify(
             &mut message,
@@ -324,7 +390,7 @@ impl DispatchRoles {
             .as_ref()
             .is_some_and(|prepared| prepared.client_conflict)
         {
-            message.observe(super::MessageDisposition::Rejected);
+            Self::reject_client_conflict(&message);
             return Ok(());
         }
         if matches!(class, Ok(Some(PduType::Response | PduType::Report)))
@@ -333,28 +399,30 @@ impl DispatchRoles {
             if let Some(registration) = registration {
                 core.deliver_candidate(registration, message.into_packet(), buffers);
             } else {
-                message.observe(super::MessageDisposition::Unmatched);
+                Self::observe_unrouted_response(&message, rejected);
             }
             return Ok(());
         }
         let commands = self.commands.as_ref().filter(|role| role.is_enabled());
-        let notification = match class {
-            Ok(Some(PduType::TrapV1 | PduType::TrapV2 | PduType::InformRequest)) => {
-                self.notifications.as_ref()
-            }
-            Ok(Some(_)) if commands.is_some() => None,
-            Ok(Some(_)) => self.notifications.as_ref(),
-            Err(_) | Ok(None) => self.notifications.as_ref().filter(|role| role.is_enabled()),
-        };
+        let notification = self.notification_route(class, commands.is_some());
         let observation = message.reply.observation().clone();
         let info = message.info;
         let target = message.info.peer_addr();
         let session = message.info.session_id();
+        let routing = if notification.is_some() {
+            "notifications"
+        } else if commands.is_some() {
+            "commands"
+        } else {
+            "unselected"
+        };
         let admit = async {
             if let Some(processor) = notification {
                 if !processor.is_enabled() {
                     message.observe(super::MessageDisposition::Disabled);
-                    return Ok::<(), Box<Error>>(());
+                    return Ok::<Option<MessageDisposition>, Box<Error>>(Some(
+                        MessageDisposition::Disabled,
+                    ));
                 }
                 let admission = async {
                     let slot = acquire_tcp(self.application.clone(), self.client_exchanges).await?;
@@ -363,26 +431,32 @@ impl DispatchRoles {
                     if let Some(work) = processor.admit_tcp(message, self.client_exchanges).await? {
                         tasks.spawn(async move {
                             let (_slot, _session_slot, _buffers) = (slot, session_slot, buffers);
-                            work.run().await;
+                            let disposition = work.run().await.message_disposition();
+                            if let Some(rejected) = rejected {
+                                rejected.trace(info, routing, disposition);
+                            }
                         });
+                        Ok::<Option<MessageDisposition>, Box<Error>>(None)
+                    } else {
+                        Ok(Some(MessageDisposition::Disabled))
                     }
-                    Ok::<(), Box<Error>>(())
                 };
                 tokio::select! { biased;
-                    () = processor.admission_closed() => { observation.disposition(info, super::MessageDisposition::Disabled); },
-                    result = admission => result?,
+                    () = processor.admission_closed() => { observation.disposition(info, MessageDisposition::Disabled); Ok(Some(MessageDisposition::Disabled)) },
+                    result = admission => result,
                 }
             } else if let Some(commands) = commands {
                 commands
                     .deliver_tcp(message, buffers, settings, self.client_exchanges)
-                    .await?;
+                    .await
+                    .map(Some)
             } else {
                 message.observe(super::MessageDisposition::Disabled);
+                Ok(Some(MessageDisposition::Disabled))
             }
-            Ok(())
         };
         let result = match tokio::time::timeout(settings.service.overload_timeout, admit).await {
-            Ok(Ok(())) => Ok(()),
+            Ok(Ok(disposition)) => Ok(disposition),
             Ok(Err(error)) => Err(Error::Network {
                 target,
                 source: std::io::Error::other(format!(
@@ -390,14 +464,21 @@ impl DispatchRoles {
                 )),
             }
             .boxed()),
-            Err(_) => Err(Error::Network {
-                target,
-                source: std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!("TCP session {session:?} admission overload deadline"),
-                ),
+            Err(_) => {
+                // This branch cancelled ingress before it could publish its
+                // outcome. Completed ingress errors report their own outcome.
+                if notification.is_none() && commands.is_some() {
+                    observation.disposition(info, MessageDisposition::Overloaded);
+                }
+                Err(Error::Network {
+                    target,
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("TCP session {session:?} admission overload deadline"),
+                    ),
+                }
+                .boxed())
             }
-            .boxed()),
         };
         if let Some(processor) = notification
             && result.is_err()
@@ -406,11 +487,22 @@ impl DispatchRoles {
             // disabled role does not make a shared session overloaded.
             if !processor.note_overload() {
                 observation.disposition(info, super::MessageDisposition::Disabled);
+                if let Some(rejected) = rejected {
+                    rejected.trace(info, routing, MessageDisposition::Disabled);
+                }
                 return Ok(());
             }
             observation.disposition(info, super::MessageDisposition::Overloaded);
         }
-        result
+        if let Some(rejected) = rejected
+            && let Some(disposition) = result
+                .as_ref()
+                .copied()
+                .unwrap_or(Some(MessageDisposition::Overloaded))
+        {
+            rejected.trace(info, routing, disposition);
+        }
+        result.map(|_| ())
     }
     fn classify(
         &self,

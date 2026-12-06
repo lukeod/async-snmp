@@ -301,6 +301,19 @@ mod usm_validation_tests {
 }
 
 #[cfg(test)]
+pub(crate) fn capture_traces() -> (tempfile::NamedTempFile, tracing::subscriber::DefaultGuard) {
+    let output = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(output.reopen().unwrap())
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    (output, guard)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

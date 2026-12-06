@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use async_snmp::DecodeConfig;
 use async_snmp::{
-    Auth, Candidate, Client, ClientConfig, CommunityResponsePolicy, CommunityVersion, Error, Oid,
-    RequestRegistration, RequestTransport, ResponseIdentity, Retry,
+    Auth, Candidate, Client, ClientConfig, CommunityResponsePolicy, CommunityVersion,
+    CorrelationRejection, Error, Oid, RequestRegistration, RequestTransport, ResponseIdentity,
+    Retry,
 };
 use bytes::Bytes;
 use tokio::sync::oneshot;
@@ -106,9 +107,10 @@ impl RequestTransport for ExternalTransport {
             if data.len() > self.receive_limits().accepted() {
                 continue;
             }
-            if registration.evaluate_response_identity(&data, source == self.inner.peer)
-                == ResponseIdentity::Reject
-            {
+            if matches!(
+                registration.evaluate_response_identity(&data, source == self.inner.peer),
+                ResponseIdentity::Reject(_)
+            ) {
                 self.inner
                     .identity_rejections
                     .fetch_add(1, Ordering::Relaxed);
@@ -243,10 +245,10 @@ impl RequestTransport for ImmediateResponseTransport {
             })?
             .map_err(|_| Error::Config("custom transport response closed".into()).boxed())?;
 
-        assert_ne!(
+        assert!(!matches!(
             registration.evaluate_response_identity(&data, source == self.inner.peer),
-            ResponseIdentity::Reject
-        );
+            ResponseIdentity::Reject(_)
+        ));
         let info = async_snmp::ReceivedMessageInfo::udp(
             self.inner.endpoint_id,
             self.local_addr(),
@@ -777,18 +779,18 @@ fn response_identity_covers_protocols_ids_and_malformed_envelopes() {
     );
     assert_eq!(
         v3.evaluate_response_identity(&v3_identity(12), true),
-        ResponseIdentity::Reject
+        ResponseIdentity::Reject(CorrelationRejection::IdentifierMismatch)
     );
     assert_eq!(
         v3.evaluate_response_identity(&v2c_response(11, b"public"), true),
-        ResponseIdentity::Reject
+        ResponseIdentity::Reject(CorrelationRejection::VersionMismatch)
     );
 
     // The apparent msgID is outside the zero-length msgGlobalData SEQUENCE.
     let malformed_v3 = [0x30, 0x08, 0x02, 0x01, 0x03, 0x30, 0x00, 0x02, 0x01, 0x0b];
     assert_eq!(
         v3.evaluate_response_identity(&malformed_v3, true),
-        ResponseIdentity::Reject
+        ResponseIdentity::Reject(CorrelationRejection::MissingIdentifier)
     );
 
     let v2c = RequestRegistration::community(
@@ -810,14 +812,14 @@ fn response_identity_covers_protocols_ids_and_malformed_envelopes() {
     );
     assert_eq!(
         v2c.evaluate_response_identity(&v2c_response(8, b"public"), true),
-        ResponseIdentity::Reject
+        ResponseIdentity::Reject(CorrelationRejection::IdentifierMismatch)
     );
 
     let mut v1_packet = v2c_response(7, b"public").to_vec();
     v1_packet[4] = 0;
     assert_eq!(
         v2c.evaluate_response_identity(&v1_packet, true),
-        ResponseIdentity::Reject
+        ResponseIdentity::Reject(CorrelationRejection::VersionMismatch)
     );
     let v1 = RequestRegistration::community(
         7,
@@ -838,7 +840,7 @@ fn response_identity_covers_protocols_ids_and_malformed_envelopes() {
     ];
     assert_eq!(
         v2c.evaluate_response_identity(&malformed_v2c, true),
-        ResponseIdentity::Reject
+        ResponseIdentity::Reject(CorrelationRejection::MissingIdentifier)
     );
 
     // Shallow correlation strips redundant sign octets before inspecting the
@@ -857,7 +859,7 @@ fn response_identity_covers_protocols_ids_and_malformed_envelopes() {
     overlong_id[17] = 1;
     assert_eq!(
         v2c.evaluate_response_identity(&overlong_id, true),
-        ResponseIdentity::Reject
+        ResponseIdentity::Reject(CorrelationRejection::MissingIdentifier)
     );
 }
 

@@ -2126,7 +2126,23 @@ async fn time_correction_resets_candidate_evidence_but_retains_reports() {
 async fn time_correction_at_deadline_keeps_evidence_if_corrected_attempt_never_starts() {
     let level = SecurityLevel::AuthNoPriv;
     let budget = Duration::from_millis(20);
+    // Keep callsite interest registration aware of multiple dispatchers when
+    // another test first reaches the timeout callsite without a subscriber.
+    let _inactive = tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::level_filters::LevelFilter::OFF)
+            .finish(),
+    );
     for correction_level in [level, SecurityLevel::NoAuthNoPriv] {
+        let log_output = tempfile::NamedTempFile::new().unwrap();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::DEBUG)
+                .with_writer(log_output.reopen().unwrap())
+                .finish(),
+        );
         let engine = engine_for(level);
         let reply_engine = engine.clone();
         let report_engine = engine.clone();
@@ -2199,6 +2215,17 @@ async fn time_correction_at_deadline_keeps_evidence_if_corrected_attempt_never_s
             summary.representative().message_id(),
             Some(requests[1].global_data.msg_id())
         );
+        let output = std::fs::read_to_string(log_output.path()).unwrap();
+        let timeout = output
+            .lines()
+            .find(|line| line.contains("request timed out"))
+            .expect("final timeout event");
+        let last = &requests[2];
+        assert!(timeout.contains(&format!(
+            "request_id={}",
+            last.scoped_pdu.as_ref().unwrap().pdu.request_id()
+        )));
+        assert!(timeout.contains(&format!("message_id={}", last.global_data.msg_id())));
     }
 }
 

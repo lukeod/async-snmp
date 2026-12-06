@@ -216,32 +216,23 @@ pub enum DecodeErrorKind {
 impl std::fmt::Display for DecodeErrorKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::UnexpectedTag { expected, actual } => {
-                write!(f, "expected tag 0x{expected:02X}, got 0x{actual:02X}")
-            }
+            Self::UnexpectedTag { .. } => f.write_str("unexpected BER tag"),
             Self::TruncatedData => f.write_str("unexpected end of data"),
             Self::InvalidLength => f.write_str("invalid length encoding"),
             Self::IndefiniteLength => f.write_str("indefinite length encoding not supported"),
             Self::IntegerOverflow => f.write_str("integer overflow"),
             Self::IntegerOutOfRange {
-                value,
-                minimum,
-                maximum,
-            } => write!(
-                f,
-                "integer {value} outside constrained range {minimum}..{maximum}"
-            ),
+                minimum, maximum, ..
+            } => write!(f, "integer outside constrained range {minimum}..{maximum}"),
             Self::UnsignedIntegerOutOfRange {
-                value,
-                minimum,
-                maximum,
+                minimum, maximum, ..
             } => write!(
                 f,
-                "unsigned integer {value} outside constrained range {minimum}..{maximum}"
+                "unsigned integer outside constrained range {minimum}..{maximum}"
             ),
             Self::ZeroLengthInteger => f.write_str("zero-length integer"),
-            Self::UnknownVersion(value) => write!(f, "unknown SNMP version: {value}"),
-            Self::UnknownPduType(tag) => write!(f, "unknown PDU type: 0x{tag:02X}"),
+            Self::UnknownVersion(_) => f.write_str("unknown SNMP version"),
+            Self::UnknownPduType(_) => f.write_str("unknown PDU type"),
             Self::ConstructedOctetString => {
                 f.write_str("constructed OCTET STRING is not supported")
             }
@@ -250,7 +241,7 @@ impl std::fmt::Display for DecodeErrorKind {
             Self::InvalidMsgFlagsLength { length } => {
                 write!(f, "msgFlags must contain exactly one octet, got {length}")
             }
-            Self::UnknownSecurityModel(model) => write!(f, "unknown security model: {model}"),
+            Self::UnknownSecurityModel(_) => f.write_str("unknown security model"),
             Self::InvalidUserNameLength { length } => {
                 write!(f, "msgUserName length {length} exceeds maximum 32")
             }
@@ -290,12 +281,7 @@ impl std::fmt::Display for DecodeErrorKind {
             Self::Unsigned32MissingLeadingZero => {
                 f.write_str("9-octet unsigned32 input missing required leading zero byte")
             }
-            Self::UnsupportedMultiOctetTag { first_octet } => {
-                write!(
-                    f,
-                    "unsupported multi-octet tag starting with 0x{first_octet:02X}"
-                )
-            }
+            Self::UnsupportedMultiOctetTag { .. } => f.write_str("unsupported multi-octet BER tag"),
             Self::TrailingData { remaining } => write!(f, "{remaining} unconsumed bytes"),
             Self::MessageTooLarge { size, maximum } => {
                 write!(f, "message size {size} exceeds receive limit {maximum}")
@@ -307,7 +293,7 @@ impl std::fmt::Display for DecodeErrorKind {
 }
 
 /// A decoding failure with an explicit offset coordinate system.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, PartialEq, Eq, thiserror::Error)]
 #[error("decode error at {origin} offset {offset}: {kind}{peer_suffix}", peer_suffix = peer.map(|value| format!(" from {value}")).unwrap_or_default())]
 pub struct DecodeError {
     /// Coordinate system in which `offset` is measured.
@@ -321,6 +307,9 @@ pub struct DecodeError {
 }
 
 impl DecodeError {
+    fn fmt_detail(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} offset {}: {}", self.origin, self.offset, self.kind)
+    }
     /// Construct a standalone decode error without peer context.
     #[must_use]
     pub const fn new(offset: usize, kind: DecodeErrorKind) -> Self {
@@ -352,6 +341,12 @@ impl DecodeError {
     pub const fn with_peer(mut self, peer: SocketAddr) -> Self {
         self.peer = Some(peer);
         self
+    }
+}
+
+impl std::fmt::Debug for DecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
     }
 }
 
@@ -674,7 +669,7 @@ pub enum Error {
     ///
     /// The response retains every decoded binding and all structured anomaly
     /// diagnostics so strict rejection remains observable.
-    #[error("response shape anomaly from {target}: {response:?}")]
+    #[error("response shape anomaly from {target}: {}", response.shape_summary())]
     ResponseShape {
         target: SocketAddr,
         response: Box<crate::client::FixedCardinalityResponse>,
@@ -736,6 +731,22 @@ pub enum Error {
     #[cfg(feature = "agent")]
     #[error("authoritative engine boots latched before the authenticated reply")]
     AuthoritativeEngineBootsLatched,
+}
+
+/// A concise tracing cause that omits externally supplied error text.
+pub(crate) struct SafeError<'a>(pub(crate) &'a Error);
+
+impl std::fmt::Display for SafeError<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0.exchange_source() {
+            Error::Timeout(timeout) => std::fmt::Display::fmt(timeout, f),
+            Error::Decode(error) => error.fmt_detail(f),
+            Error::ResponseShape { response, .. } => {
+                std::fmt::Display::fmt(&response.shape_summary(), f)
+            }
+            error => std::fmt::Display::fmt(&error.kind(), f),
+        }
+    }
 }
 
 impl Error {

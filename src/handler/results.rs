@@ -31,9 +31,9 @@ use crate::varbind::VarBind;
 ///
 /// By default, the agent answers the whole request with
 /// error-status `genErr` and error-index set to the failing variable binding
-/// (RFC 3416 Section 4.2.1), for all protocol versions. The message and source
-/// are logged by the agent; they are never sent on the wire — `genErr` carries
-/// no detail.
+/// (RFC 3416 Section 4.2.1), for all protocol versions. The agent logs the
+/// handler outcome. The application message and source are available through
+/// this error's accessors.
 ///
 /// [`HandlerError::drop_request`] instead suppresses the entire SNMPv1/v2c/v3
 /// GET, GETNEXT, or GETBULK response, including any results already collected.
@@ -86,7 +86,8 @@ impl HandlerError {
     /// Return this from [`MibHandler::get`](super::MibHandler::get) or
     /// [`MibHandler::get_next`](super::MibHandler::get_next). All results already
     /// collected for the GET, GETNEXT, or GETBULK request are discarded, including
-    /// earlier GETBULK repetitions. The reason is logged at debug level.
+    /// earlier GETBULK repetitions. The agent logs response suppression at
+    /// debug level.
     ///
     /// GETNEXT/GETBULK probe all registered handlers, so the marker can suppress
     /// a response even when another handler offers an accessible value.
@@ -118,8 +119,8 @@ impl HandlerError {
         self.drop_request
     }
 
-    /// The failure or suppression reason (used for agent-side logging only;
-    /// never sent on the wire).
+    /// Application-provided failure or suppression details. These are never
+    /// sent on the wire.
     #[must_use]
     pub fn message(&self) -> &str {
         &self.message

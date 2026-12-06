@@ -90,7 +90,7 @@ pub struct BulkResponse {
 }
 
 /// A decoded fixed-cardinality response and its shape diagnostics.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct FixedCardinalityResponse {
     pub operation: FixedCardinalityOperation,
     /// Every decoded response binding, in received order.
@@ -101,7 +101,21 @@ pub struct FixedCardinalityResponse {
     pub metadata: ResponseMetadata,
 }
 
+impl std::fmt::Debug for FixedCardinalityResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FixedCardinalityResponse")
+            .field("operation", &self.operation)
+            .field("binding_count", &self.varbinds.len())
+            .field("anomalies", &format_args!("{}", self.shape_summary()))
+            .finish()
+    }
+}
+
 impl FixedCardinalityResponse {
+    pub(crate) fn shape_summary(&self) -> ShapeSummary<'_> {
+        ShapeSummary(self)
+    }
+
     pub(crate) fn empty(operation: FixedCardinalityOperation) -> Self {
         Self {
             operation,
@@ -200,6 +214,70 @@ pub enum ResponseShapeAnomaly {
         expected: Value,
         actual: Value,
     },
+}
+
+pub(crate) struct ShapeSummary<'a>(&'a FixedCardinalityResponse);
+
+impl std::fmt::Display for ShapeSummary<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?} response", self.0.operation)?;
+        let Some((first, rest)) = self.0.anomalies.split_first() else {
+            return Ok(());
+        };
+        match first {
+            ResponseShapeAnomaly::Truncated {
+                expected, actual, ..
+            }
+            | ResponseShapeAnomaly::Excess {
+                expected, actual, ..
+            } => {
+                write!(
+                    f,
+                    " expected {expected} bindings in a batch and received {actual}"
+                )?;
+            }
+            ResponseShapeAnomaly::Reordered { .. } => f.write_str(" reordered bindings")?,
+            ResponseShapeAnomaly::OidMismatch { response_index, .. } => {
+                write!(
+                    f,
+                    " changed the OID of binding {}",
+                    response_index.saturating_add(1)
+                )?;
+            }
+            ResponseShapeAnomaly::GetNextNotSuccessor { response_index, .. } => {
+                write!(
+                    f,
+                    " did not advance at binding {}",
+                    response_index.saturating_add(1)
+                )?;
+            }
+            ResponseShapeAnomaly::GetNextEndOfMibNameMismatch { response_index, .. } => {
+                write!(
+                    f,
+                    " changed the endOfMibView OID of binding {}",
+                    response_index.saturating_add(1)
+                )?;
+            }
+            ResponseShapeAnomaly::GetNextUnexpectedException { response_index, .. } => {
+                write!(
+                    f,
+                    " used an unexpected exception at binding {}",
+                    response_index.saturating_add(1)
+                )?;
+            }
+            ResponseShapeAnomaly::SetValueMismatch { response_index, .. } => {
+                write!(
+                    f,
+                    " changed the value of binding {}",
+                    response_index.saturating_add(1)
+                )?;
+            }
+        }
+        if !rest.is_empty() {
+            write!(f, " ({} more anomalies)", rest.len())?;
+        }
+        Ok(())
+    }
 }
 
 pub(crate) enum RequestShape<'a> {
@@ -392,6 +470,38 @@ mod tests {
             anomalies,
             metadata: ResponseMetadata::default(),
         }
+    }
+
+    #[test]
+    fn response_shape_error_formats_the_violation_without_values() {
+        let expected = Value::OctetString(bytes::Bytes::from_static(b"shape-request-secret"));
+        let actual = Value::OctetString(bytes::Bytes::from_static(b"shape-response-secret"));
+        let error = crate::Error::ResponseShape {
+            target: "127.0.0.1:161".parse().unwrap(),
+            response: Box::new(FixedCardinalityResponse {
+                operation: FixedCardinalityOperation::Set,
+                varbinds: vec![VarBind::new(oid(1), actual.clone())],
+                anomalies: vec![ResponseShapeAnomaly::SetValueMismatch {
+                    request_index: 0,
+                    response_index: 0,
+                    expected: expected.clone(),
+                    actual: actual.clone(),
+                }],
+                metadata: ResponseMetadata::default(),
+            }),
+        };
+        for rendered in [error.to_string(), format!("{error:?}")] {
+            assert!(rendered.contains("Set"));
+            assert!(rendered.contains("changed the value of binding 1"));
+            assert!(!rendered.contains("shape-request-secret"));
+            assert!(!rendered.contains("shape-response-secret"));
+        }
+        let crate::Error::ResponseShape { response, .. } = error else {
+            unreachable!()
+        };
+        assert!(
+            matches!(response.anomalies.as_slice(), [ResponseShapeAnomaly::SetValueMismatch { expected: requested, actual: received, .. }] if *requested == expected && *received == actual)
+        );
     }
 
     #[test]

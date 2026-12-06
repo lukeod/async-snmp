@@ -73,9 +73,10 @@ impl RequestTransport for CommunityPolicyTransport {
                     Error::Timeout(async_snmp::Timeout::new(peer, started.elapsed(), 0)).boxed(),
                 );
             };
-            if registration.evaluate_response_identity(&data, true)
-                == async_snmp::ResponseIdentity::Reject
-            {
+            if matches!(
+                registration.evaluate_response_identity(&data, true),
+                async_snmp::ResponseIdentity::Reject(_)
+            ) {
                 continue;
             }
             let info = async_snmp::ReceivedMessageInfo::udp(

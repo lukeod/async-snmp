@@ -395,11 +395,13 @@ impl CommandProcessor {
                         result = &mut request => result,
                     }
                 } else { request.await };
-                let _ = sender.send(outcome.map(|reply| reply.map(|reply| CommandResponse {
-                    bytes: reply.bytes,
-                    receive_info: info,
-                    set_outcome: reply.set_outcome,
-                })));
+                let _ = sender.send(outcome.and_then(|reply| {
+                    reply.map(|reply| reply.encoded.map(|(bytes, set_outcome)| CommandResponse {
+                        bytes,
+                        receive_info: info,
+                        set_outcome,
+                    })).transpose()
+                }));
             });
         }
         let result = if let Some(deadline) = deadline {
@@ -417,9 +419,10 @@ impl CommandProcessor {
         match tasks.join_next().await {
             Some(Ok(())) => result
                 .map_err(|_| Error::Config("command task ended without a result".into()).boxed())?,
-            Some(Err(error)) => {
-                Err(Error::Config(format!("command task failed: {error}").into()).boxed())
+            Some(Err(error)) if error.is_panic() => {
+                Err(Error::Config("command task panicked".into()).boxed())
             }
+            Some(Err(_)) => Err(Error::Config("command task was cancelled".into()).boxed()),
             None => Err(Error::Config("command task ownership was lost".into()).boxed()),
         }
     }

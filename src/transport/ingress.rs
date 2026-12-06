@@ -33,16 +33,16 @@ impl ApplicationIngress {
     pub(crate) fn is_enabled(&self) -> bool {
         !self.disabled.is_cancelled() && !self.sender.is_closed()
     }
-    pub(crate) fn deliver_udp(&self, mut message: ReceivedMessage) {
+    pub(crate) fn deliver_udp(&self, mut message: ReceivedMessage) -> super::MessageDisposition {
         if !self.is_enabled() {
             message.observe(super::MessageDisposition::Disabled);
-            return;
+            return super::MessageDisposition::Disabled;
         }
         let Ok(admission) = self.capacity.clone().try_acquire_owned() else {
             message.observe(super::MessageDisposition::Overloaded);
             self.drops
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return;
+            return super::MessageDisposition::Overloaded;
         };
         let buffer = self
             .budget
@@ -60,7 +60,7 @@ impl ApplicationIngress {
             message.observe(super::MessageDisposition::Overloaded);
             self.drops
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return;
+            return super::MessageDisposition::Overloaded;
         };
         let observation = message.reply.observation().clone();
         let info = message.info;
@@ -70,14 +70,13 @@ impl ApplicationIngress {
             _session: None,
             _buffers: Some(buffer.into()),
         });
-        observation.disposition(
-            info,
-            match result {
-                Ok(()) => super::MessageDisposition::ApplicationQueued,
-                Err(mpsc::error::TrySendError::Closed(_)) => super::MessageDisposition::Disabled,
-                Err(_) => super::MessageDisposition::Overloaded,
-            },
-        );
+        let disposition = match result {
+            Ok(()) => super::MessageDisposition::ApplicationQueued,
+            Err(mpsc::error::TrySendError::Closed(_)) => super::MessageDisposition::Disabled,
+            Err(_) => super::MessageDisposition::Overloaded,
+        };
+        observation.disposition(info, disposition);
+        disposition
     }
     pub(crate) async fn deliver_tcp(
         &self,
@@ -85,22 +84,27 @@ impl ApplicationIngress {
         buffers: BufferPermits,
         session: &TcpSessionSettings,
         fail_fast: bool,
-    ) -> Result<()> {
+    ) -> Result<super::MessageDisposition> {
         let observation = message.reply.observation().clone();
         let info = message.info;
         let result = self
             .deliver_tcp_inner(message, buffers, session, fail_fast)
             .await;
-        if result.is_err() {
+        let result = if result.is_err() && !self.is_enabled() {
             // Decide overload only while the role is still enabled. Closing a
             // role can race with semaphore/channel admission on a mixed session.
             // That closure must not terminate the other roles or exchanges.
-            if !self.is_enabled() {
-                observation.disposition(info, super::MessageDisposition::Disabled);
-                return Ok(());
-            }
-            observation.disposition(info, super::MessageDisposition::Overloaded);
-        }
+            Ok(super::MessageDisposition::Disabled)
+        } else {
+            result
+        };
+        observation.disposition(
+            info,
+            result
+                .as_ref()
+                .copied()
+                .unwrap_or(super::MessageDisposition::Overloaded),
+        );
         result
     }
     async fn deliver_tcp_inner(
@@ -109,18 +113,15 @@ impl ApplicationIngress {
         buffers: BufferPermits,
         session: &TcpSessionSettings,
         fail_fast: bool,
-    ) -> Result<()> {
+    ) -> Result<super::MessageDisposition> {
         if !self.is_enabled() {
-            message.observe(super::MessageDisposition::Disabled);
-            return Ok(());
+            return Ok(super::MessageDisposition::Disabled);
         }
         #[cfg(test)]
         if let Some(hook) = &self.admission_hook {
             hook(&session.application, false);
         }
         let target = message.info.peer_addr();
-        let info = message.info;
-        let observation = message.reply.observation().clone();
         if fail_fast {
             let overload = || {
                 Error::Network {
@@ -143,8 +144,7 @@ impl ApplicationIngress {
                 .try_acquire_owned()
                 .map_err(|_| overload())?;
             if !self.is_enabled() {
-                observation.disposition(info, super::MessageDisposition::Disabled);
-                return Ok(());
+                return Ok(super::MessageDisposition::Disabled);
             }
             #[cfg(test)]
             if let Some(hook) = &self.admission_hook {
@@ -159,9 +159,7 @@ impl ApplicationIngress {
             return self
                 .sender
                 .try_send(work)
-                .map(|()| {
-                    observation.disposition(info, super::MessageDisposition::ApplicationQueued)
-                })
+                .map(|()| super::MessageDisposition::ApplicationQueued)
                 .map_err(|error| {
                     Error::Network {
                         target,
@@ -173,18 +171,18 @@ impl ApplicationIngress {
                 });
         }
         tokio::select! { biased;
-        () = self.disabled.cancelled() => { observation.disposition(info, super::MessageDisposition::Disabled); Ok(()) },
+        () = self.disabled.cancelled() => Ok(super::MessageDisposition::Disabled),
         result = tokio::time::timeout(session.service.overload_timeout, async {
             let session_slot = tokio::select! { biased;
-                () = self.sender.closed() => { observation.disposition(info, super::MessageDisposition::Disabled); return Ok(()); },
+                () = self.sender.closed() => return Ok(super::MessageDisposition::Disabled),
                 permit = session.application.clone().acquire_owned() => permit.map_err(|_| Error::Closed { target }.boxed())?,
             };
             let admission = tokio::select! { biased;
-                () = self.sender.closed() => { observation.disposition(info, super::MessageDisposition::Disabled); return Ok(()); },
+                () = self.sender.closed() => return Ok(super::MessageDisposition::Disabled),
                 permit = self.capacity.clone().acquire_owned() => permit.map_err(|_| Error::Closed { target }.boxed())?,
             };
             let result = self.sender.send(InboundWork { message, _admission: admission, _session: Some(session_slot), _buffers: Some(buffers) }).await;
-            observation.disposition(info, if result.is_ok() { super::MessageDisposition::ApplicationQueued } else { super::MessageDisposition::Disabled }); Ok(())
+            Ok(if result.is_ok() { super::MessageDisposition::ApplicationQueued } else { super::MessageDisposition::Disabled })
         }) => result.map_err(|_| Error::Network { target, source: std::io::Error::new(std::io::ErrorKind::TimedOut, "TCP application admission overload") }.boxed())?,
         }
     }

@@ -2630,6 +2630,16 @@ impl Agent {
     }
 }
 
+fn log_handler_failure(ctx: &RequestContext, binding: usize, dropped: bool) {
+    let transport = ctx.receive_info().map(|info| info.transport());
+    let reason = if dropped {
+        "drop_request"
+    } else {
+        "handler_failure"
+    };
+    tracing::debug!(target: "async_snmp::agent", stage = "handler", reason, binding, peer = %ctx.source(), transport = transport.map(tracing::field::debug), request_id = ctx.request_id(), message_id = ctx.message_id, pdu_type = ?ctx.pdu_type(), "command handler failed");
+}
+
 impl AgentProcessor {
     async fn send_response(
         &self,
@@ -2689,7 +2699,7 @@ impl AgentProcessor {
     ) -> Result<Option<Bytes>> {
         self.handle_prepared_request_with_lifecycle(data, source, lifecycle, None)
             .await
-            .map(|reply| reply.map(|reply| reply.bytes))
+            .and_then(request::CommandReply::into_bytes)
     }
 
     async fn handle_processing_input_with_lifecycle(
@@ -2868,18 +2878,13 @@ impl AgentProcessor {
                 }) {
                     Ok(result) => result,
                     Err(err) if err.is_drop_request() => {
-                        tracing::debug!(target: "async_snmp::agent", error = %err, "handler requested dropping response");
+                        log_handler_failure(ctx, index + 1, true);
                         return Ok(None);
                     }
-                    Err(err) => {
+                    Err(_) => {
                         // RFC 3416 Section 4.2.1: a varbind whose processing
                         // fails yields a genErr Response naming its index.
-                        tracing::warn!(
-                            target: "async_snmp::agent",
-                            oid = %vb.oid,
-                            error = %err,
-                            "handler GET failed; responding genErr"
-                        );
+                        log_handler_failure(ctx, index + 1, false);
                         return Ok(Some(pdu.to_error_response(
                             ctx.version(),
                             ErrorStatus::GenErr,
@@ -2945,16 +2950,11 @@ impl AgentProcessor {
             let next = match self.get_next_accessible_oid(ctx, &vb.oid).await {
                 Ok(next) => next,
                 Err(err) if err.is_drop_request() => {
-                    tracing::debug!(target: "async_snmp::agent", error = %err, "handler requested dropping response");
+                    log_handler_failure(ctx, index + 1, true);
                     return Ok(None);
                 }
-                Err(err) => {
-                    tracing::warn!(
-                        target: "async_snmp::agent",
-                        oid = %vb.oid,
-                        error = %err,
-                        "handler GETNEXT failed; responding genErr"
-                    );
+                Err(_) => {
+                    log_handler_failure(ctx, index + 1, false);
                     return Ok(Some(pdu.to_error_response(
                         ctx.version(),
                         ErrorStatus::GenErr,
@@ -3012,18 +3012,13 @@ impl AgentProcessor {
             let next = match self.get_next_accessible_oid(ctx, &vb.oid).await {
                 Ok(next) => next,
                 Err(err) if err.is_drop_request() => {
-                    tracing::debug!(target: "async_snmp::agent", error = %err, "handler requested dropping response");
+                    log_handler_failure(ctx, index + 1, true);
                     return Ok(None);
                 }
-                Err(err) => {
+                Err(_) => {
                     // RFC 3416 Section 4.2.3: error-index names the varbind in
                     // the received request.
-                    tracing::warn!(
-                        target: "async_snmp::agent",
-                        oid = %vb.oid,
-                        error = %err,
-                        "handler GETBULK failed; responding genErr"
-                    );
+                    log_handler_failure(ctx, index + 1, false);
                     return Ok(Some(pdu.to_error_response(
                         ctx.version(),
                         ErrorStatus::GenErr,
@@ -3076,20 +3071,15 @@ impl AgentProcessor {
                         let next = match self.get_next_accessible_oid(ctx, oid).await {
                             Ok(next) => next,
                             Err(err) if err.is_drop_request() => {
-                                tracing::debug!(target: "async_snmp::agent", error = %err, "handler requested dropping response");
+                                log_handler_failure(ctx, non_repeaters + i + 1, true);
                                 return Ok(None);
                             }
-                            Err(err) => {
+                            Err(_) => {
                                 // error-index refers to the repeater's position
                                 // in the received request, whatever the
                                 // repetition it failed on (RFC 3416
                                 // Section 4.2.3).
-                                tracing::warn!(
-                                    target: "async_snmp::agent",
-                                    oid = %oid,
-                                    error = %err,
-                                    "handler GETBULK failed; responding genErr"
-                                );
+                                log_handler_failure(ctx, non_repeaters + i + 1, false);
                                 return Ok(Some(pdu.to_error_response(
                                     ctx.version(),
                                     ErrorStatus::GenErr,
@@ -3205,7 +3195,7 @@ impl AgentProcessor {
                 }
             }
         }
-        tracing::warn!(
+        tracing::trace!(
             target: "async_snmp::agent",
             from = %from_oid,
             cap = MAX_GETNEXT_SKIP_ITERATIONS,
@@ -3843,6 +3833,133 @@ mod tests {
             .expect("graceful shutdown remained blocked on response send")
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn managed_set_send_timeout_logs_once_and_keeps_committed_value() {
+        #[derive(Default)]
+        struct WritableOctets(std::sync::Mutex<Bytes>);
+
+        impl MibHandler for WritableOctets {
+            fn get<'a>(
+                &'a self,
+                _: &'a RequestContext,
+                _: &'a Oid,
+            ) -> BoxFuture<'a, HandlerResult<GetResult>> {
+                Box::pin(async move {
+                    Ok(GetResult::Value(Value::OctetString(
+                        self.0.lock().unwrap().clone(),
+                    )))
+                })
+            }
+            fn get_next<'a>(
+                &'a self,
+                _: &'a RequestContext,
+                _: &'a Oid,
+            ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
+                Box::pin(async { Ok(GetNextResult::EndOfMibView) })
+            }
+        }
+
+        impl SetHandler for WritableOctets {
+            fn set<'a>(&'a self, request: SetRequest<'a>) -> BoxFuture<'a, SetResult> {
+                Box::pin(async move {
+                    let binding = request.bindings().next().unwrap();
+                    let Value::OctetString(value) = binding.value() else {
+                        return Err(binding.reject(crate::SetValidationError::WrongType));
+                    };
+                    *self.0.lock().unwrap() = value.clone();
+                    Ok(())
+                })
+            }
+        }
+
+        let (log, _guard) = crate::util::capture_traces();
+        let storage = Arc::new(WritableOctets::default());
+        let (agent, runner, _) = Agent::builder()
+            .bind("127.0.0.1:0")
+            .community(b"reply-trace-community".as_slice())
+            .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), storage.clone())
+            .set_handler(storage)
+            .without_builtin_handlers()
+            .max_concurrent_requests(1)
+            .response_send_timeout(Duration::from_millis(20))
+            .allow_all_access()
+            .prepare()
+            .await
+            .unwrap()
+            .into_parts();
+        *agent.inner.response_send_gate.lock().unwrap() = Some(Arc::new(Semaphore::new(0)));
+        let run = tokio::spawn(runner.run());
+        wait_for_run_state(&agent, true).await;
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let value = Value::OctetString(Bytes::from_static(b"reply-trace-private-value"));
+        let oid = protected_set_oid(1);
+        let encode = |pdu| {
+            crate::message::CommunityMessage::v2c("reply-trace-community", pdu)
+                .unwrap()
+                .encode()
+                .unwrap()
+        };
+        let request = encode(Pdu::set_request(
+            73,
+            vec![VarBind::new(oid.clone(), value.clone())],
+        ));
+        peer.send_to(&request, agent.local_addr()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !std::fs::read_to_string(log.path())
+                .unwrap()
+                .contains("command reply failed")
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        *agent.inner.response_send_gate.lock().unwrap() = None;
+        peer.send_to(&encode(Pdu::get_request(74, &[oid])), agent.local_addr())
+            .await
+            .unwrap();
+        let mut reply = [0; 2048];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(2), peer.recv_from(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        let response = crate::message::CommunityMessage::decode(
+            Bytes::copy_from_slice(&reply[..len]),
+            crate::DecodeConfig::STRICT,
+        )
+        .unwrap()
+        .value
+        .into_pdu()
+        .unwrap();
+        assert_eq!(response.request_id(), 74);
+        assert_eq!(response.varbinds()[0].value, value);
+        agent.cancel();
+        run.await.unwrap().unwrap();
+
+        let output = std::fs::read_to_string(log.path()).unwrap();
+        let failures: Vec<_> = output
+            .lines()
+            .filter(|line| line.contains("command reply failed"))
+            .collect();
+        let [failure] = failures.as_slice() else {
+            panic!("expected one managed reply failure, got {failures:?}")
+        };
+        for field in [
+            "DEBUG",
+            "stage=\"send\"",
+            "SET committed",
+            "timeout after",
+            "transport=Udp",
+            "request_id=73",
+        ] {
+            assert!(failure.contains(field), "missing {field}: {failure}");
+        }
+        assert!(failure.contains(&peer.local_addr().unwrap().to_string()));
+        assert!(!output.contains("reply-trace-community"));
+        assert!(!output.contains("reply-trace-private-value"));
     }
 
     #[tokio::test]

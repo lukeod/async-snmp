@@ -44,7 +44,7 @@ pub(crate) fn finalize_envelope(
     config: DecodeConfig,
 ) -> Result<()> {
     if !sequence.is_empty() {
-        tracing::debug!(target: "async_snmp::message", { remaining = sequence.remaining() }, "unconsumed field inside SNMP message envelope");
+        tracing::trace!(target: "async_snmp::message", { remaining = sequence.remaining() }, "unconsumed field inside SNMP message envelope");
         return Err(sequence.malformed(DecodeErrorKind::TrailingData {
             remaining: sequence.remaining(),
         }));
@@ -55,7 +55,7 @@ pub(crate) fn finalize_envelope(
         return Ok(());
     }
     if !config.trailing_bytes {
-        tracing::debug!(target: "async_snmp::message", { trailing_bytes }, "bytes follow SNMP message envelope");
+        tracing::trace!(target: "async_snmp::message", { trailing_bytes }, "bytes follow SNMP message envelope");
         return Err(root.malformed(DecodeErrorKind::TrailingData {
             remaining: trailing_bytes,
         }));
@@ -167,7 +167,7 @@ impl Message {
 
         let version_num = seq.read_bounded_integer(0, i32::MAX)?;
         let version = Version::from_i32(version_num).ok_or_else(|| {
-            tracing::debug!(target: "async_snmp::message", { offset = seq.offset(), kind = %DecodeErrorKind::UnknownVersion(version_num) }, "decode error");
+            tracing::trace!(target: "async_snmp::message", { offset = seq.offset(), kind = %DecodeErrorKind::UnknownVersion(version_num) }, "decode error");
             seq.malformed(DecodeErrorKind::UnknownVersion(version_num))
         })?;
         if expected_version.is_some_and(|expected| version != expected) {
@@ -198,7 +198,7 @@ pub(crate) fn peek_version(data: Bytes, target: std::net::SocketAddr) -> Result<
     let mut seq = decoder.read_sequence()?;
     let version_num = seq.inspect_bounded_integer(0, i32::MAX)?;
     Version::from_i32(version_num).ok_or_else(|| {
-        tracing::debug!(target: "async_snmp::message", { source = %target, kind = %DecodeErrorKind::UnknownVersion(version_num) }, "unknown SNMP version");
+        tracing::trace!(target: "async_snmp::message", { source = %target, kind = %DecodeErrorKind::UnknownVersion(version_num) }, "unknown SNMP version");
         seq.malformed(DecodeErrorKind::UnknownVersion(version_num))
     })
 }

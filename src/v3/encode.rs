@@ -226,14 +226,14 @@ pub(crate) fn sign_v3_message(
 ) -> Result<()> {
     let (auth_offset, auth_len) =
         UsmSecurityParams::find_auth_params_offset(message).ok_or_else(|| {
-            tracing::debug!(target: "async_snmp::v3", { kind = %EncodeErrorKind::MissingAuthParams }, "could not find auth params in outgoing V3 message");
+            tracing::trace!(target: "async_snmp::v3", { kind = %EncodeErrorKind::MissingAuthParams }, "could not find auth params in outgoing V3 message");
             Error::InvalidMessage(
                 format!("could not locate authentication parameters for {target}").into(),
             )
             .boxed()
         })?;
     authenticate_message(auth_key, message, auth_offset, auth_len).map_err(|e| {
-        tracing::debug!(target: "async_snmp::v3", { error = %e }, "failed to authenticate outgoing V3 message");
+        tracing::trace!(target: "async_snmp::v3", "failed to authenticate outgoing V3 message");
         Error::Config(e.to_string().into()).boxed()
     })
 }
@@ -416,7 +416,7 @@ pub(crate) fn encode_v3_response(
         SecurityLevel::AuthPriv => {
             let (keys, auth_key) = require_auth_key(derived_keys, target)?;
             let priv_key = keys.priv_key.as_ref().ok_or_else(|| {
-                tracing::debug!(target: "async_snmp::v3", { kind = %CryptoErrorKind::NoPrivKey }, "no privacy key for response");
+                tracing::trace!(target: "async_snmp::v3", { kind = %CryptoErrorKind::NoPrivKey }, "no privacy key for response");
                 Error::Auth { target }.boxed()
             })?;
             let privacy_context = match priv_key.protocol() {
@@ -445,7 +445,7 @@ pub(crate) fn encode_v3_response(
             let (encrypted, priv_params) = priv_key
                 .encrypt_with_context(&scoped_pdu_bytes, privacy_context)
                 .map_err(|e| {
-                    tracing::debug!(target: "async_snmp::v3", { error = %e }, "encryption failed for response");
+                    tracing::trace!(target: "async_snmp::v3", "encryption failed for response");
                     Error::Privacy(e).boxed()
                 })?;
 
@@ -467,11 +467,11 @@ fn require_auth_key(
     target: SocketAddr,
 ) -> Result<(&DerivedKeys, &LocalizedKey)> {
     let keys = derived_keys.ok_or_else(|| {
-        tracing::debug!(target: "async_snmp::v3", { kind = %AuthErrorKind::NoCredentials }, "no credentials for response");
+        tracing::trace!(target: "async_snmp::v3", { kind = %AuthErrorKind::NoCredentials }, "no credentials for response");
         Error::Auth { target }.boxed()
     })?;
     let auth_key = keys.auth_key.as_ref().ok_or_else(|| {
-        tracing::debug!(target: "async_snmp::v3", { kind = %AuthErrorKind::NoAuthKey }, "no auth key for response");
+        tracing::trace!(target: "async_snmp::v3", { kind = %AuthErrorKind::NoAuthKey }, "no auth key for response");
         Error::Auth { target }.boxed()
     })?;
     Ok((keys, auth_key))

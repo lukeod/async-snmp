@@ -1353,24 +1353,31 @@ async fn accepted_session_can_initiate_an_exchange_and_closed_handle_is_not_repl
 
 #[tokio::test]
 async fn validation_error_and_rejected_candidates_leave_session_aligned() {
-    let (prepared, mut peer) = pair(TcpTransport::builder()).await;
+    let (log, _guard) = crate::util::capture_traces();
+    let (observer, mut events) = crate::TransportObserver::channel(32).unwrap();
+    let (prepared, mut peer) = pair(TcpTransport::builder().observer(observer)).await;
+    let peer_addr = peer.local_addr().unwrap();
     let running = prepared.spawn();
     let peer_task = tokio::spawn(async move {
         let address = peer.peer_addr().unwrap();
         for id in 1..=2 {
             read_ber_message(&mut peer, address, 4096).await.unwrap();
+            if id == 1 {
+                peer.write_all(&build_response_with_id(id)).await.unwrap();
+            }
             peer.write_all(&build_response_with_id(id)).await.unwrap();
         }
     });
+    let mut candidates = 0;
     let error = running
-        .request_with(
-            (build_request_with_id(1)).into(),
-            registration(1),
-            |packet| {
-                let (_, _) = packet.into_parts();
-                Err::<Candidate<()>, _>(Error::Config("validator error".into()).boxed())
-            },
-        )
+        .request_with((build_request_with_id(1)).into(), registration(1), |_| {
+            candidates += 1;
+            if candidates == 1 {
+                Ok(Candidate::Reject)
+            } else {
+                Err::<Candidate<()>, _>(Error::Config("validator-sensitive-error".into()).boxed())
+            }
+        })
         .await
         .unwrap_err();
     assert_eq!(error.kind(), crate::ErrorKind::Config);
@@ -1380,6 +1387,42 @@ async fn validation_error_and_rejected_candidates_leave_session_aligned() {
         .unwrap();
     peer_task.await.unwrap();
     running.join().await.unwrap();
+    let dispositions: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            crate::ObservationEvent::Disposition { info, disposition }
+                if matches!(
+                    disposition,
+                    crate::MessageDisposition::CandidateRejected
+                        | crate::MessageDisposition::ValidatorFailed
+                ) =>
+            {
+                Some((info, disposition))
+            }
+            _ => None,
+        })
+        .collect();
+    let [
+        (rejected, crate::MessageDisposition::CandidateRejected),
+        (failed, crate::MessageDisposition::ValidatorFailed),
+    ] = dispositions.as_slice()
+    else {
+        panic!("expected waiting and terminal dispositions, got {dispositions:?}");
+    };
+    assert_ne!(rejected.reception_id(), failed.reception_id());
+    assert_eq!(failed.transport(), crate::TransportKind::Tcp);
+    let output = std::fs::read_to_string(log.path()).unwrap();
+    let events: Vec<_> = output
+        .lines()
+        .filter(|line| line.contains("response validator ended exchange"))
+        .collect();
+    let [event] = events.as_slice() else {
+        panic!("expected one terminal validator event")
+    };
+    for field in ["DEBUG", "configuration", "transport=Tcp", "request_id=1"] {
+        assert!(event.contains(field), "missing {field}: {event}");
+    }
+    assert!(event.contains(&peer_addr.to_string()));
+    assert!(!output.contains("validator-sensitive-error"));
 }
 
 #[tokio::test]

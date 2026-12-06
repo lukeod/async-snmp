@@ -307,11 +307,22 @@ pub(crate) enum V3Inbound {
     Failed {
         failure: UsmFailure,
         report: Option<Bytes>,
+        request_id: Option<i32>,
+        message_id: i32,
+    },
+    /// USM rejected the input and construction failed for its Report.
+    ReportConstructionFailed {
+        cause: Box<Error>,
+        request_id: Option<i32>,
+        message_id: i32,
     },
     /// RFC 3414 Section 3.2 Step 7b failure for a remote authoritative
     /// engine: a bare error indication. usmStatsNotInTimeWindows and the
     /// notInTimeWindows Report apply only to the authoritative case (7a).
-    RemoteNotInTimeWindow,
+    RemoteNotInTimeWindow {
+        request_id: Option<i32>,
+        message_id: i32,
+    },
     /// The discovery fallback received its own engine ID.
     Ignored,
 }
@@ -489,60 +500,74 @@ pub(crate) fn process_prepared_v3_inbound(
 
     // Encodes the Report for `failure` (counting it first), unauthenticated
     // unless `auth_key` is given (notInTimeWindows, RFC 3414 3.2 Step 7a).
-    let fail =
-        |failure: UsmFailure, auth_key: Option<&LocalizedKey>, prefix| -> Result<V3Inbound> {
-            let count = ctx.stats.count(failure);
-            // RFC 3412 Section 7.1 Step 3 uses the PDU type when available.
-            let report = if reportable(prefix) {
-                let (engine_boots, engine_time) = ctx.authoritative_boots_time()?;
-                let encoded = encode_v3_report(
-                    msg.global_data.msg_id,
-                    prefix.and_then(|prefix| prefix.request_id),
-                    ctx.local_receive_capacity,
-                    UsmSecurityParams::new(
-                        ctx.engine_id.clone(),
-                        engine_boots,
-                        engine_time,
-                        usm_params.username.clone(),
-                    )?,
-                    failure.report_oid(),
-                    count,
-                    auth_key,
-                    source,
-                )?;
-                crate::response_finalizer::finalize_report(
-                    encoded,
-                    ctx.outbound_limit,
-                    Some(msg.global_data.msg_max_size.as_usize()),
-                )
-            } else {
-                None
-            };
-            Ok(V3Inbound::Failed { failure, report })
-        };
+    let fail = |failure: UsmFailure, auth_key: Option<&LocalizedKey>, prefix: Option<PduPrefix>| {
+        let count = ctx.stats.count(failure);
+        let request_id = prefix.and_then(|prefix| prefix.request_id);
+        let message_id = msg.global_data.msg_id;
+        // RFC 3412 Section 7.1 Step 3 uses the PDU type when available.
+        let report = (|| {
+            if !reportable(prefix) {
+                return Ok(None);
+            }
+            let (engine_boots, engine_time) = ctx.authoritative_boots_time()?;
+            let encoded = encode_v3_report(
+                message_id,
+                request_id,
+                ctx.local_receive_capacity,
+                UsmSecurityParams::new(
+                    ctx.engine_id.clone(),
+                    engine_boots,
+                    engine_time,
+                    usm_params.username.clone(),
+                )?,
+                failure.report_oid(),
+                count,
+                auth_key,
+                source,
+            )?;
+            Ok(crate::response_finalizer::finalize_report(
+                encoded,
+                ctx.outbound_limit,
+                Some(msg.global_data.msg_max_size.as_usize()),
+            ))
+        })();
+        match report {
+            Ok(report) => V3Inbound::Failed {
+                failure,
+                report,
+                request_id,
+                message_id,
+            },
+            Err(cause) => V3Inbound::ReportConstructionFailed {
+                cause,
+                request_id,
+                message_id,
+            },
+        }
+    };
 
     // RFC 3414 Section 3.2 Step 3: engine-ID handling. An empty engine ID is
     // a discovery request (RFC 3414 Section 4); both cases answer with
     // usmStatsUnknownEngineIDs. Do not validate authentication/privacy field
     // relationships here: Steps 3 and 4 take precedence over those semantics.
     if !engine_is_valid {
-        tracing::debug!(target: "async_snmp::v3", { snmp.source = %source, length = usm_params.engine_id.len() }, "invalid engine ID");
-        return fail(UsmFailure::UnknownEngineIds, None, prefix);
+        tracing::trace!(target: "async_snmp::v3", { snmp.source = %source, length = usm_params.engine_id.len() }, "invalid engine ID");
+        return Ok(fail(UsmFailure::UnknownEngineIds, None, prefix));
     }
     if !engine_is_local {
         let accepts_remote = matches!((role, users), (V3Role::Receiver(context), Some(users))
             if context.accepts_remote_engine(users, &usm_params.engine_id));
         if reportable(prefix) || !accepts_remote {
-            tracing::debug!(target: "async_snmp::v3", { snmp.source = %source }, "engine ID mismatch");
-            return fail(UsmFailure::UnknownEngineIds, None, prefix);
+            tracing::trace!(target: "async_snmp::v3", { snmp.source = %source }, "engine ID mismatch");
+            return Ok(fail(UsmFailure::UnknownEngineIds, None, prefix));
         }
     }
 
     // RFC 3414 Section 3.2 Step 4: the user must exist in the local user
     // database regardless of security level.
     let Some(user_config) = user.or_else(lookup_user) else {
-        tracing::debug!(target: "async_snmp::v3", { snmp.source = %source, snmp.username = ?usm_params.username }, "unknown user");
-        return fail(UsmFailure::UnknownUserNames, None, prefix);
+        tracing::trace!(target: "async_snmp::v3", { snmp.source = %source }, "unknown user");
+        return Ok(fail(UsmFailure::UnknownUserNames, None, prefix));
     };
     // Keys are localized to the message's (authoritative) engine ID: the
     // local engine ID for the authoritative role and informs, the sender's
@@ -566,8 +591,8 @@ pub(crate) fn process_prepared_v3_inbound(
         let supported = derived_keys.auth_key.is_some()
             && (security_level != SecurityLevel::AuthPriv || derived_keys.priv_key.is_some());
         if !supported {
-            tracing::debug!(target: "async_snmp::v3", { snmp.source = %source, snmp.username = ?usm_params.username }, "user does not support requested security level");
-            return fail(UsmFailure::UnsupportedSecLevels, None, prefix);
+            tracing::trace!(target: "async_snmp::v3", { snmp.source = %source }, "user does not support requested security level");
+            return Ok(fail(UsmFailure::UnsupportedSecLevels, None, prefix));
         }
     }
 
@@ -584,14 +609,14 @@ pub(crate) fn process_prepared_v3_inbound(
                 // The USM sequence was structurally decoded above, so this is
                 // defensive. At Step 6 an unusable authentication field is
                 // authentication failure, not an uncounted local decode error.
-                tracing::debug!(target: "async_snmp::v3", { source = %source }, "could not locate authentication parameters");
-                return fail(UsmFailure::WrongDigests, None, prefix);
+                tracing::trace!(target: "async_snmp::v3", { source = %source }, "could not locate authentication parameters");
+                return Ok(fail(UsmFailure::WrongDigests, None, prefix));
             };
             if !verify_message(auth_key, &authenticated_data, auth_offset, auth_len)
                 .map_err(|_| Error::Auth { target: source }.boxed())?
             {
-                tracing::debug!(target: "async_snmp::v3", { snmp.source = %source }, "authentication failed");
-                return fail(UsmFailure::WrongDigests, None, prefix);
+                tracing::trace!(target: "async_snmp::v3", { snmp.source = %source }, "authentication failed");
+                return Ok(fail(UsmFailure::WrongDigests, None, prefix));
             }
         }
 
@@ -607,7 +632,7 @@ pub(crate) fn process_prepared_v3_inbound(
                 usm_params.engine_boots,
                 usm_params.engine_time,
             ) {
-                tracing::debug!(target: "async_snmp::v3", { snmp.source = %source, snmp.msg_boots = usm_params.engine_boots, snmp.msg_time = usm_params.engine_time, snmp.our_boots = engine_boots, snmp.our_time = engine_time }, "message outside time window");
+                tracing::trace!(target: "async_snmp::v3", { snmp.source = %source, snmp.msg_boots = usm_params.engine_boots, snmp.msg_time = usm_params.engine_time, snmp.our_boots = engine_boots, snmp.our_time = engine_time }, "message outside time window");
                 // RFC 3414 Section 3.2 Step 7a: the report must be
                 // authenticated at authNoPriv so the sender can authenticate
                 // the tuple and apply normal Step 7(b) timeliness processing.
@@ -632,7 +657,11 @@ pub(crate) fn process_prepared_v3_inbound(
                     };
                     PduPrefix::read(plaintext, 0, source).ok()
                 });
-                return fail(UsmFailure::NotInTimeWindows, Some(auth_key), report_prefix);
+                return Ok(fail(
+                    UsmFailure::NotInTimeWindows,
+                    Some(auth_key),
+                    report_prefix,
+                ));
             }
         } else if prefix.is_some_and(|prefix| prefix.kind == PduType::TrapV2) {
             // Step 7b uses the clock bound to this input's authoritative engine.
@@ -647,12 +676,15 @@ pub(crate) fn process_prepared_v3_inbound(
                 if !timely {
                     let (our_boots, our_time) =
                         estimated.expect("untimely message records estimated time");
-                    tracing::warn!(target: "async_snmp::v3", { snmp.source = %source, snmp.msg_boots = usm_params.engine_boots, snmp.msg_time = usm_params.engine_time, snmp.our_boots = our_boots, snmp.our_time = our_time }, "message outside time window");
+                    tracing::trace!(target: "async_snmp::v3", { snmp.source = %source, snmp.msg_boots = usm_params.engine_boots, snmp.msg_time = usm_params.engine_time, snmp.our_boots = our_boots, snmp.our_time = our_time }, "message outside time window");
                 }
                 timely
             };
             if !timely {
-                return Ok(V3Inbound::RemoteNotInTimeWindow);
+                return Ok(V3Inbound::RemoteNotInTimeWindow {
+                    request_id: prefix.and_then(|prefix| prefix.request_id),
+                    message_id: msg.global_data.msg_id,
+                });
             }
         }
         // An opaque packet with a clear flag takes the non-authoritative
@@ -667,7 +699,7 @@ pub(crate) fn process_prepared_v3_inbound(
     let ignored_auth_params = !security_level.requires_auth() && !usm_params.auth_params.is_empty();
     let ignored_priv_params = !security_level.requires_priv() && !usm_params.priv_params.is_empty();
     if ignored_auth_params || ignored_priv_params {
-        tracing::debug!(
+        tracing::trace!(
             target: "async_snmp::v3",
             {
                 snmp.source = %source,
@@ -701,9 +733,9 @@ pub(crate) fn process_prepared_v3_inbound(
             };
             let decrypted = match decrypt {
                 Ok(data) => data,
-                Err(e) => {
-                    tracing::debug!(target: "async_snmp::v3", { source = %source, error = %e }, "decryption failed");
-                    return fail(UsmFailure::DecryptionErrors, None, prefix);
+                Err(_) => {
+                    tracing::trace!(target: "async_snmp::v3", { source = %source }, "decryption failed");
+                    return Ok(fail(UsmFailure::DecryptionErrors, None, prefix));
                 }
             };
 
@@ -879,7 +911,10 @@ mod tests {
         expected_oid: Oid,
         expected_count: u32,
     ) {
-        let V3Inbound::Failed { failure, report } = outcome else {
+        let V3Inbound::Failed {
+            failure, report, ..
+        } = outcome
+        else {
             panic!("expected USM failure");
         };
         assert_eq!(failure, expected_failure);
@@ -993,7 +1028,10 @@ mod tests {
         );
         let outcome = process_v3_inbound(data, &ctx, &V3Role::Authoritative).unwrap();
 
-        let V3Inbound::Failed { failure, report } = outcome else {
+        let V3Inbound::Failed {
+            failure, report, ..
+        } = outcome
+        else {
             panic!("discovery must fail USM processing");
         };
         assert_eq!(failure, UsmFailure::UnknownEngineIds);
@@ -1021,6 +1059,39 @@ mod tests {
         let pdu = report.pdu().unwrap();
         assert_eq!(pdu.pdu_type(), PduType::Report);
         assert_eq!(pdu.varbinds[0].oid, report_oids::unknown_engine_ids());
+    }
+
+    #[test]
+    fn report_clock_error_preserves_original_cause_and_wire_ids() {
+        let engine_id = local_engine_id();
+        let stats = UsmStats::default();
+        let mut context = test_ctx(&engine_id, &HashMap::new(), &stats, None);
+        let clock = || {
+            Err(Error::Network {
+                target: context.source,
+                source: std::io::Error::other("test Report clock cause"),
+            }
+            .boxed())
+        };
+        context.authoritative_time = Some(&clock);
+        let outcome =
+            process_v3_inbound(build_msg(b"", b"", true), &context, &V3Role::Authoritative)
+                .unwrap();
+        let V3Inbound::ReportConstructionFailed {
+            cause,
+            request_id,
+            message_id,
+        } = outcome
+        else {
+            panic!("expected Report construction failure");
+        };
+        assert_eq!(message_id, 1);
+        assert_eq!(request_id, Some(42));
+        let Error::Network { source, .. } = *cause else {
+            panic!("expected original clock error")
+        };
+        assert_eq!(source.to_string(), "test Report clock cause");
+        assert_eq!(stats.unknown_engine_ids.load(Ordering::Relaxed), 1);
     }
 
     /// RFC 3414 Section 3.2 Step 3 precedes field semantics: even an empty
@@ -1111,6 +1182,7 @@ mod tests {
             V3Inbound::Failed {
                 failure: UsmFailure::UnknownUserNames,
                 report: None,
+                ..
             }
         ));
         assert!(
@@ -1383,8 +1455,9 @@ mod tests {
             .to_vec();
             let (offset, len) = UsmSecurityParams::find_auth_params_offset(&data).unwrap();
             crate::v3::auth::authenticate_message(auth_key, &mut data, offset, len).unwrap();
-            let V3Inbound::Failed { failure, report } =
-                process_v3_inbound(data.into(), &ctx, &role).unwrap()
+            let V3Inbound::Failed {
+                failure, report, ..
+            } = process_v3_inbound(data.into(), &ctx, &role).unwrap()
             else {
                 panic!("expected a USM failure");
             };
@@ -1538,7 +1611,10 @@ mod tests {
             let outcome =
                 process_v3_inbound(build_msg(b"", b"", true), &ctx, &V3Role::Authoritative)
                     .unwrap();
-            let V3Inbound::Failed { failure, report } = outcome else {
+            let V3Inbound::Failed {
+                failure, report, ..
+            } = outcome
+            else {
                 panic!("discovery must fail USM processing");
             };
             assert_eq!(failure, UsmFailure::UnknownEngineIds);
@@ -1570,7 +1646,10 @@ mod tests {
         );
         let outcome = process_v3_inbound(data, &ctx, &V3Role::Authoritative).unwrap();
 
-        let V3Inbound::Failed { failure, report } = outcome else {
+        let V3Inbound::Failed {
+            failure, report, ..
+        } = outcome
+        else {
             panic!("unknown user must fail USM processing");
         };
         assert_eq!(failure, UsmFailure::UnknownUserNames);
@@ -1592,6 +1671,7 @@ mod tests {
         let V3Inbound::Failed {
             failure: UsmFailure::UnknownEngineIds,
             report: Some(report),
+            ..
         } = process_v3_inbound(message, &ctx, &V3Role::Authoritative).unwrap()
         else {
             panic!("confirmed PDU type must be usable without a request ID");
@@ -1651,7 +1731,10 @@ mod tests {
         let data = buf.finish();
 
         let outcome = process_v3_inbound(data, &ctx, &V3Role::Authoritative).unwrap();
-        let V3Inbound::Failed { failure, report } = outcome else {
+        let V3Inbound::Failed {
+            failure, report, ..
+        } = outcome
+        else {
             panic!("failed authentication must be a USM failure, not a decode error");
         };
         assert_eq!(failure, UsmFailure::WrongDigests);

@@ -228,6 +228,10 @@ pub struct RequestContext {
     /// Useful for correlating requests with responses in logs.
     request_id: i32,
 
+    /// SNMPv3 message ID for diagnostics at the handler boundary.
+    #[cfg(feature = "agent")]
+    pub(crate) message_id: Option<i32>,
+
     /// PDU type (`GetRequest`, `GetNextRequest`, `SetRequest`, etc.).
     pdu_type: PduType,
 
@@ -313,6 +317,8 @@ impl RequestContext {
             security_level: SecurityLevel::NoAuthNoPriv,
             context_name: Bytes::new(),
             request_id,
+            #[cfg(feature = "agent")]
+            message_id: None,
             pdu_type,
             group_name: None,
             read_view: None,
@@ -374,6 +380,8 @@ impl RequestContext {
             security_level,
             context_name,
             request_id,
+            #[cfg(feature = "agent")]
+            message_id: None,
             pdu_type,
             group_name: None,
             read_view: None,

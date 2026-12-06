@@ -12,7 +12,9 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use super::{
-    Candidate, CorrelationEnvelope, CorrelationWindow, RequestRegistration, ResponseIdentity,
+    Candidate, CorrelationEnvelope, CorrelationRejection, CorrelationWindow, MessageDisposition,
+    RequestRegistration, ResponseIdentity, correlation_ids, diagnostic_ids,
+    trace_correlation_rejection,
 };
 use crate::error::{Error, Result};
 
@@ -104,6 +106,12 @@ struct CandidateIdentity {
     request_id: i32,
     envelope: Option<CorrelationEnvelope>,
     checked: Option<ResponseIdentity>,
+}
+
+enum Delivery {
+    Queued,
+    Unmatched,
+    Rejected(CorrelationRejection),
 }
 
 struct ResponseSlot {
@@ -543,19 +551,17 @@ impl UdpCore {
         permit: super::framing::BufferPermits,
     ) -> bool {
         let info = packet.info();
+        let envelope = token.envelope;
+        let request_id = token.request_id;
         let delivered = if token.matches(&packet) {
             self.deliver_candidate_inner(token, packet, permit)
         } else {
             self.stats
                 .discarded_datagrams
                 .fetch_add(1, Ordering::Relaxed);
-            false
+            Delivery::Unmatched
         };
-        if !delivered {
-            self.observation
-                .disposition(info, super::MessageDisposition::Unmatched);
-        }
-        delivered
+        self.observe_delivery(info, Some(envelope), request_id, delivered)
     }
 
     fn deliver_candidate_inner(
@@ -563,7 +569,7 @@ impl UdpCore {
         mut token: CandidateRegistration,
         packet: crate::ReceivedPacket,
         permit: super::framing::BufferPermits,
-    ) -> bool {
+    ) -> Delivery {
         let mut pending = self.shard(token.primary).pending.lock().unwrap();
         if !matches!(pending.get(&token.primary), Some(PendingEntry::Slot(slot)) if Arc::ptr_eq(&token.owner, &slot.owner))
         {
@@ -571,12 +577,15 @@ impl UdpCore {
             // this same exchange. A new unrelated owner cannot inherit proof
             // from the previous registration, even if it reuses the same ID.
             drop(pending);
-            let current = self.candidate_registration(
-                token.request_id,
-                packet.bytes(),
-                token.envelope,
-                packet.info(),
-            );
+            let current = self
+                .candidate_registration(
+                    token.request_id,
+                    packet.bytes(),
+                    token.envelope,
+                    packet.info(),
+                )
+                .ok()
+                .flatten();
             let Some(current) = current.filter(|current| {
                 token.owner.correlation_window_id.is_some()
                     && token.owner.correlation_window_id == current.owner.correlation_window_id
@@ -584,7 +593,7 @@ impl UdpCore {
                 self.stats
                     .discarded_datagrams
                     .fetch_add(1, Ordering::Relaxed);
-                return false;
+                return Delivery::Unmatched;
             };
             token = current;
             pending = self.shard(token.primary).pending.lock().unwrap();
@@ -624,11 +633,37 @@ impl UdpCore {
         };
         let info = candidate.info;
         let delivered = self.deliver_to(target_id, owner.as_ref(), request_id, envelope, candidate);
-        if !delivered {
-            self.observation
-                .disposition(info, super::MessageDisposition::Unmatched);
+        self.observe_delivery(info, envelope, request_id, delivered)
+    }
+
+    fn observe_delivery(
+        &self,
+        info: crate::ReceivedMessageInfo,
+        envelope: Option<CorrelationEnvelope>,
+        wire_id: i32,
+        delivery: Delivery,
+    ) -> bool {
+        match delivery {
+            Delivery::Queued => true,
+            Delivery::Unmatched => {
+                self.observation
+                    .disposition(info, MessageDisposition::Unmatched);
+                false
+            }
+            Delivery::Rejected(reason) => {
+                self.observation
+                    .disposition(info, MessageDisposition::CorrelationRejected(reason));
+                trace_correlation_rejection(
+                    info,
+                    envelope.map(|e| e.version),
+                    Some(wire_id),
+                    reason,
+                    "discarded",
+                    MessageDisposition::CorrelationRejected(reason),
+                );
+                false
+            }
         }
-        delivered
     }
 
     fn deliver_to(
@@ -638,7 +673,7 @@ impl UdpCore {
         request_id: i32,
         envelope: Option<CorrelationEnvelope>,
         candidate: ResponseCandidate,
-    ) -> bool {
+    ) -> Delivery {
         let pending = self.shard(target_id).pending.lock().unwrap();
         self.deliver_locked(
             pending,
@@ -660,7 +695,7 @@ impl UdpCore {
         expected_owner: Option<&Arc<RegistrationOwner>>,
         identity: CandidateIdentity,
         candidate: ResponseCandidate,
-    ) -> bool {
+    ) -> Delivery {
         let ResponseCandidate {
             data,
             info,
@@ -685,7 +720,7 @@ impl UdpCore {
                 self.stats
                     .discarded_datagrams
                     .fetch_add(1, Ordering::Relaxed);
-                return false;
+                return Delivery::Unmatched;
             }
 
             let source_is_target = slot.target_source == source;
@@ -695,8 +730,7 @@ impl UdpCore {
                 self.stats
                     .discarded_datagrams
                     .fetch_add(1, Ordering::Relaxed);
-                tracing::debug!(target: "async_snmp::transport::udp", { request_id, %source }, "response rejected by strict source correlation");
-                return false;
+                return Delivery::Rejected(CorrelationRejection::SourceMismatch);
             }
             let identity = checked_identity.unwrap_or_else(|| {
                 envelope.map_or_else(
@@ -714,19 +748,12 @@ impl UdpCore {
                     },
                 )
             });
-            match identity {
-                ResponseIdentity::Reject => {
-                    drop(pending);
-                    self.stats
-                        .discarded_datagrams
-                        .fetch_add(1, Ordering::Relaxed);
-                    tracing::debug!(target: "async_snmp::transport::udp", { request_id, %source }, "response rejected by community correlation");
-                    return false;
-                }
-                ResponseIdentity::AcceptedCommunityMismatch => {
-                    tracing::warn!(target: "async_snmp::transport::udp", { request_id, %source }, "accepted rewritten response community");
-                }
-                ResponseIdentity::Match => {}
+            if let ResponseIdentity::Reject(reason) = identity {
+                drop(pending);
+                self.stats
+                    .discarded_datagrams
+                    .fetch_add(1, Ordering::Relaxed);
+                return Delivery::Rejected(reason);
             }
             if (self.deduplicate_candidates
                 && slot
@@ -742,7 +769,7 @@ impl UdpCore {
                 self.stats
                     .discarded_datagrams
                     .fetch_add(1, Ordering::Relaxed);
-                return false;
+                return Delivery::Unmatched;
             }
             slot.responses.push_back(ResponseCandidate {
                 data,
@@ -754,16 +781,21 @@ impl UdpCore {
             self.observation
                 .disposition(info, super::MessageDisposition::CandidateQueued);
             drop(pending);
+            if identity == ResponseIdentity::AcceptedCommunityMismatch {
+                let (request_id, message_id) =
+                    correlation_ids(envelope.map(|envelope| envelope.version), Some(request_id));
+                tracing::warn!(target: "async_snmp::transport", { request_id, message_id, peer = %source, transport = ?info.transport() }, "accepted rewritten response community");
+            }
             notify.notify_one();
             self.stats
                 .correlated_datagrams
                 .fetch_add(1, Ordering::Relaxed);
-            return true;
+            return Delivery::Queued;
         }
         self.stats
             .discarded_datagrams
             .fetch_add(1, Ordering::Relaxed);
-        false
+        Delivery::Unmatched
     }
 
     pub(crate) fn candidate_registration(
@@ -772,23 +804,24 @@ impl UdpCore {
         data: &Bytes,
         envelope: CorrelationEnvelope,
         info: crate::ReceivedMessageInfo,
-    ) -> Option<CandidateRegistration> {
+    ) -> std::result::Result<Option<CandidateRegistration>, CorrelationRejection> {
         // Most candidates use their primary ID and need only this one lookup.
         let (primary, owner) = {
             let pending = self.shard(id).pending.lock().unwrap();
-            match pending.get(&id)? {
-                PendingEntry::Slot(slot) => {
+            match pending.get(&id) {
+                Some(PendingEntry::Slot(slot)) => {
                     return Self::candidate_for_slot(slot, id, data, envelope, info);
                 }
-                PendingEntry::Alias { primary, owner } => (*primary, owner.clone()),
+                Some(PendingEntry::Alias { primary, owner }) => (*primary, owner.clone()),
+                None => return Ok(None),
             }
         };
         let pending = self.shard(primary).pending.lock().unwrap();
-        let PendingEntry::Slot(slot) = pending.get(&primary)? else {
-            return None;
+        let Some(PendingEntry::Slot(slot)) = pending.get(&primary) else {
+            return Ok(None);
         };
         if !Arc::ptr_eq(&owner, &slot.owner) {
-            return None;
+            return Ok(None);
         }
         Self::candidate_for_slot(slot, id, data, envelope, info)
     }
@@ -799,22 +832,23 @@ impl UdpCore {
         data: &Bytes,
         envelope: CorrelationEnvelope,
         info: crate::ReceivedMessageInfo,
-    ) -> Option<CandidateRegistration> {
+    ) -> std::result::Result<Option<CandidateRegistration>, CorrelationRejection> {
         let source = info.peer_addr();
-        if slot.owner.deadline <= Instant::now()
-            || (slot.strict_source && slot.target_source != source)
-        {
-            return None;
+        if slot.owner.deadline <= Instant::now() {
+            return Ok(None);
+        }
+        if slot.strict_source && slot.target_source != source {
+            return Err(CorrelationRejection::SourceMismatch);
         }
         let identity = slot.owner.registration.evaluate_parsed_response_identity(
             data,
             envelope,
             slot.target_source == source,
         );
-        if matches!(identity, ResponseIdentity::Reject) {
-            return None;
+        if let ResponseIdentity::Reject(reason) = identity {
+            return Err(reason);
         }
-        Some(CandidateRegistration {
+        Ok(Some(CandidateRegistration {
             primary: slot.owner.registration.request_id(),
             request_id: id,
             owner: slot.owner.clone(),
@@ -823,7 +857,7 @@ impl UdpCore {
             source,
             envelope,
             identity,
-        })
+        }))
     }
 
     /// Record a response discarded by dispatch before delivery.
@@ -861,7 +895,7 @@ impl UdpCore {
             if now >= registration.owner.deadline {
                 registration.owner.note_expired(&self.stats);
                 let elapsed = registration.owner.elapsed(now);
-                tracing::debug!(target: "async_snmp::transport::udp", { request_id, %target, ?elapsed }, "transport timeout");
+                tracing::trace!(target: "async_snmp::transport", { request_id, %target, ?elapsed }, "transport timeout");
                 return Err(Error::Timeout(crate::Timeout::new(
                     target,
                     elapsed,
@@ -880,13 +914,13 @@ impl UdpCore {
                 {
                     slot.responses.pop_front()
                 } else if self.closed.load(Ordering::Acquire) {
-                    tracing::debug!(target: "async_snmp::transport::udp", { request_id, %target }, "transport shut down (slot missing)");
+                    tracing::trace!(target: "async_snmp::transport", { request_id, %target }, "transport shut down (slot missing)");
                     return Err(Error::Closed { target }.boxed());
                 } else {
                     let now = Instant::now();
                     registration.owner.note_expired(&self.stats);
                     let elapsed = registration.owner.elapsed(now);
-                    tracing::debug!(target: "async_snmp::transport::udp", { request_id, %target, ?elapsed }, "transport timeout (slot missing)");
+                    tracing::trace!(target: "async_snmp::transport", { request_id, %target, ?elapsed }, "transport timeout (slot missing)");
                     return Err(Error::Timeout(crate::Timeout::new(
                         target,
                         elapsed,
@@ -903,26 +937,31 @@ impl UdpCore {
                 _permit,
             }) = response
             {
-                let source = info.peer_addr();
+                let trace_data =
+                    tracing::enabled!(target: "async_snmp::transport", tracing::Level::DEBUG)
+                        .then(|| data.clone());
                 let mut packet = crate::ReceivedPacket::new(data, info);
                 packet.prepared = prepared;
-                let validation = validate(packet);
-                self.observation.disposition(
-                    info,
-                    if matches!(validation, Ok(Candidate::Accept(_))) {
-                        super::MessageDisposition::CandidateValidated
-                    } else {
-                        super::MessageDisposition::CandidateRejected
-                    },
-                );
-                match validation? {
-                    Candidate::Accept(value) => {
+                match validate(packet) {
+                    Ok(Candidate::Accept(value)) => {
+                        self.observation
+                            .disposition(info, MessageDisposition::CandidateValidated);
                         self.remove_owned(request_id, &registration.owner);
                         return Ok(value);
                     }
-                    Candidate::Reject => {
-                        tracing::debug!(target: "async_snmp::transport::udp", { request_id, %source }, "response rejected by client validation");
+                    Ok(Candidate::Reject) => {
+                        self.observation
+                            .disposition(info, MessageDisposition::CandidateRejected);
                         continue;
+                    }
+                    Err(error) => {
+                        self.observation
+                            .disposition(info, MessageDisposition::ValidatorFailed);
+                        if let Some(data) = trace_data {
+                            let (request_id, message_id) = diagnostic_ids(&data);
+                            tracing::debug!(target: "async_snmp::transport", stage = "validator", reason = %error.kind(), peer = %info.peer_addr(), transport = ?info.transport(), request_id, message_id, "response validator ended exchange");
+                        }
+                        return Err(error);
                     }
                 }
             }
@@ -930,7 +969,7 @@ impl UdpCore {
             // Checked after the response lookup so a response delivered
             // before shutdown is still offered to the validator.
             if self.closed.load(Ordering::Acquire) {
-                tracing::debug!(target: "async_snmp::transport::udp", { request_id, %target }, "transport shut down");
+                tracing::trace!(target: "async_snmp::transport", { request_id, %target }, "transport shut down");
                 return Err(Error::Closed { target }.boxed());
             }
 
@@ -1109,6 +1148,7 @@ mod tests {
             envelope,
             packet.info(),
         )
+        .unwrap()
         .unwrap()
     }
 
@@ -1684,7 +1724,11 @@ mod tests {
 
     #[tokio::test]
     async fn strict_suffix_rejection_preserves_registration_and_deadline() {
-        let core = Arc::new(UdpCore::new());
+        let (log, _guard) = crate::util::capture_traces();
+        let (observer, mut events) = crate::TransportObserver::channel(8).unwrap();
+        let core = Arc::new(
+            UdpCore::new().with_observation(super::super::observation::Observation(Some(observer))),
+        );
         let target = test_addr();
         let request_id = 501;
         let prior_request_id = 500;
@@ -1709,7 +1753,28 @@ mod tests {
         let mut suffixed = community_packet(prior_request_id, b"public").to_vec();
         suffixed.extend_from_slice(b"suffix");
 
-        assert!(!core.deliver(prior_request_id, Bytes::from(suffixed), target));
+        let packet = received_packet(Bytes::from(suffixed), target);
+        let info = packet.info();
+        let envelope = CorrelationEnvelope::parse(packet.bytes()).unwrap();
+        assert!(!core.deliver_parsed(prior_request_id, envelope, packet.into_parts().0, info));
+        assert!(
+            matches!(events.try_recv().unwrap(), crate::ObservationEvent::Disposition {
+            info: observed, disposition: MessageDisposition::CorrelationRejected(CorrelationRejection::TrailingBytes),
+        } if observed == info)
+        );
+        assert!(events.try_recv().is_err());
+        let output = std::fs::read_to_string(log.path()).unwrap();
+        let trace: Vec<_> = output
+            .lines()
+            .filter(|line| line.contains("response correlation rejected"))
+            .collect();
+        let [trace] = trace.as_slice() else {
+            panic!("expected one correlation event")
+        };
+        for field in ["DEBUG", "TrailingBytes", "transport=Udp", "request_id=500"] {
+            assert!(trace.contains(field), "missing {field}: {trace}");
+        }
+        assert!(trace.contains(&target.to_string()));
         {
             let pending = core.shard(request_id).pending.lock().unwrap();
             let PendingEntry::Slot(slot) = pending.get(&request_id).unwrap() else {
@@ -1742,6 +1807,54 @@ mod tests {
         assert_eq!(core.stats().expired_registrations, 0);
         drop(registration);
         assert_eq!(core.pending_counts(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn accepted_community_rewrite_warns_with_actual_peer_and_alias() {
+        let (log, _guard) = crate::util::capture_traces();
+        let core = Arc::new(UdpCore::new());
+        let target = test_addr();
+        let actual: SocketAddr = "127.0.0.1:2601".parse().unwrap();
+        let registration = core
+            .register(
+                RequestRegistration::community(
+                    71,
+                    deadline_after(Duration::from_secs(1)),
+                    crate::CommunityVersion::V2c,
+                    "request-community-secret",
+                    CommunityResponsePolicy::AllowMismatchFromAnySource,
+                )
+                .with_aliases([70])
+                .unwrap(),
+                target,
+                false,
+            )
+            .unwrap();
+        let bytes = community_packet(70, b"response-community-secret");
+        let packet = received_packet(bytes.clone(), actual);
+        let envelope = CorrelationEnvelope::parse(&bytes).unwrap();
+        assert!(core.deliver_parsed(70, envelope, bytes.clone(), packet.info()));
+        assert!(!core.deliver_parsed(70, envelope, bytes, packet.info()));
+        let (_, selected) = core.wait_for_response(&registration, target).await.unwrap();
+        assert_eq!(selected, actual);
+        let output = std::fs::read_to_string(log.path()).unwrap();
+        let warnings: Vec<_> = output
+            .lines()
+            .filter(|line| line.contains("accepted rewritten response community"))
+            .collect();
+        let [warning] = warnings.as_slice() else {
+            panic!("expected one compatibility warning")
+        };
+        for field in [
+            "WARN",
+            "request_id=70",
+            "transport=Udp",
+            "peer=127.0.0.1:2601",
+        ] {
+            assert!(warning.contains(field), "missing {field}: {warning}");
+        }
+        assert!(!output.contains("request-community-secret"));
+        assert!(!output.contains("response-community-secret"));
     }
 
     #[test]

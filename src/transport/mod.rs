@@ -444,7 +444,7 @@ impl RequestRegistration {
         }
 
         let Some(envelope) = CorrelationEnvelope::parse(data) else {
-            return ResponseIdentity::Reject;
+            return ResponseIdentity::Reject(CorrelationRejection::MalformedEnvelope);
         };
 
         self.evaluate_parsed_response_identity(data, envelope, source_is_target)
@@ -457,13 +457,13 @@ impl RequestRegistration {
         source_is_target: bool,
     ) -> ResponseIdentity {
         if !self.decode_config.trailing_bytes && envelope.content_end != data.len() {
-            return ResponseIdentity::Reject;
+            return ResponseIdentity::Reject(CorrelationRejection::TrailingBytes);
         }
         let Some(response_id) = envelope.request_id(data) else {
-            return ResponseIdentity::Reject;
+            return ResponseIdentity::Reject(CorrelationRejection::MissingIdentifier);
         };
         if response_id != self.request_id && !self.aliases.contains(&response_id) {
-            return ResponseIdentity::Reject;
+            return ResponseIdentity::Reject(CorrelationRejection::IdentifierMismatch);
         }
 
         self.correlation.evaluate(data, envelope, source_is_target)
@@ -479,7 +479,27 @@ pub enum ResponseIdentity {
     /// explicitly accepted a different community.
     AcceptedCommunityMismatch,
     /// The packet did not match the registered response identity.
-    Reject,
+    Reject(CorrelationRejection),
+}
+
+/// Why an input could not be correlated to an outstanding exchange.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CorrelationRejection {
+    /// The outer envelope did not identify a supported protocol.
+    MalformedEnvelope,
+    /// The active decode policy forbids bytes after the outer envelope.
+    TrailingBytes,
+    /// The PDU request ID or SNMPv3 message ID could not be read.
+    MissingIdentifier,
+    /// The identifier was outside the registration and its aliases.
+    IdentifierMismatch,
+    /// The envelope indicated a different protocol version.
+    VersionMismatch,
+    /// The received community did not satisfy the registration policy.
+    CommunityMismatch,
+    /// The built-in transport's strict source policy rejected the sending peer.
+    SourceMismatch,
 }
 
 impl ResponseCorrelation {
@@ -503,30 +523,88 @@ impl ResponseCorrelation {
             return if envelope.version == Version::V3 {
                 ResponseIdentity::Match
             } else {
-                ResponseIdentity::Reject
+                ResponseIdentity::Reject(CorrelationRejection::VersionMismatch)
             };
         };
 
-        let Some((actual_version, actual_community)) = envelope.community_identity(data) else {
-            return ResponseIdentity::Reject;
-        };
-        if actual_version != *version {
-            return ResponseIdentity::Reject;
+        if envelope.version != *version {
+            return ResponseIdentity::Reject(CorrelationRejection::VersionMismatch);
         }
+        let Some((_, actual_community)) = envelope.community_identity(data) else {
+            return ResponseIdentity::Reject(CorrelationRejection::MissingIdentifier);
+        };
         if community.matches(actual_community) {
             return ResponseIdentity::Match;
         }
         match policy {
-            CommunityResponsePolicy::Exact => ResponseIdentity::Reject,
+            CommunityResponsePolicy::Exact => {
+                ResponseIdentity::Reject(CorrelationRejection::CommunityMismatch)
+            }
             CommunityResponsePolicy::AllowMismatchFromTarget if source_is_target => {
                 ResponseIdentity::AcceptedCommunityMismatch
             }
             CommunityResponsePolicy::AllowMismatchFromAnySource => {
                 ResponseIdentity::AcceptedCommunityMismatch
             }
-            CommunityResponsePolicy::AllowMismatchFromTarget => ResponseIdentity::Reject,
+            CommunityResponsePolicy::AllowMismatchFromTarget => {
+                ResponseIdentity::Reject(CorrelationRejection::CommunityMismatch)
+            }
         }
     }
+}
+
+pub(crate) fn trace_correlation_rejection(
+    info: crate::ReceivedMessageInfo,
+    version: Option<Version>,
+    wire_id: Option<i32>,
+    reason: CorrelationRejection,
+    routing: &'static str,
+    disposition: MessageDisposition,
+) {
+    let (request_id, message_id) = correlation_ids(version, wire_id);
+    tracing::debug!(
+        target: "async_snmp::transport",
+        stage = "correlation",
+        ?reason,
+        routing,
+        ?disposition,
+        peer = %info.peer_addr(),
+        transport = ?info.transport(),
+        request_id,
+        message_id,
+        "response correlation rejected"
+    );
+}
+
+fn correlation_ids(version: Option<Version>, wire_id: Option<i32>) -> (Option<i32>, Option<i32>) {
+    match version {
+        Some(Version::V3) => (None, wire_id),
+        Some(Version::V1 | Version::V2c) => (wire_id, None),
+        None => (None, None),
+    }
+}
+
+pub(crate) fn diagnostic_ids(data: &[u8]) -> (Option<i32>, Option<i32>) {
+    CorrelationEnvelope::parse(data)
+        .map(|envelope| correlation_ids(Some(envelope.version), envelope.request_id(data)))
+        .unwrap_or_default()
+}
+
+fn trace_missing_correlation_identity(data: &[u8], info: crate::ReceivedMessageInfo) {
+    let envelope = CorrelationEnvelope::parse(data);
+    let reason = if envelope.is_some() {
+        CorrelationRejection::MissingIdentifier
+    } else {
+        CorrelationRejection::MalformedEnvelope
+    };
+    trace_correlation_rejection(
+        info,
+        envelope.map(|e| e.version),
+        None,
+        reason,
+        "discarded",
+        MessageDisposition::Malformed,
+    );
 }
 
 #[cfg(test)]
@@ -778,9 +856,10 @@ where
         };
         let (data, source) = candidate?;
 
-        if registration.evaluate_response_identity(&data, source == target)
-            == ResponseIdentity::Reject
-        {
+        if matches!(
+            registration.evaluate_response_identity(&data, source == target),
+            ResponseIdentity::Reject(_)
+        ) {
             continue;
         }
         let info = crate::ReceivedMessageInfo::udp(
@@ -1628,7 +1707,7 @@ mod extract_tests {
                 registration_for(version)
                     .with_decode_config(DecodeConfig::STRICT)
                     .evaluate_response_identity(&suffixed, true),
-                ResponseIdentity::Reject,
+                ResponseIdentity::Reject(CorrelationRejection::TrailingBytes),
                 "strict {version:?} correlation accepted a datagram suffix"
             );
         }
@@ -1642,7 +1721,7 @@ mod extract_tests {
         assert_eq!(extract_request_id(&first), Some(42));
         assert_eq!(
             registration_for(Version::V2c).evaluate_response_identity(&first, true),
-            ResponseIdentity::Reject,
+            ResponseIdentity::Reject(CorrelationRejection::IdentifierMismatch),
             "the v2c ID in the suffix must not correlate"
         );
 
@@ -1652,7 +1731,7 @@ mod extract_tests {
         assert_eq!(extract_request_id(&missing_identity), None);
         assert_eq!(
             registration_for(Version::V2c).evaluate_response_identity(&missing_identity, true),
-            ResponseIdentity::Reject,
+            ResponseIdentity::Reject(CorrelationRejection::MissingIdentifier),
             "correlation must not continue parsing beyond the declared envelope"
         );
     }
@@ -1812,7 +1891,7 @@ mod extract_tests {
             for version in [Version::V1, Version::V2c, Version::V3] {
                 assert_eq!(
                     registration_for(version).evaluate_response_identity(packet, true),
-                    ResponseIdentity::Reject
+                    ResponseIdentity::Reject(CorrelationRejection::MalformedEnvelope)
                 );
             }
         }

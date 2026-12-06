@@ -5,56 +5,46 @@ use super::{
     NotificationAcknowledgement, NotificationProcessResult, NotificationRole,
     ProcessedNotification, ReceivedNotification, lifecycle::NotificationAdmission,
 };
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, SafeError};
 use crate::transport::ReplyRoute;
 use crate::v3::UsmFailure;
-use std::net::SocketAddr;
 
 impl NotificationRole {
     pub(super) async fn respond(
         &self,
         result: NotificationProcessResult,
         route: ReplyRoute,
-        source: SocketAddr,
+        info: crate::ReceivedMessageInfo,
         admission: &mut NotificationAdmission,
     ) -> Result<Option<ReceivedNotification>> {
         match result {
-            NotificationProcessResult::Rejected => Ok(None),
+            NotificationProcessResult::Rejected(_) => Ok(None),
             NotificationProcessResult::InformTooBig { response } => {
-                if let Some(response) = response
-                    && let Err(error) = self.send_response(response, &route).await
-                {
-                    tracing::debug!(target: "async_snmp::notification", { snmp.source = %source, error = %error }, "failed to send Inform tooBig response");
-                }
+                self.send_protocol_reply(response, &route, info).await;
                 Ok(None)
             }
             NotificationProcessResult::UnknownPduHandler { report } => {
-                if let Some(report) = report
-                    && let Err(error) = self.send_response(report, &route).await
-                {
-                    tracing::debug!(target: "async_snmp::notification", { snmp.source = %source, error = %error }, "failed to send MPD Report");
-                }
+                self.send_protocol_reply(report, &route, info).await;
                 Ok(None)
             }
             NotificationProcessResult::UsmFailed { failure, report } => {
-                tracing::warn!(target: "async_snmp::notification", { snmp.source = %source, snmp.failure = ?failure }, "USM processing failed for inbound message");
-                if let Some(report) = report
-                    && let Err(error) = self.send_response(report, &route).await
-                {
-                    tracing::debug!(target: "async_snmp::notification", { snmp.source = %source, error = %error }, "failed to send USM Report");
-                }
+                self.send_protocol_reply(report, &route, info).await;
                 match failure {
                     UsmFailure::WrongDigests
                     | UsmFailure::NotInTimeWindows
-                    | UsmFailure::DecryptionErrors => Err(Error::Auth { target: source }.boxed()),
+                    | UsmFailure::DecryptionErrors => Err(Error::Auth {
+                        target: info.peer_addr(),
+                    }
+                    .boxed()),
                     UsmFailure::UnknownEngineIds
                     | UsmFailure::UnknownUserNames
                     | UsmFailure::UnsupportedSecLevels => Ok(None),
                 }
             }
-            NotificationProcessResult::RemoteNotInTimeWindow => {
-                Err(Error::Auth { target: source }.boxed())
+            NotificationProcessResult::RemoteNotInTimeWindow => Err(Error::Auth {
+                target: info.peer_addr(),
             }
+            .boxed()),
             NotificationProcessResult::Accepted(event) => {
                 if !admission.reserve_delivery(&self.inner, event.inform_response.is_some()) {
                     return Ok(None);
@@ -106,15 +96,29 @@ impl NotificationRole {
         }
     }
 
+    async fn send_protocol_reply(
+        &self,
+        response: Option<bytes::Bytes>,
+        route: &ReplyRoute,
+        info: crate::ReceivedMessageInfo,
+    ) {
+        if let Some(response) = response {
+            let (request_id, message_id) = crate::transport::diagnostic_ids(&response);
+            if let Err(error) = self.send_response(response, route).await {
+                tracing::debug!(target: "async_snmp::notification", stage = "reply_send", reason = %SafeError(&error), peer = %info.peer_addr(), transport = ?info.transport(), request_id, message_id, "notification reply failed");
+            }
+        }
+    }
+
     #[cfg(test)]
     async fn parse_and_respond(
         &self,
         message: crate::transport::ReceivedMessage,
     ) -> Result<Option<ReceivedNotification>> {
         let (input, route) = message.into_processing()?;
-        let source = input.info().peer_addr();
+        let info = input.info();
         let result = self.inner.protocol.process(input)?;
-        self.respond(result, route, source, &mut NotificationAdmission::default())
+        self.respond(result, route, info, &mut NotificationAdmission::default())
             .await
     }
 

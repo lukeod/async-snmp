@@ -143,7 +143,7 @@ impl MsgFlags {
     /// Decode from byte.
     pub fn from_byte(byte: u8) -> Result<Self> {
         let security_level = SecurityLevel::from_flags(byte).ok_or_else(|| {
-            tracing::debug!(target: "async_snmp::v3", { byte }, "invalid msgFlags semantics");
+            tracing::trace!(target: "async_snmp::v3", { byte }, "invalid msgFlags semantics");
             Error::InvalidMessage("SNMPv3 privacy flag requires authentication".into()).boxed()
         })?;
         let reportable = byte & 0x04 != 0;
@@ -254,7 +254,7 @@ impl MsgGlobalData {
         let flags_bytes = seq.read_octet_string()?;
         let flags_offset = seq.local_offset().saturating_sub(flags_bytes.len());
         if flags_bytes.len() != 1 {
-            tracing::debug!(target: "async_snmp::v3", { offset = seq.offset(), expected = 1, actual = flags_bytes.len() }, "invalid msgFlags length");
+            tracing::trace!(target: "async_snmp::v3", { offset = seq.offset(), expected = 1, actual = flags_bytes.len() }, "invalid msgFlags length");
             return Err(seq.malformed_at(
                 flags_offset,
                 DecodeErrorKind::InvalidMsgFlagsLength {
@@ -269,7 +269,7 @@ impl MsgGlobalData {
         // Reject unknown security models per RFC 3412 Section 7.2
         let msg_security_model =
             V3SecurityModel::from_i32(msg_security_model_raw).ok_or_else(|| {
-                tracing::debug!(target: "async_snmp::v3", { offset = seq.offset(), model = msg_security_model_raw, kind = %DecodeErrorKind::UnknownSecurityModel(msg_security_model_raw) }, "decode error");
+                tracing::trace!(target: "async_snmp::v3", { offset = seq.offset(), model = msg_security_model_raw, kind = %DecodeErrorKind::UnknownSecurityModel(msg_security_model_raw) }, "decode error");
                 seq.malformed(DecodeErrorKind::UnknownSecurityModel(msg_security_model_raw))
             })?;
 
@@ -654,7 +654,7 @@ impl V3Message {
 
         let version = seq.read_bounded_integer(0, i32::MAX)?;
         if version != 3 {
-            tracing::debug!(target: "async_snmp::v3", { offset = seq.offset(), version, kind = %DecodeErrorKind::UnknownVersion(version) }, "decode error");
+            tracing::trace!(target: "async_snmp::v3", { offset = seq.offset(), version, kind = %DecodeErrorKind::UnknownVersion(version) }, "decode error");
             return Err(seq.malformed(DecodeErrorKind::UnknownVersion(version)));
         }
 
@@ -826,7 +826,7 @@ impl RawV3Message {
 
         let version = seq.read_bounded_integer(0, i32::MAX)?;
         if version != 3 {
-            tracing::debug!(target: "async_snmp::v3", { offset = seq.offset(), version, kind = %DecodeErrorKind::UnknownVersion(version) }, "decode error");
+            tracing::trace!(target: "async_snmp::v3", { offset = seq.offset(), version, kind = %DecodeErrorKind::UnknownVersion(version) }, "decode error");
             return Err(seq.malformed(DecodeErrorKind::UnknownVersion(version)));
         }
 

@@ -210,7 +210,7 @@ impl<'a> Decoder<'a> {
     /// Read a single byte.
     pub fn read_byte(&mut self) -> Result<u8> {
         if self.offset >= self.data.len() {
-            tracing::debug!(target: "async_snmp::ber", { snmp.offset = %self.offset, kind = %DecodeErrorKind::TruncatedData }, "truncated data: unexpected end of input");
+            tracing::trace!(target: "async_snmp::ber", { snmp.offset = %self.offset, kind = %DecodeErrorKind::TruncatedData }, "truncated data: unexpected end of input");
             return Err(self.malformed(DecodeErrorKind::TruncatedData));
         }
         let byte = self.data[self.offset];
@@ -226,7 +226,7 @@ impl<'a> Decoder<'a> {
     pub fn read_tag(&mut self) -> Result<u8> {
         let tag = self.read_byte()?;
         if tag & 0x1F == 0x1F {
-            tracing::debug!(target: "async_snmp::ber", { snmp.offset = %self.offset - 1, kind = %DecodeErrorKind::UnsupportedMultiOctetTag { first_octet: tag } }, "multi-byte tag not supported");
+            tracing::trace!(target: "async_snmp::ber", { snmp.offset = %self.offset - 1, kind = %DecodeErrorKind::UnsupportedMultiOctetTag { first_octet: tag } }, "multi-byte tag not supported");
             return Err(self.malformed_at(
                 self.offset - 1,
                 DecodeErrorKind::UnsupportedMultiOctetTag { first_octet: tag },
@@ -251,7 +251,7 @@ impl<'a> Decoder<'a> {
     pub fn read_bytes(&mut self, len: usize) -> Result<Bytes> {
         // Use saturating_add to prevent overflow from bypassing bounds check
         if self.offset.saturating_add(len) > self.data.len() {
-            tracing::debug!(target: "async_snmp::ber", { snmp.offset = %self.offset, kind = %DecodeErrorKind::InsufficientData { needed: len, available: self.remaining() } }, "insufficient data");
+            tracing::trace!(target: "async_snmp::ber", { snmp.offset = %self.offset, kind = %DecodeErrorKind::InsufficientData { needed: len, available: self.remaining() } }, "insufficient data");
             return Err(self.malformed(DecodeErrorKind::InsufficientData {
                 needed: len,
                 available: self.remaining(),
@@ -264,7 +264,7 @@ impl<'a> Decoder<'a> {
 
     fn read_slice(&mut self, len: usize) -> Result<&[u8]> {
         if self.offset.saturating_add(len) > self.data.len() {
-            tracing::debug!(target: "async_snmp::ber", { snmp.offset = %self.offset, kind = %DecodeErrorKind::InsufficientData { needed: len, available: self.remaining() } }, "insufficient data");
+            tracing::trace!(target: "async_snmp::ber", { snmp.offset = %self.offset, kind = %DecodeErrorKind::InsufficientData { needed: len, available: self.remaining() } }, "insufficient data");
             return Err(self.malformed(DecodeErrorKind::InsufficientData {
                 needed: len,
                 available: self.remaining(),
@@ -279,7 +279,7 @@ impl<'a> Decoder<'a> {
     pub fn expect_tag(&mut self, expected: u8) -> Result<usize> {
         let tag = self.read_tag()?;
         if tag != expected {
-            tracing::debug!(target: "async_snmp::ber", { snmp.offset = %self.offset - 1, kind = %DecodeErrorKind::UnexpectedTag { expected, actual: tag } }, "unexpected tag");
+            tracing::trace!(target: "async_snmp::ber", { snmp.offset = %self.offset - 1, kind = %DecodeErrorKind::UnexpectedTag { expected, actual: tag } }, "unexpected tag");
             return Err(self.malformed_at(
                 self.offset - 1,
                 DecodeErrorKind::UnexpectedTag {
@@ -322,7 +322,7 @@ impl<'a> Decoder<'a> {
         let len = self.expect_tag(tag::universal::INTEGER)?;
         let value = self.read_signed_integer_value(len, observe)?;
         if value < i64::from(minimum) || value > i64::from(maximum) {
-            tracing::debug!(target: "async_snmp::ber", { snmp.offset = %self.offset, kind = %DecodeErrorKind::IntegerOutOfRange { value, minimum, maximum } }, "integer outside constrained range");
+            tracing::trace!(target: "async_snmp::ber", { snmp.offset = %self.offset, minimum, maximum }, "integer outside constrained range");
             return Err(self.malformed(DecodeErrorKind::IntegerOutOfRange {
                 value,
                 minimum,
@@ -346,7 +346,7 @@ impl<'a> Decoder<'a> {
                     maximum: i32::MAX,
                 }));
             }
-            tracing::warn!(target: "async_snmp::ber", anomaly = "numeric_truncation", numeric_type = "integer", encoded_length = len, value, normalized = value as i32, "accepted out-of-range generic INTEGER");
+            tracing::warn!(target: "async_snmp::ber", anomaly = "numeric_truncation", numeric_type = "integer", encoded_length = len, "accepted out-of-range generic INTEGER");
             self.record_anomaly(DecodeAnomaly::SignedIntegerTruncation {
                 encoded_length: len,
                 original: value,
@@ -442,7 +442,7 @@ impl<'a> Decoder<'a> {
                     maximum: u32::MAX,
                 }));
             }
-            tracing::warn!(target: "async_snmp::ber", anomaly = "numeric_truncation", numeric_type = "unsigned32", encoded_length = len, value, normalized = value as u32, "accepted out-of-range generic Unsigned32");
+            tracing::warn!(target: "async_snmp::ber", anomaly = "numeric_truncation", numeric_type = "unsigned32", encoded_length = len, "accepted out-of-range generic Unsigned32");
             self.record_anomaly(DecodeAnomaly::Unsigned32Truncation {
                 encoded_length: len,
                 original: value,
@@ -520,7 +520,7 @@ impl<'a> Decoder<'a> {
     pub fn read_null(&mut self) -> Result<()> {
         let len = self.expect_tag(tag::universal::NULL)?;
         if len != 0 {
-            tracing::debug!(target: "async_snmp::ber", { snmp.offset = %self.offset, kind = %DecodeErrorKind::InvalidNull }, "NULL with non-zero length");
+            tracing::trace!(target: "async_snmp::ber", { snmp.offset = %self.offset, kind = %DecodeErrorKind::InvalidNull }, "NULL with non-zero length");
             return Err(self.malformed(DecodeErrorKind::InvalidNull));
         }
         Ok(())
@@ -588,7 +588,7 @@ impl<'a> Decoder<'a> {
     pub fn read_ip_address(&mut self) -> Result<[u8; 4]> {
         let len = self.expect_tag(tag::application::IP_ADDRESS)?;
         if len != 4 {
-            tracing::debug!(target: "async_snmp::ber", { snmp.offset = %self.offset, kind = %DecodeErrorKind::InvalidIpAddressLength { length: len } }, "IP address must be 4 bytes");
+            tracing::trace!(target: "async_snmp::ber", { snmp.offset = %self.offset, kind = %DecodeErrorKind::InvalidIpAddressLength { length: len } }, "IP address must be 4 bytes");
             return Err(self.malformed(DecodeErrorKind::InvalidIpAddressLength { length: len }));
         }
         let bytes = self.read_bytes(4)?;
@@ -602,7 +602,7 @@ impl<'a> Decoder<'a> {
         // Use saturating_add and check BEFORE modifying offset to prevent overflow
         let new_offset = self.offset.saturating_add(len);
         if new_offset > self.data.len() {
-            tracing::debug!(target: "async_snmp::ber", { snmp.offset = %self.offset, kind = %DecodeErrorKind::TlvOverflow }, "TLV extends past end of data");
+            tracing::trace!(target: "async_snmp::ber", { snmp.offset = %self.offset, kind = %DecodeErrorKind::TlvOverflow }, "TLV extends past end of data");
             return Err(self.malformed(DecodeErrorKind::TlvOverflow));
         }
         self.offset = new_offset;
@@ -851,6 +851,7 @@ mod tests {
 
     #[test]
     fn bounded_integer_rejects_values_that_generic_decode_truncates() {
+        let (log, _guard) = crate::util::capture_traces();
         const TWO_TO_32: &[u8] = &[0x02, 0x05, 0x01, 0x00, 0x00, 0x00, 0x00];
         const NEGATIVE_TWO_TO_32: &[u8] = &[0x02, 0x05, 0xFF, 0x00, 0x00, 0x00, 0x00];
         let config = DecodeConfig {
@@ -861,7 +862,23 @@ mod tests {
         let mut generic = Decoder::from_slice(TWO_TO_32).with_decode_config(config);
         assert_eq!(generic.read_integer().unwrap(), 0);
         let mut bounded = Decoder::from_slice(TWO_TO_32).with_decode_config(config);
-        assert!(bounded.read_bounded_integer(0, i32::MAX).is_err());
+        let error = bounded.read_bounded_integer(0, i32::MAX).unwrap_err();
+        assert!(!error.to_string().contains("4294967296"));
+        assert!(!format!("{error:?}").contains("4294967296"));
+        let crate::Error::Decode(decode) = error.as_ref() else {
+            panic!("expected decode error")
+        };
+        assert!(!decode.to_string().contains("4294967296"));
+        assert!(matches!(
+            *error,
+            crate::Error::Decode(crate::DecodeError {
+                kind: DecodeErrorKind::IntegerOutOfRange {
+                    value: 4_294_967_296,
+                    ..
+                },
+                ..
+            })
+        ));
 
         let mut generic = Decoder::from_slice(NEGATIVE_TWO_TO_32).with_decode_config(config);
         assert_eq!(generic.read_integer().unwrap(), 0);
@@ -882,6 +899,16 @@ mod tests {
         let mut bounded_unsigned =
             Decoder::from_slice(&[0x01, 0x00, 0x00, 0x00, 0x00]).with_decode_config(config);
         assert!(bounded_unsigned.read_bounded_unsigned32_value(5).is_err());
+        let output = std::fs::read_to_string(log.path()).unwrap();
+        assert!(output.lines().any(
+            |line| line.contains("TRACE") && line.contains("integer outside constrained range")
+        ));
+        assert!(
+            output
+                .lines()
+                .any(|line| line.contains("WARN") && line.contains("numeric_truncation"))
+        );
+        assert!(!output.contains("4294967296"));
     }
 
     #[test]

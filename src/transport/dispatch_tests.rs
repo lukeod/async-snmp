@@ -176,6 +176,145 @@ async fn command_only_community_dispatch_keeps_admission_and_unmatched_responses
 }
 
 #[tokio::test]
+async fn shared_correlation_rejection_still_reaches_the_command_application() {
+    use super::{dispatch::DispatchRoles, framing::BufferBudget, ingress::ApplicationIngress};
+    use tokio::sync::{Semaphore, mpsc};
+    use tokio::task::JoinSet;
+    use tokio_util::sync::CancellationToken;
+
+    let (log, _guard) = crate::util::capture_traces();
+    let (observer, mut events) = TransportObserver::channel(8).unwrap();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let local_addr = socket.local_addr().unwrap();
+    let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let source = remote.local_addr().unwrap();
+    let observation = super::observation::Observation(Some(observer));
+    let responder =
+        Arc::new(crate::udp_responder::UdpResponder::new(socket).with_observation(observation));
+    let endpoint = EndpointId::new();
+    let (sender, mut work) = mpsc::channel(1);
+    let disabled = CancellationToken::new();
+    let roles = Arc::new(DispatchRoles::new(
+        Some(ApplicationIngress {
+            admission_hook: None,
+            sender,
+            disabled: disabled.clone(),
+            capacity: Arc::new(Semaphore::new(1)),
+            budget: Arc::new(BufferBudget::new(1024)),
+            drops: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        }),
+        None,
+        crate::UsmSecurityContext::default(),
+        true,
+        1,
+    ));
+    let core = Arc::new(super::udp_core::UdpCore::new());
+    let request_id = 57;
+    let _exchange = core
+        .register(
+            registration(request_id).with_decode_config(crate::DecodeConfig::STRICT),
+            source,
+            true,
+        )
+        .unwrap();
+    let mut request = community(crate::Pdu::get_request(request_id, &[get_oid()])).to_vec();
+    request.push(0);
+    let received = crate::udp_responder::ReceivedDatagram {
+        len: request.len(),
+        source,
+        destination: None,
+    };
+    let request = bytes::Bytes::from(request);
+    let message = || {
+        ReceivedMessage::udp(
+            request.clone(),
+            ReceivedMessageInfo::udp(
+                endpoint,
+                local_addr,
+                source,
+                None,
+                tokio::time::Instant::now(),
+                request.len(),
+            ),
+            responder.clone(),
+            received,
+            ProcessingLimits::UDP,
+        )
+    };
+    let mut tasks = JoinSet::new();
+    let accepted = message();
+    let info = accepted.info;
+    roles.dispatch(accepted, core.clone(), &mut tasks);
+    let request = tokio::time::timeout(Duration::from_secs(2), work.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let (input, _) = request.message.into_processing().unwrap();
+    let processor = crate::CommandProcessor::builder()
+        .community("public")
+        .allow_all_access()
+        .build()
+        .unwrap();
+    let _capacity = processor
+        .local_engine()
+        .register_receive_capacity(input.limits().receive().advertised());
+    let response = processor.process(input).await.unwrap().unwrap();
+    let pdu = CommunityMessage::decode(response.bytes, crate::DecodeConfig::STRICT)
+        .unwrap()
+        .value
+        .into_pdu()
+        .unwrap();
+    assert_eq!(pdu.pdu_type(), crate::PduType::Response);
+    assert_eq!(pdu.request_id(), request_id);
+    assert!(
+        matches!(events.try_recv().unwrap(), ObservationEvent::Disposition { info: observed, disposition: MessageDisposition::ApplicationQueued } if observed == info)
+    );
+    assert!(events.try_recv().is_err());
+    assert_eq!(core.stats().correlated_datagrams, 0);
+    // The first command still holds ingress admission, so the next fallback
+    // selects the same role but cannot enter its queue.
+    roles.dispatch(message(), core.clone(), &mut tasks);
+    while tasks.join_next().await.is_some() {}
+    assert!(matches!(
+        events.try_recv().unwrap(),
+        ObservationEvent::Disposition {
+            disposition: MessageDisposition::Overloaded,
+            ..
+        }
+    ));
+    disabled.cancel();
+    roles.dispatch(message(), core, &mut tasks);
+    while tasks.join_next().await.is_some() {}
+    assert!(matches!(
+        events.try_recv().unwrap(),
+        ObservationEvent::Disposition {
+            disposition: MessageDisposition::Disabled,
+            ..
+        }
+    ));
+    assert!(events.try_recv().is_err());
+
+    let output = std::fs::read_to_string(log.path()).unwrap();
+    let events: Vec<_> = output
+        .lines()
+        .filter(|line| line.contains("response correlation rejected"))
+        .collect();
+    assert_eq!(events.len(), 3);
+    for (event, (route, disposition)) in events.iter().zip([
+        ("commands", "ApplicationQueued"),
+        ("commands", "Overloaded"),
+        ("unselected", "Disabled"),
+    ]) {
+        for field in ["DEBUG", "TrailingBytes", "transport=Udp", "request_id=57"] {
+            assert!(event.contains(field), "missing {field}: {event}");
+        }
+        assert!(event.contains(&format!("routing=\"{route}\"")));
+        assert!(event.contains(&format!("disposition={disposition}")));
+        assert!(event.contains(&source.to_string()));
+    }
+}
+
+#[tokio::test]
 async fn bidirectional_commands_and_notifications_share_source_ports() {
     let mut a = agent(b"shared-endpoint-a").spawn().await.unwrap();
     let mut b = agent(b"shared-endpoint-b").spawn().await.unwrap();
@@ -349,18 +488,25 @@ async fn shared_udp_counts_discarded_responses_without_consuming_request() {
         .encode()
         .unwrap();
 
-    for (index, (sender, bytes)) in [(&other, &response), (&peer, &wrong_community)]
-        .into_iter()
-        .enumerate()
+    for (index, (sender, bytes, reason)) in [
+        (&other, &response, CorrelationRejection::SourceMismatch),
+        (
+            &peer,
+            &wrong_community,
+            CorrelationRejection::CommunityMismatch,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
     {
         sender.send_to(bytes, source).await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
             while let Some(event) = observations.recv().await {
                 if matches!(event, ObservationEvent::Disposition {
                     info,
-                    disposition: MessageDisposition::Unmatched,
+                    disposition: MessageDisposition::CorrelationRejected(actual),
                     ..
-                } if info.peer_addr() == sender.local_addr().unwrap())
+                } if actual == reason && info.peer_addr() == sender.local_addr().unwrap())
                 {
                     return;
                 }
@@ -1343,7 +1489,7 @@ async fn replaced_credentials_preserve_udp_application_collisions_and_reject_old
         };
         let config = |password: &[u8]| {
             let config = crate::UsmConfig::new(name.to_owned());
-            if encrypted {
+            let mut config = if encrypted {
                 config
                     .auth_priv(
                         crate::AuthProtocol::Sha256,
@@ -1354,10 +1500,16 @@ async fn replaced_credentials_preserve_udp_application_collisions_and_reject_old
                     .unwrap()
             } else {
                 config.auth(crate::AuthProtocol::Sha256, password).unwrap()
-            }
+            };
+            config.validate_and_precompute().unwrap();
+            config
         };
-        let security_context =
-            crate::UsmSecurityContext::new([entry(b"shared-auth-password")]).unwrap();
+        let original_user = entry(b"shared-auth-password");
+        let replacement_user = entry(b"new-authentication-password");
+        let restored_user = entry(b"shared-auth-password");
+        let original_credentials = config(b"shared-auth-password");
+        let replacement_credentials = config(b"new-authentication-password");
+        let security_context = crate::UsmSecurityContext::new([original_user]).unwrap();
         let (observer, mut observations) = TransportObserver::channel(64).unwrap();
         let mut service = Agent::builder()
             .authoritative_engine(engine(b"replacement-collision-engine"))
@@ -1379,20 +1531,33 @@ async fn replaced_credentials_preserve_udp_application_collisions_and_reject_old
             .handle(peer.local_addr().unwrap())
             .unwrap()
             .strict_source(true);
-        let registration =
-            RequestRegistration::v3(77, tokio::time::Instant::now() + Duration::from_secs(5))
-                .with_classification_usm(
-                    config(b"shared-auth-password"),
-                    Some(bytes::Bytes::copy_from_slice(service.engine_id())),
-                );
         let request_bytes = secured(
             crate::Pdu::get_request(77, &[get_oid()]),
             77,
             service.engine_id(),
-            &config(b"shared-auth-password"),
+            &original_credentials,
+        );
+        let application_requests = [
+            crate::Pdu::get_request(77, &[get_oid()]),
+            crate::Pdu::inform_request(77, 1, &crate::notification::oids::cold_start(), vec![]),
+        ]
+        .map(|pdu| secured(pdu, 77, service.engine_id(), &replacement_credentials));
+        let response = secured(
+            crate::Pdu::response(77, 0, 0, vec![]),
+            77,
+            service.engine_id(),
+            &original_credentials,
         );
         let calls = Arc::new(AtomicUsize::new(0));
         let count = calls.clone();
+        // Charge the live request deadline only for the exchange, after deriving
+        // credentials and signing all fixture packets.
+        let registration =
+            RequestRegistration::v3(77, tokio::time::Instant::now() + Duration::from_secs(5))
+                .with_classification_usm(
+                    original_credentials,
+                    Some(bytes::Bytes::copy_from_slice(service.engine_id())),
+                );
         let pending = tokio::spawn(async move {
             handle
                 .request_with(request_bytes, registration, move |_| {
@@ -1402,24 +1567,9 @@ async fn replaced_credentials_preserve_udp_application_collisions_and_reject_old
                 .await
         });
         let (_, source) = receive(&peer).await;
-        security_context
-            .replace_users([entry(b"new-authentication-password")])
-            .unwrap();
-        for pdu in [
-            crate::Pdu::get_request(77, &[get_oid()]),
-            crate::Pdu::inform_request(77, 1, &crate::notification::oids::cold_start(), vec![]),
-        ] {
-            peer.send_to(
-                &secured(
-                    pdu,
-                    77,
-                    service.engine_id(),
-                    &config(b"new-authentication-password"),
-                ),
-                source,
-            )
-            .await
-            .unwrap();
+        security_context.replace_users([replacement_user]).unwrap();
+        for request in application_requests {
+            peer.send_to(&request, source).await.unwrap();
             receive(&peer).await;
         }
         assert!(matches!(
@@ -1431,12 +1581,6 @@ async fn replaced_credentials_preserve_udp_application_collisions_and_reject_old
             crate::NotificationAcknowledgement::Completed(crate::InformAckOutcome::Sent)
         ));
         assert_eq!(calls.load(Ordering::Relaxed), 0);
-        let response = secured(
-            crate::Pdu::response(77, 0, 0, vec![]),
-            77,
-            service.engine_id(),
-            &config(b"shared-auth-password"),
-        );
         peer.send_to(&response, source).await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -1454,9 +1598,7 @@ async fn replaced_credentials_preserve_udp_application_collisions_and_reject_old
         .await
         .unwrap();
         assert_eq!(calls.load(Ordering::Relaxed), 0);
-        security_context
-            .replace_users([entry(b"shared-auth-password")])
-            .unwrap();
+        security_context.replace_users([restored_user]).unwrap();
         peer.send_to(&response, source).await.unwrap();
         pending.await.unwrap().unwrap();
         assert_eq!(calls.load(Ordering::Relaxed), 1);

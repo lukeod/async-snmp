@@ -879,7 +879,7 @@ impl Pdu {
         let tag_offset = decoder.local_offset();
         let tag = decoder.read_tag()?;
         let pdu_type = PduType::from_tag(tag).ok_or_else(|| {
-            tracing::debug!(target: "async_snmp::pdu", { offset = decoder.offset(), tag = tag, kind = %DecodeErrorKind::UnknownPduType(tag) }, "decode error");
+            tracing::trace!(target: "async_snmp::pdu", { offset = decoder.offset(), tag = tag, kind = %DecodeErrorKind::UnknownPduType(tag) }, "decode error");
             decoder.malformed_at(tag_offset, DecodeErrorKind::UnknownPduType(tag))
         })?;
 
@@ -889,7 +889,7 @@ impl Pdu {
         // `TrapV1Pdu::decode`; reaching it here means a v2c/v3 message carried a
         // v1 Trap tag, which is rejected.
         if pdu_type == PduType::TrapV1 {
-            tracing::debug!(target: "async_snmp::pdu", { offset = decoder.offset(), tag = tag }, "TrapV1 PDU tag not valid in generic PDU context");
+            tracing::trace!(target: "async_snmp::pdu", { offset = decoder.offset(), tag = tag }, "TrapV1 PDU tag not valid in generic PDU context");
             return Err(decoder.malformed_at(tag_offset, DecodeErrorKind::UnknownPduType(tag)));
         }
 
@@ -2056,7 +2056,7 @@ impl TrapV1Pdu {
         // agent-addr NetworkAddress (IpAddress)
         let agent_tag = pdu.read_tag()?;
         if agent_tag != tag::application::IP_ADDRESS {
-            tracing::debug!(target: "async_snmp::pdu", { offset = pdu.offset(), expected = 0x40_u8, actual = agent_tag, kind = %DecodeErrorKind::UnexpectedTag {
+            tracing::trace!(target: "async_snmp::pdu", { offset = pdu.offset(), expected = 0x40_u8, actual = agent_tag, kind = %DecodeErrorKind::UnexpectedTag {
                     expected: 0x40,
                     actual: agent_tag,
                 } }, "decode error");
@@ -2070,7 +2070,7 @@ impl TrapV1Pdu {
         }
         let agent_len = pdu.read_length()?;
         if agent_len != 4 {
-            tracing::debug!(target: "async_snmp::pdu", { offset = pdu.offset(), length = agent_len, kind = %DecodeErrorKind::InvalidIpAddressLength { length: agent_len } }, "decode error");
+            tracing::trace!(target: "async_snmp::pdu", { offset = pdu.offset(), length = agent_len, kind = %DecodeErrorKind::InvalidIpAddressLength { length: agent_len } }, "decode error");
             return Err(
                 pdu.malformed(DecodeErrorKind::InvalidIpAddressLength { length: agent_len })
             );
@@ -2091,7 +2091,7 @@ impl TrapV1Pdu {
         // time-stamp TimeTicks
         let ts_tag = pdu.read_tag()?;
         if ts_tag != tag::application::TIMETICKS {
-            tracing::debug!(target: "async_snmp::pdu", { offset = pdu.offset(), expected = 0x43_u8, actual = ts_tag, kind = %DecodeErrorKind::UnexpectedTag {
+            tracing::trace!(target: "async_snmp::pdu", { offset = pdu.offset(), expected = 0x43_u8, actual = ts_tag, kind = %DecodeErrorKind::UnexpectedTag {
                     expected: 0x43,
                     actual: ts_tag,
                 } }, "decode error");

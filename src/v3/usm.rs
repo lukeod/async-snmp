@@ -309,7 +309,7 @@ impl UsmSecurityParams {
         // RFC 3414: msgUserName OCTET STRING (SIZE(0..32))
         let username = seq.read_octet_string()?;
         if username.len() > MAX_USER_NAME_LEN {
-            tracing::debug!(target: "async_snmp::usm", { offset = seq.offset(), length = username.len(), kind = %DecodeErrorKind::InvalidUserNameLength { length: username.len() } }, "decode error");
+            tracing::trace!(target: "async_snmp::usm", { offset = seq.offset(), length = username.len(), kind = %DecodeErrorKind::InvalidUserNameLength { length: username.len() } }, "decode error");
             return Err(seq.malformed(DecodeErrorKind::InvalidUserNameLength {
                 length: username.len(),
             }));

@@ -72,8 +72,8 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// failures* — "I could not find out" — never for "the object does not
 /// exist", which is expressed by the `Ok` variants above. On an ordinary error, the
 /// agent responds to the whole request with `genErr` and the error-index of
-/// the failing variable binding (RFC 3416 Section 4.2.1), and logs the
-/// error; the message is never sent to the manager.
+/// the failing variable binding (RFC 3416 Section 4.2.1) and logs the failure
+/// category. The application message is never sent to the manager.
 ///
 /// Simulators and test agents may return
 /// [`HandlerError::drop_request`](super::HandlerError::drop_request) to suppress

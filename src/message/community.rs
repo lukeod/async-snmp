@@ -235,7 +235,7 @@ impl CommunityMessage {
 
         let version_num = seq.read_bounded_integer(0, i32::MAX)?;
         let version = Version::from_i32(version_num).ok_or_else(|| {
-            tracing::debug!(target: "async_snmp::ber", { offset = seq.offset(), kind = %DecodeErrorKind::UnknownVersion(version_num) }, "decode error");
+            tracing::trace!(target: "async_snmp::ber", { offset = seq.offset(), kind = %DecodeErrorKind::UnknownVersion(version_num) }, "decode error");
             seq.malformed(DecodeErrorKind::UnknownVersion(version_num))
         })?;
 
@@ -252,7 +252,7 @@ impl CommunityMessage {
     /// Decode from a sequence decoder where version has already been read.
     pub(crate) fn decode_from_sequence(seq: &mut Decoder, version: Version) -> Result<Self> {
         if version == Version::V3 {
-            tracing::debug!(target: "async_snmp::ber", { offset = seq.offset(), kind = %DecodeErrorKind::UnknownVersion(3) }, "decode error");
+            tracing::trace!(target: "async_snmp::ber", { offset = seq.offset(), kind = %DecodeErrorKind::UnknownVersion(3) }, "decode error");
             return Err(seq.malformed(DecodeErrorKind::UnknownVersion(3)));
         }
 
@@ -260,7 +260,7 @@ impl CommunityMessage {
 
         // Peek at the PDU tag to dispatch between standard and TrapV1 layouts.
         let pdu_tag = seq.peek_byte().ok_or_else(|| {
-            tracing::debug!(target: "async_snmp::ber", { offset = seq.offset(), kind = %DecodeErrorKind::TruncatedData }, "truncated community message");
+            tracing::trace!(target: "async_snmp::ber", { offset = seq.offset(), kind = %DecodeErrorKind::TruncatedData }, "truncated community message");
             seq.malformed(DecodeErrorKind::TruncatedData)
         })?;
 
@@ -269,7 +269,7 @@ impl CommunityMessage {
             // (RFC 1157 Section 4.1.6); SNMPv2c uses the SNMPv2-Trap PDU
             // (tag 0xA7) instead. Reject a v1 Trap carried in a v2c message.
             if version != Version::V1 {
-                tracing::debug!(target: "async_snmp::ber", { offset = seq.offset(), version = ?version }, "v1 Trap PDU (0xA4) not valid in this version");
+                tracing::trace!(target: "async_snmp::ber", { offset = seq.offset(), version = ?version }, "v1 Trap PDU (0xA4) not valid in this version");
                 return Err(seq.malformed(DecodeErrorKind::UnknownPduType(pdu_tag)));
             }
             CommunityPdu::TrapV1(TrapV1Pdu::decode(seq)?)
@@ -279,7 +279,7 @@ impl CommunityMessage {
             // and SNMPv2-Trap are SNMPv2 constructs (RFC 3416) and are not valid
             // in an SNMPv1 message (RFC 1157).
             if !crate::pdu::pdu_type_valid_for_version(pdu.pdu_type(), version) {
-                tracing::debug!(target: "async_snmp::ber", { offset = seq.offset(), version = ?version, pdu_type = %pdu.pdu_type() }, "PDU type not valid for SNMP version");
+                tracing::trace!(target: "async_snmp::ber", { offset = seq.offset(), version = ?version, pdu_type = %pdu.pdu_type() }, "PDU type not valid for SNMP version");
                 return Err(seq.malformed(DecodeErrorKind::UnknownPduType(pdu.pdu_type().tag())));
             }
             CommunityPdu::Standard(pdu)

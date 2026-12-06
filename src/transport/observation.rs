@@ -44,8 +44,12 @@ pub enum MessageDisposition {
     /// The request transport's validator accepted a candidate. Later client
     /// timeliness publication, response-shape or operation checks can still fail.
     CandidateValidated,
-    /// The request transport's validator rejected a candidate or returned an error.
+    /// Correlation rejected the input before queuing it for validation.
+    CorrelationRejected(super::CorrelationRejection),
+    /// The validator rejected a candidate and the exchange remains open.
     CandidateRejected,
+    /// The validator returned a terminal error and ended the exchange.
+    ValidatorFailed,
     /// Command work entered the application queue; authorization/processing follows.
     ApplicationQueued,
     /// Notification processing published into its reserved delivery slot. A

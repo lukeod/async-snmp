@@ -496,13 +496,11 @@ impl UdpRunner {
                             if let Some(envelope) = CorrelationEnvelope::parse(&data)
                                 && let Some(request_id) = envelope.request_id(&data)
                             {
-                                if !core.deliver_parsed(request_id, envelope, data, info) {
-                                    tracing::debug!(target: "async_snmp::transport", { snmp.request_id = request_id, snmp.source = %source }, "response for unknown request");
-                                }
+                                core.deliver_parsed(request_id, envelope, data, info);
                             } else {
                                 self.observation.disposition(info, super::MessageDisposition::Malformed);
                                 core.note_malformed();
-                                tracing::debug!(target: "async_snmp::transport", { snmp.source = %source, snmp.bytes = len }, "malformed response (no request_id)");
+                                super::trace_missing_correlation_identity(&data, info);
                             }
                         }
                         Err(_) if shutdown.is_cancelled() => break,
@@ -1275,9 +1273,11 @@ impl UdpHandle {
             .inner
             .core
             .wait_for_response_with(registration, self.target, |packet| {
-                let source = packet.info().peer_addr();
+                let info = packet.info();
+                let source = info.peer_addr();
                 if self.inner.config.warn_on_source_mismatch && source != self.target {
-                    tracing::warn!(target: "async_snmp::transport", { snmp.request_id = request_id, snmp.target = %self.target, snmp.source = %source }, "response source address mismatch");
+                    let (request_id, message_id) = super::diagnostic_ids(packet.bytes());
+                    tracing::warn!(target: "async_snmp::transport", { request_id, message_id, target = %self.target, peer = %source, transport = ?info.transport() }, "response source address mismatch");
                 }
                 tracing::trace!(target: "async_snmp::transport", { snmp.target = %self.target, snmp.source = %source, snmp.bytes = packet.bytes().len() }, "UDP recv candidate");
                 validate(packet)
@@ -2531,6 +2531,7 @@ mod tests {
 
     #[tokio::test]
     async fn recv_accepts_mismatched_source_with_warn_enabled() {
+        let (log, _guard) = crate::util::capture_traces();
         let transport = UdpEndpoint::spawn("127.0.0.1:0").await.unwrap();
         let target: SocketAddr = "127.0.0.1:161".parse().unwrap();
         let mismatched: SocketAddr = "127.0.0.1:9999".parse().unwrap();
@@ -2538,25 +2539,56 @@ mod tests {
 
         // Default config: warn_on_source_mismatch is true.
         let handle = transport.handle(target).unwrap();
-        let registration = register_v3(&handle, 42, Duration::from_secs(5));
-
-        let packet = response_packet(42);
-        assert!(
-            transport.inner.core.deliver(42, packet.clone(), mismatched),
-            "deliver should find the registered request"
+        let deadline = deadline_after(Duration::from_secs(5));
+        let v2c = RequestRegistration::community(
+            42,
+            deadline,
+            crate::CommunityVersion::V2c,
+            "public",
+            super::super::CommunityResponsePolicy::Exact,
         );
-
-        let (data, source) = tokio::time::timeout(
-            Duration::from_secs(1),
-            handle.recv_registered(&registration),
-        )
-        .await
-        .expect("recv timed out")
-        .expect("mismatched-source response must still be accepted");
-
-        assert_eq!(data, packet);
-        assert_eq!(source, mismatched);
-        assert_ne!(source, handle.peer_addr());
+        let v3 = RequestRegistration::v3(44, deadline)
+            .with_aliases([43])
+            .unwrap();
+        for (registration, wire_id, packet) in
+            [(v2c, 42, response_packet(42)), (v3, 43, v3_identity(43))]
+        {
+            let registration = transport
+                .inner
+                .core
+                .register(registration, target, false)
+                .unwrap();
+            assert!(
+                transport
+                    .inner
+                    .core
+                    .deliver(wire_id, packet.clone(), mismatched)
+            );
+            let (data, source) = tokio::time::timeout(
+                Duration::from_secs(1),
+                handle.recv_registered(&registration),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(data, packet);
+            assert_eq!(source, mismatched);
+        }
+        let output = std::fs::read_to_string(log.path()).unwrap();
+        let warnings: Vec<_> = output
+            .lines()
+            .filter(|line| line.contains("response source address mismatch"))
+            .collect();
+        let [community, v3] = warnings.as_slice() else {
+            panic!("expected one warning per off-target candidate")
+        };
+        for (warning, id) in [(community, "request_id=42"), (v3, "message_id=43")] {
+            assert!(warning.contains("WARN"));
+            assert!(warning.contains("transport=Udp"));
+            assert!(warning.contains(id));
+            assert!(warning.contains("peer=127.0.0.1:9999"));
+        }
+        assert!(!v3.contains("request_id="));
     }
 
     #[tokio::test]

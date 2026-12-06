@@ -1364,8 +1364,8 @@ async fn mixed_session_survives_command_closure_during_admission() {
     use tokio_util::sync::CancellationToken;
 
     // Close after the initial enabled check, at each failing admission boundary.
-    // The final case keeps admission open and must still terminate on overload.
-    for mode in 0..4 {
+    // The final cases keep admission open and exercise both overload timers.
+    for mode in 0..5 {
         let (sender, receiver) = mpsc::channel(1);
         let receiver = Arc::new(Mutex::new(Some(receiver)));
         let disabled = CancellationToken::new();
@@ -1385,12 +1385,21 @@ async fn mixed_session_survives_command_closure_during_admission() {
                     2 => {
                         hook_receiver.lock().unwrap().take();
                     }
+                    4 => {
+                        // The outer timer starts before this hook. The inner
+                        // admission timer starts after the hook returns.
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
                     _ => {}
                 }
             })),
             sender,
             disabled,
-            capacity: Arc::new(Semaphore::new(if mode == 0 || mode == 3 { 0 } else { 1 })),
+            capacity: Arc::new(Semaphore::new(if matches!(mode, 0 | 3 | 4) {
+                0
+            } else {
+                1
+            })),
             budget: Arc::new(super::framing::BufferBudget::new(32 * 1024 * 1024)),
             drops: Arc::new(AtomicU64::new(0)),
         };
@@ -1406,7 +1415,11 @@ async fn mixed_session_survives_command_closure_during_admission() {
             .managed(
                 super::TcpServiceSettings {
                     budget: ingress.budget.clone(),
-                    overload_timeout: Duration::from_secs(2),
+                    overload_timeout: if mode == 4 {
+                        Duration::from_millis(10)
+                    } else {
+                        Duration::from_secs(2)
+                    },
                 },
                 EndpointId::new(),
             )
@@ -1418,7 +1431,7 @@ async fn mixed_session_survives_command_closure_during_admission() {
             Some(ingress),
             None,
             Default::default(),
-            true,
+            mode != 4,
             1,
         )));
         let task = tokio::spawn(runner.run());
@@ -1436,9 +1449,16 @@ async fn mixed_session_survives_command_closure_during_admission() {
         })
         .await
         .unwrap();
-        if mode == 3 {
+        if matches!(mode, 3 | 4) {
             assert_eq!(disposition, MessageDisposition::Overloaded);
-            assert!(task.await.unwrap().is_err());
+            let error = task.await.unwrap().unwrap_err();
+            if mode == 4 {
+                assert!(error.to_string().contains("admission overload deadline"));
+            }
+            assert!(
+                !std::iter::from_fn(|| observations.try_recv().ok())
+                    .any(|event| matches!(event, ObservationEvent::Disposition { .. }))
+            );
             continue;
         }
         assert_eq!(disposition, MessageDisposition::Disabled, "mode {mode}");

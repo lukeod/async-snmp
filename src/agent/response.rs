@@ -38,6 +38,7 @@ impl V3Response<'_> {
         // Check that the echoed bindings can be encoded before invoking handlers.
         request.to_response(Version::V3)?;
         let Some(usm) = self.current_usm()? else {
+            tracing::warn!(target: "async_snmp::agent", "engine boots at maximum, refusing authenticated response");
             return Ok(V3SetPreflight::Rejected(None));
         };
 
@@ -92,6 +93,7 @@ impl V3Response<'_> {
             if writer_completed {
                 return Err(Error::AuthoritativeEngineBootsLatched.boxed());
             }
+            tracing::warn!(target: "async_snmp::agent", "engine boots at maximum, refusing authenticated response");
             return Ok(FinalizedResponse::Dropped);
         };
         if is_get_bulk_response(Version::V3, request, &response) {
@@ -135,7 +137,6 @@ impl V3Response<'_> {
         let (engine_boots, engine_time) = self.engine.current_boots_time()?;
         if self.incoming.msg_flags.security_level.requires_auth() && engine_boots == MAX_ENGINE_TIME
         {
-            tracing::warn!(target: "async_snmp::agent", "engine boots at maximum, refusing authenticated response");
             return Ok(None);
         }
 

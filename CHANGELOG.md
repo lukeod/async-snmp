@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `timeout.rejections()` provides a count and one typed observation when the
   client rejected response candidates. Custom request transports construct
   plain timeouts with `Timeout::new`.
+- `ResponseIdentity::Reject(reason)` and
+  `NotificationProcessResult::Rejected(reason)` now carry typed reasons.
+  Transport observers distinguish a candidate rejection that keeps the
+  exchange open from a terminal validator error.
 - Register retrieval handlers with `read_handler(prefix, handler)` and one
   whole-request writer with `set_handler(handler)` on either command builder.
   Implement `SetHandler` to validate ordered bindings and own the transaction

@@ -1211,7 +1211,8 @@ impl<T: RequestTransport> Client<T> {
         skip(self, pdu, scope),
         fields(
             snmp.target = %self.peer_addr(),
-            snmp.request_id = pdu.request_id,
+            snmp.request_id = tracing::field::Empty,
+            snmp.message_id = tracing::field::Empty,
             snmp.security_level = ?self.inner.config.usm_config().map(crate::v3::UsmConfig::security_level),
             snmp.attempt = tracing::field::Empty,
             snmp.protocol_correction = tracing::field::Empty,
@@ -1283,14 +1284,13 @@ impl<T: RequestTransport> Client<T> {
         let mut request_window = None;
         let mut rejections = Rejections::default();
         let mut retransmission_delay: Option<Duration> = None;
+        let mut last_handoff = None;
 
         loop {
             if exchange_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
                 break;
             }
             let attempt_retries = timeout_retries + u32::from(retransmission_delay.is_some());
-            Span::current().record("snmp.attempt", attempt_retries);
-            Span::current().record("snmp.protocol_correction", correction_used);
 
             // RFC 3412 Section 6.2: use fresh msgID for every transmission. Prior
             // attempts' msgIDs stay acceptable via the window below. A
@@ -1335,6 +1335,11 @@ impl<T: RequestTransport> Client<T> {
                 break;
             }
             timeout_retries = attempt_retries;
+            last_handoff = Some((pdu.request_id, msg_id));
+            Span::current().record("snmp.attempt", attempt_retries);
+            Span::current().record("snmp.protocol_correction", correction_used);
+            Span::current().record("snmp.request_id", pdu.request_id);
+            Span::current().record("snmp.message_id", msg_id);
             // Both correction branches close the original window. Keep its
             // evidence if the deadline prevents the corrected handoff.
             if starts_correction {
@@ -1470,7 +1475,6 @@ impl<T: RequestTransport> Client<T> {
                             correction_used = true;
                             pdu.set_request_id(self.next_request_id());
                             request_window = None;
-                            Span::current().record("snmp.protocol_correction", true);
                             tracing::debug!(target: "async_snmp::client", { snmp.report_status = %status }, "accepted SNMPv3 protocol correction Report");
                             continue;
                         }
@@ -1497,7 +1501,6 @@ impl<T: RequestTransport> Client<T> {
                             });
                             pdu.set_request_id(self.next_request_id());
                             request_window = None;
-                            Span::current().record("snmp.protocol_correction", true);
                             tracing::debug!(target: "async_snmp::client", { snmp.report_status = %status }, "accepted packet-local SNMPv3 compatibility correction Report");
                             continue;
                         }
@@ -1656,7 +1659,8 @@ impl<T: RequestTransport> Client<T> {
         // protocol transition or return their typed terminal outcome.
         let elapsed = start.elapsed();
         Span::current().record("snmp.elapsed_ms", elapsed.as_millis() as u64);
-        tracing::debug!(target: "async_snmp::client", { request_id = pdu.request_id, peer = %self.peer_addr(), ?elapsed, retries = timeout_retries }, "request timed out");
+        let (request_id, message_id) = last_handoff.unzip();
+        tracing::debug!(target: "async_snmp::client", { request_id, message_id, target = %self.peer_addr(), ?elapsed, retries = timeout_retries }, "request timed out");
         Err(rejections
             .timeout(self.peer_addr(), elapsed, timeout_retries)
             .with_prior_response_metadata(&exchange_metadata))

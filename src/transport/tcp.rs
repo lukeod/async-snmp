@@ -1095,6 +1095,7 @@ async fn read_loop(
                 .observation
                 .disposition(info, super::MessageDisposition::Malformed);
             state.core.note_malformed();
+            super::trace_missing_correlation_identity(&frame, info);
         }
     };
     // Let already-read responses enter their exchange queues before reporting

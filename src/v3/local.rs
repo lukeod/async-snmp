@@ -204,12 +204,12 @@ impl LocalEngine {
             }),
             source: info.peer_addr(),
         };
-        let result = process_prepared_v3_inbound(data, &context, &V3Role::Unclaimed, prepared).map(
-            |inbound| match inbound {
-                V3Inbound::Failed { report, .. } => report,
-                _ => None,
-            },
-        );
+        let result = process_prepared_v3_inbound(data, &context, &V3Role::Unclaimed, prepared)
+            .and_then(|inbound| match inbound {
+                V3Inbound::Failed { report, .. } => Ok(report),
+                V3Inbound::ReportConstructionFailed { cause, .. } => Err(cause),
+                _ => Ok(None),
+            });
         self.count_asn_parse_error(&result);
         result
     }

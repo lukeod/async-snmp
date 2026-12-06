@@ -543,6 +543,17 @@ pub(crate) enum NotificationDisposition {
     Overloaded,
 }
 
+impl NotificationDisposition {
+    pub(crate) fn message_disposition(self) -> crate::MessageDisposition {
+        match self {
+            Self::Delivered => crate::MessageDisposition::NotificationDelivered,
+            Self::Rejected => crate::MessageDisposition::Rejected,
+            Self::Disabled => crate::MessageDisposition::Disabled,
+            Self::Overloaded => crate::MessageDisposition::Overloaded,
+        }
+    }
+}
+
 struct ActiveNotification(NotificationRole);
 impl Drop for ActiveNotification {
     fn drop(&mut self) {
@@ -560,12 +571,11 @@ pub(crate) struct NotificationWork {
 }
 impl NotificationWork {
     pub(crate) async fn run(mut self) -> NotificationDisposition {
-        let source = self.info.peer_addr();
         let result = match self.result {
             Ok((result, route)) => {
                 self.active
                     .0
-                    .respond(result, route, source, &mut self.admission)
+                    .respond(result, route, self.info, &mut self.admission)
                     .await
             }
             Err(error) => Err(error),
@@ -579,22 +589,10 @@ impl NotificationWork {
                 .admission
                 .failure
                 .unwrap_or(NotificationDisposition::Rejected),
-            Err(error) => {
-                tracing::debug!(target: "async_snmp::notification", %source, %error, "notification rejected before admission");
-                NotificationDisposition::Rejected
-            }
+            Err(_) => NotificationDisposition::Rejected,
         };
-        self.observation.disposition(
-            self.info,
-            match disposition {
-                NotificationDisposition::Delivered => {
-                    crate::MessageDisposition::NotificationDelivered
-                }
-                NotificationDisposition::Disabled => crate::MessageDisposition::Disabled,
-                NotificationDisposition::Overloaded => crate::MessageDisposition::Overloaded,
-                NotificationDisposition::Rejected => crate::MessageDisposition::Rejected,
-            },
-        );
+        self.observation
+            .disposition(self.info, disposition.message_disposition());
         disposition
     }
 }
@@ -717,12 +715,17 @@ impl NotificationRole {
         };
         let info = message.info;
         let observation = message.reply.observation().clone();
-        let result = message.into_processing().and_then(|(input, route)| {
-            self.inner
+        let result = match message.into_processing() {
+            Ok((input, route)) => self
+                .inner
                 .protocol
                 .process(input)
-                .map(|result| (result, route))
-        });
+                .map(|result| (result, route)),
+            Err(error) => {
+                tracing::debug!(target: "async_snmp::notification", stage = "input", reason = %crate::error::SafeError(&error), peer = %info.peer_addr(), transport = ?info.transport(), "notification rejected");
+                Err(error)
+            }
+        };
         Some(NotificationWork {
             active,
             info,

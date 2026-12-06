@@ -24,15 +24,33 @@ use super::response::V3SetPreflight;
 use super::set_handler::{CommandResult, set_reply_error};
 
 pub(super) struct CommandReply {
-    pub(super) bytes: Bytes,
-    pub(super) set_outcome: Option<SetOutcome>,
+    pub(super) encoded: Result<(Bytes, Option<SetOutcome>)>,
+    pub(super) request_id: Option<i32>,
+    pub(super) message_id: Option<i32>,
 }
 
 impl CommandReply {
-    fn plain(bytes: Bytes) -> Self {
+    fn plain(bytes: Bytes, request_id: Option<i32>, message_id: Option<i32>) -> Self {
         Self {
-            bytes,
-            set_outcome: None,
+            encoded: Ok((bytes, None)),
+            request_id,
+            message_id,
+        }
+    }
+
+    fn from_reply(
+        encoded: Result<Option<Bytes>>,
+        request_id: Option<i32>,
+        message_id: Option<i32>,
+    ) -> Option<Self> {
+        match encoded {
+            Ok(Some(bytes)) => Some(Self::plain(bytes, request_id, message_id)),
+            Ok(None) => None,
+            Err(error) => Some(Self {
+                encoded: Err(error),
+                request_id,
+                message_id,
+            }),
         }
     }
 
@@ -41,10 +59,10 @@ impl CommandReply {
         set_outcome: Option<SetOutcome>,
         request_id: i32,
         message_id: Option<i32>,
-    ) -> Result<Option<Self>> {
-        match (encoded.map(FinalizedResponse::into_bytes), set_outcome) {
-            (Ok(Some(bytes)), set_outcome) => Ok(Some(Self { bytes, set_outcome })),
-            (Ok(None), None) => Ok(None),
+    ) -> Option<Self> {
+        let encoded = match (encoded.map(FinalizedResponse::into_bytes), set_outcome) {
+            (Ok(Some(bytes)), set_outcome) => Ok((bytes, set_outcome)),
+            (Ok(None), None) => return None,
             (Err(cause), None) => Err(cause),
             (encoded, Some(outcome)) => {
                 let cause = encoded.err().unwrap_or_else(|| {
@@ -52,7 +70,19 @@ impl CommandReply {
                 });
                 Err(set_reply_error(outcome, cause, request_id, message_id))
             }
-        }
+        };
+        Some(Self {
+            encoded,
+            request_id: Some(request_id),
+            message_id,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn into_bytes(reply: Option<Self>) -> Result<Option<Bytes>> {
+        reply
+            .map(|reply| reply.encoded.map(|(bytes, _)| bytes))
+            .transpose()
     }
 }
 
@@ -62,7 +92,7 @@ impl AgentProcessor {
     pub(super) async fn handle_v1(&self, data: Bytes, source: SocketAddr) -> Result<Option<Bytes>> {
         self.handle_v1_with_lifecycle(data, source, RequestLifecycle::standalone())
             .await
-            .map(|reply| reply.map(|reply| reply.bytes))
+            .and_then(CommandReply::into_bytes)
     }
 
     pub(super) async fn handle_v1_with_lifecycle(
@@ -84,7 +114,7 @@ impl AgentProcessor {
     ) -> Result<Option<Bytes>> {
         self.handle_v2c_with_lifecycle(data, source, RequestLifecycle::standalone())
             .await
-            .map(|reply| reply.map(|reply| reply.bytes))
+            .and_then(CommandReply::into_bytes)
     }
 
     pub(super) async fn handle_v2c_with_lifecycle(
@@ -116,7 +146,9 @@ impl AgentProcessor {
 
         // Validate community
         if !self.validate_community(msg.community().as_bytes()) {
-            tracing::debug!(target: "async_snmp::agent", { snmp.source = %source }, "invalid community string");
+            let transport = lifecycle.receive_info.map(|info| info.transport());
+            let request_id = msg.pdu().standard().map(Pdu::request_id);
+            tracing::debug!(target: "async_snmp::agent", stage = "security", reason = "community_mismatch", peer = %source, transport = transport.map(tracing::field::debug), request_id, "command security validation failed");
             return Ok(None);
         }
 
@@ -173,28 +205,32 @@ impl AgentProcessor {
         if pdu.pdu_type() == PduType::SetRequest {
             use crate::ber::{integer_content_len, tlv_encoded_len};
 
-            let success = pdu.to_response(version)?;
-            let preflight = if tlv_encoded_len(
-                tlv_encoded_len(integer_content_len(version.as_i32()))
-                    + tlv_encoded_len(msg.community().as_bytes().len())
-                    + pdu.max_set_response_pdu_size()?,
-            ) > local_limit
-            {
-                finalize_too_big(version, pdu, local_limit, silent_drops, encode)?
-            } else {
-                finalize_response(
-                    version,
-                    pdu,
-                    success,
-                    local_limit,
-                    None,
-                    silent_drops,
-                    encode,
-                )?
-            };
+            let preflight = (|| {
+                let success = pdu.to_response(version)?;
+                if tlv_encoded_len(
+                    tlv_encoded_len(integer_content_len(version.as_i32()))
+                        + tlv_encoded_len(msg.community().as_bytes().len())
+                        + pdu.max_set_response_pdu_size()?,
+                ) > local_limit
+                {
+                    finalize_too_big(version, pdu, local_limit, silent_drops, encode)
+                } else {
+                    finalize_response(
+                        version,
+                        pdu,
+                        success,
+                        local_limit,
+                        None,
+                        silent_drops,
+                        encode,
+                    )
+                }
+            })();
             match preflight {
-                FinalizedResponse::Candidate(_) => {}
-                finalized => return Ok(finalized.into_bytes().map(CommandReply::plain)),
+                Ok(FinalizedResponse::Candidate(_)) => {}
+                finalized => {
+                    return Ok(CommandReply::finish(finalized, None, pdu.request_id, None));
+                }
             }
         }
 
@@ -214,7 +250,7 @@ impl AgentProcessor {
             };
             CommandResult::plain(pdu.to_error_response(version, status, error_index)?)
         };
-        CommandReply::finish(
+        Ok(CommandReply::finish(
             finalize_response(
                 version,
                 pdu,
@@ -227,7 +263,7 @@ impl AgentProcessor {
             command.set_outcome,
             pdu.request_id,
             None,
-        )
+        ))
     }
 
     /// Handle `SNMPv3` request.
@@ -249,7 +285,7 @@ impl AgentProcessor {
     ) -> Result<Option<Bytes>> {
         self.handle_prepared_v3_with_lifecycle(data, source, lifecycle, None)
             .await
-            .map(|reply| reply.map(|reply| reply.bytes))
+            .and_then(CommandReply::into_bytes)
     }
 
     pub(super) async fn handle_prepared_v3_with_lifecycle(
@@ -285,8 +321,40 @@ impl AgentProcessor {
         // Enrolled remote Traps pass USM even when there is no Trap handler.
         let role = V3Role::Receiver(&self.inner.security_context);
         let inbound = match process_prepared_v3_inbound(data, &usm_ctx, &role, prepared)? {
-            V3Inbound::Failed { report, .. } => return Ok(report.map(CommandReply::plain)),
-            V3Inbound::RemoteNotInTimeWindow | V3Inbound::Ignored => return Ok(None),
+            V3Inbound::Failed {
+                failure,
+                report,
+                request_id,
+                message_id,
+            } => {
+                let transport = lifecycle.receive_info.map(|info| info.transport());
+                tracing::debug!(target: "async_snmp::agent", stage = "security", reason = ?failure, peer = %source, transport = transport.map(tracing::field::debug), request_id, message_id, "command security validation failed");
+                return Ok(CommandReply::from_reply(
+                    Ok(report),
+                    request_id,
+                    Some(message_id),
+                ));
+            }
+            V3Inbound::ReportConstructionFailed {
+                cause,
+                request_id,
+                message_id,
+            } => {
+                return Ok(CommandReply::from_reply(
+                    Err(cause),
+                    request_id,
+                    Some(message_id),
+                ));
+            }
+            V3Inbound::RemoteNotInTimeWindow {
+                request_id,
+                message_id,
+            } => {
+                let transport = lifecycle.receive_info.map(|info| info.transport());
+                tracing::debug!(target: "async_snmp::agent", stage = "security", reason = "remote_not_in_time_window", peer = %source, transport = transport.map(tracing::field::debug), request_id, message_id, "command security validation failed");
+                return Ok(None);
+            }
+            V3Inbound::Ignored => return Ok(None),
             V3Inbound::Message(inbound) => inbound,
         };
         let global_data = &inbound.global_data;
@@ -295,6 +363,7 @@ impl AgentProcessor {
         let security_level = inbound.security_level;
 
         let pdu = &scoped_pdu.pdu;
+        let message_id = Some(global_data.msg_id());
 
         if matches!(pdu.pdu_type(), PduType::Response | PduType::Report) {
             return Ok(None);
@@ -307,15 +376,17 @@ impl AgentProcessor {
         if !accepts_request_pdu(pdu.pdu_type())
             || (!ctx_engine_id.is_empty() && ctx_engine_id != &engine.engine_id)
         {
-            return DispatchFailure::UnknownPduHandler
-                .report(
+            return Ok(CommandReply::from_reply(
+                DispatchFailure::UnknownPduHandler.report(
                     &state.local_engine,
                     &inbound,
                     limits,
                     state.max_message_size,
                     source,
-                )
-                .map(|report| report.map(CommandReply::plain));
+                ),
+                Some(pdu.request_id),
+                message_id,
+            ));
         }
         if !scoped_pdu.context_name.is_empty()
             && !self
@@ -323,15 +394,17 @@ impl AgentProcessor {
                 .command_contexts
                 .contains(&scoped_pdu.context_name)
         {
-            return DispatchFailure::UnknownContext
-                .report(
+            return Ok(CommandReply::from_reply(
+                DispatchFailure::UnknownContext.report(
                     &state.local_engine,
                     &inbound,
                     limits,
                     state.max_message_size,
                     source,
-                )
-                .map(|report| report.map(CommandReply::plain));
+                ),
+                Some(pdu.request_id),
+                message_id,
+            ));
         }
 
         // Build request context
@@ -346,6 +419,7 @@ impl AgentProcessor {
             inbound.decode_anomalies.clone(),
             lifecycle,
         );
+        ctx.message_id = message_id;
 
         let response = self.v3_response(
             limits,
@@ -356,15 +430,27 @@ impl AgentProcessor {
             Some(&inbound.derived_keys),
         );
         let reserved_des_salt = if pdu.pdu_type() == PduType::SetRequest {
-            match response.preflight_set(pdu)? {
-                V3SetPreflight::Ready(salt) => salt,
-                V3SetPreflight::Rejected(bytes) => return Ok(bytes.map(CommandReply::plain)),
+            match response.preflight_set(pdu) {
+                Ok(V3SetPreflight::Ready(salt)) => salt,
+                Ok(V3SetPreflight::Rejected(bytes)) => {
+                    return Ok(CommandReply::from_reply(
+                        Ok(bytes),
+                        Some(pdu.request_id),
+                        message_id,
+                    ));
+                }
+                Err(error) => {
+                    return Ok(CommandReply::from_reply(
+                        Err(error),
+                        Some(pdu.request_id),
+                        message_id,
+                    ));
+                }
             }
         } else {
             None
         };
 
-        let message_id = Some(global_data.msg_id());
         let command = if self.resolve_vacm(&mut ctx) {
             let Some(response) = self.process_command(&ctx, pdu, message_id).await? else {
                 return Ok(None);
@@ -377,7 +463,7 @@ impl AgentProcessor {
                 0,
             )?)
         };
-        CommandReply::finish(
+        Ok(CommandReply::finish(
             response.finalize(
                 pdu,
                 command.pdu,
@@ -387,7 +473,7 @@ impl AgentProcessor {
             command.set_outcome,
             pdu.request_id,
             message_id,
-        )
+        ))
     }
 
     async fn process_command(
@@ -2184,6 +2270,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn socketless_handler_diagnostics_omit_application_error_and_panic_text() {
+        struct FaultingReader;
+
+        impl MibHandler for FaultingReader {
+            fn get<'a>(
+                &'a self,
+                _: &'a RequestContext,
+                oid: &'a Oid,
+            ) -> BoxFuture<'a, HandlerResult<GetResult>> {
+                Box::pin(async move {
+                    match oid.arcs().last() {
+                        Some(1) => Err(crate::HandlerError::new("private-handler-error")),
+                        Some(2) => Err(crate::HandlerError::drop_request("private-drop-reason")),
+                        _ => panic!("private-handler-panic"),
+                    }
+                })
+            }
+            fn get_next<'a>(
+                &'a self,
+                _: &'a RequestContext,
+                _: &'a Oid,
+            ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
+                Box::pin(async { Ok(GetNextResult::EndOfMibView) })
+            }
+        }
+
+        let (log, _guard) = crate::util::capture_traces();
+        let processor = crate::CommandProcessor::builder()
+            .community("public")
+            .allow_all_access()
+            .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(FaultingReader))
+            .build()
+            .unwrap();
+        let _capacity = processor
+            .local_engine()
+            .register_receive_capacity(crate::UDP_RECEIVE_LIMITS.advertised());
+        let request = |last| {
+            let pdu = Pdu::get_request(31, &[oid!(1, 3, 6, 1, 4, 1, 99999, last)]);
+            let bytes = CommunityMessage::v2c("public", pdu)
+                .unwrap()
+                .encode()
+                .unwrap();
+            socketless_udp_input(bytes, "127.0.0.1:9999".parse().unwrap())
+        };
+        let response = processor.process(request(1)).await.unwrap().unwrap();
+        let pdu = CommunityMessage::decode(response.bytes, crate::DecodeConfig::STRICT)
+            .unwrap()
+            .value
+            .into_pdu()
+            .unwrap();
+        assert_eq!(
+            pdu.error_fields(),
+            Some((crate::ErrorStatus::GenErr.as_i32(), 1))
+        );
+        assert!(processor.process(request(2)).await.unwrap().is_none());
+        let panic = processor.process(request(3)).await.unwrap_err();
+        assert!(panic.to_string().contains("command task panicked"));
+        assert!(!format!("{panic:?}").contains("private-handler-panic"));
+        let output = std::fs::read_to_string(log.path()).unwrap();
+        let failures: Vec<_> = output
+            .lines()
+            .filter(|line| line.contains("command handler failed"))
+            .collect();
+        assert_eq!(failures.len(), 2);
+        assert!(failures[0].contains("handler_failure"));
+        assert!(failures[1].contains("drop_request"));
+        assert!(
+            failures
+                .iter()
+                .all(|line| line.contains("transport=Udp") && line.contains("request_id=31"))
+        );
+        assert!(!output.contains("private-handler-error"));
+        assert!(!output.contains("private-drop-reason"));
+        assert!(!output.contains("private-handler-panic"));
+    }
+
+    #[tokio::test]
     async fn socketless_committed_set_retains_clock_persistence_error() {
         let _tracing =
             tracing::subscriber::set_default(tracing::subscriber::NoSubscriber::default());
@@ -2254,8 +2417,12 @@ mod tests {
     }
 
     #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
-    #[tokio::test]
-    async fn socketless_committed_set_reports_latched_authenticated_reply_clock() {
+    fn authenticated_set_before_boots_latch() -> (
+        crate::LocalEngine,
+        Arc<RolloverWriter>,
+        crate::UsmSecurityContext,
+        Bytes,
+    ) {
         use crate::v3::encode::encode_v3_message;
         use crate::v3::{AuthProtocol, UsmConfig};
 
@@ -2281,22 +2448,13 @@ mod tests {
             .unwrap()
             .localize(engine_id.clone())
             .unwrap();
-        let processor = crate::CommandProcessor::builder()
-            .local_engine(local.clone())
-            .security_context(
-                crate::UsmSecurityContext::new([crate::UsmUserEntry::for_engine(
-                    engine_id.clone(),
-                    user,
-                )
-                .unwrap()])
-                .unwrap(),
-            )
-            .set_handler(handler.clone())
-            .allow_all_access()
-            .build()
-            .unwrap();
+        let users = crate::UsmSecurityContext::new([crate::UsmUserEntry::for_engine(
+            engine_id.clone(),
+            user,
+        )
+        .unwrap()])
+        .unwrap();
         let capacity = crate::UDP_RECEIVE_LIMITS.advertised();
-        let _capacity = local.register_receive_capacity(capacity);
         let set = Pdu::set_request(
             19,
             vec![VarBind::new(
@@ -2319,9 +2477,24 @@ mod tests {
             capacity,
         )
         .unwrap();
+        (local, handler, users, Bytes::from(bytes))
+    }
+
+    #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
+    #[tokio::test]
+    async fn socketless_committed_set_reports_latched_authenticated_reply_clock() {
+        let (local, handler, users, bytes) = authenticated_set_before_boots_latch();
+        let processor = crate::CommandProcessor::builder()
+            .local_engine(local.clone())
+            .security_context(users)
+            .set_handler(handler.clone())
+            .allow_all_access()
+            .build()
+            .unwrap();
+        let _capacity = local.register_receive_capacity(crate::UDP_RECEIVE_LIMITS.advertised());
         let error = processor
             .process(socketless_udp_input(
-                Bytes::from(bytes),
+                bytes,
                 "127.0.0.1:9999".parse().unwrap(),
             ))
             .await
@@ -2338,6 +2511,108 @@ mod tests {
         assert_eq!(local.current_boots_time().unwrap().0, MAX_ENGINE_TIME);
         assert_eq!(handler.value.load(Ordering::Relaxed), 7);
         assert!(handler.cleaned_up.load(Ordering::Relaxed));
+    }
+
+    #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
+    #[tokio::test]
+    async fn managed_command_reports_usm_rejection_and_committed_reply_construction_failure() {
+        let (local, handler, users, set) = authenticated_set_before_boots_latch();
+        let (log, _guard) = crate::util::capture_traces();
+        let agent = crate::Agent::builder()
+            .bind("127.0.0.1:0")
+            .local_engine(local.clone())
+            .security_context(users)
+            .set_handler(handler.clone())
+            .allow_all_access()
+            .spawn()
+            .await
+            .unwrap();
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let discovery = crate::message::V3Message::discovery_request(
+            80,
+            crate::UDP_RECEIVE_LIMITS.advertised(),
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+        peer.send_to(&discovery, agent.local_addr()).await.unwrap();
+        let mut response = [0; 2048];
+        let (len, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            peer.recv_from(&mut response),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let report = crate::message::V3Message::decode(
+            Bytes::copy_from_slice(&response[..len]),
+            crate::DecodeConfig::STRICT,
+        )
+        .unwrap()
+        .value;
+        assert_eq!(report.global_data().msg_id(), 80);
+        assert!(matches!(
+            crate::v3::classify_report(report.pdu().unwrap()).unwrap(),
+            crate::v3::ReportStatus::UnknownEngineId { .. }
+        ));
+
+        peer.send_to(&set, agent.local_addr()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !std::fs::read_to_string(log.path())
+                .unwrap()
+                .contains("command reply failed")
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        agent.shutdown().await.unwrap();
+        assert_eq!(local.current_boots_time().unwrap().0, MAX_ENGINE_TIME);
+        assert_eq!(handler.value.load(Ordering::Relaxed), 7);
+        assert!(handler.cleaned_up.load(Ordering::Relaxed));
+        assert!(peer.try_recv_from(&mut response).is_err());
+
+        let output = std::fs::read_to_string(log.path()).unwrap();
+        let security: Vec<_> = output
+            .lines()
+            .filter(|line| line.contains("command security validation failed"))
+            .collect();
+        let failures: Vec<_> = output
+            .lines()
+            .filter(|line| line.contains("command reply failed"))
+            .collect();
+        let [security] = security.as_slice() else {
+            panic!("expected one command security event")
+        };
+        let [failure] = failures.as_slice() else {
+            panic!("expected one reply construction event")
+        };
+        for field in [
+            "DEBUG",
+            "UnknownEngineIds",
+            "message_id=80",
+            "request_id=0",
+            "transport=Udp",
+        ] {
+            assert!(security.contains(field), "missing {field}: {security}");
+        }
+        for field in [
+            "DEBUG",
+            "stage=\"construction\"",
+            "SET committed",
+            "authoritative_engine_boots_latched",
+            "message_id=20",
+            "request_id=19",
+            "transport=Udp",
+        ] {
+            assert!(failure.contains(field), "missing {field}: {failure}");
+        }
+        let peer = peer.local_addr().unwrap().to_string();
+        assert!(security.contains(&peer));
+        assert!(failure.contains(&peer));
+        assert!(!output.contains("engine boots at maximum, refusing authenticated response"));
+        assert!(!output.contains("local-test-auth-password"));
     }
 
     #[cfg(feature = "crypto-rustcrypto")]

@@ -1,6 +1,6 @@
 //! Request timeout and bounded validation evidence.
 
-use super::{DecodeError, DecodeErrorKind};
+use super::DecodeError;
 use crate::TransportKind;
 use std::fmt;
 use std::net::SocketAddr;
@@ -253,7 +253,7 @@ pub enum RejectionReason {
 impl fmt::Display for RejectionReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let reason = match self {
-            Self::Decode(error) => return fmt_safe_decode_error(error, f),
+            Self::Decode(error) => return error.fmt_detail(f),
             Self::VersionMismatch => "SNMP version mismatch",
             Self::CommunityMismatch => "community policy mismatch",
             Self::InvalidEngineId => "invalid USM engine ID",
@@ -284,30 +284,10 @@ impl fmt::Debug for RejectionReason {
     }
 }
 
-// The structured DecodeError retains wire values. Observation formatting only
-// includes the offset and safe structural information.
-fn fmt_safe_decode_error(error: &DecodeError, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    write!(f, "{} offset {}: ", error.origin, error.offset)?;
-    match error.kind {
-        DecodeErrorKind::IntegerOutOfRange { .. }
-        | DecodeErrorKind::UnsignedIntegerOutOfRange { .. } => {
-            f.write_str("numeric value outside its permitted range")
-        }
-        DecodeErrorKind::UnknownVersion(_) => f.write_str("unknown SNMP version"),
-        DecodeErrorKind::UnknownPduType(_) => f.write_str("unknown PDU type"),
-        DecodeErrorKind::UnknownSecurityModel(_) => f.write_str("unknown security model"),
-        DecodeErrorKind::UnexpectedTag { .. } => f.write_str("unexpected BER tag"),
-        DecodeErrorKind::UnsupportedMultiOctetTag { .. } => {
-            f.write_str("unsupported multi-octet BER tag")
-        }
-        other => fmt::Display::fmt(&other, f),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DecodeErrorOrigin, Error, ErrorKind};
+    use crate::{DecodeErrorKind, DecodeErrorOrigin, Error, ErrorKind};
 
     fn rejection(hmac_verified: bool, offset: usize) -> Rejection {
         let peer = "127.0.0.1:161".parse().unwrap();
