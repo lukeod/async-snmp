@@ -301,7 +301,20 @@ mod usm_validation_tests {
 }
 
 #[cfg(test)]
-pub(crate) fn capture_traces() -> (tempfile::NamedTempFile, tracing::subscriber::DefaultGuard) {
+pub(crate) struct TraceCaptureGuard {
+    _default: tracing::subscriber::DefaultGuard,
+    _inactive: tracing::Dispatch,
+}
+
+#[cfg(test)]
+pub(crate) fn capture_traces() -> (tempfile::NamedTempFile, TraceCaptureGuard) {
+    // Keep two dispatchers registered so another test reaching a callsite
+    // without a subscriber cannot cache disabled interest for this capture.
+    let inactive = tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::level_filters::LevelFilter::OFF)
+            .finish(),
+    );
     let output = tempfile::NamedTempFile::new().unwrap();
     let subscriber = tracing_subscriber::fmt()
         .without_time()
@@ -309,7 +322,10 @@ pub(crate) fn capture_traces() -> (tempfile::NamedTempFile, tracing::subscriber:
         .with_max_level(tracing::Level::TRACE)
         .with_writer(output.reopen().unwrap())
         .finish();
-    let guard = tracing::subscriber::set_default(subscriber);
+    let guard = TraceCaptureGuard {
+        _default: tracing::subscriber::set_default(subscriber),
+        _inactive: inactive,
+    };
     (output, guard)
 }
 
