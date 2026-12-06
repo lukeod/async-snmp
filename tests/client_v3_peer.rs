@@ -736,6 +736,105 @@ async fn rejected_candidate_then_valid_set_error_is_accepted_without_resend() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn aes_padded_reply_uses_the_client_decode_policy() {
+    // HP JetDirect pads a 61-octet Response to 64 with zeros.
+    for padding in [&[0; 3], &[3; 3], &[0x81, 0x42, 0xff]] {
+        padded_reply_uses_the_client_decode_policy(PrivProtocol::Aes128, b"response", padding)
+            .await;
+    }
+}
+
+#[cfg(feature = "crypto-rustcrypto")]
+#[tokio::test(start_paused = true)]
+async fn des_padded_reply_uses_the_client_decode_policy() {
+    // GoSNMP v1.47.0 adds a full zero block to this 56-octet scoped Response.
+    for padding in [&[0; 8], &[0x81, 0x42, 0xff, 0, 1, 2, 3, 4]] {
+        padded_reply_uses_the_client_decode_policy(PrivProtocol::Des, b"pad", padding).await;
+    }
+}
+
+async fn padded_reply_uses_the_client_decode_policy(
+    protocol: PrivProtocol,
+    value: &'static [u8],
+    padding: &'static [u8],
+) {
+    let user = UsmConfig::new(USERNAME)
+        .auth_priv(AuthProtocol::Sha256, AUTH_PASSWORD, protocol, PRIV_PASSWORD)
+        .unwrap();
+    let engine = TestV3Engine::new(Bytes::from_static(ENGINE_ID))
+        .boots_time(7, 100)
+        .user(user.clone());
+    let target_oid = oid!(1, 3, 6, 1, 2, 1, 1, 1, 0);
+    for decode_config in [DecodeConfig::DEFAULT, DecodeConfig::STRICT] {
+        let reply_engine = engine.clone();
+        let reply_oid = target_oid.clone();
+        let transport = ScriptedTransport::new(
+            engine.clone(),
+            vec![
+                discovery_step(engine.clone()),
+                ScriptStep::reply(move |request| {
+                    V3ReplyBuilder::response_to(request, &reply_engine)
+                        .varbinds(vec![VarBind::new(
+                            reply_oid,
+                            Value::OctetString(Bytes::from_static(value)),
+                        )])
+                        .scoped_pdu_padding(padding)
+                        .build()
+                }),
+            ],
+            100,
+            false,
+        );
+        let mut config = client_config(user.clone().into(), Retry::none(), false);
+        if protocol == PrivProtocol::Des {
+            config.des_salt_state = Some(
+                async_snmp::DesSaltState::install(|_| Ok::<(), std::convert::Infallible>(()))
+                    .unwrap(),
+            );
+        }
+        config.decode_config = decode_config;
+        let client = Client::new(transport, config).unwrap();
+        let result = client.get(&target_oid).await;
+
+        if decode_config == DecodeConfig::DEFAULT {
+            let response = result.unwrap();
+            assert_eq!(
+                response.varbinds[0].value,
+                Value::OctetString(Bytes::from_static(value))
+            );
+            let expected = async_snmp::DecodeAnomaly::ScopedPduNonstandardPadding {
+                protocol,
+                padding_length: padding.len(),
+            };
+            assert_eq!(
+                response.metadata.decode_anomalies().collect::<Vec<_>>(),
+                [&expected]
+            );
+        } else {
+            let error = result.unwrap_err();
+            let Error::Timeout(timeout) = error.exchange_source() else {
+                panic!("expected timeout, got {error}");
+            };
+            let summary = timeout.rejections().expect("rejection evidence");
+            assert_eq!(summary.count(), 1);
+            let rejection = summary.representative();
+            assert!(rejection.hmac_verified());
+            assert_eq!(rejection.stage(), RejectionStage::ScopedPdu);
+            let RejectionReason::Decode(decode) = rejection.reason() else {
+                panic!("expected a scoped-PDU decode error");
+            };
+            assert_eq!(decode.origin, DecodeErrorOrigin::DecryptedScopedPdu);
+            assert_eq!(
+                decode.kind,
+                DecodeErrorKind::TrailingData {
+                    remaining: padding.len()
+                }
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn timeout_retains_verified_decode_rejection_across_retry_and_deadline() {
     let level = SecurityLevel::AuthPriv;
     let engine = engine_for(level);

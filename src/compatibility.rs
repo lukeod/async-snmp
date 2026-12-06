@@ -115,6 +115,13 @@ pub enum DecodeAnomaly {
         /// Canonical suffix length.
         canonical_length: usize,
     },
+    /// Nonstandard padding after a decrypted scoped PDU was discarded.
+    ScopedPduNonstandardPadding {
+        /// Privacy protocol used to decrypt the scoped PDU.
+        protocol: crate::v3::PrivProtocol,
+        /// Length of the discarded padding in octets.
+        padding_length: usize,
+    },
 }
 
 /// Shared dispatch retains header anomalies until the receiving role selects its policy.
@@ -156,6 +163,13 @@ pub struct DecodeConfig {
     /// Accept bytes after one fully consumed top-level SNMP message TLV.
     /// Default: enabled.
     pub trailing_bytes: bool,
+    /// Accept 1–15 padding octets after a fully consumed AES-CFB scoped PDU
+    /// when they round the decrypted plaintext up to a 16-octet boundary.
+    /// For DES-CBC, accept eight padding octets after an 8-octet-aligned scoped PDU.
+    /// Padding octets may have any value.
+    /// Ordinary DES and 3DES alignment padding is accepted in both profiles.
+    /// Default: enabled.
+    pub scoped_pdu_nonstandard_padding: bool,
     /// Accept redundant BER INTEGER sign-extension octets. Default: enabled.
     pub redundant_integer_sign_octets: bool,
     /// Read unsigned syntax with an omitted sign octet as an unsigned
@@ -184,6 +198,7 @@ impl DecodeConfig {
     /// Disable every receive compatibility behavior.
     pub const STRICT: Self = Self {
         trailing_bytes: false,
+        scoped_pdu_nonstandard_padding: false,
         redundant_integer_sign_octets: false,
         missing_unsigned_sign_octet: false,
         leading_zero_oid_groups: false,
@@ -198,6 +213,7 @@ impl DecodeConfig {
     /// exception payloads rejected.
     pub const DEFAULT: Self = Self {
         trailing_bytes: true,
+        scoped_pdu_nonstandard_padding: true,
         redundant_integer_sign_octets: true,
         missing_unsigned_sign_octet: true,
         leading_zero_oid_groups: true,
@@ -223,6 +239,7 @@ mod tests {
     fn decode_config_defaults_are_explicit() {
         let config = DecodeConfig::default();
         assert!(config.trailing_bytes);
+        assert!(config.scoped_pdu_nonstandard_padding);
         assert!(config.redundant_integer_sign_octets);
         assert!(config.missing_unsigned_sign_octet);
         assert!(config.leading_zero_oid_groups);

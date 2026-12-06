@@ -112,6 +112,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- SNMPv3 receive decoding accepts 1–15 padding octets after an AES-CFB scoped PDU
+  to reach the next 16-octet boundary, or eight after an already aligned DES-CBC
+  scoped PDU. Padding octets may have any value. This covers HP JetDirect AES-CFB
+  (#48) and GoSNMP v1.47.0 DES-CBC. Accepted padding is reported as
+  `DecodeAnomaly::ScopedPduNonstandardPadding { protocol, padding_length }`.
+  Set `DecodeConfig::scoped_pdu_nonstandard_padding` to `false` to reject either form.
 - GETBULK walks require positive repetitions, including with a zero result
   limit. GETNEXT walks ignore the repetition setting. Direct GETBULK requests
   still allow zero repetitions to retrieve only non-repeaters.

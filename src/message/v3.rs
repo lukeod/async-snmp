@@ -374,10 +374,6 @@ impl ScopedPdu {
     }
 }
 
-/// Decode one captured or decrypted scoped-PDU TLV and validate its suffix.
-///
-/// Plaintext and AES-CFB data must end exactly after the TLV. DES and 3DES
-/// may carry at most seven padding octets from their eight-octet CBC block.
 #[cfg(test)]
 fn decode_scoped_pdu_with_consumption(
     data: Bytes,
@@ -398,6 +394,10 @@ fn decode_scoped_pdu_with_anomalies(
     decode_scoped_pdu(data, base_offset, source, privacy, DecodeConfig::default())
 }
 
+/// Decode one captured or decrypted scoped-PDU TLV and validate its suffix.
+///
+/// Ordinary DES and 3DES alignment padding is always accepted. Additional
+/// padding from AES-CFB and DES-CBC senders is a receive compatibility option.
 pub(crate) fn decode_scoped_pdu(
     data: Bytes,
     base_offset: usize,
@@ -405,37 +405,60 @@ pub(crate) fn decode_scoped_pdu(
     privacy: Option<crate::v3::PrivProtocol>,
     config: DecodeConfig,
 ) -> Result<DecodeOutcome<ScopedPdu>> {
+    use crate::v3::PrivProtocol;
+
     let origin = if privacy.is_some() {
         DecodeErrorOrigin::DecryptedScopedPdu
     } else {
         DecodeErrorOrigin::Packet
     };
     let anomalies = std::cell::RefCell::new(Vec::new());
+    let plaintext_length = data.len();
     let mut decoder = Decoder::with_origin_context(data, base_offset, origin, Some(source))
         .with_decode_config(config)
         .with_anomaly_sink(&anomalies);
     let scoped = ScopedPdu::decode(&mut decoder)?;
-    let maximum_suffix = match privacy {
-        Some(crate::v3::PrivProtocol::Des | crate::v3::PrivProtocol::Des3) => 7,
-        Some(
-            crate::v3::PrivProtocol::Aes128
-            | crate::v3::PrivProtocol::Aes192Blumenthal
-            | crate::v3::PrivProtocol::Aes192Reeder
-            | crate::v3::PrivProtocol::Aes256Blumenthal
-            | crate::v3::PrivProtocol::Aes256Reeder,
-        )
-        | None => 0,
-    };
-    if decoder.remaining() > maximum_suffix {
-        return Err(decoder.malformed(DecodeErrorKind::TrailingData {
-            remaining: decoder.remaining(),
-        }));
+    match (privacy, decoder.remaining()) {
+        (_, 0) | (Some(PrivProtocol::Des | PrivProtocol::Des3), 1..=7) => {}
+        (Some(protocol), padding_length)
+            if config.scoped_pdu_nonstandard_padding
+                && accepts_nonstandard_padding(protocol, plaintext_length, padding_length) =>
+        {
+            decoder.record_anomaly(crate::DecodeAnomaly::ScopedPduNonstandardPadding {
+                protocol,
+                padding_length,
+            });
+            tracing::warn!(target: "async_snmp::message", anomaly = "scoped_pdu_nonstandard_padding", %protocol, padding_length, peer = %source, "accepted nonstandard scoped-PDU padding");
+        }
+        (_, remaining) => {
+            return Err(decoder.malformed(DecodeErrorKind::TrailingData { remaining }));
+        }
     }
     drop(decoder);
     Ok(DecodeOutcome {
         value: scoped,
         anomalies: anomalies.into_inner(),
     })
+}
+
+fn accepts_nonstandard_padding(
+    protocol: crate::v3::PrivProtocol,
+    plaintext_length: usize,
+    padding_length: usize,
+) -> bool {
+    use crate::v3::PrivProtocol;
+
+    match protocol {
+        PrivProtocol::Des => padding_length == 8 && plaintext_length.is_multiple_of(8),
+        PrivProtocol::Des3 => false,
+        PrivProtocol::Aes128
+        | PrivProtocol::Aes192Blumenthal
+        | PrivProtocol::Aes192Reeder
+        | PrivProtocol::Aes256Blumenthal
+        | PrivProtocol::Aes256Reeder => {
+            (1..16).contains(&padding_length) && plaintext_length.is_multiple_of(16)
+        }
+    }
 }
 
 /// Combine a raw outer-envelope decode with the subsequently decoded scoped
@@ -1204,60 +1227,155 @@ mod tests {
     }
 
     #[test]
-    fn scoped_pdu_suffix_rules_match_privacy_protocols() {
+    fn scoped_pdu_suffix_rules_for_plaintext_and_des_family() {
+        use crate::v3::PrivProtocol;
+
         let source = "127.0.0.1:161".parse().unwrap();
-        for suffix in 0..=8 {
-            let mut bytes = valid_scoped_bytes().to_vec();
-            bytes.extend(std::iter::repeat_n(0, suffix));
-            let bytes = Bytes::from(bytes);
-            assert_eq!(
-                decode_scoped_pdu_with_consumption(
-                    bytes.clone(),
-                    0,
-                    source,
-                    Some(crate::v3::PrivProtocol::Des)
-                )
-                .is_ok(),
-                suffix <= 7
+        for context_length in 0..8 {
+            let scoped = ScopedPdu::new(
+                Bytes::new(),
+                Bytes::from(vec![b'x'; context_length]),
+                Pdu::get_request(1, &[]),
             );
-            assert_eq!(
-                decode_scoped_pdu_with_consumption(
-                    bytes.clone(),
-                    0,
-                    source,
-                    Some(crate::v3::PrivProtocol::Des3)
-                )
-                .is_ok(),
-                suffix <= 7
-            );
-            assert_eq!(
-                decode_scoped_pdu_with_consumption(
-                    bytes.clone(),
-                    0,
-                    source,
-                    Some(crate::v3::PrivProtocol::Aes128)
-                )
-                .is_ok(),
-                suffix == 0
-            );
-            for protocol in [
-                crate::v3::PrivProtocol::Aes192Blumenthal,
-                crate::v3::PrivProtocol::Aes192Reeder,
-                crate::v3::PrivProtocol::Aes256Blumenthal,
-                crate::v3::PrivProtocol::Aes256Reeder,
-            ] {
+            let encoded = scoped.encode_to_bytes().unwrap();
+            let mut padded = encoded.to_vec();
+            padded.resize(encoded.len().next_multiple_of(8), 0xab);
+            let bytes = Bytes::from(padded);
+            for config in [DecodeConfig::DEFAULT, DecodeConfig::STRICT] {
+                for protocol in [PrivProtocol::Des, PrivProtocol::Des3] {
+                    let decoded =
+                        decode_scoped_pdu(bytes.clone(), 0, source, Some(protocol), config)
+                            .unwrap();
+                    assert_eq!(decoded.value, scoped);
+                    assert!(decoded.anomalies.is_empty());
+                }
                 assert_eq!(
-                    decode_scoped_pdu_with_consumption(bytes.clone(), 0, source, Some(protocol),)
-                        .is_ok(),
-                    suffix == 0,
-                    "{protocol}",
+                    decode_scoped_pdu(bytes.clone(), 0, source, None, config).is_ok(),
+                    encoded.len() == bytes.len(),
                 );
             }
-            assert_eq!(
-                decode_scoped_pdu_with_consumption(bytes, 0, source, None).is_ok(),
-                suffix == 0
+        }
+    }
+
+    #[test]
+    fn only_des_accepts_an_extra_block_after_an_aligned_scoped_pdu() {
+        use crate::v3::PrivProtocol;
+
+        let source = "127.0.0.1:161".parse().unwrap();
+        let scoped = ScopedPdu::new(
+            Bytes::new(),
+            Bytes::from_static(b"12345"),
+            Pdu::get_request(1, &[]),
+        );
+        let encoded = scoped.encode_to_bytes().unwrap();
+        assert_eq!(encoded.len(), 24);
+        let des = Some(PrivProtocol::Des);
+        let block = [0x81, 0x42, 0xff, 0, 1, 2, 3, 4];
+        let padded = Bytes::from([encoded.as_ref(), &block].concat());
+        let decoded = decode_scoped_pdu(padded, 0, source, des, DecodeConfig::DEFAULT).unwrap();
+        assert_eq!(decoded.value, scoped);
+        assert_eq!(
+            decoded.anomalies,
+            [crate::DecodeAnomaly::ScopedPduNonstandardPadding {
+                protocol: PrivProtocol::Des,
+                padding_length: 8,
+            }]
+        );
+
+        let unaligned = valid_scoped_bytes();
+        assert!(!unaligned.len().is_multiple_of(8));
+        for (protocol, config, pdu, suffix) in [
+            (des, DecodeConfig::STRICT, &encoded, block.as_slice()),
+            (des, DecodeConfig::DEFAULT, &encoded, &[0; 16]),
+            (des, DecodeConfig::DEFAULT, &unaligned, &block),
+            (
+                Some(PrivProtocol::Des3),
+                DecodeConfig::DEFAULT,
+                &encoded,
+                &block,
+            ),
+            (None, DecodeConfig::DEFAULT, &encoded, &block),
+        ] {
+            let bytes = Bytes::from([pdu.as_ref(), suffix].concat());
+            let error = decode_scoped_pdu(bytes, 0, source, protocol, config).unwrap_err();
+            assert!(
+                matches!(*error, Error::Decode(error)
+                if error.kind == DecodeErrorKind::TrailingData { remaining: suffix.len() }
+                    && error.offset == pdu.len()),
+                "{protocol:?}, {config:?}, suffix {suffix:?}"
             );
         }
+    }
+
+    #[test]
+    fn aes_scoped_pdu_accepts_padding_only_to_the_next_block() {
+        use crate::v3::PrivProtocol;
+
+        let source = "127.0.0.1:161".parse().unwrap();
+        let mut config = DecodeConfig::STRICT;
+        config.scoped_pdu_nonstandard_padding = true;
+        let protocols = [
+            PrivProtocol::Aes128,
+            PrivProtocol::Aes192Blumenthal,
+            PrivProtocol::Aes192Reeder,
+            PrivProtocol::Aes256Blumenthal,
+            PrivProtocol::Aes256Reeder,
+        ];
+        for context_length in 0..16 {
+            let scoped = ScopedPdu::new(
+                Bytes::new(),
+                Bytes::from(vec![b'x'; context_length]),
+                Pdu::get_request(1, &[]),
+            );
+            let encoded = scoped.encode_to_bytes().unwrap();
+            let required_padding = encoded.len().next_multiple_of(16) - encoded.len();
+            for padding_length in 0..=16 {
+                let mut padded = encoded.to_vec();
+                padded.resize(encoded.len() + padding_length, 0xab);
+                let padded = Bytes::from(padded);
+                for protocol in protocols {
+                    let decoded =
+                        decode_scoped_pdu(padded.clone(), 0, source, Some(protocol), config);
+                    if padding_length == 0 {
+                        let decoded = decoded.unwrap();
+                        assert_eq!(decoded.value, scoped);
+                        assert!(decoded.anomalies.is_empty());
+                    } else if padding_length == required_padding {
+                        let decoded = decoded.unwrap();
+                        assert_eq!(decoded.value, scoped);
+                        assert_eq!(
+                            decoded.anomalies,
+                            [crate::DecodeAnomaly::ScopedPduNonstandardPadding {
+                                protocol,
+                                padding_length
+                            }]
+                        );
+                    } else {
+                        assert!(matches!(*decoded.unwrap_err(), Error::Decode(error)
+                            if error.kind == DecodeErrorKind::TrailingData { remaining: padding_length }));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn aes_scoped_pdu_rejects_padding_inside_the_sequence() {
+        let source = "127.0.0.1:161".parse().unwrap();
+        let privacy = Some(crate::v3::PrivProtocol::Aes128);
+        let mut padded = valid_scoped_bytes().to_vec();
+        let scoped_length = padded.len();
+        padded.resize(scoped_length.next_multiple_of(16), 0);
+        assert!(padded.len() > scoped_length + 1);
+
+        // Extend the short-form SEQUENCE length to include the first zero.
+        padded[1] += 1;
+        let error = decode_scoped_pdu(padded.into(), 0, source, privacy, DecodeConfig::DEFAULT)
+            .unwrap_err();
+        assert!(matches!(*error, Error::Decode(error)
+            if error.kind == DecodeErrorKind::TrailingData { remaining: 1 }
+                && error.origin == DecodeErrorOrigin::DecryptedScopedPdu
+                && error.offset == scoped_length));
     }
 
     #[test]

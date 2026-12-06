@@ -306,6 +306,7 @@ pub struct V3ReplyBuilder {
     signing_user: Option<UsmConfig>,
     key_engine_id: Option<Bytes>,
     ciphertext_override: Option<Bytes>,
+    scoped_pdu_padding: Bytes,
     first_integer_value_content_override: Option<Bytes>,
     context_engine_id: Bytes,
     context_name: Bytes,
@@ -334,6 +335,7 @@ impl V3ReplyBuilder {
             signing_user: engine.user_for(request.usm.username()).cloned(),
             key_engine_id: None,
             ciphertext_override: None,
+            scoped_pdu_padding: Bytes::new(),
             first_integer_value_content_override: None,
             context_engine_id: scoped.context_engine_id.clone(),
             context_name: scoped.context_name.clone(),
@@ -439,6 +441,12 @@ impl V3ReplyBuilder {
     /// the final message is still authenticated over the replacement bytes.
     pub fn ciphertext(mut self, ciphertext: impl Into<Bytes>) -> Self {
         self.ciphertext_override = Some(ciphertext.into());
+        self
+    }
+
+    /// Append padding after the scoped PDU before encryption.
+    pub fn scoped_pdu_padding(mut self, padding: impl Into<Bytes>) -> Self {
+        self.scoped_pdu_padding = padding.into();
         self
     }
 
@@ -568,6 +576,13 @@ impl V3ReplyBuilder {
                 &scoped,
                 self.first_integer_value_content_override.as_deref(),
             )?;
+            let scoped_bytes = if self.scoped_pdu_padding.is_empty() {
+                scoped_bytes
+            } else {
+                let mut padded = scoped_bytes.to_vec();
+                padded.extend_from_slice(&self.scoped_pdu_padding);
+                Bytes::from(padded)
+            };
             let encrypted = if priv_key.protocol().is_des_family() {
                 let state = if self.engine_boots == 1 {
                     async_snmp::DesSaltState::install(|_| Ok::<(), std::convert::Infallible>(()))

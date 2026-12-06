@@ -481,6 +481,7 @@
 //! | `DecodeConfig` field | Default | Scope and boundary |
 //! |---|:---:|---|
 //! | `trailing_bytes` | on | Accept bytes after one fully consumed top-level message TLV. Both settings reject extra fields inside the declared envelope. |
+//! | `scoped_pdu_nonstandard_padding` | on | Accept 1–15 octets of any value after an AES-CFB scoped PDU to reach a 16-octet boundary, or eight octets of any value after an 8-octet-aligned DES-CBC scoped PDU. |
 //! | `redundant_integer_sign_octets` | on | Accept redundant BER INTEGER sign extension with a diagnostic. |
 //! | `missing_unsigned_sign_octet` | on | Decode unsigned syntax with an omitted sign octet as an unsigned magnitude, with range checks and a diagnostic. |
 //! | `leading_zero_oid_groups` | on | Accept redundant leading zero groups in OID subidentifiers with a diagnostic. |
