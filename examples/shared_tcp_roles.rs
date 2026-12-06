@@ -1,8 +1,8 @@
 //! Bidirectional commands and notifications on one explicitly shared connection.
 //! Run: cargo run --example shared_tcp_roles --features agent
 use async_snmp::{
-    Agent, Auth, ClientBuilder, ListenerSource, NotificationReceiver, NotificationSinkId,
-    SinkStatus, TcpTransport, oid,
+    Agent, Auth, ClientBuilder, ListenerSource, NotificationReceiver, NotificationRequest,
+    NotificationSinkId, SinkStatus, TcpTransport, oid,
 };
 
 #[tokio::main]
@@ -29,7 +29,11 @@ async fn main() -> async_snmp::Result<()> {
         async_snmp::NotificationCredentials::v2c("public"),
     )?;
     let outcome = originator
-        .send_inform(&oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1), 0, vec![])
+        .send_inform(NotificationRequest::new(
+            oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1),
+            0,
+            vec![],
+        ))
         .await;
     assert!(
         matches!(outcome.status, SinkStatus::Succeeded),

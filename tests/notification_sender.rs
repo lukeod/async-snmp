@@ -15,8 +15,8 @@ use async_snmp::notification::{
 use async_snmp::v3::{AuthProtocol, PrivProtocol};
 use async_snmp::varbind::VarBind;
 use async_snmp::{
-    Auth, AuthoritativeEngine, Client, NotificationPdu, NotificationSinkId, PduType, Retry,
-    SecurityLevel, TrapV1Notification, Value, Version, oid,
+    Auth, AuthoritativeEngine, Client, NotificationPdu, NotificationRequest, NotificationSinkId,
+    PduType, Retry, SecurityLevel, TrapV1Notification, Value, Version, oid,
 };
 use bytes::Bytes;
 use std::sync::Arc;
@@ -840,7 +840,9 @@ async fn agent_v2c_trap_to_sink() {
         .unwrap();
 
     let trap_oid = oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1); // coldStart
-    let outcome = agent.send_trap(&trap_oid, 500, vec![]).await;
+    let outcome = agent
+        .send_trap(NotificationRequest::new(trap_oid.clone(), 500, vec![]))
+        .await;
     assert!(outcome.all_succeeded());
     assert!(matches!(&outcome.sinks()[0].status, SinkStatus::Succeeded));
 
@@ -884,7 +886,11 @@ async fn agent_trap_send_timeout_is_bounded_and_reported() {
         .unwrap();
 
     let outcome = agent
-        .send_trap(&oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1), 0, vec![])
+        .send_trap(NotificationRequest::new(
+            oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1),
+            0,
+            vec![],
+        ))
         .await;
     assert_eq!(outcome.len(), 1);
     assert!(matches!(
@@ -934,7 +940,8 @@ async fn agent_trap_stream_is_lazy_and_preserves_sink_identity() {
         .unwrap();
 
     let trap_oid = oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1);
-    let mut stream = agent.send_trap_stream(&trap_oid, 321, vec![]);
+    let mut stream =
+        agent.send_trap_stream(NotificationRequest::new(trap_oid.clone(), 321, vec![]));
 
     assert!(
         tokio::time::timeout(Duration::from_millis(50), receiver.recv())
@@ -984,7 +991,9 @@ async fn agent_v2c_inform_to_sink() {
     });
 
     let trap_oid = oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 2); // warmStart
-    let outcome = agent.send_inform(&trap_oid, 1000, vec![]).await;
+    let outcome = agent
+        .send_inform(NotificationRequest::new(trap_oid.clone(), 1000, vec![]))
+        .await;
     assert!(outcome.all_succeeded());
     assert!(matches!(&outcome.sinks()[0].status, SinkStatus::Succeeded));
 
@@ -1029,7 +1038,11 @@ async fn agent_inform_sinks_share_source_endpoint() {
     let second = tokio::spawn(async move { second_receiver.recv().await.unwrap() });
 
     let outcome = agent
-        .send_inform(&oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 2), 1000, vec![])
+        .send_inform(NotificationRequest::new(
+            oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 2),
+            1000,
+            vec![],
+        ))
         .await;
     assert!(outcome.all_succeeded());
     let first_source = first.await.unwrap().receive_info.peer_addr();
@@ -1096,7 +1109,9 @@ async fn agent_v3_trap_to_sink() {
         .unwrap();
 
     let trap_oid = oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 3); // linkDown
-    let outcome = agent.send_trap(&trap_oid, 9999, vec![]).await;
+    let outcome = agent
+        .send_trap(NotificationRequest::new(trap_oid.clone(), 9999, vec![]))
+        .await;
     assert!(outcome.all_succeeded());
     assert!(matches!(&outcome.sinks()[0].status, SinkStatus::Succeeded));
 
@@ -1147,7 +1162,9 @@ async fn agent_multiple_sinks() {
         .unwrap();
 
     let trap_oid = oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1);
-    let outcome = agent.send_trap(&trap_oid, 42, vec![]).await;
+    let outcome = agent
+        .send_trap(NotificationRequest::new(trap_oid.clone(), 42, vec![]))
+        .await;
     assert!(outcome.all_succeeded());
     assert_eq!(outcome.len(), 2);
 
@@ -1202,7 +1219,9 @@ async fn agent_v1_trap_to_sink_from_wildcard_bind() {
         .unwrap();
 
     let trap_oid = oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 2); // warmStart
-    let outcome = agent.send_trap(&trap_oid, 1000, vec![]).await;
+    let outcome = agent
+        .send_trap(NotificationRequest::new(trap_oid.clone(), 1000, vec![]))
+        .await;
     assert!(outcome.all_succeeded());
     assert!(matches!(&outcome.sinks()[0].status, SinkStatus::Succeeded));
 
@@ -1256,7 +1275,9 @@ async fn agent_mixed_v1_v2c_sinks() {
         .unwrap();
 
     let trap_oid = oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 4); // linkUp
-    let outcome = agent.send_trap(&trap_oid, 777, vec![]).await;
+    let outcome = agent
+        .send_trap(NotificationRequest::new(trap_oid.clone(), 777, vec![]))
+        .await;
     assert!(outcome.all_succeeded());
     assert_eq!(outcome.len(), 2);
 
@@ -1311,22 +1332,28 @@ async fn agent_no_sinks_is_noop() {
         .unwrap();
 
     let trap_oid = oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1);
-    let mut trap_stream = agent.send_trap_stream(&trap_oid, 0, vec![]);
+    let mut trap_stream =
+        agent.send_trap_stream(NotificationRequest::new(trap_oid.clone(), 0, vec![]));
     fn assert_send_unpin<T: Send + Unpin>(_: &T) {}
     assert_send_unpin(&trap_stream);
     assert!(trap_stream.next().await.is_none());
     assert!(trap_stream.next().await.is_none());
 
-    let inform_stream = agent.send_inform_stream(&trap_oid, 0, vec![]);
+    let inform_stream =
+        agent.send_inform_stream(NotificationRequest::new(trap_oid.clone(), 0, vec![]));
     let collected: Vec<_> = futures::StreamExt::collect(inform_stream).await;
     assert!(collected.is_empty());
 
     // Primary methods report an empty (all-succeeded) outcome for no sinks.
-    let trap_outcome = agent.send_trap(&trap_oid, 0, vec![]).await;
+    let trap_outcome = agent
+        .send_trap(NotificationRequest::new(trap_oid.clone(), 0, vec![]))
+        .await;
     assert!(trap_outcome.is_empty());
     assert!(trap_outcome.all_succeeded());
 
-    let inform_outcome = agent.send_inform(&trap_oid, 0, vec![]).await;
+    let inform_outcome = agent
+        .send_inform(NotificationRequest::new(trap_oid.clone(), 0, vec![]))
+        .await;
     assert!(inform_outcome.is_empty());
     assert!(inform_outcome.all_succeeded());
 }
@@ -1425,11 +1452,9 @@ async fn agent_sink_summaries_and_outcomes_preserve_distinct_ids_and_order() {
     }
 
     let outcome = agent
-        .send_trap_in_context(
-            CONTEXT_SECRET,
-            &oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1),
-            0,
-            vec![],
+        .send_trap(
+            NotificationRequest::new(oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1), 0, vec![])
+                .with_context_name(CONTEXT_SECRET),
         )
         .await;
     assert_eq!(outcome.len(), 2);
@@ -1462,7 +1487,9 @@ async fn agent_inform_reports_failing_sink() {
         .unwrap();
 
     let trap_oid = oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 2);
-    let outcome = agent.send_inform(&trap_oid, 0, vec![]).await;
+    let outcome = agent
+        .send_inform(NotificationRequest::new(trap_oid.clone(), 0, vec![]))
+        .await;
 
     assert_eq!(outcome.len(), 1);
     assert!(!outcome.all_succeeded());
@@ -1530,7 +1557,9 @@ async fn pinned_inform_rejects_a_different_discovered_engine() {
         .await
         .unwrap();
     let trap = oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 2);
-    let traps = agent.send_trap(&trap, 0, vec![]).await;
+    let traps = agent
+        .send_trap(NotificationRequest::new(trap.clone(), 0, vec![]))
+        .await;
     assert!(matches!(
         traps.sinks()[0].status,
         SinkStatus::Skipped(async_snmp::SinkSkipReason::OperationNotConfigured)
@@ -1540,7 +1569,9 @@ async fn pinned_inform_rejects_a_different_discovered_engine() {
         traps.sinks()[0].sink.inform_security_level(),
         Some(async_snmp::SecurityLevel::AuthNoPriv)
     );
-    let informs = agent.send_inform(&trap, 0, vec![]).await;
+    let informs = agent
+        .send_inform(NotificationRequest::new(trap.clone(), 0, vec![]))
+        .await;
     assert!(
         matches!(
             &informs.sinks()[0].status,
@@ -1630,7 +1661,11 @@ async fn agent_failed_v3_inform_exposes_accepted_exchange_metadata() {
         .unwrap();
 
     let outcome = agent
-        .send_inform(&oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 2), 0, vec![])
+        .send_inform(NotificationRequest::new(
+            oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 2),
+            0,
+            vec![],
+        ))
         .await;
     let sink = &outcome.sinks()[0];
     let SinkStatus::Failed(error) = &sink.status else {
@@ -1719,7 +1754,11 @@ async fn agent_malformed_v3_inform_acknowledgement_retains_metadata_once() {
         .unwrap();
 
     let outcome = agent
-        .send_inform(&oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 2), 0, vec![])
+        .send_inform(NotificationRequest::new(
+            oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 2),
+            0,
+            vec![],
+        ))
         .await;
     let sink = &outcome.sinks()[0];
     let SinkStatus::Failed(error) = &sink.status else {
@@ -1771,7 +1810,8 @@ async fn agent_inform_stream_yields_live_sink_before_unreachable_sink_timeout() 
         .unwrap();
 
     let trap_oid = oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 2);
-    let mut stream = agent.send_inform_stream(&trap_oid, 0, vec![]);
+    let mut stream =
+        agent.send_inform_stream(NotificationRequest::new(trap_oid.clone(), 0, vec![]));
     let receive = tokio::spawn(async move { receiver.recv().await });
 
     let live = tokio::time::timeout(Duration::from_millis(500), stream.next())
@@ -1814,7 +1854,8 @@ async fn dropping_inform_stream_cancels_retries() {
         .unwrap();
 
     let trap_oid = oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 2);
-    let mut stream = agent.send_inform_stream(&trap_oid, 0, vec![]);
+    let mut stream =
+        agent.send_inform_stream(NotificationRequest::new(trap_oid.clone(), 0, vec![]));
     let mut next = Box::pin(stream.next());
     let mut first = [0; 2048];
     tokio::select! {
@@ -1865,7 +1906,9 @@ async fn agent_inform_aggregate_restores_configuration_order() {
 
     let receive = tokio::spawn(async move { receiver.recv().await });
     let trap_oid = oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 2);
-    let outcome = agent.send_inform(&trap_oid, 0, vec![]).await;
+    let outcome = agent
+        .send_inform(NotificationRequest::new(trap_oid.clone(), 0, vec![]))
+        .await;
     receive.await.unwrap().unwrap();
 
     assert_eq!(outcome.sinks()[0].sink.id().as_bytes(), b"dead");
@@ -1895,14 +1938,14 @@ async fn agent_trap_reports_total_conversion_failure() {
 
     let trap_oid = oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1);
     let outcome = agent
-        .send_trap(
-            &trap_oid,
+        .send_trap(NotificationRequest::new(
+            trap_oid.clone(),
             0,
             vec![VarBind::new(
                 oid!(1, 3, 6, 1, 2, 1, 1, 1, 0),
                 Value::Counter64(12345),
             )],
-        )
+        ))
         .await;
 
     assert_eq!(outcome.len(), 1);
@@ -1941,14 +1984,14 @@ async fn agent_trap_reports_ordered_partial_success() {
 
     let trap_oid = oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1);
     let outcome = agent
-        .send_trap(
-            &trap_oid,
+        .send_trap(NotificationRequest::new(
+            trap_oid.clone(),
             7,
             vec![VarBind::new(
                 oid!(1, 3, 6, 1, 2, 1, 1, 1, 0),
                 Value::Counter64(12345),
             )],
-        )
+        ))
         .await;
 
     assert_eq!(outcome.len(), 2);
@@ -1985,7 +2028,9 @@ async fn agent_v1_inform_is_explicitly_skipped() {
         .unwrap();
 
     let trap_oid = oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 2);
-    let outcome = agent.send_inform(&trap_oid, 0, vec![]).await;
+    let outcome = agent
+        .send_inform(NotificationRequest::new(trap_oid.clone(), 0, vec![]))
+        .await;
 
     assert_eq!(outcome.len(), 1);
     assert!(!outcome.is_empty());
@@ -2015,7 +2060,8 @@ async fn agent_inform_stream_yields_skipped_sink() {
         .unwrap();
 
     let trap_oid = oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 2);
-    let mut stream = agent.send_inform_stream(&trap_oid, 0, vec![]);
+    let mut stream =
+        agent.send_inform_stream(NotificationRequest::new(trap_oid.clone(), 0, vec![]));
     let skipped = stream.next().await.expect("skipped sink outcome");
     assert_eq!(skipped.sink.id().as_bytes(), b"v1-skip");
     assert_eq!(skipped.sink.index(), 0);
@@ -2047,14 +2093,16 @@ async fn agent_best_effort_helpers_complete_after_failure_and_skip() {
 
     let trap_oid = oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1);
     agent
-        .send_trap_best_effort(
-            &trap_oid,
+        .send_trap_best_effort(NotificationRequest::new(
+            trap_oid.clone(),
             0,
             vec![VarBind::new(
                 oid!(1, 3, 6, 1, 2, 1, 1, 1, 0),
                 Value::Counter64(12345),
             )],
-        )
+        ))
         .await;
-    agent.send_inform_best_effort(&trap_oid, 0, vec![]).await;
+    agent
+        .send_inform_best_effort(NotificationRequest::new(trap_oid.clone(), 0, vec![]))
+        .await;
 }

@@ -3,8 +3,8 @@
 
 use async_snmp::{
     Agent, Auth, AuthoritativeEngine, Client, ClientBuilder, ListenerSource, MessageDisposition,
-    NotificationReceiver, NotificationSinkId, NotificationTarget, ObservationEvent, Retry,
-    TcpListenerSource, TcpTransport, TransportObserver, UdpEndpoint, oid,
+    NotificationReceiver, NotificationRequest, NotificationSinkId, NotificationTarget,
+    ObservationEvent, Retry, TcpListenerSource, TcpTransport, TransportObserver, UdpEndpoint, oid,
 };
 use std::{convert::Infallible, time::Duration};
 use tokio::io::AsyncWriteExt;
@@ -104,8 +104,8 @@ async fn shared_udp_observes_commands_sink_sends_and_inform_acknowledgements_onc
     let (get, incoming, inform, sent) = tokio::join!(
         client.get(&q),
         client.send_inform(&trap, 1, vec![]),
-        agent.send_inform(&trap, 2, vec![]),
-        agent.send_trap(&trap, 3, vec![])
+        agent.send_inform(NotificationRequest::new(trap.clone(), 2, vec![])),
+        agent.send_trap(NotificationRequest::new(trap.clone(), 3, vec![]))
     );
     get.unwrap();
     incoming.unwrap();

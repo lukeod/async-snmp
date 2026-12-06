@@ -777,7 +777,11 @@ async fn localized_inform_discovery_allows_colliding_commands() {
         .unwrap();
     let pending = tokio::spawn(async move {
         originator
-            .send_inform(&crate::notification::oids::cold_start(), 1, vec![])
+            .send_inform(crate::NotificationRequest::new(
+                crate::notification::oids::cold_start(),
+                1,
+                vec![],
+            ))
             .await
     });
     let (discovery, source_address) = receive(&peer).await;

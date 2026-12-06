@@ -1341,7 +1341,6 @@ impl<T: RequestTransport> Client<T> {
     /// * `trap_oid` - The trap OID (snmpTrapOID.0 value)
     /// * `uptime` - sysUpTime.0 value in hundredths of seconds
     /// * `varbinds` - Additional variable bindings (appended after the prefix)
-    #[instrument(skip(self, varbinds), err, fields(snmp.target = %self.peer_addr(), snmp.trap_oid = %trap_oid))]
     pub async fn send_inform(
         &self,
         trap_oid: &Oid,
@@ -1356,7 +1355,8 @@ impl<T: RequestTransport> Client<T> {
     ///
     /// A scoped engine ID suffices for SNMPv3 identity selection. Sender-side
     /// privacy state is still required for protocols that need it.
-    /// SNMPv2c carries no scope on the wire.
+    /// This method requires an SNMPv3 client. SNMPv2c callers can use
+    /// [`Self::send_inform`].
     pub async fn send_inform_with_scope(
         &self,
         scope: &crate::NotificationScope,
@@ -1368,6 +1368,7 @@ impl<T: RequestTransport> Client<T> {
             .await
     }
 
+    #[instrument(name = "send_inform", level = "debug", skip(self, scope, varbinds), fields(snmp.target = %self.peer_addr(), snmp.trap_oid = %trap_oid))]
     async fn send_inform_using_scope(
         &self,
         scope: Option<&crate::NotificationScope>,
@@ -1375,33 +1376,37 @@ impl<T: RequestTransport> Client<T> {
         uptime: u32,
         varbinds: Vec<VarBind>,
     ) -> Result<ResponseMetadata> {
-        if self.inner.config.version() == Version::V1 {
-            return Err(Error::Config("v1 inform sending not supported".into()).boxed());
-        }
-
-        let request_id = self.next_request_id();
-        let pdu = NotificationPdu::inform(
-            self.inner.config.version(),
-            request_id,
-            uptime,
-            trap_oid,
-            varbinds,
-        )?;
-        let expected_varbinds = pdu.as_raw().varbinds().to_vec();
-        let response = if self.inner.config.version() == Version::V3 {
-            self.send_v3_and_recv(pdu.into_raw(), scope).await?
-        } else {
-            self.send_request(pdu.into_raw()).await?
-        };
-        if response.pdu.varbinds != expected_varbinds {
-            let metadata = response.metadata;
-            return Err(Error::MalformedResponse {
-                target: self.peer_addr(),
+        async {
+            let version = self.inner.config.version();
+            if version == Version::V1 {
+                return Err(Error::Config("v1 inform sending not supported".into()).boxed());
             }
-            .boxed()
-            .with_prior_response_metadata(&metadata));
+            if version == Version::V2c && scope.is_some() {
+                return Err(Error::Config("explicit Inform scope requires SNMPv3".into()).boxed());
+            }
+
+            let request_id = self.next_request_id();
+            let pdu = NotificationPdu::inform(version, request_id, uptime, trap_oid, varbinds)?;
+            let expected_varbinds = pdu.as_raw().varbinds().to_vec();
+            let response = if version == Version::V3 {
+                self.send_v3_and_recv(pdu.into_raw(), scope).await?
+            } else {
+                self.send_request(pdu.into_raw()).await?
+            };
+            if response.pdu.varbinds != expected_varbinds {
+                let metadata = response.metadata;
+                return Err(Error::MalformedResponse {
+                    target: self.peer_addr(),
+                }
+                .boxed()
+                .with_prior_response_metadata(&metadata));
+            }
+            Ok(response.metadata)
         }
-        Ok(response.metadata)
+        .await
+        .inspect_err(|error| {
+            tracing::debug!(target: "async_snmp::client", reason = %crate::error::SafeError(error), "Inform send failed");
+        })
     }
 
     /// GETBULK request (SNMPv2c/v3 only).
@@ -1731,11 +1736,21 @@ mod tests {
     }
 
     #[derive(Clone)]
-    struct ImmediateTimeoutTransport {
+    struct ImmediateFailureTransport {
         calls: Arc<AtomicUsize>,
+        failure: fn(SocketAddr) -> Error,
     }
 
-    impl RequestTransport for ImmediateTimeoutTransport {
+    impl ImmediateFailureTransport {
+        fn timeout(calls: Arc<AtomicUsize>) -> Self {
+            Self {
+                calls,
+                failure: |target| Error::Timeout(crate::Timeout::new(target, Duration::ZERO, 0)),
+            }
+        }
+    }
+
+    impl RequestTransport for ImmediateFailureTransport {
         async fn send(&self, _data: bytes::Bytes) -> Result<()> {
             Ok(())
         }
@@ -1751,7 +1766,7 @@ mod tests {
             F: FnMut(crate::ReceivedPacket) -> Result<crate::transport::Candidate<T>> + Send,
         {
             self.calls.fetch_add(1, Ordering::Relaxed);
-            Err(Error::Timeout(crate::Timeout::new(self.peer_addr(), Duration::ZERO, 0)).boxed())
+            Err((self.failure)(self.peer_addr()).boxed())
         }
 
         fn peer_addr(&self) -> SocketAddr {
@@ -1776,12 +1791,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn community_inform_rejects_explicit_scope_and_traces_both_send_paths() {
+        const PRIVATE_CAUSE: &str = "inform-transport-secret";
+        let (log, _guard) = crate::util::capture_traces();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let client = Client::new(
+            ImmediateFailureTransport {
+                calls: calls.clone(),
+                failure: |target| Error::Network {
+                    target,
+                    source: std::io::Error::other(PRIVATE_CAUSE),
+                },
+            },
+            ClientConfig {
+                auth: Auth::v2c("public"),
+                retry: Retry::none(),
+                ..ClientConfig::default()
+            },
+        )
+        .unwrap();
+        let scope =
+            crate::NotificationScope::new("scope-engine-secret", "scope-name-secret").unwrap();
+        let trap_oid = crate::notification::oids::cold_start();
+        let bindings = vec![VarBind::new(
+            oid!(1, 3, 6, 1, 4, 1, 1, 0),
+            Value::OctetString("inform-value-secret".into()),
+        )];
+
+        let error = client
+            .send_inform_with_scope(&scope, &trap_oid, 0, bindings.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.exchange_source(),
+            Error::Config(message) if message.contains("explicit Inform scope requires SNMPv3")
+        ));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        let error = client
+            .send_inform(&trap_oid, 0, bindings)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.exchange_source(),
+            Error::Network { source, .. } if source.to_string() == PRIVATE_CAUSE
+        ));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let output = std::fs::read_to_string(log.path()).unwrap();
+        let failures: Vec<_> = output
+            .lines()
+            .filter(|line| line.contains("Inform send failed"))
+            .collect();
+        assert_eq!(failures.len(), 2);
+        for (line, reason) in failures.into_iter().zip(["configuration", "network"]) {
+            assert!(line.starts_with("DEBUG") && line.contains("send_inform"));
+            assert!(line.contains(&format!("reason={reason}")), "{line}");
+        }
+        for secret in [
+            "scope-engine-secret",
+            "scope-name-secret",
+            "inform-value-secret",
+            PRIVATE_CAUSE,
+        ] {
+            assert!(!output.contains(secret));
+        }
+    }
+
+    #[tokio::test]
     async fn zero_backoff_community_retries_remain_cancellable() {
         let calls = Arc::new(AtomicUsize::new(0));
         let client = Client::new(
-            ImmediateTimeoutTransport {
-                calls: calls.clone(),
-            },
+            ImmediateFailureTransport::timeout(calls.clone()),
             ClientConfig {
                 auth: Auth::v2c("public"),
                 retry: Retry::fixed(crate::MAX_RETRIES, Duration::ZERO).unwrap(),
@@ -1811,9 +1891,7 @@ mod tests {
         for delay in [Duration::from_secs(10), Duration::from_secs(2)] {
             let calls = Arc::new(AtomicUsize::new(0));
             let client = Client::new(
-                ImmediateTimeoutTransport {
-                    calls: Arc::clone(&calls),
-                },
+                ImmediateFailureTransport::timeout(Arc::clone(&calls)),
                 ClientConfig {
                     auth: Auth::v2c("public"),
                     request_timeout: Duration::from_secs(30),
@@ -1846,7 +1924,7 @@ mod tests {
     fn unrepresentable_exchange_timeout_is_rejected_at_construction() {
         let calls = Arc::new(AtomicUsize::new(0));
         let result = Client::new(
-            ImmediateTimeoutTransport { calls },
+            ImmediateFailureTransport::timeout(calls),
             ClientConfig {
                 auth: Auth::v2c("public"),
                 exchange_timeout: Some(Duration::MAX),

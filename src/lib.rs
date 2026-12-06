@@ -651,9 +651,10 @@ pub use agent::{
     Agent, AgentBuilder, AgentControl, AgentRunner, AgentShutdownPolicy, AgentStatus, BuiltinMib,
     CommandControl, CommandProcessor, CommandProcessorBuilder, CommandResponse,
     DuplicateVacmAccessEntry, NotificationCredentials, NotificationOutcome, NotificationPeer,
-    NotificationSendStream, NotificationSinkId, NotificationSinkIdError, NotificationSinkSummary,
-    NotificationTarget, NotificationUsm, PreparedAgent, RunningAgent, SinkOutcome, SinkSkipReason,
-    SinkStatus, VacmAccessIndex, VacmBuilder, VacmConfig, VacmSecurityModel, View,
+    NotificationRequest, NotificationSendStream, NotificationSinkId, NotificationSinkIdError,
+    NotificationSinkSummary, NotificationTarget, NotificationUsm, PreparedAgent, RunningAgent,
+    SinkOutcome, SinkSkipReason, SinkStatus, VacmAccessIndex, VacmBuilder, VacmConfig,
+    VacmSecurityModel, View,
 };
 pub use client::{
     Auth, BulkResponse, Client, ClientBuilder, ClientConfig, DEFAULT_CONSTRUCTION_TIMEOUT,

@@ -594,6 +594,40 @@ pub struct SinkOutcome {
 
 type PendingSinkOutcome<'a> = Pin<Box<dyn Future<Output = SinkOutcome> + Send + 'a>>;
 
+/// Data to send as a Trap or Inform from an Agent or a selected notification peer.
+///
+/// The Agent uses the originating context name for notify VACM on every sink.
+/// SNMPv3 carries that name and the Agent's engine ID in the scoped PDU.
+#[derive(Clone, Debug)]
+pub struct NotificationRequest {
+    trap_oid: Oid,
+    uptime: u32,
+    varbinds: Vec<VarBind>,
+    context_name: Bytes,
+}
+
+impl NotificationRequest {
+    /// Create a notification from the default context.
+    ///
+    /// `trap_oid` is the notification OID, `uptime` is in hundredths of a second,
+    /// and `varbinds` contains additional bindings after the required prefix.
+    pub fn new(trap_oid: Oid, uptime: u32, varbinds: Vec<VarBind>) -> Self {
+        Self {
+            trap_oid,
+            uptime,
+            varbinds,
+            context_name: Bytes::new(),
+        }
+    }
+
+    /// Select the originating context by name. An empty name selects the default.
+    #[must_use]
+    pub fn with_context_name(mut self, context_name: impl Into<Bytes>) -> Self {
+        self.context_name = context_name.into();
+        self
+    }
+}
+
 /// Lazy stream of notification sink completions.
 ///
 /// Configured sink operations are driven concurrently as the stream is polled.
@@ -609,10 +643,7 @@ type PendingSinkOutcome<'a> = Pin<Box<dyn Future<Output = SinkOutcome> + Send + 
 pub struct NotificationSendStream<'a> {
     agent: &'a super::Agent,
     operation: NotificationOperation,
-    scope: NotificationScope,
-    trap_oid: Arc<Oid>,
-    uptime: u32,
-    varbinds: Arc<[VarBind]>,
+    request: Arc<NotificationRequest>,
     next_sink: usize,
     admission_limit: usize,
     pending: FuturesUnordered<PendingSinkOutcome<'a>>,
@@ -649,22 +680,13 @@ impl<'a> NotificationSendStream<'a> {
             let sink = &self.agent.sinks[self.next_sink];
             let agent = self.agent;
             self.next_sink += 1;
-            let scope = self.scope.clone();
-            let trap_oid = Arc::clone(&self.trap_oid);
-            let varbinds = Arc::clone(&self.varbinds);
-            let uptime = self.uptime;
+            let request = Arc::clone(&self.request);
             let operation = self.operation;
             self.pending.push(Box::pin(async move {
                 match operation {
-                    NotificationOperation::Trap => {
-                        agent
-                            .trap_sink_outcome(sink, &scope, &trap_oid, uptime, &varbinds)
-                            .await
-                    }
+                    NotificationOperation::Trap => agent.trap_sink_outcome(sink, &request).await,
                     NotificationOperation::Inform => {
-                        agent
-                            .inform_sink_outcome(sink, &scope, &trap_oid, uptime, &varbinds)
-                            .await
+                        agent.inform_sink_outcome(sink, &request).await
                     }
                 }
             }));
@@ -749,27 +771,25 @@ impl super::Agent {
     async fn trap_sink_outcome(
         &self,
         sink: &TrapSink,
-        scope: &NotificationScope,
-        trap_oid: &Oid,
-        uptime: u32,
-        varbinds: &[VarBind],
+        request: &NotificationRequest,
     ) -> SinkOutcome {
-        let status = if sink.summary.version == Version::V3
-            && sink.summary.trap_security_level.is_none()
-        {
-            SinkStatus::Skipped(SinkSkipReason::OperationNotConfigured)
-        } else if !self.notification_allowed(sink, trap_oid, varbinds, false, scope.context_name())
-        {
-            SinkStatus::Skipped(SinkSkipReason::NotInNotifyView)
-        } else {
-            match self
-                .send_trap_to_sink(sink, scope, trap_oid, uptime, varbinds)
-                .await
-            {
-                Ok(()) => SinkStatus::Succeeded,
-                Err(error) => SinkStatus::Failed(error),
-            }
-        };
+        let status =
+            if sink.summary.version == Version::V3 && sink.summary.trap_security_level.is_none() {
+                SinkStatus::Skipped(SinkSkipReason::OperationNotConfigured)
+            } else if !self.notification_allowed(
+                sink,
+                &request.trap_oid,
+                &request.varbinds,
+                false,
+                &request.context_name,
+            ) {
+                SinkStatus::Skipped(SinkSkipReason::NotInNotifyView)
+            } else {
+                match self.send_trap_to_sink(sink, request).await {
+                    Ok(()) => SinkStatus::Succeeded,
+                    Err(error) => SinkStatus::Failed(error),
+                }
+            };
         SinkOutcome {
             sink: sink.summary.clone(),
             status,
@@ -780,10 +800,7 @@ impl super::Agent {
     async fn inform_sink_outcome(
         &self,
         sink: &TrapSink,
-        scope: &NotificationScope,
-        trap_oid: &Oid,
-        uptime: u32,
-        varbinds: &[VarBind],
+        request: &NotificationRequest,
     ) -> SinkOutcome {
         let (status, metadata) = if sink.summary.version == Version::V1 {
             (
@@ -797,16 +814,19 @@ impl super::Agent {
                 SinkStatus::Skipped(SinkSkipReason::OperationNotConfigured),
                 crate::client::ResponseMetadata::default(),
             )
-        } else if !self.notification_allowed(sink, trap_oid, varbinds, true, scope.context_name()) {
+        } else if !self.notification_allowed(
+            sink,
+            &request.trap_oid,
+            &request.varbinds,
+            true,
+            &request.context_name,
+        ) {
             (
                 SinkStatus::Skipped(SinkSkipReason::NotInNotifyView),
                 crate::client::ResponseMetadata::default(),
             )
         } else {
-            match self
-                .send_inform_to_sink(sink, scope, trap_oid, uptime, varbinds)
-                .await
-            {
+            match self.send_inform_to_sink(sink, request).await {
                 Ok(metadata) => (SinkStatus::Succeeded, metadata),
                 Err(error) => {
                     let metadata = error.response_metadata().cloned().unwrap_or_default();
@@ -829,33 +849,8 @@ impl super::Agent {
     /// unfinished operations but cannot undo a trap write that already occurred.
     /// Use [`NotificationSendStream::into_outcome`] when outcomes are needed in
     /// sink configuration order.
-    pub fn send_trap_stream(
-        &self,
-        trap_oid: &Oid,
-        uptime: u32,
-        varbinds: Vec<VarBind>,
-    ) -> NotificationSendStream<'_> {
-        self.send_trap_stream_in_context(Bytes::new(), trap_oid, uptime, varbinds)
-    }
-
-    /// Lazily send a Trap from this local context to all configured sinks.
-    ///
-    /// All sinks use this context name for notify VACM. SNMPv3 includes it in
-    /// the wire scope alongside the Agent's local engine ID.
-    pub fn send_trap_stream_in_context(
-        &self,
-        context_name: impl Into<Bytes>,
-        trap_oid: &Oid,
-        uptime: u32,
-        varbinds: Vec<VarBind>,
-    ) -> NotificationSendStream<'_> {
-        self.notification_stream(
-            NotificationOperation::Trap,
-            context_name.into(),
-            trap_oid,
-            uptime,
-            varbinds,
-        )
+    pub fn send_trap_stream(&self, request: NotificationRequest) -> NotificationSendStream<'_> {
+        self.notification_stream(NotificationOperation::Trap, request)
     }
 
     /// Send a trap to all configured trap sinks, reporting every outcome.
@@ -879,7 +874,7 @@ impl super::Agent {
     ///
     /// ```rust,no_run
     /// # use async_snmp::agent::Agent;
-    /// # use async_snmp::{NotificationCredentials, NotificationSinkId, oid};
+    /// # use async_snmp::{NotificationCredentials, NotificationRequest, NotificationSinkId, oid};
     /// # async fn example() -> Result<(), Box<async_snmp::Error>> {
     /// let agent = Agent::builder()
     ///     .bind("0.0.0.0:1161")
@@ -890,34 +885,14 @@ impl super::Agent {
     ///     .await?;
     ///
     /// let outcome = agent
-    ///     .send_trap(&oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1), 0, vec![])
+    ///     .send_trap(NotificationRequest::new(oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1), 0, vec![]))
     ///     .await;
     /// assert!(outcome.all_succeeded());
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn send_trap(
-        &self,
-        trap_oid: &Oid,
-        uptime: u32,
-        varbinds: Vec<VarBind>,
-    ) -> NotificationOutcome {
-        self.send_trap_stream(trap_oid, uptime, varbinds)
-            .into_outcome()
-            .await
-    }
-
-    /// Send a Trap from this local context and report all sink outcomes.
-    pub async fn send_trap_in_context(
-        &self,
-        context_name: impl Into<Bytes>,
-        trap_oid: &Oid,
-        uptime: u32,
-        varbinds: Vec<VarBind>,
-    ) -> NotificationOutcome {
-        self.send_trap_stream_in_context(context_name, trap_oid, uptime, varbinds)
-            .into_outcome()
-            .await
+    pub async fn send_trap(&self, request: NotificationRequest) -> NotificationOutcome {
+        self.send_trap_stream(request).into_outcome().await
     }
 
     /// Send a trap to all configured sinks, warning and discarding outcomes.
@@ -925,20 +900,8 @@ impl super::Agent {
     /// Use [`send_trap`](Self::send_trap) when the caller needs to observe
     /// per-sink success or failure. Warnings are emitted as each sink operation
     /// completes rather than after every sink has finished.
-    pub async fn send_trap_best_effort(&self, trap_oid: &Oid, uptime: u32, varbinds: Vec<VarBind>) {
-        self.send_trap_best_effort_in_context(Bytes::new(), trap_oid, uptime, varbinds)
-            .await;
-    }
-
-    /// Send a Trap from the named local context, logging each failed or skipped sink.
-    pub async fn send_trap_best_effort_in_context(
-        &self,
-        context_name: impl Into<Bytes>,
-        trap_oid: &Oid,
-        uptime: u32,
-        varbinds: Vec<VarBind>,
-    ) {
-        let mut stream = self.send_trap_stream_in_context(context_name, trap_oid, uptime, varbinds);
+    pub async fn send_trap_best_effort(&self, request: NotificationRequest) {
+        let mut stream = self.send_trap_stream(request);
         while let Some(sink) = stream.next().await {
             match &sink.status {
                 SinkStatus::Failed(error) => {
@@ -960,33 +923,8 @@ impl super::Agent {
     /// cannot undo an Inform already processed by a remote receiver. Use
     /// [`NotificationSendStream::into_outcome`] when outcomes are needed in sink
     /// configuration order.
-    pub fn send_inform_stream(
-        &self,
-        trap_oid: &Oid,
-        uptime: u32,
-        varbinds: Vec<VarBind>,
-    ) -> NotificationSendStream<'_> {
-        self.send_inform_stream_in_context(Bytes::new(), trap_oid, uptime, varbinds)
-    }
-
-    /// Lazily send an Inform from this local context to all configured sinks.
-    ///
-    /// All sinks use this context name for notify VACM. SNMPv3 includes it in
-    /// the wire scope alongside the Agent's local engine ID.
-    pub fn send_inform_stream_in_context(
-        &self,
-        context_name: impl Into<Bytes>,
-        trap_oid: &Oid,
-        uptime: u32,
-        varbinds: Vec<VarBind>,
-    ) -> NotificationSendStream<'_> {
-        self.notification_stream(
-            NotificationOperation::Inform,
-            context_name.into(),
-            trap_oid,
-            uptime,
-            varbinds,
-        )
+    pub fn send_inform_stream(&self, request: NotificationRequest) -> NotificationSendStream<'_> {
+        self.notification_stream(NotificationOperation::Inform, request)
     }
 
     /// Send an inform to all configured notification sinks, reporting every outcome.
@@ -1000,7 +938,7 @@ impl super::Agent {
     /// V1 notification sinks are explicitly reported as skipped because v1 does not
     /// support informs. For a V3 sink, the receiver is authoritative; the
     /// cached client discovers the sink's engine identity and trusted clock.
-    /// The scoped PDU identifies this Agent and its default context. Each
+    /// The scoped PDU identifies this Agent and the request's originating context. Each
     /// [`SinkOutcome::metadata`] retains accepted deviations from that sink's
     /// complete Inform exchange.
     ///
@@ -1008,7 +946,7 @@ impl super::Agent {
     ///
     /// ```rust,no_run
     /// # use async_snmp::agent::Agent;
-    /// # use async_snmp::{NotificationCredentials, NotificationSinkId, oid};
+    /// # use async_snmp::{NotificationCredentials, NotificationRequest, NotificationSinkId, oid};
     /// # async fn example() -> Result<(), Box<async_snmp::Error>> {
     /// let agent = Agent::builder()
     ///     .bind("0.0.0.0:1161")
@@ -1019,34 +957,14 @@ impl super::Agent {
     ///     .await?;
     ///
     /// let outcome = agent
-    ///     .send_inform(&oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 2), 0, vec![])
+    ///     .send_inform(NotificationRequest::new(oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 2), 0, vec![]))
     ///     .await;
     /// assert!(outcome.all_succeeded());
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn send_inform(
-        &self,
-        trap_oid: &Oid,
-        uptime: u32,
-        varbinds: Vec<VarBind>,
-    ) -> NotificationOutcome {
-        self.send_inform_stream(trap_oid, uptime, varbinds)
-            .into_outcome()
-            .await
-    }
-
-    /// Send an Inform from this local context and report all sink outcomes.
-    pub async fn send_inform_in_context(
-        &self,
-        context_name: impl Into<Bytes>,
-        trap_oid: &Oid,
-        uptime: u32,
-        varbinds: Vec<VarBind>,
-    ) -> NotificationOutcome {
-        self.send_inform_stream_in_context(context_name, trap_oid, uptime, varbinds)
-            .into_outcome()
-            .await
+    pub async fn send_inform(&self, request: NotificationRequest) -> NotificationOutcome {
+        self.send_inform_stream(request).into_outcome().await
     }
 
     /// Send an inform to all configured sinks, warning and discarding outcomes.
@@ -1055,26 +973,8 @@ impl super::Agent {
     /// per-sink acknowledgement, failure, or skip status. Warnings are emitted
     /// as each sink operation completes rather than after every sink has
     /// finished.
-    pub async fn send_inform_best_effort(
-        &self,
-        trap_oid: &Oid,
-        uptime: u32,
-        varbinds: Vec<VarBind>,
-    ) {
-        self.send_inform_best_effort_in_context(Bytes::new(), trap_oid, uptime, varbinds)
-            .await;
-    }
-
-    /// Send an Inform from the named local context, logging each failed or skipped sink.
-    pub async fn send_inform_best_effort_in_context(
-        &self,
-        context_name: impl Into<Bytes>,
-        trap_oid: &Oid,
-        uptime: u32,
-        varbinds: Vec<VarBind>,
-    ) {
-        let mut stream =
-            self.send_inform_stream_in_context(context_name, trap_oid, uptime, varbinds);
+    pub async fn send_inform_best_effort(&self, request: NotificationRequest) {
+        let mut stream = self.send_inform_stream(request);
         while let Some(sink) = stream.next().await {
             match &sink.status {
                 SinkStatus::Failed(error) => {
@@ -1091,18 +991,12 @@ impl super::Agent {
     fn notification_stream(
         &self,
         operation: NotificationOperation,
-        context_name: Bytes,
-        trap_oid: &Oid,
-        uptime: u32,
-        varbinds: Vec<VarBind>,
+        request: NotificationRequest,
     ) -> NotificationSendStream<'_> {
         NotificationSendStream {
             agent: self,
             operation,
-            scope: NotificationScope::local(&self.inner.state.local_engine, context_name),
-            trap_oid: Arc::new(trap_oid.clone()),
-            uptime,
-            varbinds: Arc::from(varbinds),
+            request: Arc::new(request),
             next_sink: 0,
             admission_limit: self.inner.notification_fanout_limit,
             pending: FuturesUnordered::new(),
@@ -1174,15 +1068,18 @@ impl super::Agent {
     async fn send_trap_to_sink(
         &self,
         sink: &TrapSink,
-        scope: &NotificationScope,
-        trap_oid: &Oid,
-        uptime: u32,
-        varbinds: &[VarBind],
+        request: &NotificationRequest,
     ) -> Result<()> {
         let request_id = self.next_notification_id();
         self.ensure_notification_active()?;
         let trap_v2 = |version| {
-            NotificationPdu::trap_v2(version, request_id, uptime, trap_oid, varbinds.to_vec())
+            NotificationPdu::trap_v2(
+                version,
+                request_id,
+                request.uptime,
+                &request.trap_oid,
+                request.varbinds.clone(),
+            )
         };
         let data = match &sink.credentials {
             NotificationCredentials::Community {
@@ -1191,9 +1088,9 @@ impl super::Agent {
             } => {
                 let address = TrapV1Address::Originator(sink.peer.notification_source_ipv4());
                 let trap = TrapV1Notification::from_notification_fields(
-                    trap_oid,
-                    uptime,
-                    varbinds.to_vec(),
+                    &request.trap_oid,
+                    request.uptime,
+                    request.varbinds.clone(),
                     address,
                 )?;
                 CommunityMessage::v1_trap(community.clone(), trap.into_raw())?.encode()
@@ -1225,7 +1122,7 @@ impl super::Agent {
                     engine_boots,
                     engine_time,
                     security,
-                    (scope.engine_id(), scope.context_name()),
+                    (&engine.inner.engine_id, &request.context_name),
                     Some(&derived),
                     engine.salt_counter().as_deref(),
                     engine.des_salt_state().as_ref(),
@@ -1251,19 +1148,28 @@ impl super::Agent {
     async fn send_inform_to_sink(
         &self,
         sink: &TrapSink,
-        scope: &NotificationScope,
-        trap_oid: &Oid,
-        uptime: u32,
-        varbinds: &[VarBind],
+        request: &NotificationRequest,
     ) -> Result<crate::client::ResponseMetadata> {
         self.ensure_notification_active()?;
-        let client = sink
-            .get_or_create_inform_client(&self.inner.state.local_engine)
-            .await?;
+        let local_engine = &self.inner.state.local_engine;
+        let client = sink.get_or_create_inform_client(local_engine).await?;
+        let send = async {
+            let varbinds = request.varbinds.clone();
+            if sink.summary.version == Version::V3 {
+                let scope = NotificationScope::local(local_engine, request.context_name.clone());
+                client
+                    .send_inform_with_scope(&scope, &request.trap_oid, request.uptime, varbinds)
+                    .await
+            } else {
+                client
+                    .send_inform(&request.trap_oid, request.uptime, varbinds)
+                    .await
+            }
+        };
         tokio::select! {
             biased;
             () = self.inner.cancel.cancelled() => Err(Error::Config("agent notification originator stopped".into()).boxed()),
-            result = client.send_inform_with_scope(scope, trap_oid, uptime, varbinds.to_vec()) => result,
+            result = send => result,
         }
     }
 
@@ -1365,46 +1271,14 @@ impl NotificationPeer {
     /// Send an unconfirmed notification using the Agent's local authoritative state.
     /// The outcome includes VACM skips and encoding/write failures. Cancellation
     /// preserves TCP framing; a closed session fails without replacement.
-    pub async fn send_trap(&self, oid: &Oid, uptime: u32, varbinds: Vec<VarBind>) -> SinkOutcome {
-        self.send_trap_in_context(Bytes::new(), oid, uptime, varbinds)
-            .await
-    }
-
-    /// Send a Trap from the given local context to this peer.
-    pub async fn send_trap_in_context(
-        &self,
-        context_name: impl Into<Bytes>,
-        oid: &Oid,
-        uptime: u32,
-        varbinds: Vec<VarBind>,
-    ) -> SinkOutcome {
-        let scope =
-            NotificationScope::local(&self.agent.inner.state.local_engine, context_name.into());
-        self.agent
-            .trap_sink_outcome(&self.sink, &scope, oid, uptime, &varbinds)
-            .await
+    pub async fn send_trap(&self, request: NotificationRequest) -> SinkOutcome {
+        self.agent.trap_sink_outcome(&self.sink, &request).await
     }
     /// Exchange an Inform using the receiver's authoritative engine and the Agent's
     /// configured timeout/retry policy. The outcome retains accepted response metadata;
     /// v1 is skipped. Dropping this future cancels the exchange and further retries.
-    pub async fn send_inform(&self, oid: &Oid, uptime: u32, varbinds: Vec<VarBind>) -> SinkOutcome {
-        self.send_inform_in_context(Bytes::new(), oid, uptime, varbinds)
-            .await
-    }
-
-    /// Send an Inform from the given local context to this peer.
-    pub async fn send_inform_in_context(
-        &self,
-        context_name: impl Into<Bytes>,
-        oid: &Oid,
-        uptime: u32,
-        varbinds: Vec<VarBind>,
-    ) -> SinkOutcome {
-        let scope =
-            NotificationScope::local(&self.agent.inner.state.local_engine, context_name.into());
-        self.agent
-            .inform_sink_outcome(&self.sink, &scope, oid, uptime, &varbinds)
-            .await
+    pub async fn send_inform(&self, request: NotificationRequest) -> SinkOutcome {
+        self.agent.inform_sink_outcome(&self.sink, &request).await
     }
 }
 
@@ -1413,8 +1287,8 @@ mod tests {
     #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
     use super::NotificationUsm;
     use super::{
-        NotificationCredentials, NotificationSinkId, PendingSinkOutcome, SinkOutcome,
-        SinkSkipReason, SinkStatus, TrapSink,
+        NotificationCredentials, NotificationRequest, NotificationSinkId, PendingSinkOutcome,
+        SinkOutcome, SinkSkipReason, SinkStatus, TrapSink,
     };
     use crate::agent::{Agent, VacmSecurityModel};
     use crate::handler::SecurityModel;
@@ -1494,7 +1368,11 @@ mod tests {
             .into_parts();
 
         let outcome = agent
-            .send_trap(&oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1), 0, vec![])
+            .send_trap(NotificationRequest::new(
+                oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1),
+                0,
+                vec![],
+            ))
             .await;
         let SinkStatus::Failed(error) = &outcome.sinks()[0].status else {
             panic!("stale DES state must fail the trap sink")
@@ -1587,7 +1465,9 @@ mod tests {
         let trap_oid = oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1);
 
         for expected_failures in [1, 2] {
-            let outcome = agent.send_inform(&trap_oid, 0, vec![]).await;
+            let outcome = agent
+                .send_inform(NotificationRequest::new(trap_oid.clone(), 0, vec![]))
+                .await;
             assert!(matches!(
                 &outcome.sinks()[0].status,
                 SinkStatus::Failed(error)
@@ -1602,7 +1482,9 @@ mod tests {
             ));
         }
 
-        let recovered = agent.send_inform(&trap_oid, 0, vec![]).await;
+        let recovered = agent
+            .send_inform(NotificationRequest::new(trap_oid.clone(), 0, vec![]))
+            .await;
         assert!(matches!(
             &recovered.sinks()[0].status,
             SinkStatus::Failed(error)
@@ -1687,7 +1569,7 @@ mod tests {
         let trap_oid = oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1);
         assert!(
             agent
-                .send_inform(&trap_oid, 0, vec![])
+                .send_inform(NotificationRequest::new(trap_oid.clone(), 0, vec![]))
                 .await
                 .all_succeeded()
         );
@@ -1698,7 +1580,9 @@ mod tests {
         ));
 
         local.set_des_salt_state(None).unwrap();
-        let removed = agent.send_inform(&trap_oid, 0, vec![]).await;
+        let removed = agent
+            .send_inform(NotificationRequest::new(trap_oid.clone(), 0, vec![]))
+            .await;
         assert!(matches!(
             &removed.sinks()[0].status,
             SinkStatus::Failed(error) if matches!(&**error, Error::Config(_))
@@ -1706,13 +1590,15 @@ mod tests {
         local.set_des_salt_state(Some(first_state.clone())).unwrap();
         assert!(
             agent
-                .send_inform(&trap_oid, 0, vec![])
+                .send_inform(NotificationRequest::new(trap_oid.clone(), 0, vec![]))
                 .await
                 .all_succeeded()
         );
 
         authoritative.set_elapsed_for_test(u64::from(crate::v3::MAX_ENGINE_TIME) + 1);
-        let stale = agent.send_inform(&trap_oid, 0, vec![]).await;
+        let stale = agent
+            .send_inform(NotificationRequest::new(trap_oid.clone(), 0, vec![]))
+            .await;
         assert!(matches!(
             &stale.sinks()[0].status,
             SinkStatus::Failed(error) if matches!(
@@ -1729,7 +1615,7 @@ mod tests {
         local.set_des_salt_state(Some(next_state)).unwrap();
         assert!(
             agent
-                .send_inform(&trap_oid, 0, vec![])
+                .send_inform(NotificationRequest::new(trap_oid.clone(), 0, vec![]))
                 .await
                 .all_succeeded()
         );
@@ -2060,7 +1946,9 @@ mod tests {
             .await
             .unwrap()
             .into_parts();
-        let outcome = mixed.send_trap(&trap_oid, 0, vec![]).await;
+        let outcome = mixed
+            .send_trap(NotificationRequest::new(trap_oid.clone(), 0, vec![]))
+            .await;
         assert!(matches!(outcome.sinks()[0].status, SinkStatus::Succeeded));
         assert!(matches!(
             outcome.sinks()[1].status,
@@ -2088,7 +1976,9 @@ mod tests {
             .await
             .unwrap()
             .into_parts();
-        let denied_inform = agent.send_inform(&trap_oid, 0, vec![]).await;
+        let denied_inform = agent
+            .send_inform(NotificationRequest::new(trap_oid.clone(), 0, vec![]))
+            .await;
         assert!(matches!(
             denied_inform.sinks()[0].status,
             SinkStatus::Skipped(SinkSkipReason::NotInNotifyView)
@@ -2106,7 +1996,9 @@ mod tests {
             .await
             .unwrap()
             .into_parts();
-        let denied_v1_inform = agent.send_inform(&trap_oid, 0, vec![]).await;
+        let denied_v1_inform = agent
+            .send_inform(NotificationRequest::new(trap_oid.clone(), 0, vec![]))
+            .await;
         assert!(matches!(
             denied_v1_inform.sinks()[0].status,
             SinkStatus::Skipped(SinkSkipReason::InformUnsupportedForV1)
@@ -2137,7 +2029,11 @@ mod tests {
         );
 
         let outcome = agent
-            .send_trap(&oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1), 0, vec![malformed])
+            .send_trap(NotificationRequest::new(
+                oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1),
+                0,
+                vec![malformed],
+            ))
             .await;
         assert_eq!(outcome.len(), 1);
         match &outcome.sinks()[0].status {
@@ -2163,10 +2059,11 @@ mod tests {
             .into_parts();
         let trap_oid = oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1);
 
-        let stream = agent.send_trap_stream(&trap_oid, 0, vec![]);
+        let stream = agent.send_trap_stream(NotificationRequest::new(trap_oid.clone(), 0, vec![]));
         drop(stream);
 
-        let mut stream = agent.send_trap_stream(&trap_oid, 0, vec![]);
+        let mut stream =
+            agent.send_trap_stream(NotificationRequest::new(trap_oid.clone(), 0, vec![]));
         assert!(matches!(
             stream.next().await.unwrap().status,
             SinkStatus::Succeeded
@@ -2188,7 +2085,8 @@ mod tests {
         }
         let (agent, _runner, _) = builder.prepare().await.unwrap().into_parts();
         let trap_oid = oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1);
-        let mut stream = agent.send_trap_stream(&trap_oid, 0, vec![]);
+        let mut stream =
+            agent.send_trap_stream(NotificationRequest::new(trap_oid.clone(), 0, vec![]));
 
         assert_eq!(stream.pending.len(), 0);
         stream.admit();
@@ -2231,7 +2129,8 @@ mod tests {
             }) as PendingSinkOutcome<'_>);
         }
         let trap_oid = oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1);
-        let mut stream = agent.send_trap_stream(&trap_oid, 0, vec![]);
+        let mut stream =
+            agent.send_trap_stream(NotificationRequest::new(trap_oid.clone(), 0, vec![]));
         stream.admission_limit = 2;
         stream.pending = pending;
 

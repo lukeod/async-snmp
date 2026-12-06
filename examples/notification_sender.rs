@@ -15,8 +15,8 @@ use async_snmp::notification::{Notification, NotificationAdmissionDecision, Noti
 use async_snmp::v3::AuthoritativeEngine;
 use async_snmp::varbind::VarBind;
 use async_snmp::{
-    Auth, AuthProtocol, Client, LocalEngine, NotificationSinkId, PrivProtocol, SecurityLevel,
-    UsmConfig, UsmUserEntry, Value, oid,
+    Auth, AuthProtocol, Client, LocalEngine, NotificationRequest, NotificationSinkId, PrivProtocol,
+    SecurityLevel, UsmConfig, UsmUserEntry, Value, oid,
 };
 use std::time::Duration;
 
@@ -111,7 +111,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Send an SNMPv2c trap to all configured sinks.
     println!("--- Agent: sending SNMPv2c trap ---");
     let cold_start = oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1);
-    let outcome = agent.send_trap(&cold_start, 12345, vec![]).await;
+    let outcome = agent
+        .send_trap(NotificationRequest::new(cold_start, 12345, vec![]))
+        .await;
     print_outcome("SNMPv2c trap (coldStart)", &outcome);
 
     // Send an SNMPv2c Inform and process each completed acknowledgement.
@@ -121,7 +123,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         oid!(1, 3, 6, 1, 2, 1, 1, 1, 0),
         Value::from("example agent"),
     )];
-    let mut completions = agent.send_inform_stream(&warm_start, 5000, extra);
+    let mut completions =
+        agent.send_inform_stream(NotificationRequest::new(warm_start, 5000, extra));
     while let Some(sink) = completions.next().await {
         print_sink_outcome("SNMPv2c Inform (warmStart)", &sink);
     }

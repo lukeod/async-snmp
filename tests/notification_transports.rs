@@ -2,8 +2,9 @@
 use async_snmp::message::CommunityMessage;
 use async_snmp::{
     Agent, Auth, ClientBuilder, ListenerSource, Notification, NotificationPdu,
-    NotificationReceiver, NotificationSinkId, NotificationTarget, RequestTransport, Retry,
-    SinkStatus, TcpTransport, TransportKind, UdpEndpoint, Value, VarBind, Version, oid,
+    NotificationReceiver, NotificationRequest, NotificationSinkId, NotificationTarget,
+    RequestTransport, Retry, SinkStatus, TcpTransport, TransportKind, UdpEndpoint, Value, VarBind,
+    Version, oid,
 };
 use std::collections::HashSet;
 use std::net::IpAddr;
@@ -147,8 +148,8 @@ async fn shared_wildcard_udp_commands_and_notifications_use_one_port() {
     let trap = cold();
     let (get, inform, sent) = tokio::join!(
         manager.get(&query),
-        agent.send_inform(&trap, 1, vec![]),
-        agent.send_trap(&trap, 2, vec![])
+        agent.send_inform(NotificationRequest::new(trap.clone(), 1, vec![])),
+        agent.send_trap(NotificationRequest::new(trap.clone(), 2, vec![]))
     );
     get.unwrap();
     assert!(inform.all_succeeded(), "{inform:?}");
@@ -218,10 +219,19 @@ async fn v1_udp_traps_use_the_sink_source_address_and_port() {
         );
         for runtime in [false, true] {
             let outcome = if runtime {
-                peer.send_trap(&cold(), 0, vec![trap_address.clone()]).await
+                peer.send_trap(NotificationRequest::new(
+                    cold(),
+                    0,
+                    vec![trap_address.clone()],
+                ))
+                .await
             } else {
                 agent
-                    .send_trap(&cold(), 0, vec![trap_address.clone()])
+                    .send_trap(NotificationRequest::new(
+                        cold(),
+                        0,
+                        vec![trap_address.clone()],
+                    ))
                     .await
                     .into_sinks()
                     .remove(0)
@@ -300,9 +310,13 @@ async fn dedicated_udp_and_tcp_are_prepared_and_mixed_fanout_preserves_order() {
     let task = tokio::spawn(runner.run());
     for inform in [false, true] {
         let outcome = if inform {
-            handle.send_inform(&cold(), 1, vec![]).await
+            handle
+                .send_inform(NotificationRequest::new(cold(), 1, vec![]))
+                .await
         } else {
-            handle.send_trap(&cold(), 1, vec![]).await
+            handle
+                .send_trap(NotificationRequest::new(cold(), 1, vec![]))
+                .await
         };
         assert!(outcome.all_succeeded(), "{outcome:?}");
         assert_eq!(outcome.sinks()[0].sink.id(), &id("tcp"));
@@ -351,7 +365,10 @@ async fn accepted_and_connected_sessions_send_both_directions_and_never_reconnec
         )
         .unwrap();
     assert!(matches!(
-        outbound.send_inform(&cold(), 1, vec![]).await.status,
+        outbound
+            .send_inform(NotificationRequest::new(cold(), 1, vec![]))
+            .await
+            .status,
         SinkStatus::Succeeded
     ));
     let event = tokio::time::timeout(WAIT, server_events.recv())
@@ -373,9 +390,13 @@ async fn accepted_and_connected_sessions_send_both_directions_and_never_reconnec
     assert_eq!(reverse.summary().session_id(), Some(accepted.session_id()));
     for inform in [false, true] {
         let result = if inform {
-            reverse.send_inform(&cold(), 1, vec![]).await
+            reverse
+                .send_inform(NotificationRequest::new(cold(), 1, vec![]))
+                .await
         } else {
-            reverse.send_trap(&cold(), 1, vec![]).await
+            reverse
+                .send_trap(NotificationRequest::new(cold(), 1, vec![]))
+                .await
         };
         assert!(matches!(result.status, SinkStatus::Succeeded), "{result:?}");
         let event = tokio::time::timeout(WAIT, client_events.recv())
@@ -388,7 +409,10 @@ async fn accepted_and_connected_sessions_send_both_directions_and_never_reconnec
         );
     }
     assert!(matches!(
-        outbound.send_trap(&cold(), 1, vec![]).await.status,
+        outbound
+            .send_trap(NotificationRequest::new(cold(), 1, vec![]))
+            .await
+            .status,
         SinkStatus::Succeeded
     ));
     tokio::time::timeout(WAIT, server_events.recv())
@@ -398,9 +422,13 @@ async fn accepted_and_connected_sessions_send_both_directions_and_never_reconnec
     accepted.control().shutdown().await;
     for inform in [false, true] {
         let result = if inform {
-            reverse.send_inform(&cold(), 1, vec![]).await
+            reverse
+                .send_inform(NotificationRequest::new(cold(), 1, vec![]))
+                .await
         } else {
-            reverse.send_trap(&cold(), 1, vec![]).await
+            reverse
+                .send_trap(NotificationRequest::new(cold(), 1, vec![]))
+                .await
         };
         assert!(matches!(result.status, SinkStatus::Failed(_)));
         assert_eq!(result.sink.session_id(), Some(accepted.session_id()));
@@ -437,7 +465,12 @@ async fn dropping_final_handle_stops_shared_sink_root_and_owned_child_drivers() 
     let (agent, runner, _) = prepared.into_parts();
     let bound = agent.bound_addresses().to_vec();
     let task = tokio::spawn(runner.run());
-    assert!(!agent.send_inform(&cold(), 0, vec![]).await.all_succeeded());
+    assert!(
+        !agent
+            .send_inform(NotificationRequest::new(cold(), 0, vec![]))
+            .await
+            .all_succeeded()
+    );
     drop(agent);
     tokio::time::timeout(WAIT, task)
         .await
@@ -478,8 +511,18 @@ async fn unpolled_drop_closes_prepared_children_and_disables_notifications() {
             .unwrap(),
         0
     );
-    assert!(!agent.send_trap(&cold(), 0, vec![]).await.all_succeeded());
-    assert!(!agent.send_inform(&cold(), 0, vec![]).await.all_succeeded());
+    assert!(
+        !agent
+            .send_trap(NotificationRequest::new(cold(), 0, vec![]))
+            .await
+            .all_succeeded()
+    );
+    assert!(
+        !agent
+            .send_inform(NotificationRequest::new(cold(), 0, vec![]))
+            .await
+            .all_succeeded()
+    );
     let bound = agent.bound_addresses().to_vec();
     drop(agent);
     for endpoint in bound
@@ -566,7 +609,11 @@ async fn runner_abort_wakes_pending_informs_and_blocks_external_peer_traps() {
     );
     let task = tokio::spawn(runner.run());
     let cloned = agent.clone();
-    let pending = tokio::spawn(async move { cloned.send_inform(&cold(), 0, vec![]).await });
+    let pending = tokio::spawn(async move {
+        cloned
+            .send_inform(NotificationRequest::new(cold(), 0, vec![]))
+            .await
+    });
     tokio::time::timeout(WAIT, target.recv_from(&mut [0; 2048]))
         .await
         .unwrap()
@@ -583,7 +630,12 @@ async fn runner_abort_wakes_pending_informs_and_blocks_external_peer_traps() {
     assert_eq!(engine.receive_capacity(), None);
     let result = tokio::time::timeout(WAIT, pending).await.unwrap().unwrap();
     assert!(!result.all_succeeded());
-    assert!(!agent.send_trap(&cold(), 0, vec![]).await.all_succeeded());
+    assert!(
+        !agent
+            .send_trap(NotificationRequest::new(cold(), 0, vec![]))
+            .await
+            .all_succeeded()
+    );
     assert!(
         tokio::time::timeout(Duration::from_millis(40), target.recv_from(&mut [0; 2048]))
             .await
@@ -600,6 +652,109 @@ async fn runner_abort_wakes_pending_informs_and_blocks_external_peer_traps() {
         .await
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn community_notification_requests_use_originating_context_for_vacm() {
+    use async_snmp::handler::SecurityModel;
+    use async_snmp::{SecurityLevel, SinkSkipReason};
+
+    const CONTEXT: &str = "event-scope";
+    let mut receiver = NotificationReceiver::spawn("127.0.0.1:0").await.unwrap();
+    let destination = receiver.bound_addresses()[0].local_addr;
+    let agent = Agent::builder()
+        .bind("127.0.0.1:0")
+        .vacm(|vacm| {
+            vacm.group("notify", SecurityModel::V1, "senders")
+                .group("notify", SecurityModel::V2c, "senders")
+                .access(
+                    "senders",
+                    SecurityModel::V1,
+                    SecurityLevel::NoAuthNoPriv,
+                    |access| access.context_prefix(CONTEXT).notify_view("events"),
+                )
+                .access(
+                    "senders",
+                    SecurityModel::V2c,
+                    SecurityLevel::NoAuthNoPriv,
+                    |access| access.context_prefix(CONTEXT).notify_view("events"),
+                )
+                .view("events", |view| view.include(oid!(1, 3, 6)))
+        })
+        .notification_sink(
+            id("v1"),
+            NotificationTarget::shared_udp(0, destination.to_string()),
+            async_snmp::NotificationCredentials::v1("notify"),
+        )
+        .notification_sink(
+            id("v2c"),
+            NotificationTarget::shared_udp(0, destination.to_string()),
+            async_snmp::NotificationCredentials::v2c("notify"),
+        )
+        .inform_timeout(WAIT)
+        .inform_retry(Retry::none())
+        .spawn()
+        .await
+        .unwrap();
+    let bound = &agent.bound_addresses()[0];
+    let peer = agent
+        .notification_peer(
+            id("runtime"),
+            agent
+                .udp_endpoint(bound.endpoint_id)
+                .unwrap()
+                .handle(destination)
+                .unwrap(),
+            async_snmp::NotificationCredentials::v2c("notify"),
+        )
+        .unwrap();
+
+    let default_request = NotificationRequest::new(cold(), 7, vec![]);
+    let denied = agent.send_trap(default_request.clone()).await;
+    assert_eq!(denied.len(), 2);
+    assert!(denied.sinks().iter().all(|sink| matches!(
+        sink.status,
+        SinkStatus::Skipped(SinkSkipReason::NotInNotifyView)
+    )));
+    assert!(matches!(
+        peer.send_inform(default_request.clone()).await.status,
+        SinkStatus::Skipped(SinkSkipReason::NotInNotifyView)
+    ));
+
+    let request = default_request.with_context_name(CONTEXT);
+    agent.send_trap_best_effort(request.clone()).await;
+    let informs = agent
+        .send_inform_stream(request.clone())
+        .into_outcome()
+        .await;
+    assert!(matches!(
+        informs.sinks()[0].status,
+        SinkStatus::Skipped(SinkSkipReason::InformUnsupportedForV1)
+    ));
+    assert!(matches!(informs.sinks()[1].status, SinkStatus::Succeeded));
+    assert!(matches!(
+        peer.send_inform(request).await.status,
+        SinkStatus::Succeeded
+    ));
+
+    let mut counts = [0; 3];
+    for _ in 0..4 {
+        let event = tokio::time::timeout(WAIT, receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.notification.trap_oid().unwrap(), cold());
+        assert!(event.wire_identity.v3.is_none());
+        match event.notification {
+            Notification::TrapV1 { .. } => counts[0] += 1,
+            Notification::TrapV2c { .. } => counts[1] += 1,
+            Notification::InformV2c { .. } => counts[2] += 1,
+            other => panic!("unexpected notification: {other:?}"),
+        }
+    }
+    assert_eq!(counts, [1, 1, 2]);
+    agent.shutdown().await.unwrap();
+    receiver.shutdown().await.unwrap();
 }
 
 #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
@@ -727,7 +882,9 @@ async fn shared_v3_notifications_keep_trap_and_inform_authority_separate() {
         .unwrap();
     let trap = cold();
     let denied = agent
-        .send_trap_in_context("other-scope", &trap, 0, vec![])
+        .send_trap(
+            NotificationRequest::new(trap.clone(), 0, vec![]).with_context_name("other-scope"),
+        )
         .await;
     assert_eq!(denied.skipped().count(), 2);
     assert!(denied.skipped().all(|sink| matches!(
@@ -737,8 +894,12 @@ async fn shared_v3_notifications_keep_trap_and_inform_authority_separate() {
     let query = engine_oid();
     let (command, informed, trapped) = tokio::join!(
         client.get(&query),
-        agent.send_inform_in_context(CONTEXT, &trap, 5, vec![]),
-        agent.send_trap_in_context(CONTEXT, &trap, 6, vec![])
+        agent.send_inform(
+            NotificationRequest::new(trap.clone(), 5, vec![]).with_context_name(CONTEXT)
+        ),
+        agent.send_trap(
+            NotificationRequest::new(trap.clone(), 6, vec![]).with_context_name(CONTEXT)
+        )
     );
     assert!(informed.all_succeeded(), "{informed:?}");
     assert!(trapped.all_succeeded(), "{trapped:?}");
@@ -816,11 +977,15 @@ async fn shared_v3_notifications_keep_trap_and_inform_authority_separate() {
         .unwrap();
     for inform in [false, true] {
         let denied = if inform {
-            peer.send_inform_in_context("other-scope", &trap, 0, vec![])
-                .await
+            peer.send_inform(
+                NotificationRequest::new(trap.clone(), 0, vec![]).with_context_name("other-scope"),
+            )
+            .await
         } else {
-            peer.send_trap_in_context("other-scope", &trap, 0, vec![])
-                .await
+            peer.send_trap(
+                NotificationRequest::new(trap.clone(), 0, vec![]).with_context_name("other-scope"),
+            )
+            .await
         };
         assert!(matches!(
             denied.status,
@@ -828,9 +993,15 @@ async fn shared_v3_notifications_keep_trap_and_inform_authority_separate() {
         ));
 
         let allowed = if inform {
-            peer.send_inform_in_context(CONTEXT, &trap, 0, vec![]).await
+            peer.send_inform(
+                NotificationRequest::new(trap.clone(), 0, vec![]).with_context_name(CONTEXT),
+            )
+            .await
         } else {
-            peer.send_trap_in_context(CONTEXT, &trap, 0, vec![]).await
+            peer.send_trap(
+                NotificationRequest::new(trap.clone(), 0, vec![]).with_context_name(CONTEXT),
+            )
+            .await
         };
         assert!(
             matches!(allowed.status, SinkStatus::Succeeded),
@@ -894,7 +1065,7 @@ async fn selected_udp_retransmissions_keep_port_and_stream_cancellation_stops_re
         .await
         .unwrap();
     let trap = cold();
-    let mut stream = agent.send_inform_stream(&trap, 0, vec![]);
+    let mut stream = agent.send_inform_stream(NotificationRequest::new(trap.clone(), 0, vec![]));
     let mut buffer = [0; 2048];
     for _ in 0..2 {
         tokio::select! {
@@ -939,7 +1110,12 @@ async fn selected_peer_send_capacity_is_applied_to_traps() {
         agent.notification_sinks().next().unwrap().send_capacity(),
         16
     );
-    assert!(!agent.send_trap(&cold(), 0, vec![]).await.all_succeeded());
+    assert!(
+        !agent
+            .send_trap(NotificationRequest::new(cold(), 0, vec![]))
+            .await
+            .all_succeeded()
+    );
     assert!(
         tokio::time::timeout(Duration::from_millis(30), target.recv_from(&mut [0; 2048]))
             .await
@@ -976,7 +1152,12 @@ async fn shared_sink_resolves_using_selected_listener_family_and_rejects_tcp_ind
         summary.endpoint_id(),
         agent.bound_addresses()[1].endpoint_id
     );
-    assert!(agent.send_inform(&cold(), 0, vec![]).await.all_succeeded());
+    assert!(
+        agent
+            .send_inform(NotificationRequest::new(cold(), 0, vec![]))
+            .await
+            .all_succeeded()
+    );
     let event = tokio::time::timeout(WAIT, receiver.recv())
         .await
         .unwrap()
@@ -1030,9 +1211,13 @@ async fn tcp_traps_and_informs_exceed_udp_capacity() {
     );
     for inform in [false, true] {
         let result = if inform {
-            agent.send_inform(&cold(), 0, vec![payload.clone()]).await
+            agent
+                .send_inform(NotificationRequest::new(cold(), 0, vec![payload.clone()]))
+                .await
         } else {
-            agent.send_trap(&cold(), 0, vec![payload.clone()]).await
+            agent
+                .send_trap(NotificationRequest::new(cold(), 0, vec![payload.clone()]))
+                .await
         };
         assert!(result.all_succeeded(), "{result:?}");
         let event = tokio::time::timeout(WAIT, receiver.recv())
@@ -1072,7 +1257,9 @@ async fn large_octet_strings_are_allowed_for_v1_trap_originators_over_tcp() {
         oid!(1, 3, 6, 1, 4, 1, 99999, 1, 0),
         Value::OctetString(vec![42; 65_536].into()),
     )];
-    let outcome = agent.send_trap(&cold(), 0, varbinds.clone()).await;
+    let outcome = agent
+        .send_trap(NotificationRequest::new(cold(), 0, varbinds.clone()))
+        .await;
     assert!(matches!(outcome.sinks()[0].status, SinkStatus::Succeeded));
     assert!(
         matches!(&outcome.sinks()[1].status, SinkStatus::Failed(error)

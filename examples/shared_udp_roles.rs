@@ -1,7 +1,8 @@
 //! Command handling, notification reception and client exchanges on one UDP port.
 //! Run: cargo run --example shared_udp_roles --features agent
 use async_snmp::{
-    Agent, Auth, ClientBuilder, NotificationReceiver, NotificationSinkId, NotificationTarget, oid,
+    Agent, Auth, ClientBuilder, NotificationReceiver, NotificationRequest, NotificationSinkId,
+    NotificationTarget, oid,
 };
 
 #[tokio::main]
@@ -39,7 +40,7 @@ async fn main() -> async_snmp::Result<()> {
     let cold_start = oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1);
     let (poll, inform) = tokio::join!(
         poller.get(&engine_id),
-        device.send_inform(&cold_start, 0, vec![])
+        device.send_inform(NotificationRequest::new(cold_start, 0, vec![]))
     );
     println!("Polling result: {:?}", poll?.varbinds);
     assert!(inform.all_succeeded(), "{inform:?}");

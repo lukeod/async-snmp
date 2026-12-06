@@ -9,9 +9,9 @@ use async_snmp::message::{MsgFlags, MsgGlobalData, ScopedPdu, V3Message};
 use async_snmp::v3::UsmSecurityParams;
 use async_snmp::{
     Agent, AgentStatus, Auth, AuthoritativeEngine, Client, Error, ListenerSource, LocalEngine,
-    MessageSize, NotificationReceiver, NotificationSinkId, NotificationStatus, NotificationTarget,
-    RequestPdu, Retry, SecurityLevel, TcpListenerSource, TcpOptions, TcpTransport, Value, Version,
-    oid,
+    MessageSize, NotificationReceiver, NotificationRequest, NotificationSinkId, NotificationStatus,
+    NotificationTarget, RequestPdu, Retry, SecurityLevel, TcpListenerSource, TcpOptions,
+    TcpTransport, Value, Version, oid,
 };
 use bytes::Bytes;
 use tokio::net::{TcpListener, UdpSocket};
@@ -235,7 +235,11 @@ async fn closed_tcp_sink_unregisters_capacity_even_after_inform_exchange() {
     let session = agent.tcp_sessions().pop().unwrap();
     let control = agent.control();
     let inform = agent
-        .send_inform(&async_snmp::notification::oids::cold_start(), 0, vec![])
+        .send_inform(NotificationRequest::new(
+            async_snmp::notification::oids::cold_start(),
+            0,
+            vec![],
+        ))
         .await;
     assert!(inform.all_succeeded(), "{inform:?}");
     assert_eq!(engine.receive_capacity().unwrap().as_usize(), 8192);

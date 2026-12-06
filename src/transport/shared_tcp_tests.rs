@@ -1,5 +1,6 @@
 //! Real-socket application/session composition and admission boundaries.
 use super::*;
+use crate::NotificationRequest;
 use crate::{Agent, Auth, Client, ClientBuilder, NotificationReceiver, Retry, Value, oid};
 use bytes::Bytes;
 use std::{
@@ -550,7 +551,9 @@ async fn shared_udp_sink_enables_exchanges_only_on_its_listener() {
         "the second TCP Inform should wait for queue capacity"
     );
 
-    let outcome = service.send_inform(&trap(), 1, vec![]).await;
+    let outcome = service
+        .send_inform(NotificationRequest::new(trap(), 1, vec![]))
+        .await;
     assert!(outcome.all_succeeded(), "{outcome:?}");
 
     events.recv().await.unwrap();

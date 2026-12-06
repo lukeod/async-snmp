@@ -122,9 +122,11 @@ For standalone SNMPv3 Informs, configure a local engine for `send_inform` or
 pass a `NotificationScope` to `send_inform_with_scope`. The scope identifies the
 source of the notification data. USM uses the receiver's authoritative engine.
 DES and 3DES privacy still require durable sender salt state.
-Agent notifications use the local engine and an empty context name by default.
-Use `send_trap_in_context` or `send_inform_in_context` to select a named context
-for both notify VACM and the SNMPv3 scoped PDU.
+SNMPv2c clients use `send_inform` without an explicit wire scope.
+Pass `NotificationRequest::new(oid, uptime, varbinds)` to the Agent and
+NotificationPeer send methods. The Agent uses its local engine and the default
+context unless the request selects a name with `with_context_name`. The
+selected name applies to notify VACM and the SNMPv3 scoped PDU.
 
 `LocalEngine` shares persisted authoritative identity/boots/time, counters,
 persistence health and privacy sender state across roles. Prepare persisted

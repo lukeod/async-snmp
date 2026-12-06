@@ -78,9 +78,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - SNMPv3 Informs identify the originating engine in the scoped PDU and continue
   using the receiver's authoritative engine for USM. Standalone clients must
   supply `NotificationScope` to `send_inform_with_scope` or configure a local
-  engine. Agent notifications use one local context for notify VACM across
-  all targets and for the SNMPv3 wire scope. Use the `send_*_in_context`
-  methods to select a named context when sending.
+  engine. SNMPv2c clients reject explicit wire scope. Pass
+  `NotificationRequest::new(oid, uptime, varbinds)` to Agent and NotificationPeer
+  send methods. Select a named context with `with_context_name` in place of the
+  former `send_*_in_context` methods. The context applies to notify VACM for
+  every target and to the SNMPv3 scoped PDU alongside the Agent's engine ID.
 
 - `NotificationPdu::to_v1_trap` takes `TrapV1Address::Originator(local_ipv4)`
   or `TrapV1Address::Proxy`. Proxy translation reads `snmpTrapAddress.0` or
