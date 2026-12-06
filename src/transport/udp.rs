@@ -596,6 +596,7 @@ pub struct UdpEndpointBuilder {
     observation: super::observation::Observation,
     bind_addr: Option<String>,
     socket: Option<UdpSocket>,
+    packet_info: bool,
     config: UdpEndpointConfig,
     recv_buffer_size: Option<usize>,
     send_buffer_size: Option<usize>,
@@ -617,6 +618,7 @@ impl UdpEndpointBuilder {
             observation: Default::default(),
             bind_addr: None,
             socket: None,
+            packet_info: true,
             config: UdpEndpointConfig::default(),
             recv_buffer_size: None,
             send_buffer_size: None,
@@ -709,6 +711,23 @@ impl UdpEndpointBuilder {
     #[must_use]
     pub fn from_socket(mut self, socket: UdpSocket) -> Self {
         self.socket = Some(socket);
+        self
+    }
+
+    /// Enable ancillary UDP packet metadata where supported (default: true).
+    ///
+    /// Disable this for request-only clients that do not need the received
+    /// local destination or interface. The remote sender address remains
+    /// available. Without packet metadata, the kernel selects the source
+    /// address for replies; wildcard and multihomed listeners may need the
+    /// default to reply from the address that received the datagram.
+    ///
+    /// On OpenBSD, the `inet` pledge does not permit the `IP_RECVIF`
+    /// option used by IPv4 packet metadata. Set this to `false` before
+    /// preparing an endpoint under that pledge when metadata is unnecessary.
+    #[must_use]
+    pub fn packet_info(mut self, enabled: bool) -> Self {
+        self.packet_info = enabled;
         self
     }
 
@@ -888,8 +907,12 @@ impl UdpEndpointBuilder {
 
         tracing::debug!(target: "async_snmp::transport", { snmp.local_addr = %local_addr }, "UDP transport bound");
 
-        let responder =
-            Arc::new(UdpResponder::new(socket).with_observation(self.observation.clone()));
+        let responder = if self.packet_info {
+            UdpResponder::new(socket)
+        } else {
+            UdpResponder::without_packet_info(socket)
+        };
+        let responder = Arc::new(responder.with_observation(self.observation.clone()));
         let shutdown_guard = responder.shutdown_token().clone().drop_guard();
         let shutdown_complete = CancellationToken::new();
         let inner = Arc::new(UdpEndpointInner {
