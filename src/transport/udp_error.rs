@@ -75,8 +75,6 @@ pub(crate) fn classify_udp_recv_error(error: &std::io::Error) -> UdpRecvErrorCla
     target_os = "openbsd",
 ))]
 fn transient_recv_errno(code: i32) -> bool {
-    use nix::libc;
-
     matches!(
         code,
         libc::EAGAIN
@@ -175,7 +173,7 @@ mod tests {
     #[test]
     fn enobufs_is_transient() {
         assert_eq!(
-            classify_udp_recv_error(&std::io::Error::from_raw_os_error(nix::libc::ENOBUFS)),
+            classify_udp_recv_error(&std::io::Error::from_raw_os_error(libc::ENOBUFS)),
             UdpRecvErrorClass::Transient
         );
     }
