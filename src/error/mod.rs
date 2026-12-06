@@ -382,6 +382,43 @@ impl std::fmt::Display for WalkAbortReason {
 
 impl std::error::Error for WalkAbortReason {}
 
+/// A response-shape violation in a GETBULK walk.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum BulkResponseShapeAnomaly {
+    /// The response exceeded the binding count permitted by the request.
+    #[error("received {actual} bindings with a maximum of {maximum}")]
+    Excess {
+        /// Maximum permitted binding count.
+        maximum: u32,
+        /// Received binding count.
+        actual: usize,
+    },
+    /// The response used a GET-only exception.
+    #[error("unexpected {exception:?} exception at binding {}", response_index.saturating_add(1))]
+    UnexpectedException {
+        /// Zero-based index into the response.
+        response_index: usize,
+        exception: crate::ExceptionKind,
+    },
+    /// EndOfMibView did not echo the last successor or the request cursor.
+    #[error("unexpected endOfMibView OID at binding {}", response_index.saturating_add(1))]
+    EndOfMibNameMismatch {
+        /// Zero-based index into the response.
+        response_index: usize,
+        /// Last successor in the batch, or the cursor if there was none.
+        expected: Oid,
+        /// OID returned with the exception.
+        actual: Oid,
+    },
+    /// An ordinary binding followed an endOfMibView marker for the repeater.
+    #[error("successor after endOfMibView at binding {}", response_index.saturating_add(1))]
+    SuccessorAfterEndOfMib {
+        /// Zero-based index into the response.
+        response_index: usize,
+    },
+}
+
 /// Asynchronous phase active when bounded client or Agent construction timed out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -425,7 +462,7 @@ pub enum ErrorKind {
     Decode,
     /// A decoded response violates operation semantics.
     MalformedResponse,
-    /// Fixed-cardinality response-shape violation.
+    /// Fixed-cardinality or GETBULK walk response-shape violation.
     ResponseShape,
     /// Walk abort.
     WalkAborted,
@@ -670,14 +707,22 @@ pub enum Error {
     #[error("malformed response from {target}")]
     MalformedResponse { target: SocketAddr },
 
-    /// A fixed-cardinality response violated the configured shape policy.
+    /// A fixed-cardinality response violated the operation's shape requirements.
     ///
     /// The response retains every decoded binding and all structured anomaly
-    /// diagnostics so strict rejection remains observable.
+    /// diagnostics so the rejected response remains observable.
     #[error("response shape anomaly from {target}: {}", response.shape_summary())]
     ResponseShape {
         target: SocketAddr,
         response: Box<crate::client::FixedCardinalityResponse>,
+    },
+
+    /// A GETBULK response violated the walk's shape requirements.
+    #[error("GETBULK response shape anomaly from {target}: {anomaly}")]
+    BulkResponseShape {
+        target: SocketAddr,
+        anomaly: Box<BulkResponseShapeAnomaly>,
+        metadata: Box<crate::client::ResponseMetadata>,
     },
 
     /// Walk aborted before observed natural completion.
@@ -749,6 +794,7 @@ impl std::fmt::Display for SafeError<'_> {
             Error::ResponseShape { response, .. } => {
                 std::fmt::Display::fmt(&response.shape_summary(), f)
             }
+            Error::BulkResponseShape { anomaly, .. } => std::fmt::Display::fmt(anomaly, f),
             error => std::fmt::Display::fmt(&error.kind(), f),
         }
     }
@@ -775,7 +821,7 @@ impl Error {
             Self::Report { .. } => ErrorKind::Report,
             Self::Decode(_) => ErrorKind::Decode,
             Self::MalformedResponse { .. } => ErrorKind::MalformedResponse,
-            Self::ResponseShape { .. } => ErrorKind::ResponseShape,
+            Self::ResponseShape { .. } | Self::BulkResponseShape { .. } => ErrorKind::ResponseShape,
             Self::WalkAborted { .. } => ErrorKind::WalkAborted,
             Self::Config(_) => ErrorKind::Config,
             Self::AuthoritativeEnginePersistence(_) => ErrorKind::AuthoritativeEnginePersistence,
@@ -806,6 +852,7 @@ impl Error {
                 source.response_metadata()
             }
             Self::Exchange { metadata, .. }
+            | Self::BulkResponseShape { metadata, .. }
             | Self::Snmp { metadata, .. }
             | Self::Report { metadata, .. } => Some(metadata.as_ref()),
             Self::ResponseShape { response, .. } => Some(&response.metadata),
@@ -858,6 +905,7 @@ impl Error {
 
         match self.as_mut() {
             Self::Exchange { metadata, .. }
+            | Self::BulkResponseShape { metadata, .. }
             | Self::Snmp { metadata, .. }
             | Self::Report { metadata, .. } => {
                 let mut combined = prior.clone();

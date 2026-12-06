@@ -157,6 +157,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   empty and error responses increment `snmpSilentDrops`.
 - Bulk walks report `WalkAbortReason::NoProgress` with response metadata when a
   positive-repetition request returns zero bindings, including a limit probe.
+- GETNEXT walks report empty responses as shape errors, including during limit
+  look-ahead. GETBULK walks report `Error::BulkResponseShape` for a batch with
+  excess bindings, `noSuchObject`, `noSuchInstance`, or an invalid
+  `endOfMibView` sequence. Strict GETBULK walks reject a batch with a
+  repeated or decreasing successor before yielding its first binding, including
+  when the ordering violation follows the subtree boundary. With
+  `AllowNonIncreasing`, GETBULK rejects a batch if an ordinary OID precedes
+  the subtree root or re-enters the subtree after a forward exit. Both cases
+  report `WalkAbortReason::NonIncreasing` before yielding any binding from the batch.
 
 ## [0.19.1] - 2026-12-01
 

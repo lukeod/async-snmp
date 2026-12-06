@@ -675,9 +675,9 @@ pub use compatibility::{
     BoundedStringKind, DecodeAnomaly, DecodeConfig, ExceptionKind, GetBulkField,
 };
 pub use error::{
-    ConstructionStage, DecodeError, DecodeErrorKind, DecodeErrorOrigin, Error, ErrorKind,
-    ErrorStatus, Rejection, RejectionReason, RejectionStage, RejectionSummary, Result, Timeout,
-    WalkAbortReason,
+    BulkResponseShapeAnomaly, ConstructionStage, DecodeError, DecodeErrorKind, DecodeErrorOrigin,
+    Error, ErrorKind, ErrorStatus, Rejection, RejectionReason, RejectionStage, RejectionSummary,
+    Result, Timeout, WalkAbortReason,
 };
 #[cfg(feature = "agent")]
 pub use handler::{

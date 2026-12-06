@@ -4,7 +4,7 @@
 //! process-global state, and each interoperability deviation can be enabled
 //! independently. Structured outbound encoders always require canonical data.
 
-/// An SNMP exception syntax whose non-empty payload was discarded.
+/// An SNMP exception syntax.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ExceptionKind {

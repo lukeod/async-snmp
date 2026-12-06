@@ -11,17 +11,18 @@ use std::task::{Context, Poll};
 
 use futures_core::Stream;
 
-use crate::error::{Error, Result, WalkAbortReason};
+use crate::compatibility::ExceptionKind;
+use crate::error::{BulkResponseShapeAnomaly, Error, Result, WalkAbortReason};
 use crate::oid::Oid;
 use crate::pdu::Pdu;
 use crate::transport::RequestTransport;
+use crate::value::Value;
 use crate::varbind::VarBind;
 use crate::version::Version;
 
 use super::Client;
 use super::response_shape::{
     BulkResponse, FixedCardinalityResponse, ResponseMetadata, ResponseShapeAnomaly,
-    ResponseShapePolicy,
 };
 
 /// One walked binding and the response metadata associated with it.
@@ -130,30 +131,31 @@ impl WalkOptions {
 ///
 /// Controls how a walk handles ordering violations:
 ///
-/// - [`Strict`](Self::Strict) (default): Terminates immediately with
-///   [`Error::WalkAborted`](crate::Error::WalkAborted) on any violation.
-///   Use this unless you know the agent has ordering bugs.
+/// - [`Strict`](Self::Strict) (default): Rejects a response containing a
+///   non-increasing successor before yielding any bindings from that response.
 ///
 /// - [`AllowNonIncreasing`](Self::AllowNonIncreasing): Tolerates out-of-order
-///   OIDs but tracks all seen OIDs to detect cycles. Returns
-///   [`Error::WalkAborted`](crate::Error::WalkAborted) if the same OID appears twice.
+///   OIDs within the subtree. Revisiting an in-subtree OID aborts the walk
+///   with [`WalkAbortReason::Cycle`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum OidOrdering {
     /// Require strictly increasing OIDs (default).
     ///
-    /// Walk terminates with [`Error::WalkAborted`](crate::Error::WalkAborted)
-    /// on first violation. Most efficient: O(1) memory, O(1) per-item check.
+    /// GETNEXT reports a non-increasing successor as [`Error::ResponseShape`].
+    /// GETBULK reports [`WalkAbortReason::NonIncreasing`]. Checking order
+    /// requires constant additional memory.
     #[default]
     Strict,
 
-    /// Allow non-increasing OIDs, with cycle detection.
+    /// Allow non-increasing OIDs within the subtree, with cycle detection.
     ///
     /// Some buggy agents return OIDs out of order. This mode tracks all seen
     /// OIDs in a `HashSet` to detect cycles, terminating with an error if the
-    /// same OID is returned twice.
+    /// same in-subtree OID is returned twice. An ordinary OID before the
+    /// subtree root is an ordering error in both walk methods.
     ///
     /// For GETNEXT walks, this permits a single non-increasing ordinary binding
-    /// within the subtree under either [`ResponseShapePolicy`].
+    /// within the subtree under either [`ResponseShapePolicy`](crate::ResponseShapePolicy).
     ///
     /// **Warning**: This uses O(n) memory where n = number of walk results.
     /// Always set [`WalkOptions::result_limit`] and install it with
@@ -164,83 +166,48 @@ pub enum OidOrdering {
     AllowNonIncreasing,
 }
 
-enum OidTracker {
-    Strict { last: Option<Oid> },
-    Relaxed { seen: HashSet<Oid> },
+/// Subtree and ordering policy shared by GETNEXT and GETBULK walks.
+struct WalkSubtree {
+    base: Oid,
+    /// Only relaxed walks need history across yielded bindings.
+    seen: Option<HashSet<Oid>>,
 }
 
-/// Outcome of validating a single varbind from a walk response.
-enum VarbindOutcome {
-    /// Varbind is valid and within the subtree; emit it.
-    Yield,
-    /// Walk is complete (end-of-MIB or out-of-subtree).
-    Done,
-    /// Walk should abort with the given error.
-    Abort(Box<Error>),
-}
-
-/// Validate a varbind received during a walk.
-///
-/// Checks end-of-MIB, subtree containment, and OID ordering.
-/// Returns the outcome, updating `oid_tracker` on success.
-fn validate_walk_varbind(
-    vb: &VarBind,
-    base_oid: &Oid,
-    oid_tracker: &mut OidTracker,
-    target: std::net::SocketAddr,
-) -> VarbindOutcome {
-    if vb.value.is_exception() {
-        return VarbindOutcome::Done;
-    }
-    if !vb.oid.starts_with(base_oid) {
-        return VarbindOutcome::Done;
-    }
-    match oid_tracker.check(&vb.oid, target) {
-        Ok(()) => VarbindOutcome::Yield,
-        Err(e) => VarbindOutcome::Abort(e),
-    }
-}
-
-impl OidTracker {
-    fn new(ordering: OidOrdering, cursor: &Oid) -> Self {
-        match ordering {
-            OidOrdering::Strict => OidTracker::Strict {
-                last: Some(cursor.clone()),
-            },
-            OidOrdering::AllowNonIncreasing => OidTracker::Relaxed {
-                seen: HashSet::new(),
-            },
+impl WalkSubtree {
+    fn new(base: Oid, ordering: OidOrdering) -> Self {
+        Self {
+            base,
+            seen: (ordering == OidOrdering::AllowNonIncreasing).then(HashSet::new),
         }
     }
 
-    fn check(&mut self, oid: &Oid, target: std::net::SocketAddr) -> Result<()> {
-        match self {
-            OidTracker::Strict { last } => {
-                if let Some(prev) = last
-                    && oid <= prev
-                {
-                    tracing::debug!(target: "async_snmp::walk", { previous_oid = %prev, current_oid = %oid, %target }, "non-increasing OID detected");
-                    return Err(Error::WalkAborted {
-                        target,
-                        reason: WalkAbortReason::NonIncreasing,
-                    }
-                    .boxed());
-                }
-                *last = Some(oid.clone());
-                Ok(())
-            }
-            OidTracker::Relaxed { seen } => {
-                if !seen.insert(oid.clone()) {
-                    tracing::debug!(target: "async_snmp::walk", { %oid, %target }, "duplicate OID detected (cycle)");
-                    return Err(Error::WalkAborted {
-                        target,
-                        reason: WalkAbortReason::Cycle,
-                    }
-                    .boxed());
-                }
-                Ok(())
-            }
+    fn allows_successor(&self, previous: &Oid, next: &Oid) -> bool {
+        if self.seen.is_none() {
+            return next > previous;
         }
+        if next.starts_with(&self.base) {
+            // Re-entry contradicts the subtree exit observed earlier in this batch.
+            return previous.starts_with(&self.base);
+        }
+        next > &self.base
+    }
+
+    /// Return whether this candidate belongs to the walk and record it for cycle detection.
+    fn visit(&mut self, binding: &VarBind, target: std::net::SocketAddr) -> Result<bool> {
+        if matches!(binding.value, Value::EndOfMibView) || !binding.oid.starts_with(&self.base) {
+            return Ok(false);
+        }
+        if let Some(seen) = &mut self.seen
+            && !seen.insert(binding.oid.clone())
+        {
+            tracing::debug!(target: "async_snmp::walk", { current_oid = %binding.oid, %target }, "duplicate OID detected (cycle)");
+            return Err(Error::WalkAborted {
+                target,
+                reason: WalkAbortReason::Cycle,
+            }
+            .boxed());
+        }
+        Ok(true)
     }
 }
 
@@ -253,10 +220,8 @@ fn retain_response_metadata(history: Option<&mut ResponseMetadata>, metadata: &R
 /// Private GETNEXT walk state machine.
 struct GetNextDriver<T: RequestTransport> {
     client: Client<T>,
-    base_oid: Oid,
+    subtree: WalkSubtree,
     current_oid: Oid,
-    /// OID tracker for ordering validation.
-    oid_tracker: OidTracker,
     /// Maximum number of results to return (None = unlimited).
     max_results: Option<usize>,
     /// Count of results returned so far.
@@ -273,12 +238,10 @@ impl<T: RequestTransport> GetNextDriver<T> {
         ordering: OidOrdering,
         max_results: Option<usize>,
     ) -> Self {
-        let oid_tracker = OidTracker::new(ordering, &oid);
         Self {
             client,
-            base_oid: oid.clone(),
+            subtree: WalkSubtree::new(oid.clone(), ordering),
             current_oid: oid,
-            oid_tracker,
             max_results,
             count: 0,
             done: false,
@@ -292,10 +255,9 @@ impl<T: RequestTransport> GetNextDriver<T> {
         };
         match response.anomalies.as_slice() {
             [] => true,
-            [ResponseShapeAnomaly::GetNextNotSuccessor { .. }] => {
-                matches!(self.oid_tracker, OidTracker::Relaxed { .. })
-                    && binding.oid.starts_with(&self.base_oid)
-            }
+            [ResponseShapeAnomaly::GetNextNotSuccessor { .. }] => self
+                .subtree
+                .allows_successor(&self.current_oid, &binding.oid),
             _ => false,
         }
     }
@@ -331,36 +293,23 @@ impl<T: RequestTransport + 'static> GetNextDriver<T> {
                 self.pending = None;
 
                 match result {
-                    Ok(response)
-                        if result_limit.is_some()
-                            && response.varbinds.is_empty()
-                            && self.client.inner.config.response_shape_policy
-                                == ResponseShapePolicy::Compatible =>
-                    {
-                        if let Some(history) = history {
-                            history.append(response.metadata);
-                        }
-                        self.done = true;
-                        Poll::Ready(None)
-                    }
                     Ok(response) if self.accepts_response(&response) => {
                         let item_metadata = response.metadata;
                         retain_response_metadata(history, &item_metadata);
                         let vb = response.varbinds.into_iter().next().unwrap();
                         let target = self.client.peer_addr();
-                        let base_oid = self.base_oid.clone();
-                        match validate_walk_varbind(&vb, &base_oid, &mut self.oid_tracker, target) {
-                            VarbindOutcome::Done => {
+                        match self.subtree.visit(&vb, target) {
+                            Ok(false) => {
                                 self.done = true;
                                 return Poll::Ready(None);
                             }
-                            VarbindOutcome::Abort(e) => {
+                            Err(e) => {
                                 self.done = true;
                                 return Poll::Ready(Some(Err(
                                     e.with_prior_response_metadata(&item_metadata)
                                 )));
                             }
-                            VarbindOutcome::Yield => {}
+                            Ok(true) => {}
                         }
 
                         if let Some(limit) = result_limit {
@@ -420,11 +369,9 @@ impl<T: RequestTransport + 'static> GetNextDriver<T> {
 /// Private GETBULK walk state machine.
 struct GetBulkDriver<T: RequestTransport> {
     client: Client<T>,
-    base_oid: Oid,
+    subtree: WalkSubtree,
     current_oid: Oid,
     max_repetitions: u32,
-    /// OID tracker for ordering validation.
-    oid_tracker: OidTracker,
     /// Maximum number of results to return (None = unlimited).
     max_results: Option<usize>,
     /// Count of results returned so far.
@@ -446,13 +393,11 @@ impl<T: RequestTransport> GetBulkDriver<T> {
         ordering: OidOrdering,
         max_results: Option<usize>,
     ) -> Self {
-        let oid_tracker = OidTracker::new(ordering, &oid);
         Self {
             client,
-            base_oid: oid.clone(),
+            subtree: WalkSubtree::new(oid.clone(), ordering),
             current_oid: oid,
             max_repetitions,
-            oid_tracker,
             max_results,
             count: 0,
             done: false,
@@ -461,6 +406,87 @@ impl<T: RequestTransport> GetBulkDriver<T> {
             buffer: VecDeque::new(),
             pending: None,
         }
+    }
+
+    /// Validate the complete response to the single-repeater request before buffering it.
+    fn validate_response(
+        &self,
+        response: BulkResponse,
+        max_repetitions: u32,
+    ) -> Result<BulkResponse> {
+        let target = self.client.peer_addr();
+        let shape_error = |anomaly, metadata| {
+            Error::BulkResponseShape {
+                target,
+                anomaly: Box::new(anomaly),
+                metadata: Box::new(metadata),
+            }
+            .boxed()
+        };
+
+        // Zero non-repeaters and one repeater give a bound of exactly max-repetitions.
+        let actual = response.varbinds.len();
+        if actual > max_repetitions as usize {
+            return Err(shape_error(
+                BulkResponseShapeAnomaly::Excess {
+                    maximum: max_repetitions,
+                    actual,
+                },
+                response.metadata,
+            ));
+        }
+        if actual == 0 {
+            return Err(Error::WalkAborted {
+                target,
+                reason: WalkAbortReason::NoProgress,
+            }
+            .boxed()
+            .with_prior_response_metadata(&response.metadata));
+        }
+
+        let mut previous = &self.current_oid;
+        let mut end_seen = false;
+        for (response_index, binding) in response.varbinds.iter().enumerate() {
+            let anomaly = match binding.value {
+                Value::NoSuchObject => BulkResponseShapeAnomaly::UnexpectedException {
+                    response_index,
+                    exception: ExceptionKind::NoSuchObject,
+                },
+                Value::NoSuchInstance => BulkResponseShapeAnomaly::UnexpectedException {
+                    response_index,
+                    exception: ExceptionKind::NoSuchInstance,
+                },
+                Value::EndOfMibView if binding.oid != *previous => {
+                    BulkResponseShapeAnomaly::EndOfMibNameMismatch {
+                        response_index,
+                        expected: previous.clone(),
+                        actual: binding.oid.clone(),
+                    }
+                }
+                Value::EndOfMibView => {
+                    end_seen = true;
+                    continue;
+                }
+                _ if end_seen => {
+                    BulkResponseShapeAnomaly::SuccessorAfterEndOfMib { response_index }
+                }
+                _ if !self.subtree.allows_successor(previous, &binding.oid) => {
+                    tracing::debug!(target: "async_snmp::walk", { previous_oid = %previous, current_oid = %binding.oid, %target }, "non-increasing OID detected");
+                    return Err(Error::WalkAborted {
+                        target,
+                        reason: WalkAbortReason::NonIncreasing,
+                    }
+                    .boxed()
+                    .with_prior_response_metadata(&response.metadata));
+                }
+                _ => {
+                    previous = &binding.oid;
+                    continue;
+                }
+            };
+            return Err(shape_error(anomaly, response.metadata));
+        }
+        Ok(response)
     }
 }
 
@@ -487,18 +513,17 @@ impl<T: RequestTransport + 'static> GetBulkDriver<T> {
             // look-ahead candidate after the configured limit is yielded.
             if let Some(vb) = self.buffer.pop_front() {
                 let target = self.client.peer_addr();
-                let base_oid = self.base_oid.clone();
-                match validate_walk_varbind(&vb, &base_oid, &mut self.oid_tracker, target) {
-                    VarbindOutcome::Done => {
+                match self.subtree.visit(&vb, target) {
+                    Ok(false) => {
                         self.finish();
                         return Poll::Ready(None);
                     }
-                    VarbindOutcome::Abort(e) => {
+                    Err(e) => {
                         return Poll::Ready(Some(Err(
                             e.with_prior_response_metadata(&self.finish())
                         )));
                     }
-                    VarbindOutcome::Yield => {}
+                    Ok(true) => {}
                 }
 
                 if let Some(limit) = result_limit {
@@ -530,17 +555,17 @@ impl<T: RequestTransport + 'static> GetBulkDriver<T> {
             }
 
             // Buffer exhausted, need to fetch more
+            let max_rep = if result_limit.is_some() {
+                1
+            } else {
+                self.max_repetitions
+            };
             if self.pending.is_none() {
                 let client = self.client.clone();
                 let oid = self.current_oid.clone();
-                let max_rep = if result_limit.is_some() {
-                    1
-                } else {
-                    self.max_repetitions
-                };
-
-                let fut = Box::pin(async move { client.get_bulk(&[oid], 0, max_rep).await });
-                self.pending = Some(fut);
+                self.pending = Some(Box::pin(async move {
+                    client.get_bulk(&[oid], 0, max_rep).await
+                }));
             }
 
             // Poll the pending future
@@ -549,21 +574,13 @@ impl<T: RequestTransport + 'static> GetBulkDriver<T> {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(result) => {
                     self.pending = None;
+                    let result =
+                        result.and_then(|response| self.validate_response(response, max_rep));
 
                     match result {
                         Ok(response) => {
                             retain_response_metadata(history.as_deref_mut(), &response.metadata);
                             self.batch_metadata.append(response.metadata);
-                            if response.varbinds.is_empty() {
-                                let metadata = self.finish();
-                                return Poll::Ready(Some(Err(Error::WalkAborted {
-                                    target: self.client.peer_addr(),
-                                    reason: WalkAbortReason::NoProgress,
-                                }
-                                .boxed()
-                                .with_prior_response_metadata(&metadata))));
-                            }
-
                             self.batch_yielded = false;
                             self.buffer = response.varbinds.into();
                             // Continue loop to process buffer
@@ -770,186 +787,11 @@ impl<T: RequestTransport + 'static> Stream for WalkMetadataStream<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::ResponseShapePolicy;
     use crate::oid;
-    use crate::value::Value;
 
     fn target_addr() -> std::net::SocketAddr {
         "127.0.0.1:161".parse().unwrap()
-    }
-
-    #[test]
-    fn test_walk_terminates_on_no_such_object() {
-        let base = oid!(1, 3, 6, 1, 2, 1, 1);
-        let mut tracker = OidTracker::new(OidOrdering::Strict, &base);
-        let vb = VarBind::new(oid!(1, 3, 6, 1, 2, 1, 1, 1, 0), Value::NoSuchObject);
-        assert!(matches!(
-            validate_walk_varbind(&vb, &base, &mut tracker, target_addr()),
-            VarbindOutcome::Done
-        ));
-    }
-
-    #[test]
-    fn test_walk_terminates_on_no_such_instance() {
-        let base = oid!(1, 3, 6, 1, 2, 1, 1);
-        let mut tracker = OidTracker::new(OidOrdering::Strict, &base);
-        let vb = VarBind::new(oid!(1, 3, 6, 1, 2, 1, 1, 1, 0), Value::NoSuchInstance);
-        assert!(matches!(
-            validate_walk_varbind(&vb, &base, &mut tracker, target_addr()),
-            VarbindOutcome::Done
-        ));
-    }
-
-    #[test]
-    fn test_walk_terminates_on_end_of_mib_view() {
-        let base = oid!(1, 3, 6, 1, 2, 1, 1);
-        let mut tracker = OidTracker::new(OidOrdering::Strict, &base);
-        let vb = VarBind::new(oid!(1, 3, 6, 1, 2, 1, 1, 1, 0), Value::EndOfMibView);
-        assert!(matches!(
-            validate_walk_varbind(&vb, &base, &mut tracker, target_addr()),
-            VarbindOutcome::Done
-        ));
-    }
-
-    #[test]
-    fn test_walk_yields_normal_value() {
-        let base = oid!(1, 3, 6, 1, 2, 1, 1);
-        let mut tracker = OidTracker::new(OidOrdering::Strict, &base);
-        let vb = VarBind::new(oid!(1, 3, 6, 1, 2, 1, 1, 1, 0), Value::Integer(42));
-        assert!(matches!(
-            validate_walk_varbind(&vb, &base, &mut tracker, target_addr()),
-            VarbindOutcome::Yield
-        ));
-    }
-
-    #[test]
-    fn test_walk_strict_rejects_equal_first_result() {
-        let base = oid!(1, 3, 6, 1, 2, 1, 1);
-        let mut tracker = OidTracker::new(OidOrdering::Strict, &base);
-        let vb = VarBind::new(base.clone(), Value::Integer(1));
-
-        match validate_walk_varbind(&vb, &base, &mut tracker, target_addr()) {
-            VarbindOutcome::Abort(e) => match *e {
-                Error::WalkAborted { reason, .. } => {
-                    assert_eq!(reason, WalkAbortReason::NonIncreasing);
-                }
-                other => panic!("expected WalkAborted, got {other:?}"),
-            },
-            _ => panic!("expected Abort outcome"),
-        }
-    }
-
-    #[test]
-    fn test_walk_relaxed_allows_equal_first_result_then_detects_cycle() {
-        let base = oid!(1, 3, 6, 1, 2, 1, 1);
-        let mut tracker = OidTracker::new(OidOrdering::AllowNonIncreasing, &base);
-        let vb = VarBind::new(base.clone(), Value::Integer(1));
-
-        assert!(matches!(
-            validate_walk_varbind(&vb, &base, &mut tracker, target_addr()),
-            VarbindOutcome::Yield
-        ));
-
-        match validate_walk_varbind(&vb, &base, &mut tracker, target_addr()) {
-            VarbindOutcome::Abort(e) => match *e {
-                Error::WalkAborted { reason, .. } => {
-                    assert_eq!(reason, WalkAbortReason::Cycle);
-                }
-                other => panic!("expected WalkAborted, got {other:?}"),
-            },
-            _ => panic!("expected Abort outcome"),
-        }
-    }
-
-    #[test]
-    fn test_walk_strict_aborts_on_non_increasing_oid() {
-        let base = oid!(1, 3, 6, 1, 2, 1, 1);
-        let mut tracker = OidTracker::new(OidOrdering::Strict, &base);
-
-        let vb1 = VarBind::new(oid!(1, 3, 6, 1, 2, 1, 1, 2, 0), Value::Integer(1));
-        assert!(matches!(
-            validate_walk_varbind(&vb1, &base, &mut tracker, target_addr()),
-            VarbindOutcome::Yield
-        ));
-
-        // A lower in-subtree OID must abort with NonIncreasing.
-        let vb2 = VarBind::new(oid!(1, 3, 6, 1, 2, 1, 1, 1, 0), Value::Integer(2));
-        match validate_walk_varbind(&vb2, &base, &mut tracker, target_addr()) {
-            VarbindOutcome::Abort(e) => match *e {
-                Error::WalkAborted { reason, .. } => {
-                    assert_eq!(reason, WalkAbortReason::NonIncreasing);
-                }
-                other => panic!("expected WalkAborted, got {other:?}"),
-            },
-            _ => panic!("expected Abort outcome"),
-        }
-    }
-
-    #[test]
-    fn test_walk_strict_aborts_on_equal_oid() {
-        let base = oid!(1, 3, 6, 1, 2, 1, 1);
-        let mut tracker = OidTracker::new(OidOrdering::Strict, &base);
-
-        let vb1 = VarBind::new(oid!(1, 3, 6, 1, 2, 1, 1, 2, 0), Value::Integer(1));
-        assert!(matches!(
-            validate_walk_varbind(&vb1, &base, &mut tracker, target_addr()),
-            VarbindOutcome::Yield
-        ));
-
-        // Same OID again (the `<=` boundary) must also abort with NonIncreasing.
-        let vb2 = VarBind::new(oid!(1, 3, 6, 1, 2, 1, 1, 2, 0), Value::Integer(1));
-        match validate_walk_varbind(&vb2, &base, &mut tracker, target_addr()) {
-            VarbindOutcome::Abort(e) => match *e {
-                Error::WalkAborted { reason, .. } => {
-                    assert_eq!(reason, WalkAbortReason::NonIncreasing);
-                }
-                other => panic!("expected WalkAborted, got {other:?}"),
-            },
-            _ => panic!("expected Abort outcome"),
-        }
-    }
-
-    #[test]
-    fn test_walk_relaxed_aborts_on_duplicate_oid_cycle() {
-        let base = oid!(1, 3, 6, 1, 2, 1, 1);
-        let mut tracker = OidTracker::new(OidOrdering::AllowNonIncreasing, &base);
-
-        let vb1 = VarBind::new(oid!(1, 3, 6, 1, 2, 1, 1, 2, 0), Value::Integer(1));
-        assert!(matches!(
-            validate_walk_varbind(&vb1, &base, &mut tracker, target_addr()),
-            VarbindOutcome::Yield
-        ));
-
-        // Same OID again must abort with Cycle (not NonIncreasing).
-        let vb2 = VarBind::new(oid!(1, 3, 6, 1, 2, 1, 1, 2, 0), Value::Integer(1));
-        match validate_walk_varbind(&vb2, &base, &mut tracker, target_addr()) {
-            VarbindOutcome::Abort(e) => match *e {
-                Error::WalkAborted { reason, .. } => {
-                    assert_eq!(reason, WalkAbortReason::Cycle);
-                }
-                other => panic!("expected WalkAborted, got {other:?}"),
-            },
-            _ => panic!("expected Abort outcome"),
-        }
-    }
-
-    #[test]
-    fn test_walk_relaxed_allows_non_increasing_distinct_oid() {
-        let base = oid!(1, 3, 6, 1, 2, 1, 1);
-        let mut tracker = OidTracker::new(OidOrdering::AllowNonIncreasing, &base);
-
-        // Higher OID first.
-        let vb1 = VarBind::new(oid!(1, 3, 6, 1, 2, 1, 1, 3, 0), Value::Integer(1));
-        assert!(matches!(
-            validate_walk_varbind(&vb1, &base, &mut tracker, target_addr()),
-            VarbindOutcome::Yield
-        ));
-
-        // Lower, but distinct, in-subtree OID: relaxed mode tolerates this (no abort).
-        let vb2 = VarBind::new(oid!(1, 3, 6, 1, 2, 1, 1, 1, 0), Value::Integer(2));
-        assert!(matches!(
-            validate_walk_varbind(&vb2, &base, &mut tracker, target_addr()),
-            VarbindOutcome::Yield
-        ));
     }
 
     // -------------------------------------------------------------------------
@@ -1004,9 +846,10 @@ mod tests {
                     Pdu::response(request_id, ErrorStatus::TooBig.as_i32(), 0, vec![])
                 } else {
                     // One in-subtree value, then EndOfMibView to terminate the walk.
+                    let successor = oid!(1, 3, 6, 1, 2, 1, 2, 1, 0);
                     let varbinds = vec![
-                        VarBind::new(oid!(1, 3, 6, 1, 2, 1, 2, 1, 0), Value::Integer(1)),
-                        VarBind::new(oid!(1, 3, 6, 1, 2, 1, 2, 2, 0), Value::EndOfMibView),
+                        VarBind::new(successor.clone(), Value::Integer(1)),
+                        VarBind::new(successor, Value::EndOfMibView),
                     ];
                     Pdu::response(request_id, 0, 0, varbinds)
                 };
@@ -1148,7 +991,7 @@ mod tests {
 
     #[derive(Clone)]
     struct EmptyWalkTransport {
-        pending: Arc<Mutex<VecDeque<(i32, PduType)>>>,
+        pending: Arc<Mutex<VecDeque<(i32, Oid)>>>,
         requests: RequestLog,
     }
 
@@ -1170,7 +1013,7 @@ mod tests {
             &self,
             _registration: crate::transport::RequestRegistration,
         ) -> impl std::future::Future<Output = Result<(Bytes, SocketAddr)>> + Send {
-            let (request_id, _) = self.pending.lock().unwrap().pop_front().unwrap();
+            let (request_id, cursor) = self.pending.lock().unwrap().pop_front().unwrap();
             let peer: SocketAddr = "127.0.0.1:161".parse().unwrap();
 
             async move {
@@ -1178,10 +1021,7 @@ mod tests {
                     request_id,
                     0,
                     0,
-                    vec![VarBind::new(
-                        oid!(1, 3, 6, 1, 2, 1, 1, 1, 0),
-                        Value::EndOfMibView,
-                    )],
+                    vec![VarBind::new(cursor, Value::EndOfMibView)],
                 );
                 let msg = CommunityMessage::v2c(Bytes::from_static(b"public"), pdu).unwrap();
                 Ok((msg.encode().unwrap(), peer))
@@ -1198,12 +1038,12 @@ mod tests {
             )
             .unwrap()
             .value;
-            let pdu_type = msg.pdu().standard().unwrap().pdu_type();
+            let pdu = msg.pdu().standard().unwrap();
             self.pending
                 .lock()
                 .unwrap()
-                .push_back((request_id, pdu_type));
-            self.requests.lock().unwrap().push(pdu_type);
+                .push_back((request_id, pdu.varbinds[0].oid.clone()));
+            self.requests.lock().unwrap().push(pdu.pdu_type());
             async { Ok(()) }
         }
 
@@ -1442,6 +1282,7 @@ mod tests {
     enum WalkReply {
         Response(Vec<VarBind>),
         ResponseWithSuffix(Vec<VarBind>, usize),
+        RawResponseVarbinds(&'static [u8]),
         Status(ErrorStatus),
         StatusWithSuffix(ErrorStatus, usize),
         Timeout,
@@ -1518,6 +1359,25 @@ mod tests {
                     WalkReply::Response(varbinds) => encode_response(varbinds, 0),
                     WalkReply::ResponseWithSuffix(varbinds, suffix_len) => {
                         encode_response(varbinds, suffix_len)
+                    }
+                    WalkReply::RawResponseVarbinds(varbinds) => {
+                        let mut buf = crate::ber::EncodeBuf::new();
+                        buf.push_sequence(|buf| {
+                            buf.push_constructed(PduType::Response.tag(), |buf| {
+                                buf.push_sequence(|buf| {
+                                    buf.push_bytes(varbinds);
+                                    Ok(())
+                                })?;
+                                buf.push_integer(0);
+                                buf.push_integer(0);
+                                buf.push_integer(request_id);
+                                Ok(())
+                            })?;
+                            buf.push_octet_string(b"public")?;
+                            buf.push_integer(version.as_i32());
+                            Ok(())
+                        })?;
+                        Ok((buf.finish(), peer))
                     }
                     WalkReply::Status(status) => encode_status(status, 0),
                     WalkReply::StatusWithSuffix(status, suffix_len) => {
@@ -1710,6 +1570,14 @@ mod tests {
                 ..
             } if *limit == expected_limit
         ));
+    }
+
+    fn assert_bulk_shape(error: &Error, expected: BulkResponseShapeAnomaly) {
+        let Error::BulkResponseShape { anomaly, .. } = error.exchange_source() else {
+            panic!("expected a GETBULK shape error, got {error:?}");
+        };
+        assert_eq!(**anomaly, expected);
+        assert_eq!(error.kind(), crate::ErrorKind::ResponseShape);
     }
 
     fn detailed_requests(requests: &DetailedRequestLog) -> Vec<(PduType, Option<u32>)> {
@@ -2041,9 +1909,6 @@ mod tests {
             let (client, _) = scripted_walk_client(Version::V2c, 100, replies);
             let mut walk = client.bulk_walk(walk_base(), 4).unwrap();
             assert_eq!(walk.next().await.unwrap().unwrap(), walk_binding(1));
-            if retry_succeeds {
-                assert_eq!(walk.next().await.unwrap().unwrap(), walk_binding(2));
-            }
             let error = walk.next().await.unwrap().unwrap_err();
             assert_eq!(
                 error.kind(),
@@ -2254,7 +2119,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn getbulk_additional_probe_uses_one_max_repetition() {
+    async fn getbulk_additional_probe_uses_and_enforces_one_max_repetition() {
         let (client, requests) = scripted_walk_client(
             Version::V2c,
             2,
@@ -2312,7 +2177,13 @@ mod tests {
             .collect()
             .await
             .unwrap_err();
-        assert_result_limit(&error, 2);
+        assert_bulk_shape(
+            &error,
+            BulkResponseShapeAnomaly::Excess {
+                maximum: 1,
+                actual: 2,
+            },
+        );
         assert_eq!(
             detailed_requests(&requests),
             vec![
@@ -2353,6 +2224,302 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[tokio::test]
+    async fn strict_bulk_walk_validates_the_whole_batch_before_yielding() {
+        let outside = out_of_subtree_binding();
+        for bindings in [
+            vec![VarBind::new(walk_base(), Value::Integer(0))],
+            vec![walk_binding(2), walk_binding(1)],
+            vec![walk_binding(1), outside.clone(), walk_binding(2)],
+            vec![walk_binding(1), outside.clone(), outside],
+        ] {
+            let (client, requests) = scripted_walk_client(
+                Version::V2c,
+                1,
+                vec![WalkReply::ResponseWithSuffix(bindings, 1)],
+            );
+            let mut walk = client.bulk_walk_with_metadata(walk_base(), 3).unwrap();
+            let error = walk.next().await.unwrap().unwrap_err();
+            assert!(matches!(
+                error.source.exchange_source(),
+                Error::WalkAborted {
+                    reason: WalkAbortReason::NonIncreasing,
+                    ..
+                }
+            ));
+            assert_eq!(error.source.response_metadata(), Some(&error.metadata));
+            assert_eq!(error.metadata.decode_anomalies().next(), Some(&trailing(1)));
+            assert!(walk.next().await.is_none());
+            assert_eq!(
+                detailed_requests(&requests),
+                [(PduType::GetBulkRequest, Some(3))]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bulk_walk_completes_on_a_forward_subtree_exit_in_both_ordering_modes() {
+        let outside = out_of_subtree_binding();
+        let next = VarBind::new(outside.oid.child(1), Value::Integer(1));
+        let end = VarBind::new(next.oid.clone(), Value::EndOfMibView);
+        let batch = vec![walk_binding(1), outside, next, end];
+        for ordering in [OidOrdering::Strict, OidOrdering::AllowNonIncreasing] {
+            let (client, requests) =
+                scripted_walk_client(Version::V2c, 1, vec![WalkReply::Response(batch.clone())]);
+            let bindings = client
+                .walk_with(
+                    walk_base(),
+                    WalkOptions {
+                        method: WalkMethod::GetBulk,
+                        ordering,
+                        result_limit: Some(1),
+                        max_repetitions: 4,
+                    },
+                )
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            assert_eq!(bindings, [walk_binding(1)]);
+            assert_eq!(
+                detailed_requests(&requests),
+                [(PduType::GetBulkRequest, Some(4))]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn relaxed_bulk_walk_rejects_subtree_reentry_before_yielding() {
+        let batch = vec![walk_binding(1), out_of_subtree_binding(), walk_binding(2)];
+        let (client, requests) =
+            scripted_walk_client(Version::V2c, 1, vec![WalkReply::Response(batch)]);
+        let mut walk = client
+            .walk_with(
+                walk_base(),
+                WalkOptions {
+                    method: WalkMethod::GetBulk,
+                    ordering: OidOrdering::AllowNonIncreasing,
+                    max_repetitions: 3,
+                    result_limit: Some(1),
+                },
+            )
+            .unwrap();
+
+        let error = walk.next().await.unwrap().unwrap_err();
+        assert!(matches!(
+            error.exchange_source(),
+            Error::WalkAborted {
+                reason: WalkAbortReason::NonIncreasing,
+                ..
+            }
+        ));
+        assert!(walk.next().await.is_none());
+        assert_eq!(
+            detailed_requests(&requests),
+            [(PduType::GetBulkRequest, Some(3))]
+        );
+    }
+
+    #[tokio::test]
+    async fn relaxed_bulk_walk_yields_bindings_before_a_cycle_in_the_same_batch() {
+        let batch = vec![walk_binding(3), walk_binding(1), walk_binding(3)];
+        let (client, requests) =
+            scripted_walk_client(Version::V2c, 3, vec![WalkReply::Response(batch)]);
+        let mut walk = client
+            .walk_with(
+                walk_base(),
+                WalkOptions {
+                    method: WalkMethod::GetBulk,
+                    ordering: OidOrdering::AllowNonIncreasing,
+                    max_repetitions: 3,
+                    result_limit: Some(3),
+                },
+            )
+            .unwrap();
+
+        assert_eq!(walk.next().await.unwrap().unwrap(), walk_binding(3));
+        assert_eq!(walk.next().await.unwrap().unwrap(), walk_binding(1));
+        let error = walk.next().await.unwrap().unwrap_err();
+        assert!(matches!(
+            error.exchange_source(),
+            Error::WalkAborted {
+                reason: WalkAbortReason::Cycle,
+                ..
+            }
+        ));
+        assert!(walk.next().await.is_none());
+        assert_eq!(
+            detailed_requests(&requests),
+            [(PduType::GetBulkRequest, Some(3))]
+        );
+    }
+
+    #[tokio::test]
+    async fn relaxed_bulk_walk_detects_a_cycle_across_batches_during_look_ahead() {
+        let root_binding = VarBind::new(walk_base(), Value::Integer(0));
+        let first_batch = vec![root_binding, walk_binding(3), walk_binding(1)];
+        let (client, _) = scripted_walk_client(
+            Version::V2c,
+            3,
+            vec![
+                WalkReply::Response(first_batch.clone()),
+                WalkReply::Response(vec![walk_binding(3)]),
+            ],
+        );
+        let mut walk = client
+            .walk_with(
+                walk_base(),
+                WalkOptions {
+                    method: WalkMethod::GetBulk,
+                    ordering: OidOrdering::AllowNonIncreasing,
+                    result_limit: Some(3),
+                    ..WalkOptions::default()
+                },
+            )
+            .unwrap();
+        for expected in first_batch {
+            assert_eq!(walk.next().await.unwrap().unwrap(), expected);
+        }
+        let error = walk.next().await.unwrap().unwrap_err();
+        assert!(matches!(
+            error.exchange_source(),
+            Error::WalkAborted {
+                reason: WalkAbortReason::Cycle,
+                ..
+            }
+        ));
+        assert!(walk.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn getbulk_walk_rejects_a_backward_subtree_exit_in_both_ordering_modes() {
+        let earlier = VarBind::new(oid!(1, 3, 6, 1, 2, 1, 0, 1), Value::Integer(1));
+        for ordering in [OidOrdering::Strict, OidOrdering::AllowNonIncreasing] {
+            for (limit, batch, repetitions) in [
+                (2, vec![walk_binding(2), earlier.clone()], 6),
+                (2, vec![out_of_subtree_binding(), earlier.clone()], 6),
+                (1, vec![earlier.clone()], 1),
+            ] {
+                let (client, requests) = scripted_walk_client(
+                    Version::V2c,
+                    limit,
+                    vec![
+                        WalkReply::Response(vec![walk_binding(1)]),
+                        WalkReply::ResponseWithSuffix(batch, 1),
+                    ],
+                );
+                let mut walk = client
+                    .walk_with(
+                        walk_base(),
+                        WalkOptions {
+                            method: WalkMethod::GetBulk,
+                            ordering,
+                            result_limit: Some(limit),
+                            max_repetitions: 6,
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(walk.next().await.unwrap().unwrap(), walk_binding(1));
+                let error = walk.next().await.unwrap().unwrap_err();
+                assert!(matches!(
+                    error.exchange_source(),
+                    Error::WalkAborted {
+                        reason: WalkAbortReason::NonIncreasing,
+                        ..
+                    }
+                ));
+                assert_eq!(
+                    error.response_metadata().unwrap().decode_anomalies().next(),
+                    Some(&trailing(1))
+                );
+                assert!(walk.next().await.is_none());
+                assert_eq!(
+                    detailed_requests(&requests),
+                    [
+                        (PduType::GetBulkRequest, Some(6)),
+                        (PduType::GetBulkRequest, Some(repetitions))
+                    ]
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn getbulk_walk_rejects_end_of_mib_view_with_the_wrong_name() {
+        let terminal = VarBind::new(walk_base(), Value::EndOfMibView);
+        let successor = walk_binding(1);
+        for (replies, response_index) in [
+            (
+                vec![WalkReply::ResponseWithSuffix(
+                    vec![successor.clone(), terminal.clone()],
+                    1,
+                )],
+                1,
+            ),
+            (
+                vec![
+                    WalkReply::Response(vec![successor.clone()]),
+                    WalkReply::ResponseWithSuffix(vec![terminal.clone()], 1),
+                ],
+                0,
+            ),
+        ] {
+            let (client, requests) = scripted_walk_client(Version::V2c, 1, replies);
+            let mut walk = client.bulk_walk_with_metadata(walk_base(), 6).unwrap();
+            if response_index == 0 {
+                assert_eq!(walk.next().await.unwrap().unwrap().varbind, successor);
+            }
+            let error = walk.next().await.unwrap().unwrap_err();
+            assert_bulk_shape(
+                &error.source,
+                BulkResponseShapeAnomaly::EndOfMibNameMismatch {
+                    response_index,
+                    expected: successor.oid.clone(),
+                    actual: terminal.oid.clone(),
+                },
+            );
+            let terminal_metadata = error.source.response_metadata().unwrap();
+            assert_eq!(
+                terminal_metadata.decode_anomalies().next(),
+                Some(&trailing(1))
+            );
+            assert!(walk.next().await.is_none());
+            let mut expected_requests = vec![(PduType::GetBulkRequest, Some(6))];
+            if response_index == 0 {
+                expected_requests.push((PduType::GetBulkRequest, Some(1)));
+            }
+            assert_eq!(detailed_requests(&requests), expected_requests);
+        }
+    }
+
+    #[tokio::test]
+    async fn getbulk_walk_rejects_a_successor_after_end_of_mib_view() {
+        let terminal = VarBind::new(walk_base(), Value::EndOfMibView);
+        let (client, _) = scripted_walk_client(
+            Version::V2c,
+            10,
+            vec![
+                WalkReply::Response(vec![terminal.clone(), walk_binding(1)]),
+                WalkReply::Response(vec![terminal.clone(), terminal]),
+            ],
+        );
+        let mut walk = client.bulk_walk(walk_base(), 2).unwrap();
+        let error = walk.next().await.unwrap().unwrap_err();
+        assert_bulk_shape(
+            &error,
+            BulkResponseShapeAnomaly::SuccessorAfterEndOfMib { response_index: 1 },
+        );
+        assert!(walk.next().await.is_none());
+
+        let repeated_markers = client
+            .bulk_walk(walk_base(), 2)
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert!(repeated_markers.is_empty());
     }
 
     #[tokio::test]
@@ -2397,9 +2564,155 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_out_of_subtree_exception_and_v1_no_such_name_probes_complete() {
+    async fn getbulk_walk_rejects_get_exceptions_but_direct_bulk_returns_them() {
+        for policy in [ResponseShapePolicy::Compatible, ResponseShapePolicy::Strict] {
+            for (value, exception) in [
+                (Value::NoSuchObject, ExceptionKind::NoSuchObject),
+                (Value::NoSuchInstance, ExceptionKind::NoSuchInstance),
+            ] {
+                let bindings = vec![walk_binding(1), VarBind::new(walk_base().child(2), value)];
+                let (transport, _) = ScriptedWalkTransport::new(
+                    Version::V2c,
+                    vec![
+                        WalkReply::Response(bindings.clone()),
+                        WalkReply::ResponseWithSuffix(bindings.clone(), 1),
+                    ],
+                );
+                let client = Client::new(
+                    transport,
+                    ClientConfig {
+                        auth: crate::Auth::v2c("public"),
+                        response_shape_policy: policy,
+                        ..ClientConfig::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(
+                    client
+                        .get_bulk(&[walk_base()], 0, 2)
+                        .await
+                        .unwrap()
+                        .varbinds,
+                    bindings
+                );
+
+                let mut walk = client.bulk_walk_with_metadata(walk_base(), 2).unwrap();
+                let error = walk.next().await.unwrap().unwrap_err();
+                assert_bulk_shape(
+                    &error.source,
+                    BulkResponseShapeAnomaly::UnexpectedException {
+                        response_index: 1,
+                        exception,
+                    },
+                );
+                assert_eq!(error.source.response_metadata(), Some(&error.metadata));
+                assert_eq!(error.metadata.decode_anomalies().next(), Some(&trailing(1)));
+                assert!(walk.next().await.is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn getbulk_walk_rejects_excess_before_yielding_and_preserves_retry_metadata() {
+        let bindings = vec![walk_binding(1), walk_binding(2), walk_binding(3)];
+        let (client, requests) = scripted_walk_client(
+            Version::V2c,
+            10,
+            vec![
+                WalkReply::StatusWithSuffix(ErrorStatus::TooBig, 1),
+                WalkReply::ResponseWithSuffix(bindings.clone(), 2),
+                WalkReply::Response(bindings.clone()),
+            ],
+        );
+        let mut walk = client.bulk_walk_with_metadata(walk_base(), 4).unwrap();
+        let error = walk.next().await.unwrap().unwrap_err();
+        assert_bulk_shape(
+            &error.source,
+            BulkResponseShapeAnomaly::Excess {
+                maximum: 2,
+                actual: 3,
+            },
+        );
+        assert_eq!(error.source.response_metadata(), Some(&error.metadata));
+        assert_eq!(
+            error
+                .metadata
+                .decode_anomalies()
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec![trailing(1), trailing(2)]
+        );
+        assert!(walk.next().await.is_none());
+        assert_eq!(
+            client
+                .get_bulk(&[walk_base()], 0, 2)
+                .await
+                .unwrap()
+                .varbinds,
+            bindings
+        );
+        assert_eq!(
+            detailed_requests(&requests),
+            vec![
+                (PduType::GetBulkRequest, Some(4)),
+                (PduType::GetBulkRequest, Some(2)),
+                (PduType::GetBulkRequest, Some(2)),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn getnext_empty_and_empty_oid_terminal_replies_fail_with_or_without_look_ahead() {
+        for limit in [1, 2] {
+            for (reply, empty_oid) in [
+                (WalkReply::Response(vec![]), false),
+                (
+                    WalkReply::RawResponseVarbinds(&[0x30, 0x04, 0x06, 0x00, 0x82, 0x00]),
+                    true,
+                ),
+            ] {
+                let (client, requests) = scripted_walk_client(
+                    Version::V2c,
+                    limit,
+                    vec![WalkReply::Response(vec![walk_binding(1)]), reply],
+                );
+                let mut walk = client.walk_getnext(walk_base()).unwrap();
+                assert_eq!(walk.next().await.unwrap().unwrap(), walk_binding(1));
+                let error = walk.next().await.unwrap().unwrap_err();
+                let Error::ResponseShape { response, .. } = &*error else {
+                    panic!("expected a GETNEXT shape error, got {error:?}");
+                };
+                if empty_oid {
+                    assert!(matches!(
+                        response.anomalies.as_slice(),
+                        [ResponseShapeAnomaly::GetNextEndOfMibNameMismatch {
+                            cursor,
+                            actual,
+                            ..
+                        }] if *cursor == walk_binding(1).oid && actual.is_empty()
+                    ));
+                } else {
+                    assert!(matches!(
+                        response.anomalies.as_slice(),
+                        [ResponseShapeAnomaly::Truncated {
+                            expected: 1,
+                            actual: 0,
+                            ..
+                        }]
+                    ));
+                }
+                assert!(walk.next().await.is_none());
+                assert_eq!(
+                    detailed_requests(&requests),
+                    vec![(PduType::GetNextRequest, None); 2]
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn out_of_subtree_exception_and_v1_no_such_name_probes_complete() {
         let completion_replies = [
-            vec![],
             vec![out_of_subtree_binding()],
             vec![VarBind::new(walk_base(), Value::EndOfMibView)],
         ];

@@ -1430,7 +1430,8 @@ impl<T: RequestTransport> Client<T> {
     ///
     /// Zero repetitions request successors for the non-repeaters only.
     ///
-    /// Returns the decoded bindings and response metadata in a [`BulkResponse`].
+    /// Returns all decoded bindings in received order and response metadata in
+    /// a [`BulkResponse`]. Walk-specific response checks apply to [`Self::walk`].
     ///
     /// # Arguments
     ///
@@ -1497,12 +1498,23 @@ impl<T: RequestTransport> Client<T> {
     /// Returns an async stream that yields each variable binding in the subtree.
     /// Terminal errors can retain metadata for the failing exchange. Use
     /// [`Self::walk_with_metadata`] for the complete response history.
-    /// The walk terminates when an OID outside the subtree is encountered or
-    /// when `EndOfMibView` is returned. All consumption methods observe this same
+    /// The walk completes on an OID lexicographically beyond the subtree or a
+    /// valid `EndOfMibView`. SNMPv1 also uses `noSuchName` to signal completion.
+    /// An ordinary OID before the subtree root is an error under either ordering
+    /// policy. A GETBULK response that leaves and then re-enters the subtree
+    /// fails with [`WalkAbortReason::NonIncreasing`](crate::WalkAbortReason::NonIncreasing)
+    /// before yielding any of its bindings. Strict GETBULK walks check successor
+    /// order throughout each response, including bindings beyond the subtree boundary, before
+    /// yielding any bindings from it. All consumption methods observe this same
     /// GETNEXT/GETBULK sequence. A scalar instance OID is not retrieved as a
     /// fallback; use [`get()`](Self::get) to retrieve a scalar value.
     /// A GETBULK response with zero bindings ends the stream with
     /// [`WalkAbortReason::NoProgress`](crate::WalkAbortReason::NoProgress).
+    /// An empty GETNEXT response is a shape error, including during look-ahead.
+    /// A GETBULK batch that exceeds the transmitted maximum, contains
+    /// `noSuchObject` or `noSuchInstance`, or uses an invalid `EndOfMibView`
+    /// sequence returns [`Error::BulkResponseShape`] before yielding any
+    /// bindings from that batch.
     ///
     /// Uses the client's snapshotted [`WalkOptions`]. At a configured result limit,
     /// the stream inspects one look-ahead candidate and may make one extra
