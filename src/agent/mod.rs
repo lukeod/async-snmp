@@ -2869,31 +2869,27 @@ impl AgentProcessor {
         let mut response_varbinds = Vec::with_capacity(pdu.varbinds.len());
 
         for (index, vb) in pdu.varbinds.iter().enumerate() {
-            let result = if let Some(handler) = self.find_get_handler(ctx, &vb.oid) {
-                match handler.handler.get(ctx, &vb.oid).await.and_then(|result| {
-                    if let GetResult::Value(value) = &result {
-                        value.validate_varbind_octet_string(ctx.version())?;
-                    }
-                    Ok(result)
-                }) {
-                    Ok(result) => result,
-                    Err(err) if err.is_drop_request() => {
-                        log_handler_failure(ctx, index + 1, true);
-                        return Ok(None);
-                    }
-                    Err(_) => {
-                        // RFC 3416 Section 4.2.1: a varbind whose processing
-                        // fails yields a genErr Response naming its index.
-                        log_handler_failure(ctx, index + 1, false);
-                        return Ok(Some(pdu.to_error_response(
-                            ctx.version(),
-                            ErrorStatus::GenErr,
-                            index + 1,
-                        )?));
-                    }
+            let result = match self.get_binding(ctx, &vb.oid).await.and_then(|result| {
+                if let GetResult::Value(value) = &result {
+                    value.validate_varbind_octet_string(ctx.version())?;
                 }
-            } else {
-                GetResult::NoSuchObject
+                Ok(result)
+            }) {
+                Ok(result) => result,
+                Err(err) if err.is_drop_request() => {
+                    log_handler_failure(ctx, index + 1, true);
+                    return Ok(None);
+                }
+                Err(_) => {
+                    // RFC 3416 Section 4.2.1: a varbind whose processing
+                    // fails yields a genErr Response naming its index.
+                    log_handler_failure(ctx, index + 1, false);
+                    return Ok(Some(pdu.to_error_response(
+                        ctx.version(),
+                        ErrorStatus::GenErr,
+                        index + 1,
+                    )?));
+                }
             };
 
             let response_value = match result {
@@ -3124,35 +3120,54 @@ impl AgentProcessor {
         ))
     }
 
-    /// Select an accessible GET handler. For an invalid built-in scalar
-    /// instance, RFC 3416 §4.2.1 tests whether the actual .0 instance is
-    /// accessible when deciding between noSuchObject and noSuchInstance.
-    fn find_get_handler(&self, ctx: &RequestContext, oid: &Oid) -> Option<&RegisteredHandler> {
-        let Some(vacm) = self.inner.authorization.vacm() else {
-            return self.find_handler(oid);
+    /// Read a GET binding. For an invalid built-in scalar instance, RFC 3416
+    /// §4.2.1 uses the visibility of the object prefix to distinguish the two
+    /// exceptions. The scalar's canonical .0 instance establishes visibility.
+    async fn get_binding(&self, ctx: &RequestContext, oid: &Oid) -> HandlerResult<GetResult> {
+        let vacm = self.inner.authorization.vacm();
+        let visible = |oid: &Oid| vacm.is_none_or(|vacm| vacm.check_access(ctx.read_view(), oid));
+        let handler = if visible(oid) {
+            self.find_handler(oid)
+        } else {
+            None
         };
-        let visible = |oid: &Oid| vacm.check_access(ctx.read_view(), oid);
-        if !visible(oid) {
-            if ctx.version() == Version::V1 {
-                return None;
-            }
-            // Only a visible canonical instance of an enabled built-in can
-            // change a denied GET from noSuchObject to noSuchInstance.
-            let mib = self.inner.enabled_builtins.iter().copied().find(|mib| {
-                mib.missing_scalar_instance(oid)
-                    .is_some_and(|instance| visible(&instance))
-            })?;
-            return self
-                .find_handler(oid)
-                .filter(|handler| handler.builtin == Some(mib));
-        }
+        let builtin_instance = || {
+            self.inner
+                .enabled_builtins
+                .iter()
+                .find_map(|mib| mib.missing_scalar_instance(oid))
+        };
+        let instance = match (ctx.version(), handler) {
+            (Version::V1, Some(handler)) => return handler.handler.get(ctx, oid).await,
+            (Version::V1, None) => None,
+            (_, Some(handler)) => match handler.builtin {
+                Some(mib) => match mib.missing_scalar_instance(oid) {
+                    Some(instance) => Some(instance),
+                    None => return handler.handler.get(ctx, oid).await,
+                },
+                None => match handler.handler.get(ctx, oid).await? {
+                    GetResult::NoSuchObject => builtin_instance(),
+                    // NoSuchInstance already identifies a known custom object.
+                    result => return Ok(result),
+                },
+            },
+            // VACM denied the requested OID or no handler claimed it.
+            (_, None) => builtin_instance(),
+        };
 
-        let handler = self.find_handler(oid)?;
-        handler
-            .builtin
-            .and_then(|mib| mib.missing_scalar_instance(oid))
-            .is_none_or(|instance| visible(&instance))
-            .then_some(handler)
+        let Some(instance) = instance.filter(visible) else {
+            return Ok(GetResult::NoSuchObject);
+        };
+        match self.find_handler(&instance) {
+            // The built-in always implements its canonical instance. A custom
+            // override can claim the instance's OID without implementing it.
+            Some(owner) if owner.builtin.is_some() => Ok(GetResult::NoSuchInstance),
+            Some(owner) => match owner.handler.get(ctx, &instance).await? {
+                GetResult::NoSuchObject => Ok(GetResult::NoSuchObject),
+                GetResult::NoSuchInstance | GetResult::Value(_) => Ok(GetResult::NoSuchInstance),
+            },
+            None => Ok(GetResult::NoSuchObject),
+        }
     }
 
     /// Find the handler for a given OID.
@@ -8587,26 +8602,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn builtin_visibility_does_not_override_a_custom_handlers_read_view() {
+    async fn builtin_get_exception_honors_visible_handler_drop() {
         use crate::message::CommunityMessage;
 
         let object = Oid::from_slice(BuiltinMib::SnmpEngine.prefix()).child(1);
-        let custom_oid = object.child(1);
-        for allow_custom in [false, true] {
-            let visible = if allow_custom {
-                custom_oid.clone()
-            } else {
-                object.child(0)
-            };
+        let instance = object.child(0);
+        let missing = object.child(1);
+        for (custom_prefix, visible, expected, expected_calls) in [
+            (
+                missing.clone(),
+                Some(instance.clone()),
+                Some(Value::NoSuchInstance),
+                0,
+            ),
+            (missing.clone(), Some(missing.clone()), None, 1),
+            (instance.clone(), Some(instance.clone()), None, 1),
+            (
+                instance.clone(),
+                Some(missing.clone()),
+                Some(Value::NoSuchObject),
+                0,
+            ),
+            (instance, None, None, 1),
+        ] {
             let calls = Arc::new(AtomicUsize::new(0));
-            let (agent, _runner, _) = Agent::builder()
+            let builder = Agent::builder()
                 .bind("127.0.0.1:0")
                 .community("public")
-                .read_handler(
-                    custom_oid.clone(),
-                    Arc::new(CountingDropHandler(calls.clone())),
-                )
-                .vacm(|vacm| {
+                .read_handler(custom_prefix, Arc::new(CountingDropHandler(calls.clone())));
+            let builder = if let Some(visible) = visible {
+                builder.vacm(|vacm| {
                     vacm.group("public", SecurityModel::V2c, "readers")
                         .access(
                             "readers",
@@ -8616,13 +8641,13 @@ mod tests {
                         )
                         .view("instance", |view| view.include(visible))
                 })
-                .prepare()
-                .await
-                .unwrap()
-                .into_parts();
+            } else {
+                builder.allow_all_access()
+            };
+            let (agent, _runner, _) = builder.prepare().await.unwrap().into_parts();
             let request = CommunityMessage::v2c(
                 "public",
-                Pdu::get_request(1, std::slice::from_ref(&custom_oid)),
+                Pdu::get_request(1, std::slice::from_ref(&missing)),
             )
             .unwrap()
             .encode()
@@ -8632,24 +8657,176 @@ mod tests {
                 .handle_request(request, "127.0.0.1:161".parse().unwrap())
                 .await
                 .unwrap();
-            if allow_custom {
-                assert!(
-                    response.is_none(),
-                    "the custom handler dropped this request"
-                );
-            } else {
+            if let Some(expected) = expected {
                 let response =
                     CommunityMessage::decode(response.unwrap(), crate::DecodeConfig::STRICT)
                         .unwrap()
                         .value
                         .into_pdu()
                         .unwrap();
-                assert_eq!(
-                    response.varbinds,
-                    [VarBind::new(custom_oid.clone(), Value::NoSuchObject)]
+                assert_eq!(response.varbinds, [VarBind::new(missing.clone(), expected)]);
+            } else {
+                assert!(
+                    response.is_none(),
+                    "the custom handler dropped this request"
                 );
             }
-            assert_eq!(calls.load(Ordering::Relaxed), usize::from(allow_custom));
+            assert_eq!(calls.load(Ordering::Relaxed), expected_calls);
+        }
+    }
+
+    #[tokio::test]
+    async fn builtin_get_exception_checks_custom_handlers_and_scalar_visibility() {
+        use crate::message::CommunityMessage;
+
+        struct Override {
+            oid: Oid,
+            calls: AtomicUsize,
+            result: std::result::Result<GetResult, &'static str>,
+        }
+
+        impl MibHandler for Override {
+            fn get<'a>(
+                &'a self,
+                _: &'a RequestContext,
+                oid: &'a Oid,
+            ) -> BoxFuture<'a, HandlerResult<GetResult>> {
+                assert_eq!(oid, &self.oid);
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async { self.result.clone().map_err(HandlerError::new) })
+            }
+
+            fn get_next<'a>(
+                &'a self,
+                _: &'a RequestContext,
+                _: &'a Oid,
+            ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
+                Box::pin(async { Ok(GetNextResult::EndOfMibView) })
+            }
+        }
+
+        let object = Oid::from_slice(BuiltinMib::SnmpEngine.prefix()).child(1);
+        let instance = object.child(0);
+        let missing = object.child(1);
+        let other = oid!(1, 3, 6, 1, 4, 1, 99999, 90, 0);
+        for (custom_oid, visible, result, expected) in [
+            (
+                &instance,
+                None,
+                Ok(GetResult::Value(Value::Integer(42))),
+                Some(Value::NoSuchInstance),
+            ),
+            (
+                &instance,
+                Some(&instance),
+                Ok(GetResult::Value(Value::Integer(42))),
+                Some(Value::NoSuchInstance),
+            ),
+            (
+                &instance,
+                Some(&missing),
+                Ok(GetResult::Value(Value::Integer(42))),
+                Some(Value::NoSuchObject),
+            ),
+            (
+                &instance,
+                None,
+                Ok(GetResult::NoSuchObject),
+                Some(Value::NoSuchObject),
+            ),
+            (
+                &instance,
+                None,
+                Ok(GetResult::NoSuchInstance),
+                Some(Value::NoSuchInstance),
+            ),
+            (&instance, None, Err("backing store unavailable"), None),
+            (
+                &missing,
+                None,
+                Ok(GetResult::NoSuchObject),
+                Some(Value::NoSuchInstance),
+            ),
+            (
+                &missing,
+                Some(&instance),
+                Ok(GetResult::NoSuchObject),
+                Some(Value::NoSuchInstance),
+            ),
+            (
+                &missing,
+                Some(&missing),
+                Ok(GetResult::NoSuchObject),
+                Some(Value::NoSuchObject),
+            ),
+            (
+                &missing,
+                Some(&missing),
+                Ok(GetResult::NoSuchInstance),
+                Some(Value::NoSuchInstance),
+            ),
+            (
+                &missing,
+                None,
+                Ok(GetResult::Value(Value::Integer(42))),
+                Some(Value::Integer(42)),
+            ),
+        ] {
+            let expected_calls = usize::from(visible.is_none_or(|oid| oid == custom_oid));
+            let handler = Arc::new(Override {
+                oid: custom_oid.clone(),
+                calls: AtomicUsize::new(0),
+                result,
+            });
+            let builder = Agent::builder()
+                .bind("127.0.0.1:0")
+                .community("public")
+                .read_handler(custom_oid.clone(), handler.clone());
+            let builder = if let Some(visible) = visible {
+                builder.vacm(|vacm| {
+                    vacm.group("public", SecurityModel::V2c, "readers")
+                        .access(
+                            "readers",
+                            SecurityModel::V2c,
+                            SecurityLevel::NoAuthNoPriv,
+                            |access| access.read_view("instance"),
+                        )
+                        .view("instance", |view| view.include(visible.clone()))
+                })
+            } else {
+                builder.allow_all_access()
+            };
+            let (agent, _runner, _) = builder.prepare().await.unwrap().into_parts();
+            let request = Pdu::get_request(1, &[other.clone(), missing.clone()]);
+            let encoded = CommunityMessage::v2c("public", request.clone())
+                .unwrap()
+                .encode()
+                .unwrap();
+            let response = agent
+                .processor()
+                .handle_request(encoded, "127.0.0.1:161".parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            let response = CommunityMessage::decode(response, crate::DecodeConfig::STRICT)
+                .unwrap()
+                .value
+                .into_pdu()
+                .unwrap();
+            if let Some(expected) = expected {
+                assert_eq!(response.error_fields(), Some((0, 0)));
+                assert_eq!(
+                    response.varbinds[1],
+                    VarBind::new(missing.clone(), expected)
+                );
+            } else {
+                assert_eq!(
+                    response.error_fields(),
+                    Some((ErrorStatus::GenErr.as_i32(), 2))
+                );
+                assert_eq!(response.varbinds, request.varbinds);
+            }
+            assert_eq!(handler.calls.load(Ordering::Relaxed), expected_calls);
         }
     }
 
