@@ -149,9 +149,11 @@ endpoint selects no listener, it can answer discovery using its designated
 Receivers use the SNMPv3 PDU type to distinguish an Inform naming a stale
 receiver engine ID from a trap using the sender's engine ID. When the type is
 unavailable, `reportableFlag` supplies the fallback. Only a recognized,
-authenticated trap advances the remote engine clock. Send any Report from
-`NotificationProcessResult::UsmFailed` or the endpoint discovery helper on the
-original UDP route or exact TCP session. The originator decides whether to
+authenticated trap advances the remote engine clock. Send Report bytes on the
+original UDP route or exact TCP session. `NotificationProcessor::process`
+returns Reports in a `NotificationReply`, alongside the original message and
+request IDs when available. The request ID is `None` when unavailable, even
+if the Report encodes zero. The originator decides whether to
 rediscover after a stale-engine Report. An established async-snmp `Client`
 can explicitly call `rediscover_engine()`.
 
@@ -171,8 +173,9 @@ processing must finish before the ordinary Response is sent.
 
 For admitted Informs, the processor checks the ordinary Response size before
 delivery. An oversized response yields
-`NotificationProcessResult::InformTooBig`. Send the empty-varbind `tooBig` reply
-when `response` contains bytes. `response: None` indicates a counted silent drop.
+`NotificationProcessResult::InformTooBig`. When it contains a
+`NotificationReply`, send its empty-varbind `tooBig` bytes on the incoming route.
+`response: None` indicates a counted silent drop.
 [RFC 3416 §4.2.7](https://www.rfc-editor.org/rfc/rfc3416.html#section-4.2.7)
 
 ## Transport and service lifecycle

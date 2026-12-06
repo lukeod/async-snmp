@@ -126,11 +126,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .transpose()?
                         .and_then(EncodedInformResponse::into_bytes)
                 }
-                Ok(NotificationProcessResult::InformTooBig { response }) => response,
-                Ok(NotificationProcessResult::UnknownPduHandler { report }) => report,
+                Ok(NotificationProcessResult::InformTooBig { response })
+                | Ok(NotificationProcessResult::UnknownPduHandler { report: response }) => {
+                    response.map(|reply| reply.bytes)
+                }
                 Ok(NotificationProcessResult::UsmFailed { failure, report }) => {
                     eprintln!("USM failure: {failure:?}");
-                    report // Reports are protocol results, independent of persistence.
+                    // Reply IDs refer to the original input, even if a Report encodes zero.
+                    report.map(|reply| reply.bytes)
                 }
                 Ok(_) => None,
                 Err(error) => {

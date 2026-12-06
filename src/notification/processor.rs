@@ -199,8 +199,30 @@ impl std::fmt::Debug for NotificationProcessor {
     }
 }
 
-/// Protocol outcome for one complete input. Security and dispatch failures
-/// retain eligible Report bytes for sending on the input route.
+/// An encoded protocol reply and the original input identifiers available to the receiver.
+#[non_exhaustive]
+pub struct NotificationReply {
+    /// Complete encoded SNMP Response or Report. Send it on the incoming route.
+    pub bytes: Bytes,
+    /// Original PDU request ID, if available. A Report can encode zero when
+    /// the request ID was unavailable.
+    pub request_id: Option<i32>,
+    /// Original SNMPv3 message ID. Absent for a community reply.
+    pub message_id: Option<i32>,
+}
+
+impl std::fmt::Debug for NotificationReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NotificationReply")
+            .field("encoded_len", &self.bytes.len())
+            .field("request_id", &self.request_id)
+            .field("message_id", &self.message_id)
+            .finish()
+    }
+}
+
+/// Protocol outcome for one complete input. Send any [`NotificationReply`]
+/// on the route that delivered the input.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum NotificationProcessResult {
@@ -211,14 +233,14 @@ pub enum NotificationProcessResult {
     InformTooBig {
         /// Encoded empty-varbind `tooBig` reply to send, or `None` for a
         /// counted silent drop.
-        response: Option<Bytes>,
+        response: Option<NotificationReply>,
     },
     /// The input was filtered by notification processing or the admission policy.
     Rejected(NotificationRejection),
     /// MPD found no application registered for the SNMPv3 PDU.
     UnknownPduHandler {
         /// An encoded Report when the PDU class and response size permit one.
-        report: Option<Bytes>,
+        report: Option<NotificationReply>,
     },
     /// Failed USM processing; the corresponding local counter was incremented.
     UsmFailed {
@@ -227,36 +249,10 @@ pub enum NotificationProcessResult {
         /// Encoded Report when the PDU type and effective size limit permit one.
         /// If the type is unknown, the reportable flag determines
         /// eligibility. Send the Report on the incoming route.
-        report: Option<Bytes>,
+        report: Option<NotificationReply>,
     },
     /// Remote-authoritative timeliness failure; no counter or Report is emitted.
     RemoteNotInTimeWindow,
-}
-
-pub(super) struct NotificationOutcome {
-    pub(super) result: NotificationProcessResult,
-    pub(super) request_id: Option<i32>,
-    pub(super) message_id: Option<i32>,
-}
-
-impl NotificationOutcome {
-    fn with_reply_ids(
-        result: NotificationProcessResult,
-        request_id: Option<i32>,
-        message_id: Option<i32>,
-    ) -> Self {
-        Self {
-            result,
-            request_id,
-            message_id,
-        }
-    }
-}
-
-impl From<NotificationProcessResult> for NotificationOutcome {
-    fn from(result: NotificationProcessResult) -> Self {
-        Self::with_reply_ids(result, None, None)
-    }
 }
 
 /// Why the receiver filtered an input before notification delivery.
@@ -282,7 +278,7 @@ fn reject_notification(
     request_id: Option<i32>,
     message_id: Option<i32>,
     reason: NotificationRejection,
-) -> NotificationOutcome {
+) -> NotificationProcessResult {
     if reason == NotificationRejection::PolicyPanicked {
         tracing::error!(target: "async_snmp::notification", stage = "admission", ?reason, peer = %info.peer_addr(), transport = ?info.transport(), request_id, message_id, "notification admission policy panicked");
     } else {
@@ -292,7 +288,7 @@ fn reject_notification(
         };
         tracing::debug!(target: "async_snmp::notification", stage, ?reason, peer = %info.peer_addr(), transport = ?info.transport(), request_id, message_id, "notification rejected");
     }
-    NotificationProcessResult::Rejected(reason).into()
+    NotificationProcessResult::Rejected(reason)
 }
 
 /// One accepted notification and its original complete-message metadata.
@@ -582,17 +578,11 @@ impl NotificationProcessor {
     /// Process one complete message after selecting this logical listener.
     ///
     /// This also handles SNMPv3 engine discovery and stale Inform engine IDs.
-    /// Send Reports and `tooBig` replies from the result on the incoming route.
+    /// Send Reports and early `tooBig` replies from the result on the incoming
+    /// route. Their [`NotificationReply`] values include the original input IDs
+    /// available to the receiver.
     /// An accepted Inform carries an [`InformResponse`] for deferred encoding.
     pub fn process(&self, input: ProcessingInput) -> Result<NotificationProcessResult> {
-        self.process_with_reply_ids(input)
-            .map(|outcome| outcome.result)
-    }
-
-    pub(super) fn process_with_reply_ids(
-        &self,
-        input: ProcessingInput,
-    ) -> Result<NotificationOutcome> {
         let info = input.info();
         let trace_data =
             tracing::enabled!(target: "async_snmp::notification", tracing::Level::DEBUG)
@@ -618,7 +608,7 @@ impl NotificationProcessor {
         identity: NotificationWireIdentity,
         response: Option<InformResponse>,
         failed_reply_ids: &mut Option<(Option<i32>, Option<i32>)>,
-    ) -> Result<NotificationOutcome> {
+    ) -> Result<NotificationProcessResult> {
         if let Some(policy) = &self.inner.admission_policy {
             let pdu_class = if response.is_some() {
                 NotificationPduClass::Inform
@@ -655,28 +645,28 @@ impl NotificationProcessor {
                     ));
                 })?
         {
-            return Ok(NotificationOutcome::with_reply_ids(
-                NotificationProcessResult::InformTooBig { response },
-                identity.request_id,
-                identity.v3.as_ref().map(|v3| v3.msg_id),
-            ));
+            let response = response.map(|bytes| NotificationReply {
+                bytes,
+                request_id: identity.request_id,
+                message_id: identity.v3.as_ref().map(|v3| v3.msg_id),
+            });
+            return Ok(NotificationProcessResult::InformTooBig { response });
         }
-        Ok(
-            NotificationProcessResult::Accepted(Box::new(ProcessedNotification {
+        Ok(NotificationProcessResult::Accepted(Box::new(
+            ProcessedNotification {
                 notification,
                 receive_info: info,
                 wire_identity: identity,
                 inform_response: response,
-            }))
-            .into(),
-        )
+            },
+        )))
     }
 
     fn process_inner(
         &self,
         input: ProcessingInput,
         failed_reply_ids: &mut Option<(Option<i32>, Option<i32>)>,
-    ) -> Result<NotificationOutcome> {
+    ) -> Result<NotificationProcessResult> {
         let version =
             crate::message::peek_version(input.bytes().clone(), input.info().peer_addr())?;
         if version == Version::V3 {
@@ -691,11 +681,12 @@ impl NotificationProcessor {
                     message_id,
                 } => {
                     tracing::debug!(target: "async_snmp::notification", stage = "security", reason = ?failure, peer = %info.peer_addr(), transport = ?info.transport(), request_id, message_id, "notification security validation failed");
-                    Ok(NotificationOutcome::with_reply_ids(
-                        NotificationProcessResult::UsmFailed { failure, report },
+                    let report = report.map(|bytes| NotificationReply {
+                        bytes,
                         request_id,
-                        Some(message_id),
-                    ))
+                        message_id: Some(message_id),
+                    });
+                    Ok(NotificationProcessResult::UsmFailed { failure, report })
                 }
                 V3Inbound::ReportConstructionFailed {
                     cause,
@@ -710,7 +701,7 @@ impl NotificationProcessor {
                     message_id,
                 } => {
                     tracing::debug!(target: "async_snmp::notification", stage = "security", reason = "remote_not_in_time_window", peer = %info.peer_addr(), transport = ?info.transport(), request_id, message_id, "notification security validation failed");
-                    Ok(NotificationProcessResult::RemoteNotInTimeWindow.into())
+                    Ok(NotificationProcessResult::RemoteNotInTimeWindow)
                 }
                 V3Inbound::Ignored => Ok(reject_notification(
                     info,
@@ -756,11 +747,12 @@ impl NotificationProcessor {
                                     Some((Some(pdu.request_id), Some(inbound.global_data.msg_id)));
                             })?;
                         tracing::debug!(target: "async_snmp::notification", stage = "receiver", reason = "unknown_pdu_handler", peer = %info.peer_addr(), transport = ?info.transport(), request_id = pdu.request_id, message_id = inbound.global_data.msg_id, "notification rejected");
-                        return Ok(NotificationOutcome::with_reply_ids(
-                            NotificationProcessResult::UnknownPduHandler { report },
-                            Some(pdu.request_id),
-                            Some(inbound.global_data.msg_id),
-                        ));
+                        let report = report.map(|bytes| NotificationReply {
+                            bytes,
+                            request_id: Some(pdu.request_id),
+                            message_id: Some(inbound.global_data.msg_id),
+                        });
+                        return Ok(NotificationProcessResult::UnknownPduHandler { report });
                     }
                     let (uptime, trap_oid, varbinds) =
                         extract_notification_varbinds(pdu, self.inner.varbind_validation)?;

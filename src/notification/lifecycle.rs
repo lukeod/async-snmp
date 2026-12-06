@@ -1,6 +1,5 @@
 //! Notification admission, delivery and supervised I/O.
 
-use super::processor::NotificationOutcome;
 use super::*;
 use crate::v3::LocalEngineHealth;
 use std::sync::atomic::AtomicU64;
@@ -567,7 +566,7 @@ pub(crate) struct NotificationWork {
     active: ActiveNotification,
     info: crate::ReceivedMessageInfo,
     observation: crate::transport::observation::Observation,
-    result: Result<(NotificationOutcome, crate::transport::ReplyRoute)>,
+    result: Result<(NotificationProcessResult, crate::transport::ReplyRoute)>,
     pub(super) admission: NotificationAdmission,
 }
 impl NotificationWork {
@@ -690,7 +689,7 @@ impl NotificationRole {
         };
         // Reports and Inform tooBig replies terminate before event delivery.
         if let Ok((outcome, _)) = &work.result
-            && matches!(outcome.result, NotificationProcessResult::Accepted(_))
+            && matches!(outcome, NotificationProcessResult::Accepted(_))
         {
             let Some(admission) = self.reserve_tcp(fail_fast).await? else {
                 work.observation
@@ -722,7 +721,7 @@ impl NotificationRole {
             Ok((input, route)) => self
                 .inner
                 .protocol
-                .process_with_reply_ids(input)
+                .process(input)
                 .map(|result| (result, route)),
             Err(error) => {
                 tracing::debug!(target: "async_snmp::notification", stage = "input", reason = %crate::error::SafeError(&error), peer = %info.peer_addr(), transport = ?info.transport(), "notification rejected");

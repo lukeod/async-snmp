@@ -323,7 +323,9 @@
 //! for recognized, authenticated traps. [`NotificationProcessResult::UsmFailed`]
 //! retains a USM Report when eligible. A decoded SNMPv3 command on a
 //! notification-only listener returns [`NotificationProcessResult::UnknownPduHandler`]
-//! with its MPD Report when one fits. Send Reports on the original route.
+//! with its MPD Report when one fits. Send the [`NotificationReply`]'s bytes on
+//! the original route. The reply carries the original request and message IDs
+//! when available. A Report can encode zero when the original request ID is unknown.
 //! Traps and Informs can carry arbitrary scoped contexts.
 //!
 //! An accepted Inform includes an owned [`InformResponse`]. Applications can persist
@@ -331,8 +333,8 @@
 //! and sending the resulting reply on the original route. Encoding can
 //! return a `tooBig` reply if the current engine clock pushes the ordinary
 //! response over the limit. Dropping the capability skips acknowledgement.
-//! [`NotificationProcessResult::InformTooBig`] contains an optional protocol
-//! reply to send independently of persistence.
+//! [`NotificationProcessResult::InformTooBig`] contains an optional
+//! [`NotificationReply`] to send independently of persistence.
 
 mod handlers;
 mod lifecycle;
@@ -343,7 +345,7 @@ mod processor;
 mod processor_tests;
 pub use processor::{
     EncodedInformResponse, InformResponse, NotificationProcessResult, NotificationProcessor,
-    NotificationProcessorBuilder, NotificationRejection, ProcessedNotification,
+    NotificationProcessorBuilder, NotificationRejection, NotificationReply, ProcessedNotification,
 };
 #[cfg(test)]
 mod lifecycle_tests;

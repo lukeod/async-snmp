@@ -242,6 +242,105 @@ fn encrypted_processor(
 
 #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
 #[test]
+fn encrypted_early_too_big_reply_retains_original_ids() {
+    let local = engine();
+    let (processor, security) =
+        encrypted_processor(&local, local.engine_id(), crate::PrivProtocol::Aes128);
+    let mut inform = pdu(Version::V3);
+    inform.varbinds.push(crate::VarBind::new(
+        oid!(1, 3, 6, 1, 4, 1, 9999, 1, 0),
+        crate::Value::OctetString(Bytes::from(vec![0; 1024])),
+    ));
+    let wire = signed_input_for_pdu(&local, &security, None, &inform);
+    let limits = ProcessingLimits::new(crate::UDP_RECEIVE_LIMITS, 484).unwrap();
+    let NotificationProcessResult::InformTooBig {
+        response: Some(reply),
+    } = processor
+        .process(input(wire.bytes().clone(), limits))
+        .unwrap()
+    else {
+        panic!("expected an early tooBig reply");
+    };
+    assert_eq!(reply.request_id, Some(inform.request_id()));
+    assert_eq!(reply.message_id, Some(77));
+    assert!(reply.bytes.len() <= limits.send());
+    assert_eq!(
+        crate::transport::diagnostic_ids(&reply.bytes),
+        (None, Some(77))
+    );
+
+    let message = V3Message::decode(reply.bytes, crate::DecodeConfig::STRICT)
+        .unwrap()
+        .value;
+    let crate::message::V3MessageData::Encrypted(ciphertext) = message.data() else {
+        panic!("tooBig reply must retain the Inform's privacy level");
+    };
+    let usm = UsmSecurityParams::decode(
+        message.security_params().clone(),
+        crate::DecodeConfig::STRICT,
+    )
+    .unwrap()
+    .value;
+    let plaintext = security
+        .derive_keys(local.engine_id())
+        .unwrap()
+        .priv_key
+        .unwrap()
+        .decrypt(
+            ciphertext,
+            usm.engine_boots(),
+            usm.engine_time(),
+            usm.priv_params(),
+        )
+        .unwrap();
+    let scoped = ScopedPdu::decode(&mut crate::ber::Decoder::new(plaintext)).unwrap();
+    assert_eq!(scoped.pdu.request_id(), inform.request_id());
+    assert_eq!(
+        scoped.pdu.error_fields(),
+        Some((crate::ErrorStatus::TooBig.as_i32(), 0))
+    );
+    assert!(scoped.pdu.varbinds().is_empty());
+}
+
+#[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
+#[test]
+fn encrypted_usm_report_retains_request_id_only_when_recovered() {
+    let sender = engine();
+    let receiver =
+        LocalEngine::new(AuthoritativeEngine::for_test("report-receiver-engine", 1)).unwrap();
+    let (with_keys, security) =
+        encrypted_processor(&receiver, sender.engine_id(), crate::PrivProtocol::Aes128);
+    let without_keys = NotificationProcessor::builder()
+        .local_engine(receiver.clone())
+        .build()
+        .unwrap();
+    let wire = signed_input(&sender, &security, None);
+    assert_eq!(
+        crate::transport::diagnostic_ids(wire.bytes()),
+        (None, Some(77))
+    );
+    for (processor, request_id) in [(with_keys, Some(42)), (without_keys, None)] {
+        let NotificationProcessResult::UsmFailed {
+            failure: crate::UsmFailure::UnknownEngineIds,
+            report: Some(report),
+        } = processor
+            .process(input(wire.bytes().clone(), ProcessingLimits::UDP))
+            .unwrap()
+        else {
+            panic!("expected an unknown-engine Report");
+        };
+        assert_eq!(report.request_id, request_id);
+        assert_eq!(report.message_id, Some(77));
+        let message = V3Message::decode(report.bytes, crate::DecodeConfig::STRICT)
+            .unwrap()
+            .value;
+        assert_eq!(message.msg_id(), 77);
+        assert_eq!(message.pdu().unwrap().request_id(), request_id.unwrap_or(0));
+    }
+}
+
+#[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
+#[test]
 fn encrypted_usm_report_construction_failure_retains_ids_and_persistence_error() {
     let sender = engine();
     let authoritative =
@@ -454,7 +553,7 @@ fn deferred_des_response_observes_missing_removed_and_replaced_sender_state() {
     let undersized_limit = ProcessingLimits::new(crate::UDP_RECEIVE_LIMITS, exact_len - 1).unwrap();
     assert!(matches!(
         processor.process(input(wire, undersized_limit)).unwrap(),
-        NotificationProcessResult::InformTooBig { response: Some(bytes) } if bytes.len() < exact_len
+        NotificationProcessResult::InformTooBig { response: Some(reply) } if reply.bytes.len() < exact_len
     ));
 
     let removed = accept();
@@ -591,7 +690,8 @@ fn deferred_response_width_growth_falls_back_to_too_big() {
     assert!(bytes.len() <= size);
     assert!(matches!(
         processor.process(input(wire, limits)).unwrap(),
-        NotificationProcessResult::InformTooBig { response: Some(early) } if early == bytes
+        NotificationProcessResult::InformTooBig { response: Some(early) }
+            if early.bytes == bytes && early.request_id == Some(42) && early.message_id == Some(71)
     ));
     let decoded = V3Message::decode(bytes, crate::DecodeConfig::DEFAULT)
         .unwrap()

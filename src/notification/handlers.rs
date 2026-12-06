@@ -2,9 +2,8 @@
 
 use super::{
     EncodedInformResponse, InformAckOutcome, InformAcknowledgementMode, InformResponse,
-    NotificationAcknowledgement, NotificationProcessResult, NotificationRole,
+    NotificationAcknowledgement, NotificationProcessResult, NotificationReply, NotificationRole,
     ProcessedNotification, ReceivedNotification, lifecycle::NotificationAdmission,
-    processor::NotificationOutcome,
 };
 use crate::error::{Error, Result, SafeError};
 use crate::transport::ReplyRoute;
@@ -13,27 +12,20 @@ use crate::v3::UsmFailure;
 impl NotificationRole {
     pub(super) async fn respond(
         &self,
-        outcome: NotificationOutcome,
+        result: NotificationProcessResult,
         route: ReplyRoute,
         info: crate::ReceivedMessageInfo,
         admission: &mut NotificationAdmission,
     ) -> Result<Option<ReceivedNotification>> {
-        let NotificationOutcome {
-            result,
-            request_id,
-            message_id,
-        } = outcome;
         match result {
             NotificationProcessResult::Rejected(_) => Ok(None),
             NotificationProcessResult::InformTooBig { response }
             | NotificationProcessResult::UnknownPduHandler { report: response } => {
-                self.send_protocol_reply(response, &route, info, request_id, message_id)
-                    .await;
+                self.send_protocol_reply(response, &route, info).await;
                 Ok(None)
             }
             NotificationProcessResult::UsmFailed { failure, report } => {
-                self.send_protocol_reply(report, &route, info, request_id, message_id)
-                    .await;
+                self.send_protocol_reply(report, &route, info).await;
                 match failure {
                     UsmFailure::WrongDigests
                     | UsmFailure::NotInTimeWindows
@@ -103,14 +95,16 @@ impl NotificationRole {
 
     async fn send_protocol_reply(
         &self,
-        response: Option<bytes::Bytes>,
+        response: Option<NotificationReply>,
         route: &ReplyRoute,
         info: crate::ReceivedMessageInfo,
-        request_id: Option<i32>,
-        message_id: Option<i32>,
     ) {
-        if let Some(response) = response
-            && let Err(error) = self.send_response(response, route).await
+        if let Some(NotificationReply {
+            bytes,
+            request_id,
+            message_id,
+        }) = response
+            && let Err(error) = self.send_response(bytes, route).await
         {
             tracing::debug!(target: "async_snmp::notification", stage = "reply_send", reason = %SafeError(&error), peer = %info.peer_addr(), transport = ?info.transport(), request_id, message_id, "notification reply failed");
         }
@@ -123,7 +117,7 @@ impl NotificationRole {
     ) -> Result<Option<ReceivedNotification>> {
         let (input, route) = message.into_processing()?;
         let info = input.info();
-        let result = self.inner.protocol.process_with_reply_ids(input)?;
+        let result = self.inner.protocol.process(input)?;
         self.respond(result, route, info, &mut NotificationAdmission::default())
             .await
     }

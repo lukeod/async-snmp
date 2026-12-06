@@ -691,10 +691,11 @@ pub use notification::{
     NotificationAdmissionError, NotificationAdmissionInfo, NotificationAdmissionPolicy,
     NotificationAdmissionResult, NotificationControl, NotificationPduClass,
     NotificationProcessResult, NotificationProcessor, NotificationProcessorBuilder,
-    NotificationReceiver, NotificationReceiverBuilder, NotificationRejection, NotificationRunner,
-    NotificationScope, NotificationStatus, NotificationVarbindValidation, NotificationWireIdentity,
-    PendingInformAck, PreparedNotificationReceiver, ProcessedNotification, ReceivedNotification,
-    RunningNotificationReceiver, V3NotificationWireIdentity, validate_notification_varbinds,
+    NotificationReceiver, NotificationReceiverBuilder, NotificationRejection, NotificationReply,
+    NotificationRunner, NotificationScope, NotificationStatus, NotificationVarbindValidation,
+    NotificationWireIdentity, PendingInformAck, PreparedNotificationReceiver,
+    ProcessedNotification, ReceivedNotification, RunningNotificationReceiver,
+    V3NotificationWireIdentity, validate_notification_varbinds,
 };
 pub use oid::Oid;
 pub use pdu::{

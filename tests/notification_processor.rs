@@ -285,9 +285,11 @@ fn inform_response_fits_before_delivery_on_udp_and_tcp() {
             panic!("expected oversized result: {result:?}");
         };
         assert_eq!(response.is_none(), suppressed);
-        if let Some(bytes) = response {
-            assert!(bytes.len() <= send);
-            let decoded = CommunityMessage::decode(bytes, async_snmp::DecodeConfig::DEFAULT)
+        if let Some(reply) = response {
+            assert_eq!(reply.request_id, Some(request.request_id()));
+            assert_eq!(reply.message_id, None);
+            assert!(reply.bytes.len() <= send);
+            let decoded = CommunityMessage::decode(reply.bytes, async_snmp::DecodeConfig::DEFAULT)
                 .unwrap()
                 .value;
             let pdu = decoded.pdu().standard().unwrap();
@@ -328,22 +330,24 @@ fn usm_failure_keeps_report_and_unclaimed_engine_uses_authoritative_core() {
         .admit_all_notifications()
         .build()
         .unwrap();
-    let local_wire = v3(
-        local.engine_id(),
-        "unknown",
-        inform(Version::V3, 0).into_raw(),
-        true,
-    );
-    let result = processor
+    let mut request = inform(Version::V3, 0);
+    request.set_request_id(0);
+    let local_wire = v3(local.engine_id(), "unknown", request.into_raw(), true);
+    let NotificationProcessResult::UsmFailed {
+        failure: UsmFailure::UnknownUserNames,
+        report: Some(report),
+    } = processor
         .process(input(local_wire.clone(), ProcessingLimits::UDP, false))
-        .unwrap();
-    assert!(matches!(
-        result,
-        NotificationProcessResult::UsmFailed {
-            failure: UsmFailure::UnknownUserNames,
-            report: Some(_)
-        }
-    ));
+        .unwrap()
+    else {
+        panic!("expected an unknown-user Report");
+    };
+    assert_eq!(report.request_id, Some(0));
+    assert_eq!(report.message_id, Some(71));
+    let decoded = V3Message::decode(report.bytes, DecodeConfig::DEFAULT)
+        .unwrap()
+        .value;
+    assert_eq!(decoded.pdu().unwrap().request_id(), 0);
     let before = local.usm_stats();
     assert!(
         local
@@ -402,7 +406,9 @@ fn selected_peer_routes_by_pdu_type_when_reportable_flag_disagrees() {
     else {
         panic!("expected a Report for the stale Inform");
     };
-    let report = V3Message::decode(report, DecodeConfig::DEFAULT)
+    assert_eq!(report.request_id, Some(-42));
+    assert_eq!(report.message_id, Some(71));
+    let report = V3Message::decode(report.bytes, DecodeConfig::DEFAULT)
         .unwrap()
         .value;
     assert_eq!(report.global_data().msg_id(), 71);
@@ -523,7 +529,9 @@ fn notification_dispatch_reports_missing_command_scope_and_accepts_wildcard_info
     else {
         panic!("expected MPD Report");
     };
-    let report = V3Message::decode(report, DecodeConfig::DEFAULT)
+    assert_eq!(report.request_id, Some(19));
+    assert_eq!(report.message_id, Some(71));
+    let report = V3Message::decode(report.bytes, DecodeConfig::DEFAULT)
         .unwrap()
         .value;
     let scoped = report.scoped_pdu().unwrap();
@@ -761,7 +769,7 @@ async fn caller_owned_udp_defers_two_auth_priv_informs_until_persistence() {
                 failure: UsmFailure::UnknownEngineIds | UsmFailure::NotInTimeWindows,
                 report: Some(report),
             } => {
-                socket.send_to(&report, peer).await.unwrap();
+                socket.send_to(&report.bytes, peer).await.unwrap();
             }
             NotificationProcessResult::Accepted(event) => {
                 assert_eq!(event.receive_info, info);

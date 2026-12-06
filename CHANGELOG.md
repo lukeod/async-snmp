@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `NotificationProcessResult::Rejected(reason)` now carry typed reasons.
   Transport observers distinguish a candidate rejection that keeps the
   exchange open from a terminal validator error.
+- Socketless notification Reports and early `tooBig` replies carry a
+  `NotificationReply`. Send its `bytes` on the original route. Its
+  `request_id` and `message_id` describe the incoming message when available.
 - Register retrieval handlers with `read_handler(prefix, handler)` and one
   whole-request writer with `set_handler(handler)` on either command builder.
   Implement `SetHandler` to validate ordered bindings and own the transaction
