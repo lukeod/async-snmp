@@ -267,22 +267,6 @@ mod tests {
     fn every_compatibility_flag_reports_an_individual_typed_anomaly() {
         let cases = [
             (
-                vec![0x02, 0x05, 1, 0, 0, 0, 0],
-                DecodeAnomaly::SignedIntegerTruncation {
-                    encoded_length: 5,
-                    original: 1_i64 << 32,
-                    canonical: 0,
-                },
-            ),
-            (
-                vec![0x42, 0x05, 1, 0, 0, 0, 0],
-                DecodeAnomaly::Unsigned32Truncation {
-                    encoded_length: 5,
-                    original: 1_u64 << 32,
-                    canonical: 0,
-                },
-            ),
-            (
                 vec![0x02, 3, 0, 0, 0x80],
                 DecodeAnomaly::RedundantIntegerSignOctets {
                     original_length: 3,
@@ -337,16 +321,7 @@ mod tests {
 
         for (value, expected) in cases {
             let encoded = compatibility_message(0xa2, &[0x02, 1, 0], &[0x02, 1, 0], &[value], &[]);
-            let mut config = DecodeConfig::DEFAULT;
-            if matches!(
-                expected,
-                DecodeAnomaly::SignedIntegerTruncation { .. }
-                    | DecodeAnomaly::Unsigned32Truncation { .. }
-            ) {
-                assert!(Message::decode(encoded.clone(), config).is_err());
-                config.truncate_numeric_values = true;
-            }
-            let outcome = Message::decode(encoded.clone(), config).unwrap();
+            let outcome = Message::decode(encoded.clone(), DecodeConfig::DEFAULT).unwrap();
             assert_eq!(outcome.anomalies, vec![expected]);
             assert!(Message::decode(encoded, DecodeConfig::STRICT).is_err());
         }
@@ -413,7 +388,6 @@ mod tests {
     fn multiple_anomalies_preserve_decode_order_and_strict_modes_reject() {
         let config = DecodeConfig {
             malformed_exception_payloads: true,
-            truncate_numeric_values: true,
             ..DecodeConfig::DEFAULT
         };
         let encoded = compatibility_message(
@@ -421,7 +395,7 @@ mod tests {
             &[0x02, 1, 0xff],
             &[0x02, 1, 0xfe],
             &[
-                vec![0x02, 0x05, 1, 0, 0, 0, 0],
+                vec![0x02, 2, 0, 9],
                 vec![0x46, 0],
                 vec![0x06, 0],
                 vec![0x04, 3, 0xaa],
@@ -433,10 +407,9 @@ mod tests {
         assert_eq!(
             outcome.anomalies,
             vec![
-                DecodeAnomaly::SignedIntegerTruncation {
-                    encoded_length: 5,
-                    original: 1_i64 << 32,
-                    canonical: 0,
+                DecodeAnomaly::RedundantIntegerSignOctets {
+                    original_length: 2,
+                    canonical_length: 1,
                 },
                 DecodeAnomaly::EmptyCounter64 {
                     original_length: 0,

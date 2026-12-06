@@ -16,14 +16,6 @@ struct CommunityPolicyTransport {
 }
 
 impl CommunityPolicyTransport {
-    fn new(send_canonical_fallback: bool) -> Self {
-        let mut reply_values = vec![tlv(0x02, &[1, 0, 0, 0, 9])];
-        if send_canonical_fallback {
-            reply_values.push(tlv(0x02, &[9]));
-        }
-        Self::with_values(reply_values)
-    }
-
     fn with_values(reply_values: Vec<Vec<u8>>) -> Self {
         Self {
             replies: Arc::new(Mutex::new(VecDeque::new())),
@@ -185,59 +177,42 @@ fn raw_v2c_trap(request_id: i32, extra_value: Vec<u8>) -> Bytes {
 }
 
 #[tokio::test]
-async fn community_clients_apply_default_strict_and_targeted_value_policies() {
+async fn community_clients_reject_numeric_overflow_under_all_policies() {
     let oid = Oid::from_slice(&[1, 3, 6, 1, 2, 1, 1, 1, 0]);
+    let mut targeted = DecodeConfig::STRICT;
+    targeted.redundant_integer_sign_octets = true;
     for auth in [Auth::v1("public"), Auth::v2c("public")] {
-        let default = ClientBuilder::new(auth.clone())
-            .retry(Retry::none())
-            .build_with_transport(CommunityPolicyTransport::new(true))
-            .unwrap();
-        assert!(
-            default
-                .get(&oid)
-                .await
-                .unwrap()
-                .metadata
-                .decode_anomalies()
-                .next()
-                .is_none()
-        );
-
-        let strict = ClientBuilder::new(auth.clone())
-            .decode_config(DecodeConfig::STRICT)
-            .retry(Retry::none())
-            .build_with_transport(CommunityPolicyTransport::new(true))
-            .unwrap();
-        assert!(
-            strict
-                .get(&oid)
-                .await
-                .unwrap()
-                .metadata
-                .decode_anomalies()
-                .next()
-                .is_none()
-        );
-
-        let mut targeted = DecodeConfig::STRICT;
-        targeted.truncate_numeric_values = true;
-        let targeted = ClientBuilder::new(auth)
-            .decode_config(targeted)
-            .retry(Retry::none())
-            .build_with_transport(CommunityPolicyTransport::new(false))
-            .unwrap();
-        assert!(matches!(
-            targeted
-                .get(&oid)
-                .await
-                .unwrap()
-                .metadata
-                .decode_anomalies()
-                .cloned()
-                .collect::<Vec<_>>()
-                .as_slice(),
-            [async_snmp::DecodeAnomaly::SignedIntegerTruncation { .. }]
-        ));
+        for config in [DecodeConfig::DEFAULT, DecodeConfig::STRICT, targeted] {
+            let transport = CommunityPolicyTransport::with_values(vec![
+                tlv(0x02, &[1, 0, 0, 0, 9]),
+                tlv(0x41, &[1, 0, 0, 0, 0]),
+                tlv(0x02, &[0, 11]),
+                tlv(0x02, &[23]),
+            ]);
+            let client = ClientBuilder::new(auth.clone())
+                .decode_config(config)
+                .retry(Retry::none())
+                .build_with_transport(transport)
+                .unwrap();
+            let response = client.get(&oid).await.unwrap();
+            if config.redundant_integer_sign_octets {
+                assert_eq!(response.varbinds[0].value, Value::Integer(11));
+                assert_eq!(
+                    response
+                        .metadata
+                        .decode_anomalies()
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                    [DecodeAnomaly::RedundantIntegerSignOctets {
+                        original_length: 2,
+                        canonical_length: 1,
+                    }]
+                );
+            } else {
+                assert_eq!(response.varbinds[0].value, Value::Integer(23));
+                assert!(response.metadata.decode_anomalies().next().is_none());
+            }
+        }
     }
 }
 
@@ -250,7 +225,10 @@ async fn community_client_applies_only_targeted_bounded_string_clamping() {
     let rejects_unselected = ClientBuilder::new(Auth::v2c("public"))
         .decode_config(targeted)
         .retry(Retry::none())
-        .build_with_transport(CommunityPolicyTransport::new(false))
+        .build_with_transport(CommunityPolicyTransport::with_values(vec![tlv(
+            0x02,
+            &[0, 9],
+        )]))
         .unwrap();
     assert!(rejects_unselected.get(&oid).await.is_err());
 

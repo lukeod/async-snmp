@@ -471,7 +471,8 @@
 //! ### Malformed BER and value normalization
 //!
 //! [`DecodeConfig::DEFAULT`] accepts the bounded deviations listed below and
-//! rejects numeric overflow and malformed exception payloads. Each accepted
+//! rejects malformed exception payloads. All profiles enforce the ASN.1
+//! ranges for INTEGER and Unsigned32 values. Each accepted
 //! deviation is returned as a typed [`DecodeAnomaly`] in
 //! [`message::DecodeOutcome::anomalies`] and emits a tracing warning with a
 //! stable `anomaly` field. [`DecodeConfig::STRICT`] disables the compatibility
@@ -480,7 +481,6 @@
 //! | `DecodeConfig` field | Default | Scope and boundary |
 //! |---|:---:|---|
 //! | `trailing_bytes` | on | Accept bytes after one fully consumed top-level message TLV. Both settings reject extra fields inside the declared envelope. |
-//! | `truncate_numeric_values` | **off** | Decode out-of-range generic INTEGER and Unsigned32 values into their public 32-bit representation. Protocol fields always enforce their ASN.1 ranges. |
 //! | `redundant_integer_sign_octets` | on | Accept redundant BER INTEGER sign extension with a diagnostic. |
 //! | `missing_unsigned_sign_octet` | on | Decode unsigned syntax with an omitted sign octet as an unsigned magnitude, with range checks and a diagnostic. |
 //! | `leading_zero_oid_groups` | on | Accept redundant leading zero groups in OID subidentifiers with a diagnostic. |

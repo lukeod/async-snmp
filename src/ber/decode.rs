@@ -298,67 +298,30 @@ impl<'a> Decoder<'a> {
     }
 
     /// Read a BER integer whose ASN.1 type constrains it to an `i32` range.
-    ///
-    /// Unlike [`Self::read_integer`], this checks the complete decoded value
-    /// before narrowing it. This prevents over-width encodings such as
-    /// `2^32` from aliasing an in-range value after truncation.
     pub(crate) fn read_bounded_integer(&mut self, minimum: i32, maximum: i32) -> Result<i32> {
-        self.read_bounded_integer_impl(minimum, maximum, true)
+        let len = self.expect_tag(tag::universal::INTEGER)?;
+        self.read_integer_in_range(len, minimum, maximum, true)
     }
 
     /// Inspect a bounded INTEGER without publishing provisional diagnostics.
     pub(crate) fn inspect_bounded_integer(&mut self, minimum: i32, maximum: i32) -> Result<i32> {
-        self.read_bounded_integer_impl(minimum, maximum, false)
+        let len = self.expect_tag(tag::universal::INTEGER)?;
+        self.read_integer_in_range(len, minimum, maximum, false)
     }
 
-    fn read_bounded_integer_impl(
+    /// Read integer value given the length.
+    pub fn read_integer_value(&mut self, len: usize) -> Result<i32> {
+        self.read_integer_in_range(len, i32::MIN, i32::MAX, true)
+    }
+
+    fn read_integer_in_range(
         &mut self,
+        len: usize,
         minimum: i32,
         maximum: i32,
         observe: bool,
     ) -> Result<i32> {
         debug_assert!(minimum <= maximum);
-
-        let len = self.expect_tag(tag::universal::INTEGER)?;
-        let value = self.read_signed_integer_value(len, observe)?;
-        if value < i64::from(minimum) || value > i64::from(maximum) {
-            tracing::trace!(target: "async_snmp::ber", { snmp.offset = %self.offset, minimum, maximum }, "integer outside constrained range");
-            return Err(self.malformed(DecodeErrorKind::IntegerOutOfRange {
-                value,
-                minimum,
-                maximum,
-            }));
-        }
-
-        Ok(value as i32)
-    }
-
-    /// Read integer value given the length.
-    pub fn read_integer_value(&mut self, len: usize) -> Result<i32> {
-        // ASN.1 protocol fields with narrower ranges must use
-        // `read_bounded_integer`, which always enforces the ASN.1 range.
-        let value = self.read_signed_integer_value(len, true)?;
-        if value < i64::from(i32::MIN) || value > i64::from(i32::MAX) {
-            if !self.config.truncate_numeric_values {
-                return Err(self.malformed(DecodeErrorKind::IntegerOutOfRange {
-                    value,
-                    minimum: i32::MIN,
-                    maximum: i32::MAX,
-                }));
-            }
-            tracing::warn!(target: "async_snmp::ber", anomaly = "numeric_truncation", numeric_type = "integer", encoded_length = len, "accepted out-of-range generic INTEGER");
-            self.record_anomaly(DecodeAnomaly::SignedIntegerTruncation {
-                encoded_length: len,
-                original: value,
-                canonical: value as i32,
-            });
-        }
-        Ok(value as i32)
-    }
-
-    /// Read the complete signed value of an INTEGER accepted by the generic
-    /// BER parser, without narrowing it to the public `i32` representation.
-    fn read_signed_integer_value(&mut self, len: usize, observe: bool) -> Result<i64> {
         if len == 0 {
             return Err(self.malformed(DecodeErrorKind::ZeroLengthInteger));
         }
@@ -376,7 +339,15 @@ impl<'a> Decoder<'a> {
             .iter()
             .fold(initial, |value, &byte| (value << 8) | i64::from(byte));
         self.check_integer_padding(len, width, observe)?;
-        Ok(value)
+        if value < i64::from(minimum) || value > i64::from(maximum) {
+            tracing::trace!(target: "async_snmp::ber", { snmp.offset = %self.offset, minimum, maximum }, "integer outside constrained range");
+            return Err(self.malformed(DecodeErrorKind::IntegerOutOfRange {
+                value,
+                minimum,
+                maximum,
+            }));
+        }
+        Ok(value as i32)
     }
 
     fn check_integer_padding(
@@ -433,29 +404,6 @@ impl<'a> Decoder<'a> {
 
     /// Read unsigned 32-bit integer value given length.
     pub fn read_unsigned32_value(&mut self, len: usize) -> Result<u32> {
-        let value = self.read_unsigned_integer_value(len, false)?;
-        if value > u64::from(u32::MAX) {
-            if !self.config.truncate_numeric_values {
-                return Err(self.malformed(DecodeErrorKind::UnsignedIntegerOutOfRange {
-                    value,
-                    minimum: 0,
-                    maximum: u32::MAX,
-                }));
-            }
-            tracing::warn!(target: "async_snmp::ber", anomaly = "numeric_truncation", numeric_type = "unsigned32", encoded_length = len, "accepted out-of-range generic Unsigned32");
-            self.record_anomaly(DecodeAnomaly::Unsigned32Truncation {
-                encoded_length: len,
-                original: value,
-                canonical: value as u32,
-            });
-        }
-
-        Ok(value as u32)
-    }
-
-    /// Read a protocol Unsigned32 value without applying generic-value
-    /// truncation compatibility.
-    pub(crate) fn read_bounded_unsigned32_value(&mut self, len: usize) -> Result<u32> {
         let value = self.read_unsigned_integer_value(len, false)?;
         if value > u64::from(u32::MAX) {
             return Err(self.malformed(DecodeErrorKind::UnsignedIntegerOutOfRange {
@@ -822,198 +770,155 @@ mod tests {
     }
 
     #[test]
-    fn test_integer_too_long_truncates() {
-        let config = DecodeConfig {
-            truncate_numeric_values: true,
-            ..DecodeConfig::DEFAULT
-        };
-        // With explicit truncation, the excess bits are discarded.
-        // 5 bytes: 0x0102030405 -> truncated to 0x02030405
-        let mut dec = Decoder::from_slice(&[0x02, 0x05, 0x01, 0x02, 0x03, 0x04, 0x05])
-            .with_decode_config(config);
-        assert_eq!(dec.read_integer().unwrap(), 0x02_03_04_05_i32);
+    fn signed_integer_overflow_preserves_value_and_bounds_under_both_profiles() {
+        let (log, _guard) = crate::util::capture_traces();
+        let values: &[(&[u8], i64)] = &[
+            (&[0x02, 5, 0, 0x80, 0, 0, 0], i64::from(i32::MAX) + 1),
+            (
+                &[0x02, 5, 0xff, 0x7f, 0xff, 0xff, 0xff],
+                i64::from(i32::MIN) - 1,
+            ),
+            (&[0x02, 5, 1, 0, 0, 0, 0], 4_294_967_296),
+            (&[0x02, 5, 0xff, 0, 0, 0, 0], -4_294_967_296),
+            (&[0x02, 8, 1, 2, 3, 4, 5, 6, 7, 8], 0x0102_0304_0506_0708),
+        ];
+        for config in [DecodeConfig::DEFAULT, DecodeConfig::STRICT] {
+            for &(encoded, value) in values {
+                let mut generic = Decoder::from_slice(encoded).with_decode_config(config);
+                let mut bounded = Decoder::from_slice(encoded).with_decode_config(config);
+                for (error, minimum) in [
+                    (generic.read_integer().unwrap_err(), i32::MIN),
+                    (bounded.read_bounded_integer(0, i32::MAX).unwrap_err(), 0),
+                ] {
+                    let Error::Decode(decode) = error.as_ref() else {
+                        panic!("expected decode error, got {error}");
+                    };
+                    assert_eq!(
+                        decode.kind,
+                        DecodeErrorKind::IntegerOutOfRange {
+                            value,
+                            minimum,
+                            maximum: i32::MAX
+                        }
+                    );
+                    assert!(!error.to_string().contains("4294967296"));
+                    assert!(!format!("{error:?}").contains("4294967296"));
+                    assert!(!decode.to_string().contains("4294967296"));
+                }
+            }
 
-        // 8 bytes: last 4 bytes kept
-        let mut dec =
-            Decoder::from_slice(&[0x02, 0x08, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08])
-                .with_decode_config(config);
-        assert_eq!(dec.read_integer().unwrap(), 0x05_06_07_08_i32);
+            let encoded = [0x02, 9, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+            let mut too_wide = Decoder::from_slice(&encoded).with_decode_config(config);
+            assert!(matches!(
+                *too_wide.read_integer().unwrap_err(),
+                Error::Decode(DecodeError {
+                    kind: DecodeErrorKind::IntegerTooLong { length: 9 },
+                    ..
+                })
+            ));
 
-        // 9 bytes is rejected (exceeds net-snmp's sizeof(long)=8 limit)
-        let mut dec = Decoder::from_slice(&[
-            0x02, 0x09, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09,
-        ]);
-        assert!(
-            dec.read_integer().is_err(),
-            "9-byte integer must be rejected"
-        );
+            let mut lower_bound = Decoder::from_slice(&[0x02, 1, 0]).with_decode_config(config);
+            let mut upper_bound =
+                Decoder::from_slice(&[0x02, 4, 0x7f, 0xff, 0xff, 0xff]).with_decode_config(config);
+            assert_eq!(lower_bound.read_bounded_integer(0, i32::MAX).unwrap(), 0);
+            assert_eq!(
+                upper_bound.read_bounded_integer(0, i32::MAX).unwrap(),
+                i32::MAX
+            );
+        }
+        let output = std::fs::read_to_string(log.path()).unwrap();
+        assert!(output.lines().any(
+            |line| line.contains("TRACE") && line.contains("integer outside constrained range")
+        ));
+        assert!(!output.contains("4294967296"));
     }
 
     #[test]
-    fn bounded_integer_rejects_values_that_generic_decode_truncates() {
+    fn unsigned32_overflow_preserves_magnitude_and_bounds_under_both_profiles() {
         let (log, _guard) = crate::util::capture_traces();
-        const TWO_TO_32: &[u8] = &[0x02, 0x05, 0x01, 0x00, 0x00, 0x00, 0x00];
-        const NEGATIVE_TWO_TO_32: &[u8] = &[0x02, 0x05, 0xFF, 0x00, 0x00, 0x00, 0x00];
-        let config = DecodeConfig {
-            truncate_numeric_values: true,
-            ..DecodeConfig::DEFAULT
-        };
+        let values: &[(&[u8], u64)] = &[
+            (&[1, 0, 0, 0, 0], 4_294_967_296),
+            (&[1, 2, 3, 4, 5, 6], 0x0102_0304_0506),
+            (
+                &[0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+                u64::MAX,
+            ),
+        ];
+        for config in [DecodeConfig::DEFAULT, DecodeConfig::STRICT] {
+            for &(content, value) in values {
+                for tag in [
+                    tag::application::COUNTER32,
+                    tag::application::GAUGE32,
+                    tag::application::TIMETICKS,
+                    tag::application::UINTEGER32,
+                ] {
+                    let mut encoded = vec![tag, u8::try_from(content.len()).unwrap()];
+                    encoded.extend_from_slice(content);
+                    let mut decoder = Decoder::from_slice(&encoded).with_decode_config(config);
+                    let error = crate::Value::decode(&mut decoder).unwrap_err();
+                    let Error::Decode(decode) = error.as_ref() else {
+                        panic!("expected decode error, got {error}");
+                    };
+                    assert_eq!(
+                        decode.kind,
+                        DecodeErrorKind::UnsignedIntegerOutOfRange {
+                            value,
+                            minimum: 0,
+                            maximum: u32::MAX
+                        }
+                    );
+                    let magnitude = value.to_string();
+                    assert!(!error.to_string().contains(&magnitude));
+                    assert!(!format!("{error:?}").contains(&magnitude));
+                }
+            }
+        }
 
-        let mut generic = Decoder::from_slice(TWO_TO_32).with_decode_config(config);
-        assert_eq!(generic.read_integer().unwrap(), 0);
-        let mut bounded = Decoder::from_slice(TWO_TO_32).with_decode_config(config);
-        let error = bounded.read_bounded_integer(0, i32::MAX).unwrap_err();
-        assert!(!error.to_string().contains("4294967296"));
-        assert!(!format!("{error:?}").contains("4294967296"));
-        let crate::Error::Decode(decode) = error.as_ref() else {
-            panic!("expected decode error")
-        };
-        assert!(!decode.to_string().contains("4294967296"));
+        let mut compatible = Decoder::from_slice(&[0xff; 8]);
         assert!(matches!(
-            *error,
-            crate::Error::Decode(crate::DecodeError {
-                kind: DecodeErrorKind::IntegerOutOfRange {
-                    value: 4_294_967_296,
+            *compatible.read_unsigned32_value(8).unwrap_err(),
+            Error::Decode(DecodeError {
+                kind: DecodeErrorKind::UnsignedIntegerOutOfRange {
+                    value: u64::MAX,
                     ..
                 },
                 ..
             })
         ));
-
-        let mut generic = Decoder::from_slice(NEGATIVE_TWO_TO_32).with_decode_config(config);
-        assert_eq!(generic.read_integer().unwrap(), 0);
-        let mut bounded = Decoder::from_slice(NEGATIVE_TWO_TO_32).with_decode_config(config);
-        assert!(bounded.read_bounded_integer(0, i32::MAX).is_err());
-
-        let mut lower_bound = Decoder::from_slice(&[0x02, 0x01, 0x00]);
-        assert_eq!(lower_bound.read_bounded_integer(0, i32::MAX).unwrap(), 0);
-        let mut upper_bound = Decoder::from_slice(&[0x02, 0x04, 0x7F, 0xFF, 0xFF, 0xFF]);
-        assert_eq!(
-            upper_bound.read_bounded_integer(0, i32::MAX).unwrap(),
-            i32::MAX
-        );
-
-        let mut generic_unsigned =
-            Decoder::from_slice(&[0x01, 0x00, 0x00, 0x00, 0x00]).with_decode_config(config);
-        assert_eq!(generic_unsigned.read_unsigned32_value(5).unwrap(), 0);
-        let mut bounded_unsigned =
-            Decoder::from_slice(&[0x01, 0x00, 0x00, 0x00, 0x00]).with_decode_config(config);
-        assert!(bounded_unsigned.read_bounded_unsigned32_value(5).is_err());
         let output = std::fs::read_to_string(log.path()).unwrap();
-        assert!(output.lines().any(
-            |line| line.contains("TRACE") && line.contains("integer outside constrained range")
-        ));
-        assert!(
-            output
-                .lines()
-                .any(|line| line.contains("WARN") && line.contains("numeric_truncation"))
-        );
-        assert!(!output.contains("4294967296"));
-    }
-
-    #[test]
-    fn test_unsigned32_too_long_truncates() {
-        let config = DecodeConfig {
-            truncate_numeric_values: true,
-            ..DecodeConfig::DEFAULT
-        };
-        // Opt-in truncation applies after decoding the full unsigned magnitude.
-        // 6 bytes: 0x010203040506 -> truncated to 0x03040506
-        let mut dec = Decoder::from_slice(&[0x42, 0x06, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06])
-            .with_decode_config(config);
-        assert_eq!(dec.read_unsigned32(0x42).unwrap(), 0x03_04_05_06_u32);
-
-        // 9 bytes with leading zero: accepted, value fits in u32
-        let mut dec = Decoder::from_slice(&[
-            0x42, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
-        ]);
-        assert_eq!(dec.read_unsigned32(0x42).unwrap(), u32::MAX);
-
-        // A magnitude wider than u64 is rejected even with truncation enabled.
-        let mut dec = Decoder::from_slice(&[
-            0x42, 0x0A, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09,
-        ]);
-        assert!(
-            dec.read_unsigned32(0x42).is_err(),
-            "unsigned input outside u64 must be rejected"
-        );
+        assert!(output.contains("missing_unsigned_sign_octet"));
+        for &(_, value) in values {
+            assert!(!output.contains(&value.to_string()));
+        }
     }
 
     #[test]
     fn compatibility_policy_controls_zero_length_counter64() {
-        let mut compatible = Decoder::from_slice(&[0x46, 0x00]);
-        assert_eq!(compatible.read_integer64(0x46).unwrap(), 0);
-
-        let config = DecodeConfig {
-            empty_counter64_as_zero: false,
-            ..DecodeConfig::DEFAULT
-        };
-        let mut strict = Decoder::from_slice(&[0x46, 0x00]).with_decode_config(config);
-        assert!(strict.read_integer64(0x46).is_err());
-    }
-
-    #[test]
-    fn compatibility_policy_controls_numeric_truncation() {
-        let signed = [0x02, 0x05, 0x01, 0x00, 0x00, 0x00, 0x00];
-        let unsigned = [0x42, 0x05, 0x01, 0x00, 0x00, 0x00, 0x00];
-        assert!(Decoder::from_slice(&signed).read_integer().is_err());
-        assert!(
-            Decoder::from_slice(&unsigned)
-                .read_unsigned32(0x42)
-                .is_err()
-        );
-
-        let truncation = DecodeConfig {
-            truncate_numeric_values: true,
+        let targeted = DecodeConfig {
+            empty_counter64_as_zero: true,
             ..DecodeConfig::STRICT
         };
-        let read_signed = |bytes| {
-            Decoder::from_slice(bytes)
-                .with_decode_config(truncation)
-                .read_integer()
-        };
-        let read_unsigned = |bytes| {
-            Decoder::from_slice(bytes)
-                .with_decode_config(truncation)
-                .read_unsigned32(0x42)
-        };
-        assert_eq!(read_signed(&signed).unwrap(), 0);
-        assert_eq!(read_unsigned(&unsigned).unwrap(), 0);
-        assert!(read_unsigned(&[0x42, 1, 0xff]).is_err());
-        assert!(read_signed(&[0x02, 2, 0, 1]).is_err());
-    }
+        for config in [DecodeConfig::DEFAULT, targeted] {
+            let anomalies = RefCell::new(Vec::new());
+            let mut compatible = Decoder::from_slice(&[0x46, 0x00])
+                .with_decode_config(config)
+                .with_anomaly_sink(&anomalies);
+            assert_eq!(compatible.read_integer64(0x46).unwrap(), 0);
+            assert_eq!(
+                anomalies.into_inner(),
+                vec![DecodeAnomaly::EmptyCounter64 {
+                    original_length: 0,
+                    canonical: 0
+                }]
+            );
+        }
 
-    #[test]
-    fn unsigned32_range_error_preserves_u64_max_and_u32_bounds() {
-        let encoded = [0x42, 0x08, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
-        let config = DecodeConfig {
-            truncate_numeric_values: false,
-            ..DecodeConfig::DEFAULT
-        };
-        let mut decoder = Decoder::from_slice(&encoded).with_decode_config(config);
-        let error = decoder.read_unsigned32(0x42).unwrap_err();
+        let mut strict =
+            Decoder::from_slice(&[0x46, 0x00]).with_decode_config(DecodeConfig::STRICT);
         assert!(matches!(
-            error.as_ref(),
+            *strict.read_integer64(0x46).unwrap_err(),
             Error::Decode(DecodeError {
-                kind: DecodeErrorKind::UnsignedIntegerOutOfRange {
-                    value: u64::MAX,
-                    minimum: 0,
-                    maximum: u32::MAX,
-                },
-                ..
-            })
-        ));
-
-        let mut bounded = Decoder::from_slice(&encoded[2..]);
-        let error = bounded.read_bounded_unsigned32_value(8).unwrap_err();
-        assert!(matches!(
-            error.as_ref(),
-            Error::Decode(DecodeError {
-                kind: DecodeErrorKind::UnsignedIntegerOutOfRange {
-                    value: u64::MAX,
-                    minimum: 0,
-                    maximum: u32::MAX,
-                },
+                kind: DecodeErrorKind::ZeroLengthInteger,
                 ..
             })
         ));

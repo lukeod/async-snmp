@@ -521,27 +521,25 @@ async fn v3_value_policy_is_applied_to_plaintext_and_decrypted_scoped_pdus(
 ) {
     let engine = engine_for(level);
     let response_engine = engine.clone();
-    let accept_malformed = config.truncate_numeric_values;
     let peer = ScriptedV3Peer::udp(
         engine.clone(),
         vec![
             discovery_step(engine),
             ScriptStep::replies(move |request| {
-                let oid = request.scoped_pdu.as_ref().unwrap().pdu.varbinds()[0]
-                    .oid
-                    .clone();
-                let malformed = V3ReplyBuilder::response_to(request, &response_engine)
-                    .varbinds(vec![VarBind::new(oid.clone(), Value::Integer(9))])
-                    .first_integer_value_content(Bytes::from_static(&[1, 0, 0, 0, 9]))
-                    .build()?;
-                if accept_malformed {
-                    Ok(vec![malformed])
-                } else {
-                    let canonical = V3ReplyBuilder::response_to(request, &response_engine)
-                        .varbinds(vec![VarBind::new(oid, Value::Integer(9))])
-                        .build()?;
-                    Ok(vec![malformed, canonical])
-                }
+                let oid = &request.scoped_pdu.as_ref().unwrap().pdu.varbinds()[0].oid;
+                let response = |value| {
+                    V3ReplyBuilder::response_to(request, &response_engine)
+                        .varbinds(vec![VarBind::new(oid.clone(), Value::Integer(value))])
+                };
+                Ok(vec![
+                    response(9)
+                        .first_integer_value_content(Bytes::from_static(&[1, 0, 0, 0, 9]))
+                        .build()?,
+                    response(11)
+                        .first_integer_value_content(Bytes::from_static(&[0, 11]))
+                        .build()?,
+                    response(23).build()?,
+                ])
             }),
         ],
     )
@@ -555,40 +553,34 @@ async fn v3_value_policy_is_applied_to_plaintext_and_decrypted_scoped_pdus(
         .unwrap();
     let response = client.get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)).await.unwrap();
     peer.finish().await.unwrap();
-    if accept_malformed {
-        assert!(matches!(
+
+    if config.redundant_integer_sign_octets {
+        assert_eq!(response.varbinds[0].value, Value::Integer(11));
+        assert_eq!(
             response
                 .metadata
                 .decode_anomalies()
                 .cloned()
-                .collect::<Vec<_>>()
-                .as_slice(),
-            [async_snmp::DecodeAnomaly::SignedIntegerTruncation {
-                encoded_length: 5,
-                ..
+                .collect::<Vec<_>>(),
+            [async_snmp::DecodeAnomaly::RedundantIntegerSignOctets {
+                original_length: 2,
+                canonical_length: 1,
             }]
-        ));
+        );
     } else {
+        assert_eq!(response.varbinds[0].value, Value::Integer(23));
         assert!(response.metadata.decode_anomalies().next().is_none());
     }
 }
 
 #[tokio::test]
-async fn v3_client_supports_strict_and_targeted_value_policy_for_plaintext_and_authpriv() {
+async fn v3_client_rejects_integer_overflow_in_plaintext_and_authpriv() {
     let mut targeted = DecodeConfig::STRICT;
-    targeted.truncate_numeric_values = true;
+    targeted.redundant_integer_sign_octets = true;
     for level in [SecurityLevel::NoAuthNoPriv, SecurityLevel::AuthPriv] {
-        v3_value_policy_is_applied_to_plaintext_and_decrypted_scoped_pdus(
-            level,
-            DecodeConfig::DEFAULT,
-        )
-        .await;
-        v3_value_policy_is_applied_to_plaintext_and_decrypted_scoped_pdus(level, targeted).await;
-        v3_value_policy_is_applied_to_plaintext_and_decrypted_scoped_pdus(
-            level,
-            DecodeConfig::STRICT,
-        )
-        .await;
+        for config in [DecodeConfig::DEFAULT, DecodeConfig::STRICT, targeted] {
+            v3_value_policy_is_applied_to_plaintext_and_decrypted_scoped_pdus(level, config).await;
+        }
     }
 }
 

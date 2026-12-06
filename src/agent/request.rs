@@ -779,63 +779,84 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn community_agent_supports_strict_and_targeted_value_policy() {
-        let source = "127.0.0.1:9999".parse().unwrap();
-        for version in [Version::V1, Version::V2c] {
-            let strict_callbacks = Arc::new(CallbackCounts::default());
-            let (strict, _runner, _) = Agent::builder()
-                .bind("127.0.0.1:0")
-                .community(b"public")
-                .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), strict_callbacks.clone())
-                .set_handler(strict_callbacks.clone())
-                .allow_all_access()
-                .decode_config(crate::DecodeConfig::STRICT)
-                .prepare()
-                .await
-                .unwrap()
-                .into_parts();
-            let request = community_set_with_integer_content(version, &[1, 0, 0, 0, 9]);
-            let result = match version {
-                Version::V1 => strict.processor().handle_v1(request, source).await,
-                Version::V2c => strict.processor().handle_v2c(request, source).await,
-                Version::V3 => unreachable!(),
-            };
-            assert!(result.is_err());
-            assert_eq!(strict_callbacks.set_calls.load(Ordering::Relaxed), 0);
+    async fn community_agent_rejects_integer_overflow_before_set() {
+        use crate::error::internal::DecodeErrorKind;
+        use crate::{DecodeAnomaly, DecodeConfig};
 
-            let mut targeted = crate::DecodeConfig::STRICT;
-            targeted.truncate_numeric_values = true;
-            let callbacks = Arc::new(CallbackCounts::default());
-            let (agent, _runner, _) = Agent::builder()
-                .bind("127.0.0.1:0")
-                .community(b"public")
-                .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), callbacks.clone())
-                .set_handler(callbacks.clone())
-                .allow_all_access()
-                .decode_config(targeted)
-                .prepare()
-                .await
-                .unwrap()
-                .into_parts();
-            let request = community_set_with_integer_content(version, &[1, 0, 0, 0, 9]);
-            let response = match version {
-                Version::V1 => agent.processor().handle_v1(request, source).await,
-                Version::V2c => agent.processor().handle_v2c(request, source).await,
-                Version::V3 => unreachable!(),
+        let source = "127.0.0.1:9999".parse().unwrap();
+        let targeted = DecodeConfig {
+            redundant_integer_sign_octets: true,
+            ..DecodeConfig::STRICT
+        };
+        for version in [Version::V1, Version::V2c] {
+            for config in [DecodeConfig::DEFAULT, DecodeConfig::STRICT, targeted] {
+                let callbacks = Arc::new(CallbackCounts::default());
+                let (agent, _runner, _) = Agent::builder()
+                    .bind("127.0.0.1:0")
+                    .community(b"public")
+                    .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), callbacks.clone())
+                    .set_handler(callbacks.clone())
+                    .allow_all_access()
+                    .decode_config(config)
+                    .prepare()
+                    .await
+                    .unwrap()
+                    .into_parts();
+                let process = |content: &[u8]| {
+                    let request = community_set_with_integer_content(version, content);
+                    let processor = agent.processor();
+                    async move {
+                        match version {
+                            Version::V1 => processor.handle_v1(request, source).await,
+                            Version::V2c => processor.handle_v2c(request, source).await,
+                            Version::V3 => unreachable!(),
+                        }
+                    }
+                };
+
+                let error = process(&[1, 0, 0, 0, 9]).await.unwrap_err();
+                assert!(matches!(
+                    error.as_ref(),
+                    Error::Decode(crate::DecodeError {
+                        kind: DecodeErrorKind::IntegerOutOfRange {
+                            value: 4_294_967_305,
+                            ..
+                        },
+                        ..
+                    })
+                ));
+                assert_eq!(callbacks.set_calls.load(Ordering::Relaxed), 0);
+
+                let padded = process(&[0, 9]).await;
+                if config.redundant_integer_sign_octets {
+                    assert!(padded.unwrap().is_some());
+                    assert_eq!(callbacks.set_calls.load(Ordering::Relaxed), 1);
+                    assert_eq!(callbacks.commit_set.load(Ordering::Relaxed), 1);
+                    assert_observed_bindings(
+                        &callbacks.received_bindings,
+                        &[VarBind::new(
+                            oid!(1, 3, 6, 1, 4, 1, 99999, 1, 0),
+                            Value::Integer(9),
+                        )],
+                    );
+                    assert_eq!(
+                        *callbacks.decode_anomalies.lock().unwrap(),
+                        [vec![DecodeAnomaly::RedundantIntegerSignOctets {
+                            original_length: 2,
+                            canonical_length: 1,
+                        }]]
+                    );
+                } else {
+                    assert!(matches!(
+                        padded,
+                        Err(error) if matches!(error.as_ref(), Error::Decode(crate::DecodeError {
+                            kind: DecodeErrorKind::RedundantIntegerSignOctets,
+                            ..
+                        }))
+                    ));
+                    assert_eq!(callbacks.set_calls.load(Ordering::Relaxed), 0);
+                }
             }
-            .unwrap();
-            assert!(response.is_some());
-            assert_eq!(callbacks.set_calls.load(Ordering::Relaxed), 1);
-            assert_eq!(callbacks.commit_set.load(Ordering::Relaxed), 1);
-            assert!(matches!(
-                callbacks.decode_anomalies.lock().unwrap().as_slice(),
-                [anomalies]
-                    if matches!(anomalies.as_slice(), [crate::DecodeAnomaly::SignedIntegerTruncation {
-                        encoded_length: 5,
-                        original: 4_294_967_305,
-                        canonical: 9,
-                    }])
-            ));
         }
     }
 

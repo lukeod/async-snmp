@@ -46,24 +46,6 @@ pub enum GetBulkField {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DecodeAnomaly {
-    /// An out-of-range generic INTEGER was narrowed to `i32`.
-    SignedIntegerTruncation {
-        /// BER content length.
-        encoded_length: usize,
-        /// Complete decoded wire value.
-        original: i64,
-        /// Public canonical representation.
-        canonical: i32,
-    },
-    /// An out-of-range generic Unsigned32 was narrowed to `u32`.
-    Unsigned32Truncation {
-        /// BER content length.
-        encoded_length: usize,
-        /// Complete decoded wire value.
-        original: u64,
-        /// Public canonical representation.
-        canonical: u32,
-    },
     /// Redundant sign-extension octets were removed from a BER INTEGER.
     RedundantIntegerSignOctets {
         /// Wire content length.
@@ -164,8 +146,9 @@ impl DecodeAnomaly {
 
 /// Configuration for bounded, unambiguous receive compatibility.
 ///
-/// [`Default`] accepts value-preserving numeric BER deviations. Numeric overflow
-/// and exception values with non-empty payloads are rejected by default.
+/// [`Default`] accepts value-preserving numeric BER deviations. Numeric
+/// overflow is always rejected. Exception values with non-empty payloads are
+/// rejected by default.
 /// Every accepted deviation emits a warning with a stable `anomaly` field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -173,9 +156,6 @@ pub struct DecodeConfig {
     /// Accept bytes after one fully consumed top-level SNMP message TLV.
     /// Default: enabled.
     pub trailing_bytes: bool,
-    /// Truncate generic INTEGER and Unsigned32 values that exceed their public
-    /// 32-bit representation (net-snmp-compatible). Default: disabled.
-    pub truncate_numeric_values: bool,
     /// Accept redundant BER INTEGER sign-extension octets. Default: enabled.
     pub redundant_integer_sign_octets: bool,
     /// Read unsigned syntax with an omitted sign octet as an unsigned
@@ -204,7 +184,6 @@ impl DecodeConfig {
     /// Disable every receive compatibility behavior.
     pub const STRICT: Self = Self {
         trailing_bytes: false,
-        truncate_numeric_values: false,
         redundant_integer_sign_octets: false,
         missing_unsigned_sign_octet: false,
         leading_zero_oid_groups: false,
@@ -219,7 +198,6 @@ impl DecodeConfig {
     /// exception payloads rejected.
     pub const DEFAULT: Self = Self {
         trailing_bytes: true,
-        truncate_numeric_values: false,
         redundant_integer_sign_octets: true,
         missing_unsigned_sign_octet: true,
         leading_zero_oid_groups: true,
@@ -245,7 +223,6 @@ mod tests {
     fn decode_config_defaults_are_explicit() {
         let config = DecodeConfig::default();
         assert!(config.trailing_bytes);
-        assert!(!config.truncate_numeric_values);
         assert!(config.redundant_integer_sign_octets);
         assert!(config.missing_unsigned_sign_octet);
         assert!(config.leading_zero_oid_groups);

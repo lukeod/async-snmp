@@ -941,10 +941,9 @@ mod tests {
 
     #[test]
     fn staged_plaintext_and_authpriv_anomaly_order_places_top_level_suffix_last() {
-        let outer_field = crate::DecodeAnomaly::SignedIntegerTruncation {
-            encoded_length: 5,
-            original: i32::MAX as i64 + 1,
-            canonical: i32::MIN,
+        let outer_field = crate::DecodeAnomaly::RedundantIntegerSignOctets {
+            original_length: 2,
+            canonical_length: 1,
         };
         let inner_field = crate::DecodeAnomaly::EmptyCounter64 {
             original_length: 0,

@@ -5241,20 +5241,19 @@ mod tests {
             .unwrap()
     }
 
-    fn push_malformed_integer_varbind(buf: &mut crate::ber::EncodeBuf) -> crate::Result<()> {
-        buf.push_sequence(|buf| {
-            buf.push_bytes(&[0x02, 0x05, 1, 0, 0, 0, 9]);
-            buf.push_oid(&oid!(1, 3, 6, 1, 4, 1, 9999, 1, 0))
-        })
-    }
-
-    fn build_notification_with_malformed_integer(version: crate::Version) -> Bytes {
+    fn build_notification_with_integer_tlv(version: crate::Version, integer: &[u8]) -> Bytes {
+        let push_integer_varbind = |buf: &mut crate::ber::EncodeBuf| {
+            buf.push_sequence(|buf| {
+                buf.push_bytes(integer);
+                buf.push_oid(&oid!(1, 3, 6, 1, 4, 1, 9999, 1, 0))
+            })
+        };
         let mut buf = crate::ber::EncodeBuf::new();
         buf.push_sequence(|buf| {
             match version {
                 crate::Version::V1 => {
                     buf.push_constructed(crate::ber::tag::pdu::TRAP_V1, |buf| {
-                        buf.push_sequence(push_malformed_integer_varbind)?;
+                        buf.push_sequence(push_integer_varbind)?;
                         buf.push_unsigned32(crate::ber::tag::application::TIMETICKS, 123);
                         buf.push_integer(0);
                         buf.push_integer(0);
@@ -5265,7 +5264,7 @@ mod tests {
                 crate::Version::V2c => {
                     buf.push_constructed(crate::ber::tag::pdu::TRAP_V2, |buf| {
                         buf.push_sequence(|buf| {
-                            push_malformed_integer_varbind(buf)?;
+                            push_integer_varbind(buf)?;
                             crate::VarBind::new(
                                 oids::snmp_trap_oid(),
                                 crate::Value::ObjectIdentifier(oids::cold_start()),
@@ -5406,46 +5405,68 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn community_receiver_supports_strict_and_targeted_value_policy() {
-        let source = "127.0.0.1:9999".parse().unwrap();
-        for version in [crate::Version::V1, crate::Version::V2c] {
-            let strict = NotificationReceiver::builder()
-                .bind("127.0.0.1:0")
-                .decode_config(crate::DecodeConfig::STRICT)
-                .spawn()
-                .await
-                .unwrap();
-            let packet = build_notification_with_malformed_integer(version);
-            let result = match version {
-                crate::Version::V1 => strict.handle_v1(packet, source).await,
-                crate::Version::V2c => strict.handle_v2c(packet, source).await,
-                crate::Version::V3 => unreachable!(),
-            };
-            assert!(result.is_err());
+    async fn community_receiver_rejects_integer_overflow_under_all_policies() {
+        use crate::error::internal::DecodeErrorKind;
+        use crate::{DecodeAnomaly, DecodeConfig, Value};
 
-            let mut targeted = crate::DecodeConfig::STRICT;
-            targeted.truncate_numeric_values = true;
-            let receiver = NotificationReceiver::builder()
-                .bind("127.0.0.1:0")
-                .decode_config(targeted)
-                .spawn()
-                .await
-                .unwrap();
-            let packet = build_notification_with_malformed_integer(version);
-            let notification = match version {
-                crate::Version::V1 => receiver.handle_v1(packet, source).await,
-                crate::Version::V2c => receiver.handle_v2c(packet, source).await,
-                crate::Version::V3 => unreachable!(),
+        let source = "127.0.0.1:9999".parse().unwrap();
+        let targeted = DecodeConfig {
+            redundant_integer_sign_octets: true,
+            ..DecodeConfig::STRICT
+        };
+        for version in [crate::Version::V1, crate::Version::V2c] {
+            for config in [DecodeConfig::DEFAULT, DecodeConfig::STRICT, targeted] {
+                let mut receiver = NotificationReceiver::builder()
+                    .bind("127.0.0.1:0")
+                    .decode_config(config)
+                    .spawn()
+                    .await
+                    .unwrap();
+                let process = |integer: &[u8]| {
+                    let packet = build_notification_with_integer_tlv(version, integer);
+                    let receiver = &receiver;
+                    async move {
+                        match version {
+                            crate::Version::V1 => receiver.handle_v1(packet, source).await,
+                            crate::Version::V2c => receiver.handle_v2c(packet, source).await,
+                            crate::Version::V3 => unreachable!(),
+                        }
+                    }
+                };
+                let result = process(&[0x02, 5, 1, 0, 0, 0, 9]).await;
+                assert!(matches!(
+                    result,
+                    Err(error) if matches!(error.as_ref(), Error::Decode(crate::DecodeError {
+                        kind: DecodeErrorKind::IntegerOutOfRange { value: 4_294_967_305, .. },
+                        ..
+                    }))
+                ));
+
+                let result = process(&[0x02, 2, 0, 9]).await;
+                if config.redundant_integer_sign_octets {
+                    let notification = result.unwrap().unwrap().notification;
+                    assert_eq!(
+                        notification.varbinds().last().unwrap().value,
+                        Value::Integer(9)
+                    );
+                    assert_eq!(
+                        notification.decode_anomalies(),
+                        &[DecodeAnomaly::RedundantIntegerSignOctets {
+                            original_length: 2,
+                            canonical_length: 1,
+                        }]
+                    );
+                } else {
+                    assert!(matches!(
+                        result,
+                        Err(error) if matches!(error.as_ref(), Error::Decode(crate::DecodeError {
+                            kind: DecodeErrorKind::RedundantIntegerSignOctets,
+                            ..
+                        }))
+                    ));
+                }
+                receiver.shutdown().await.unwrap();
             }
-            .unwrap()
-            .unwrap();
-            assert!(matches!(
-                notification.notification.decode_anomalies(),
-                [crate::DecodeAnomaly::SignedIntegerTruncation {
-                    encoded_length: 5,
-                    ..
-                }]
-            ));
         }
     }
 

@@ -1008,22 +1008,25 @@ mod permissive_parsing {
 }
 
 // =============================================================================
-// Integer Overflow/Truncation Tests
+// Integer Overflow Tests
 // =============================================================================
 
 mod integer_overflow {
     use super::*;
 
     #[test]
-    fn out_of_range_integer_truncation_requires_opt_in() {
+    fn overlong_integer_value_is_rejected() {
         let encoded = [0x02, 0x05, 0x01, 0x02, 0x03, 0x04, 0x05];
-        let mut default = Decoder::from_slice(&encoded);
-        assert!(default.read_integer().is_err());
-
-        let mut config = async_snmp::DecodeConfig::DEFAULT;
-        config.truncate_numeric_values = true;
-        let mut compatible = Decoder::from_slice(&encoded).with_decode_config(config);
-        assert_eq!(compatible.read_integer().unwrap(), 0x02_03_04_05_i32);
+        for config in [
+            async_snmp::DecodeConfig::DEFAULT,
+            async_snmp::DecodeConfig::STRICT,
+        ] {
+            let mut decoder = Decoder::from_slice(&encoded).with_decode_config(config);
+            assert!(matches!(
+                *decoder.read_integer().unwrap_err(),
+                async_snmp::Error::Decode(_)
+            ));
+        }
     }
 
     #[test]

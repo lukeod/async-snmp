@@ -2104,7 +2104,7 @@ impl TrapV1Pdu {
             ));
         }
         let ts_len = pdu.read_length()?;
-        let time_stamp = pdu.read_bounded_unsigned32_value(ts_len)?;
+        let time_stamp = pdu.read_unsigned32_value(ts_len)?;
 
         // variable-bindings
         let varbinds = decode_varbind_list(&mut pdu)?;
@@ -2956,16 +2956,20 @@ mod tests {
         let mut strict = Decoder::new(abbreviated).with_decode_config(crate::DecodeConfig::STRICT);
         assert!(TrapV1Pdu::decode(&mut strict).is_err());
 
-        let mut truncate = crate::DecodeConfig::DEFAULT;
-        truncate.truncate_numeric_values = true;
-        let mut overflow = Decoder::new(encode(&[1, 0, 0, 0, 0])).with_decode_config(truncate);
-        assert!(matches!(
-            *TrapV1Pdu::decode(&mut overflow).unwrap_err(),
-            Error::Decode(crate::DecodeError {
-                kind: DecodeErrorKind::UnsignedIntegerOutOfRange { .. },
-                ..
-            })
-        ));
+        for config in [crate::DecodeConfig::DEFAULT, crate::DecodeConfig::STRICT] {
+            let mut overflow = Decoder::new(encode(&[1, 0, 0, 0, 0])).with_decode_config(config);
+            assert!(matches!(
+                *TrapV1Pdu::decode(&mut overflow).unwrap_err(),
+                Error::Decode(crate::DecodeError {
+                    kind: DecodeErrorKind::UnsignedIntegerOutOfRange {
+                        value: 4_294_967_296,
+                        minimum: 0,
+                        maximum: u32::MAX,
+                    },
+                    ..
+                })
+            ));
+        }
     }
 
     #[test]
