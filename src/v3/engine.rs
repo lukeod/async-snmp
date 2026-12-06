@@ -584,12 +584,13 @@ pub(crate) enum TimelinessPublicationOutcome {
 /// high-water value. Whole-state inserts merge monotonically and cannot replace
 /// a newer trusted tuple with a stale clone.
 ///
-/// Independently constructed clients that share a cache automatically
-/// coalesce ordinary discovery for the same resolved [`SocketAddr`]. One
-/// client performs the exchange and publishes the canonical state and response
-/// metadata; every participant derives and installs its own credential-local
-/// keys. In-flight discoveries are transient coordination state and do not
-/// count toward [`len`](Self::len), capacity, or identity TTL.
+/// Independently constructed clients that share a cache coalesce ordinary
+/// discovery for the same resolved [`SocketAddr`] and [`DecodeConfig`](crate::DecodeConfig).
+/// One client performs the exchange and publishes its outcome. On success, each
+/// participant gets the response metadata and derives and installs its own keys.
+/// Clients can reuse an available cached identity across decode configurations
+/// without reusing the original response metadata. In-flight discoveries do
+/// not count toward [`len`](Self::len), capacity, or identity TTL.
 ///
 /// # Entry lifetime
 ///

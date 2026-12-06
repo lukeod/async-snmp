@@ -444,6 +444,9 @@ pub enum ErrorKind {
     /// Application SET failure without a wire response.
     #[cfg(feature = "agent")]
     SetFailed,
+    /// Reply construction failed after the application produced a SET outcome.
+    #[cfg(feature = "agent")]
+    SetReply,
     /// An authenticated reply cannot use an authoritative engine with latched boots.
     #[cfg(feature = "agent")]
     AuthoritativeEngineBootsLatched,
@@ -475,6 +478,8 @@ impl ErrorKind {
             Self::InvalidOid => "invalid_oid",
             #[cfg(feature = "agent")]
             Self::SetFailed => "set_failed",
+            #[cfg(feature = "agent")]
+            Self::SetReply => "set_reply",
             #[cfg(feature = "agent")]
             Self::AuthoritativeEngineBootsLatched => "authoritative_engine_boots_latched",
         }
@@ -781,7 +786,7 @@ impl Error {
             #[cfg(feature = "agent")]
             Self::SetFailed { .. } => ErrorKind::SetFailed,
             #[cfg(feature = "agent")]
-            Self::SetReply(error) => error.cause().kind(),
+            Self::SetReply(_) => ErrorKind::SetReply,
             #[cfg(feature = "agent")]
             Self::AuthoritativeEngineBootsLatched => ErrorKind::AuthoritativeEngineBootsLatched,
         }
@@ -812,8 +817,9 @@ impl Error {
     /// operation wrapper.
     ///
     /// For unwrapped errors, this returns `self`. Use this accessor or
-    /// [`Self::kind`] to match the failure. Read response metadata from the
-    /// original error with [`Self::response_metadata`].
+    /// [`Self::kind`] to match the failure. Match `Error::SetReply` to inspect
+    /// the SET outcome and the separate cause of its reply failure. Read
+    /// response metadata from the original error with [`Self::response_metadata`].
     #[must_use]
     pub fn exchange_source(&self) -> &Error {
         match self {
@@ -822,22 +828,22 @@ impl Error {
             }
             Self::SharedOperation { source } => source.exchange_source(),
             Self::Exchange { source, .. } => source.exchange_source(),
-            #[cfg(feature = "agent")]
-            Self::SetReply(error) => error.cause().exchange_source(),
             _ => self,
         }
     }
 
     /// Return the authoritative-engine persistence failure, if this is one.
     ///
-    /// Exchange metadata and shared operation wrappers are traversed in the same way as
-    /// [`Error::exchange_source`].
+    /// Traverses exchange metadata and shared operation wrappers, as well as the
+    /// cause of a SET reply failure.
     #[must_use]
     pub fn authoritative_engine_persistence(
         &self,
     ) -> Option<&crate::v3::AuthoritativeEnginePersistenceError> {
         match self.exchange_source() {
             Self::AuthoritativeEnginePersistence(error) => Some(error),
+            #[cfg(feature = "agent")]
+            Self::SetReply(reply) => reply.cause().authoritative_engine_persistence(),
             _ => None,
         }
     }

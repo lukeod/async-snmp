@@ -14,6 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `timeout.rejections()` provides a count and one typed observation when the
   client rejected response candidates. Custom request transports construct
   plain timeouts with `Timeout::new`.
+- Ordinary SNMPv3 discovery failures use `Error::SharedOperation` for the
+  initiator and every waiter that receives the published outcome. The shared
+  source retains original I/O details, response metadata and rejection
+  evidence. Waiter deadlines and per-client key installation errors remain local.
+  Simultaneous discovery shares an exchange only between clients that use the
+  same decode configuration and provisioned engine binding, if any. The
+  engine cache shares learned state across decode configurations.
 - `ResponseIdentity::Reject(reason)` and
   `NotificationProcessResult::Rejected(reason)` now carry typed reasons.
   Transport observers distinguish a candidate rejection that keeps the
@@ -33,6 +40,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   socketless processing reports the outcome and original construction error.
   SNMPv1 also checks that the largest indexed SET reply can fit before invoking
   the writer. The SNMPv1 `tooBig` response retains the request bindings.
+- A SET reply construction failure has kind `ErrorKind::SetReply`.
+  Match `Error::SetReply` through `exchange_source()` and use
+  `SetReplyError::outcome()` and `cause()` to inspect its two parts.
 - A confirmed SET rollback without an attributable binding returns
   `commitFailed` in SNMPv2c/v3 or `genErr` in SNMPv1 with error-index 0.
   Incomplete rollback uses `undoFailed` with error-index 0 in SNMPv2c/v3

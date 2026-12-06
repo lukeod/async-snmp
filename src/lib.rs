@@ -278,7 +278,7 @@
 //! that share credentials. [`EngineCache`] shares discovered engine identities,
 //! remote message-size limits, and trusted engine time between clients. It also
 //! coalesces simultaneous ordinary discovery by independently constructed
-//! clients for the same resolved address.
+//! clients with the same resolved address and decode configuration.
 //!
 //! ```rust,no_run
 //! # #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]

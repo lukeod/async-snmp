@@ -436,7 +436,7 @@ fn log_reply_failure(
     outcome: Option<&crate::SetOutcome>,
     error: &Error,
 ) {
-    let (request_id, message_id, outcome, cause) = match error {
+    let (request_id, message_id, outcome, cause) = match error.exchange_source() {
         Error::SetReply(reply) => (
             Some(reply.request_id()),
             reply.message_id(),
@@ -449,7 +449,7 @@ fn log_reply_failure(
 }
 
 fn log_command_failure(info: crate::ReceivedMessageInfo, data: Option<Bytes>, error: &Error) {
-    if let Error::SetReply(_) = error {
+    if let Error::SetReply(_) = error.exchange_source() {
         log_reply_failure(info, "construction", None, None, None, error);
     } else if let Some(data) = data {
         let (request_id, message_id) = match error {

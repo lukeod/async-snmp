@@ -428,12 +428,13 @@ impl ClientBuilder {
     /// Allows multiple clients to share target-to-engine identity mappings and
     /// per-authoritative-engine trusted time, reducing discovery requests and
     /// keeping clients that reach the same engine coherent. Concurrent ordinary
-    /// discovery by independently constructed clients for the same resolved
-    /// address is automatically coalesced through this cache. Cache expiry affects
-    /// lookup by newly constructed clients; it does not replace an identity
-    /// already established by a live client. Use
-    /// [`Client::rediscover_engine`](crate::Client::rediscover_engine) for an
-    /// intentional identity replacement.
+    /// discovery coalesces through this cache when clients use the same resolved
+    /// address and [`DecodeConfig`](crate::DecodeConfig). Cached identities can
+    /// be reused across decode configurations without carrying the original
+    /// response metadata. Cache expiry affects lookup by newly constructed
+    /// clients. For a live client with an established identity, use
+    /// [`Client::rediscover_engine`](crate::Client::rediscover_engine) to
+    /// intentionally replace it.
     ///
     /// # Example
     ///
@@ -681,8 +682,9 @@ impl TargetClientBuilder {
         self
     }
 
-    /// Use a shared SNMPv3 engine cache, including automatic ordinary-discovery
-    /// coalescing for independently constructed clients targeting one address.
+    /// Use a shared SNMPv3 engine cache. Concurrent discovery coalesces for
+    /// clients with the same resolved address and [`DecodeConfig`](crate::DecodeConfig).
+    /// Cached identities can be reused across decode configurations.
     #[must_use]
     pub fn engine_cache(mut self, cache: Arc<EngineCache>) -> Self {
         self.client = self.client.engine_cache(cache);

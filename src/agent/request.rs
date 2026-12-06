@@ -2406,7 +2406,9 @@ mod tests {
             ))
             .await
             .unwrap_err();
-        let Error::SetReply(reply) = error.as_ref() else {
+        assert_eq!(error.kind(), crate::ErrorKind::SetReply);
+        assert_eq!(error.kind().as_str(), "set_reply");
+        let Error::SetReply(reply) = error.exchange_source() else {
             panic!("expected a structured SET reply failure, got {error:?}");
         };
         assert!(matches!(reply.outcome(), SetOutcome::Committed));
@@ -2419,7 +2421,10 @@ mod tests {
                 .operation(),
             crate::AuthoritativeEnginePersistenceOperation::EngineTimeRollover
         );
-        assert!(error.authoritative_engine_persistence().is_some());
+        assert!(std::ptr::eq(
+            error.authoritative_engine_persistence().unwrap(),
+            reply.cause().authoritative_engine_persistence().unwrap(),
+        ));
         assert_eq!(handler.value.load(Ordering::Relaxed), 7);
         assert!(handler.cleaned_up.load(Ordering::Relaxed));
     }

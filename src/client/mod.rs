@@ -181,6 +181,7 @@ struct ClientEngine {
 struct DiscoveryKey {
     target: SocketAddr,
     expected_engine_id: Option<Bytes>,
+    decode_config: crate::DecodeConfig,
 }
 
 #[derive(Debug)]
@@ -305,99 +306,7 @@ pub(crate) struct DiscoveredState {
     metadata: ResponseMetadata,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) enum DiscoveryOutcome {
-    Success(DiscoveredState),
-    Timeout(crate::Timeout),
-    Closed(SocketAddr),
-    Network {
-        target: SocketAddr,
-        kind: std::io::ErrorKind,
-        message: Arc<str>,
-    },
-    RequestIdInUse(i32),
-    OutboundMessageTooLarge {
-        size: usize,
-        limit: usize,
-    },
-    Auth(SocketAddr),
-    Decode(crate::DecodeError),
-    MalformedResponse(SocketAddr),
-    Config(Arc<str>),
-    InvalidMessage(Arc<str>),
-    InvalidOid(Arc<str>),
-    Failure(Arc<Error>),
-}
-
-impl DiscoveryOutcome {
-    fn share_result(result: Result<DiscoveredState>) -> (Self, Result<DiscoveredState>) {
-        match result {
-            Ok(discovered) => (Self::Success(discovered.clone()), Ok(discovered)),
-            Err(error) => {
-                let outcome = match &*error {
-                    Error::Timeout(timeout) => Self::Timeout(timeout.clone()),
-                    Error::Closed { target } => Self::Closed(*target),
-                    Error::Network { target, source } => Self::Network {
-                        target: *target,
-                        kind: source.kind(),
-                        message: source.to_string().into(),
-                    },
-                    Error::RequestIdInUse { request_id } => Self::RequestIdInUse(*request_id),
-                    Error::OutboundMessageTooLarge { size, limit } => {
-                        Self::OutboundMessageTooLarge {
-                            size: *size,
-                            limit: *limit,
-                        }
-                    }
-                    Error::Auth { target } => Self::Auth(*target),
-                    Error::Decode(error) => Self::Decode(error.clone()),
-                    Error::MalformedResponse { target } => Self::MalformedResponse(*target),
-                    Error::Config(message) => Self::Config(message.as_ref().into()),
-                    Error::InvalidMessage(message) => Self::InvalidMessage(message.as_ref().into()),
-                    Error::InvalidOid(message) => Self::InvalidOid(message.as_ref().into()),
-                    _ => {
-                        let source: Arc<Error> = error.into();
-                        return (
-                            Self::Failure(Arc::clone(&source)),
-                            Err(Error::SharedOperation { source }.boxed()),
-                        );
-                    }
-                };
-                (outcome, Err(error))
-            }
-        }
-    }
-
-    fn into_result(self) -> Result<DiscoveredState> {
-        match self {
-            Self::Success(metadata) => Ok(metadata),
-            Self::Timeout(timeout) => Err(Error::Timeout(timeout).boxed()),
-            Self::Closed(target) => Err(Error::Closed { target }.boxed()),
-            Self::Network {
-                target,
-                kind,
-                message,
-            } => Err(Error::Network {
-                target,
-                source: std::io::Error::new(kind, message.to_string()),
-            }
-            .boxed()),
-            Self::RequestIdInUse(request_id) => Err(Error::RequestIdInUse { request_id }.boxed()),
-            Self::OutboundMessageTooLarge { size, limit } => {
-                Err(Error::OutboundMessageTooLarge { size, limit }.boxed())
-            }
-            Self::Auth(target) => Err(Error::Auth { target }.boxed()),
-            Self::Decode(error) => Err(Error::Decode(error).boxed()),
-            Self::MalformedResponse(target) => Err(Error::MalformedResponse { target }.boxed()),
-            Self::Config(message) => Err(Error::Config(message.as_ref().into()).boxed()),
-            Self::InvalidMessage(message) => {
-                Err(Error::InvalidMessage(message.as_ref().into()).boxed())
-            }
-            Self::InvalidOid(message) => Err(Error::InvalidOid(message.as_ref().into()).boxed()),
-            Self::Failure(source) => Err(Error::SharedOperation { source }.boxed()),
-        }
-    }
-}
+type DiscoveryOutcome = std::result::Result<DiscoveredState, Arc<Error>>;
 
 impl ClientEngine {
     fn new(state: EngineState, derived_keys: DerivedKeys) -> Self {

@@ -3935,7 +3935,7 @@ async fn v3_discovery_usm_processing_precedes_parse_and_correlation() {
         .get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0))
         .await
         .unwrap_err();
-    match *err {
+    match err.exchange_source() {
         async_snmp::Error::Timeout(timeout) => {
             assert_eq!(
                 timeout.target(),

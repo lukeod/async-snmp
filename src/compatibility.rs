@@ -167,7 +167,7 @@ impl DecodeAnomaly {
 /// [`Default`] accepts value-preserving numeric BER deviations. Numeric overflow
 /// and exception values with non-empty payloads are rejected by default.
 /// Every accepted deviation emits a warning with a stable `anomaly` field.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct DecodeConfig {
     /// Accept bytes after one fully consumed top-level SNMP message TLV.

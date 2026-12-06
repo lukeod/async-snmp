@@ -216,7 +216,7 @@ impl<T: RequestTransport> Client<T> {
                 return Ok(ResponseMetadata::default());
             }
 
-            // A localized key binding constrains which Reports the flight can accept.
+            // Decode policy and localized keys constrain which Reports the flight can accept.
             let key = DiscoveryKey {
                 target: self.peer_addr(),
                 expected_engine_id: self
@@ -225,6 +225,7 @@ impl<T: RequestTransport> Client<T> {
                     .usm_config()
                     .and_then(crate::UsmConfig::localized_engine_id)
                     .map(Bytes::copy_from_slice),
+                decode_config: self.inner.config.decode_config,
             };
             let (flight, leader) = self.inner.discovery_coordinator.acquire(&key);
 
@@ -256,15 +257,9 @@ impl<T: RequestTransport> Client<T> {
                         } => result,
                     }
                 };
-                let result = result.map_err(|error| rejections.attach(error));
-                let (outcome, result) = DiscoveryOutcome::share_result(result);
-                flight.publish(outcome);
-                let participant_result = match result {
-                    Ok(discovered) => self
-                        .install_discovered_state(discovered.state, &discovered.metadata)
-                        .map(|()| discovered.metadata),
-                    Err(error) => Err(error),
-                };
+                let outcome = result.map_err(|error| Arc::from(rejections.attach(error)));
+                flight.publish(outcome.clone());
+                let participant_result = self.install_discovery_outcome(outcome);
                 self.inner.discovery_coordinator.remove(&guard.key, &flight);
                 guard.completed = true;
                 flight.complete.notify_waiters();
@@ -272,9 +267,7 @@ impl<T: RequestTransport> Client<T> {
             }
 
             if let Some(outcome) = flight.wait_until(deadline).await? {
-                let discovered = outcome.into_result()?;
-                self.install_discovered_state(discovered.state, &discovered.metadata)?;
-                return Ok(discovered.metadata);
+                return self.install_discovery_outcome(outcome);
             }
             if tokio::time::Instant::now() >= deadline {
                 return Err(
@@ -348,6 +341,8 @@ impl<T: RequestTransport> Client<T> {
             });
         }
 
+        // Another exchange may have populated the cache before this flight
+        // could start. A cache hit reuses engine state without response metadata.
         if let Some(cache) = &self.inner.engine_cache
             && let Some(state) = cache.get(&self.peer_addr())
             && self.verify_provisioned_engine(state.engine_id()).is_ok()
@@ -373,6 +368,12 @@ impl<T: RequestTransport> Client<T> {
             state,
             metadata: discovery.metadata,
         })
+    }
+
+    fn install_discovery_outcome(&self, outcome: DiscoveryOutcome) -> Result<ResponseMetadata> {
+        let discovered = outcome.map_err(|source| Error::SharedOperation { source }.boxed())?;
+        self.install_discovered_state(discovered.state, &discovered.metadata)?;
+        Ok(discovered.metadata)
     }
 
     fn install_discovered_state(
@@ -2966,6 +2967,133 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_discovery_respects_each_clients_decode_config() {
+        use crate::DecodeConfig;
+
+        let peer = SocketAddr::from((Ipv4Addr::LOCALHOST, 161));
+        for (first_config, second_config) in [
+            (DecodeConfig::DEFAULT, DecodeConfig::STRICT),
+            (DecodeConfig::STRICT, DecodeConfig::DEFAULT),
+        ] {
+            let cache = Arc::new(EngineCache::new());
+            let calls = Arc::new(AtomicUsize::new(0));
+            let make_transport = || GatedDiscoveryTransport {
+                peer,
+                calls: calls.clone(),
+                entered: Arc::new(tokio::sync::Notify::new()),
+                release: Arc::new(tokio::sync::Semaphore::new(0)),
+            };
+            let make_client = |transport, decode_config| {
+                Client::with_engine_cache(
+                    transport,
+                    ClientConfig {
+                        auth: crate::Auth::usm("user"),
+                        decode_config,
+                        request_timeout: Duration::from_secs(1),
+                        retry: crate::Retry::none(),
+                        ..ClientConfig::default()
+                    },
+                    cache.clone(),
+                )
+                .unwrap()
+            };
+            let first_transport = make_transport();
+            let second_transport = make_transport();
+            let first = make_client(first_transport.clone(), first_config);
+            let second = make_client(second_transport.clone(), second_config);
+
+            let first_started = first_transport.entered.notified();
+            let first_result = tokio::spawn(async move { first.ensure_engine_discovered().await });
+            first_started.await;
+            let second_result = second.ensure_engine_discovered();
+            tokio::pin!(second_result);
+            assert!(futures::poll!(second_result.as_mut()).is_pending());
+            assert_eq!(calls.load(Ordering::Relaxed), 2);
+            assert_eq!(cache.discovery_coordinator.flight_count(), 2);
+
+            first_transport.release.add_permits(1);
+            let first_result = first_result.await.unwrap();
+            second_transport.release.add_permits(1);
+            let second_result = second_result.await;
+            for (config, result) in [(first_config, first_result), (second_config, second_result)] {
+                if config.trailing_bytes {
+                    let metadata = result.unwrap();
+                    assert!(matches!(
+                        metadata.decode_anomalies().next(),
+                        Some(crate::DecodeAnomaly::TrailingBytes { .. })
+                    ));
+                } else {
+                    let error = result.unwrap_err();
+                    assert!(matches!(
+                        error.exchange_source(),
+                        Error::MalformedResponse { .. }
+                    ));
+                    assert!(error.response_metadata().is_none());
+                }
+            }
+
+            let cached_client = make_client(make_transport(), DecodeConfig::STRICT);
+            let metadata = cached_client.ensure_engine_discovered().await.unwrap();
+            assert_eq!(metadata, ResponseMetadata::default());
+            assert_eq!(calls.load(Ordering::Relaxed), 2);
+            assert_eq!(cache.discovery_coordinator.flight_count(), 0);
+        }
+    }
+
+    #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
+    #[tokio::test]
+    async fn shared_discovery_success_keeps_key_installation_failure_local() {
+        let target = SocketAddr::from((Ipv4Addr::LOCALHOST, 161));
+        let cache = Arc::new(EngineCache::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let transport = GatedDiscoveryTransport {
+            peer: target,
+            calls: calls.clone(),
+            entered: Arc::new(tokio::sync::Notify::new()),
+            release: release.clone(),
+        };
+        let keys = UsmConfig::new("user")
+            .auth(crate::AuthProtocol::Sha256, "user-authentication")
+            .unwrap()
+            .provision_localized_keys("shared-engine")
+            .unwrap();
+        let config = ClientConfig {
+            auth: crate::Auth::Usm(UsmConfig::localized("user", keys)),
+            request_timeout: Duration::from_secs(1),
+            retry: crate::Retry::none(),
+            ..ClientConfig::default()
+        };
+        let leader =
+            Client::with_engine_cache(transport.clone(), config.clone(), cache.clone()).unwrap();
+        let waiter = Client::with_engine_cache(transport, config, cache.clone()).unwrap();
+        let leader_result = leader.ensure_engine_discovered();
+        let waiter_result = waiter.ensure_engine_discovered();
+        tokio::pin!(leader_result, waiter_result);
+        assert!(futures::poll!(leader_result.as_mut()).is_pending());
+        assert!(futures::poll!(waiter_result.as_mut()).is_pending());
+
+        release.add_permits(1);
+        let metadata = leader_result.await.unwrap();
+        // Simulate an explicit rediscovery replacing the cache mapping before the waiter installs.
+        cache.replace_target(
+            target,
+            EngineState::new(Bytes::from_static(b"other-engine"), 1, 0),
+        );
+        let error = waiter_result.await.unwrap_err();
+        let Error::Exchange { source, .. } = error.as_ref() else {
+            panic!("expected a local installation error with discovery metadata, got {error:?}");
+        };
+        assert!(
+            matches!(source.as_ref(), Error::Config(message) if message.contains("provisioned USM key binding"))
+        );
+        assert_eq!(error.response_metadata(), Some(&metadata));
+        assert!(waiter.inner.engine.read().unwrap().is_none());
+        assert!(leader.inner.engine.read().unwrap().is_some());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
     async fn waiter_deadline_does_not_cancel_shared_discovery_leader() {
         let target = SocketAddr::from((Ipv4Addr::LOCALHOST, 161));
         let cache = Arc::new(EngineCache::new());
@@ -3025,7 +3153,11 @@ mod tests {
                 ..ClientConfig::default()
             };
             let client = Client::new(transport, config).unwrap();
-            let (flight, leader) = client.inner.discovery_coordinator.acquire(peer);
+            let (flight, leader) = client.inner.discovery_coordinator.acquire(&DiscoveryKey {
+                target: peer,
+                expected_engine_id: None,
+                decode_config: client.decode_config(),
+            });
             assert!(leader);
             let deadline = tokio::time::Instant::now() + budget;
             let waiter = client.ensure_engine_discovered();
@@ -3049,26 +3181,29 @@ mod tests {
             shared_timeout.set_rejections(summary);
             let publish_after = Duration::from_millis(publish_after_ms);
             tokio::time::advance(publish_after).await;
-            flight.publish(DiscoveryOutcome::Timeout(shared_timeout.clone()));
+            let source = Arc::new(Error::Timeout(shared_timeout.clone()));
+            flight.publish(Err(Arc::clone(&source)));
             if notify {
                 flight.complete.notify_waiters();
             }
             tokio::time::advance(Duration::from_millis(15) - publish_after).await;
 
             let error = waiter.await.unwrap_err();
-            let Error::Timeout(timeout) = *error else {
+            let Error::Timeout(timeout) = error.exchange_source() else {
                 panic!("expected discovery timeout, got {error}");
             };
             // The first lookup and a waiter already blocked on both futures
             // use the same publication-time cutoff.
             let published = flight.wait_until(deadline).await.unwrap();
             if publish_after < budget {
-                assert_eq!(timeout, shared_timeout);
+                assert_eq!(timeout, &shared_timeout);
+                assert!(matches!(published, Some(Err(value)) if Arc::ptr_eq(&value, &source)));
                 assert!(
-                    matches!(published, Some(DiscoveryOutcome::Timeout(value)) if value == shared_timeout)
+                    matches!(error.as_ref(), Error::SharedOperation { source: value } if Arc::ptr_eq(value, &source))
                 );
             } else {
-                assert_eq!(timeout, crate::Timeout::new(peer, budget, 0));
+                assert_eq!(timeout, &crate::Timeout::new(peer, budget, 0));
+                assert!(matches!(error.as_ref(), Error::Timeout(_)));
                 assert!(published.is_none());
             }
         }
@@ -3318,7 +3453,7 @@ mod tests {
         let client = Client::new(transport, config).expect("valid client config");
 
         let error = client.ensure_engine_discovered().await.unwrap_err();
-        match *error {
+        match error.exchange_source() {
             Error::Timeout(timeout) => {
                 let (elapsed, retries) = (timeout.elapsed(), timeout.retries());
                 assert_eq!(retries, 2);
@@ -3328,7 +3463,7 @@ mod tests {
                     "discovery must replace per-attempt timeout metadata with total elapsed time"
                 );
             }
-            ref other => panic!("should return Timeout after all retries exhausted, got {other}"),
+            other => panic!("should return Timeout after all retries exhausted, got {other}"),
         }
     }
 
@@ -3411,7 +3546,7 @@ mod tests {
             client.rediscover_engine().await,
         ] {
             let error = outcome.unwrap_err();
-            let Error::Timeout(timeout) = *error else {
+            let Error::Timeout(timeout) = error.exchange_source() else {
                 panic!("expected discovery timeout, got {error}");
             };
             assert_eq!(timeout.retries(), 0);
@@ -3530,7 +3665,7 @@ mod tests {
         release.add_permits(1);
 
         let first_error = first.await.unwrap().unwrap_err();
-        let Error::Timeout(first_timeout) = *first_error else {
+        let Error::Timeout(first_timeout) = first_error.exchange_source() else {
             panic!("expected discovery timeout, got {first_error}");
         };
         let summary = first_timeout
@@ -3544,7 +3679,9 @@ mod tests {
         );
         for waiter in waiters {
             let error = waiter.await.unwrap().unwrap_err();
-            assert!(matches!(*error, Error::Timeout(timeout) if timeout == first_timeout));
+            assert!(
+                matches!(error.exchange_source(), Error::Timeout(timeout) if timeout == first_timeout)
+            );
         }
         assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
@@ -3586,7 +3723,7 @@ mod tests {
         }
         release.add_permits(1);
         let error = waiter.await.unwrap().unwrap_err();
-        assert!(matches!(*error, Error::Timeout(_)));
+        assert!(matches!(error.exchange_source(), Error::Timeout(_)));
         assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 
@@ -3633,7 +3770,7 @@ mod tests {
         }
         waiter_release.add_permits(1);
         let error = waiter.await.unwrap().unwrap_err();
-        assert!(matches!(*error, Error::Timeout(_)));
+        assert!(matches!(error.exchange_source(), Error::Timeout(_)));
         assert_eq!(leader_calls.load(Ordering::Relaxed), 1);
         assert_eq!(waiter_calls.load(Ordering::Relaxed), 1);
         assert_eq!(cache.discovery_coordinator.flight_count(), 0);
@@ -3657,7 +3794,9 @@ mod tests {
         let client = Client::new(transport, config).unwrap();
 
         let error = client.ensure_engine_discovered().await.unwrap_err();
-        assert!(matches!(*error, Error::Timeout(timeout) if timeout.retries() == 0));
+        assert!(
+            matches!(error.exchange_source(), Error::Timeout(timeout) if timeout.retries() == 0)
+        );
         assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
 
@@ -3813,6 +3952,7 @@ mod tests {
         calls: Arc<AtomicUsize>,
         entered: Arc<tokio::sync::Notify>,
         release: Arc<tokio::sync::Semaphore>,
+        failure: fn(SocketAddr) -> Error,
     }
 
     impl RequestTransport for StructuredFailureTransport {
@@ -3837,14 +3977,7 @@ mod tests {
                 .await
                 .expect("test release remains open")
                 .forget();
-            Err(Error::Snmp {
-                target: self.peer,
-                status: crate::ErrorStatus::GenErr,
-                index: 0,
-                oid: None,
-                metadata: Box::default(),
-            }
-            .boxed())
+            Err((self.failure)(self.peer).boxed())
         }
 
         fn peer_addr(&self) -> SocketAddr {
@@ -3868,8 +4001,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn structured_discovery_failure_is_preserved_for_waiters() {
+    async fn share_discovery_failure(failure: fn(SocketAddr) -> Error) -> [Box<Error>; 2] {
         let cache = Arc::new(EngineCache::new());
         let calls = Arc::new(AtomicUsize::new(0));
         let entered = Arc::new(tokio::sync::Notify::new());
@@ -3879,6 +4011,7 @@ mod tests {
             calls: calls.clone(),
             entered: entered.clone(),
             release: release.clone(),
+            failure,
         };
         let config = ClientConfig {
             auth: crate::Auth::Usm(UsmConfig::new("user")),
@@ -3893,20 +4026,54 @@ mod tests {
         let leader_entered = entered.notified();
         let leader = tokio::spawn(async move { leader_client.ensure_engine_discovered().await });
         leader_entered.await;
-        let waiter = tokio::spawn(async move { waiter_client.ensure_engine_discovered().await });
-        tokio::task::yield_now().await;
+        let waiter = waiter_client.ensure_engine_discovered();
+        tokio::pin!(waiter);
+        assert!(futures::poll!(waiter.as_mut()).is_pending());
         release.add_permits(1);
 
-        for error in [
-            leader.await.unwrap().unwrap_err(),
-            waiter.await.unwrap().unwrap_err(),
-        ] {
+        let leader_error = leader.await.unwrap().unwrap_err();
+        let waiter_error = waiter.await.unwrap_err();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(cache.discovery_coordinator.flight_count(), 0);
+        [leader_error, waiter_error]
+    }
+
+    #[tokio::test]
+    async fn structured_discovery_failure_is_preserved_for_waiters() {
+        for error in share_discovery_failure(|target| Error::Snmp {
+            target,
+            status: crate::ErrorStatus::GenErr,
+            index: 0,
+            oid: None,
+            metadata: Box::default(),
+        })
+        .await
+        {
             assert_eq!(error.kind(), crate::ErrorKind::Snmp);
             assert!(matches!(error.exchange_source(), Error::Snmp { .. }));
             assert!(error.response_metadata().is_some());
         }
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
-        assert_eq!(cache.discovery_coordinator.flight_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn discovery_leader_and_waiter_share_original_os_error() {
+        const OS_ERROR: i32 = 5;
+        let [leader, waiter] = share_discovery_failure(|target| Error::Network {
+            target,
+            source: std::io::Error::from_raw_os_error(OS_ERROR),
+        })
+        .await;
+        let shared = [&*leader, &*waiter].map(|error| {
+            let Error::SharedOperation { source: shared } = error else {
+                panic!("expected published operation error, got {error:?}");
+            };
+            let Error::Network { source, .. } = error.exchange_source() else {
+                panic!("expected original network error, got {error:?}");
+            };
+            assert_eq!(source.raw_os_error(), Some(OS_ERROR));
+            shared
+        });
+        assert!(Arc::ptr_eq(shared[0], shared[1]));
     }
 }
 
