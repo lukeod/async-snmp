@@ -13,6 +13,10 @@ use crate::oid::Oid;
 ///
 /// # Example
 ///
+/// A handler can serve disjoint registrations from one table. Use the
+/// registration prefix as an inclusive lower bound when the cursor precedes
+/// it, then check that the first candidate lies in the subtree.
+///
 /// ```rust
 /// use async_snmp::handler::{MibHandler, RequestContext, GetResult, GetNextResult, HandlerResult, OidTable, BoxFuture};
 /// use async_snmp::{Oid, Value, VarBind, oid};
@@ -28,6 +32,22 @@ use crate::oid::Oid;
 ///         table.insert(oid!(1, 3, 6, 1, 4, 1, 99999, 2, 0), Value::OctetString("test".into()));
 ///         Self { table }
 ///     }
+///
+///     fn next_in_subtree<'a>(
+///         &'a self,
+///         prefix: &'a Oid,
+///         after: &Oid,
+///     ) -> Option<(&'a Oid, &'a Value)> {
+///         let next = if after < prefix {
+///             self.table
+///                 .get(prefix)
+///                 .map(|value| (prefix, value))
+///                 .or_else(|| self.table.get_next(prefix))
+///         } else {
+///             self.table.get_next(after)
+///         };
+///         next.filter(|(oid, _)| oid.starts_with(prefix))
+///     }
 /// }
 ///
 /// impl MibHandler for MyHandler {
@@ -40,14 +60,29 @@ use crate::oid::Oid;
 ///         })
 ///     }
 ///
-///     fn get_next<'a>(&'a self, _ctx: &'a RequestContext, oid: &'a Oid) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
+///     fn get_next<'a>(
+///         &'a self,
+///         _ctx: &'a RequestContext,
+///         prefix: &'a Oid,
+///         after: &'a Oid,
+///         before: Option<&'a Oid>,
+///     ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
 ///         Box::pin(async move {
-///             Ok(self.table.get_next(oid)
+///             Ok(self.next_in_subtree(prefix, after)
+///                 .filter(|(oid, _)| before.is_none_or(|bound| *oid < bound))
 ///                 .map(|(next_oid, value)| GetNextResult::Value(VarBind::new(next_oid.clone(), value.clone())))
 ///                 .unwrap_or(GetNextResult::EndOfMibView))
 ///         })
 ///     }
 /// }
+/// # let handler = MyHandler::new();
+/// # let before = oid!(1, 3, 6, 1, 4, 1, 99999);
+/// # let first = oid!(1, 3, 6, 1, 4, 1, 99999, 1, 0);
+/// # let second = oid!(1, 3, 6, 1, 4, 1, 99999, 2, 0);
+/// # let second_subtree = oid!(1, 3, 6, 1, 4, 1, 99999, 2);
+/// # assert_eq!(handler.next_in_subtree(&second, &before).unwrap().0, &second);
+/// # assert_eq!(handler.next_in_subtree(&second_subtree, &before).unwrap().0, &second);
+/// # assert!(handler.next_in_subtree(&first, &first).is_none());
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OidTable<V> {

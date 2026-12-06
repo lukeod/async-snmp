@@ -119,7 +119,9 @@ impl SecurityName {
 ///     fn get_next<'a>(
 ///         &'a self,
 ///         _ctx: &'a RequestContext,
+///         _prefix: &'a Oid,
 ///         _oid: &'a Oid,
+///         _before: Option<&'a Oid>,
 ///     ) -> BoxFuture<'a, HandlerResult<async_snmp::handler::GetNextResult>> {
 ///         Box::pin(async { Ok(async_snmp::handler::GetNextResult::EndOfMibView) })
 ///     }

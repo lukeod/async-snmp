@@ -166,12 +166,18 @@ impl MibHandler for Handler {
     fn get_next<'a>(
         &'a self,
         _ctx: &'a RequestContext,
+        prefix: &'a Oid,
         oid: &'a Oid,
+        before: Option<&'a Oid>,
     ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
         Box::pin(async move {
-            if oid < &object() {
+            let object = object();
+            if oid < &object
+                && object.starts_with(prefix)
+                && before.is_none_or(|bound| &object < bound)
+            {
                 Ok(GetNextResult::Value(VarBind::new(
-                    object(),
+                    object,
                     Value::Integer(self.0.value.load(Ordering::SeqCst)),
                 )))
             } else {
@@ -1231,7 +1237,9 @@ impl MibHandler for TransactionHandler {
     fn get_next<'a>(
         &'a self,
         _: &'a RequestContext,
+        _prefix: &'a Oid,
         _: &'a Oid,
+        _before: Option<&'a Oid>,
     ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
         Box::pin(async { Ok(GetNextResult::EndOfMibView) })
     }

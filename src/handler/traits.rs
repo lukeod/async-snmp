@@ -31,16 +31,15 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 ///
 /// Implement this trait to provide values for a subtree of OIDs.
 /// Register handlers with [`AgentBuilder::read_handler()`](crate::agent::AgentBuilder::read_handler)
-/// using a prefix OID.
+/// or [`CommandProcessorBuilder::read_handler()`](crate::agent::CommandProcessorBuilder::read_handler)
+/// using a prefix OID. When subtrees overlap, the longest matching prefix owns
+/// the OID for every retrieval. The more specific handler's empty results
+/// still shadow the parent handler's values.
 ///
 /// # Required methods
 ///
 /// - [`get`](MibHandler::get): Handle GET requests for specific OIDs
 /// - [`get_next`](MibHandler::get_next): Handle GETNEXT/GETBULK requests
-///
-/// # Optional methods
-///
-/// - [`handles`](MibHandler::handles): Custom OID matching logic
 ///
 /// # GET implementation
 ///
@@ -58,8 +57,9 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// For example: `1.3.6.1.2` < `1.3.6.1.2.1` < `1.3.6.1.3`.
 ///
 /// Key considerations:
-/// - The returned OID must be strictly greater than the input OID
-/// - [`handles`](MibHandler::handles) must return `true` for the returned OID
+/// - The returned OID must start with the registered prefix and be strictly
+///   greater than the exclusive cursor and below any exclusive upper bound
+/// - The agent sets the bounds to exclude nested registrations and handles VACM filtering
 /// - GETBULK uses GETNEXT repeatedly, so efficient implementation matters
 /// - The agent probes up to 16 registered handlers concurrently for each step;
 ///   multiple registrations of the same handler may therefore overlap
@@ -83,9 +83,9 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Simulators and test agents may return
 /// [`HandlerError::drop_request`](super::HandlerError::drop_request) to suppress
 /// the entire GET, GETNEXT, or GETBULK response for any SNMP version, including
-/// results collected before the marker. GETNEXT/GETBULK probe all registered
-/// handlers before filtering candidate OIDs for access, so even a handler
-/// outside the selected or accessible subtree can suppress the whole request.
+/// results collected before the marker. GETNEXT/GETBULK probe registrations
+/// that can follow the cursor before filtering candidate OIDs for access, so
+/// a handler outside the accessible subtree can still suppress the request.
 /// Earlier errors, access checks, or walk truncation may prevent later handler
 /// calls; returning the marker does not guarantee that other handlers run.
 ///
@@ -126,23 +126,25 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 ///     fn get_next<'a>(
 ///         &'a self,
 ///         _ctx: &'a RequestContext,
+///         prefix: &'a Oid,
 ///         oid: &'a Oid,
+///         before: Option<&'a Oid>,
 ///     ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
 ///         Box::pin(async move {
 ///             let sys_descr = oid!(1, 3, 6, 1, 2, 1, 1, 1, 0);
 ///             let sys_uptime = oid!(1, 3, 6, 1, 2, 1, 1, 3, 0);
 ///
 ///             // Return the next OID in lexicographic order
-///             if oid < &sys_descr {
+///             if oid < &sys_descr && sys_descr.starts_with(prefix) && before.is_none_or(|bound| &sys_descr < bound) {
 ///                 return Ok(GetNextResult::Value(VarBind::new(
 ///                     sys_descr,
-///                     Value::OctetString("My System".into())
+///                     Value::OctetString(self.sys_descr.clone().into())
 ///                 )));
 ///             }
-///             if oid < &sys_uptime {
+///             if oid < &sys_uptime && sys_uptime.starts_with(prefix) && before.is_none_or(|bound| &sys_uptime < bound) {
 ///                 return Ok(GetNextResult::Value(VarBind::new(
 ///                     sys_uptime,
-///                     Value::TimeTicks(12345)
+///                     Value::TimeTicks(self.sys_uptime)
 ///                 )));
 ///             }
 ///             Ok(GetNextResult::EndOfMibView)
@@ -176,37 +178,26 @@ pub trait MibHandler: Send + Sync + 'static {
     /// Handle a GETNEXT request.
     ///
     /// Return `Ok(`[`GetNextResult::Value`]`)` with the lexicographically next
-    /// OID and value after `oid`, or `Ok(`[`GetNextResult::EndOfMibView`]`)`
-    /// if there are no more OIDs owned by this handler. The returned OID must
-    /// be strictly greater than `oid`, and [`handles`](MibHandler::handles)
-    /// must return `true` for it. The agent rejects either contract violation
-    /// and responds to the request with `genErr`.
+    /// OID and value in `prefix` strictly after `after` and strictly before
+    /// `before` when supplied. Apply these bounds during lookup, before reading
+    /// the value. The agent uses the bounds to skip nested registrations.
+    /// Return `Ok(`[`GetNextResult::EndOfMibView`]`)` when the range is exhausted.
+    /// The cursor may precede the subtree or advance past a nested registration.
+    /// If the cursor precedes `prefix`, returning `prefix` itself is valid.
+    /// A result outside the range causes `genErr`.
     ///
     /// Return an ordinary `Err(`[`HandlerError`](super::HandlerError)`)` when the
     /// handler failed to determine an answer; the agent then responds to the
     /// whole request (including GETBULK) with `genErr` per RFC 3416
-    /// Section 4.2.1.
+    /// Sections 4.2.2 and 4.2.3.
     /// For simulator silence, return
     /// [`HandlerError::drop_request`](super::HandlerError::drop_request) instead;
     /// this suppresses the whole request even if another handler offers a value.
     fn get_next<'a>(
         &'a self,
         ctx: &'a RequestContext,
-        oid: &'a Oid,
+        prefix: &'a Oid,
+        after: &'a Oid,
+        before: Option<&'a Oid>,
     ) -> BoxFuture<'a, HandlerResult<GetNextResult>>;
-
-    /// Check if this handler handles the given OID.
-    ///
-    /// Default implementation returns true if the OID starts with
-    /// the registered prefix (i.e., the OID is within this handler's subtree).
-    /// Override for more complex matching.
-    ///
-    /// This method routes GET requests and establishes ownership of
-    /// candidates returned by GETNEXT and GETBULK. GETNEXT and GETBULK consult
-    /// every registered handler because overriding this method can
-    /// intentionally establish non-prefix ownership; the registered prefix is
-    /// passed as context for that ownership decision, not used as a bound.
-    fn handles(&self, registered_prefix: &Oid, oid: &Oid) -> bool {
-        oid.starts_with(registered_prefix)
-    }
 }

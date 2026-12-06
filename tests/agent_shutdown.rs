@@ -128,7 +128,9 @@ impl MibHandler for BlockingGetHandler {
     fn get_next<'a>(
         &'a self,
         _ctx: &'a RequestContext,
+        _prefix: &'a Oid,
         _oid: &'a Oid,
+        _before: Option<&'a Oid>,
     ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
         Box::pin(async { Ok(GetNextResult::EndOfMibView) })
     }
@@ -214,7 +216,9 @@ impl MibHandler for BlockingSetHandler {
     fn get_next<'a>(
         &'a self,
         _ctx: &'a RequestContext,
+        _prefix: &'a Oid,
         _oid: &'a Oid,
+        _before: Option<&'a Oid>,
     ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
         Box::pin(async { Ok(GetNextResult::EndOfMibView) })
     }
@@ -417,7 +421,9 @@ impl MibHandler for PanicAndBlockHandler {
     fn get_next<'a>(
         &'a self,
         _ctx: &'a RequestContext,
+        _prefix: &'a Oid,
         _oid: &'a Oid,
+        _before: Option<&'a Oid>,
     ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
         Box::pin(async { Ok(GetNextResult::EndOfMibView) })
     }

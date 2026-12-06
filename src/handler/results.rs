@@ -320,12 +320,11 @@ impl From<Value> for GetResult {
 pub enum GetNextResult {
     /// The next OID/value pair in the MIB tree.
     ///
-    /// The returned OID must be strictly greater than the input OID.
+    /// The returned OID must belong to the requested range.
     Value(VarBind),
     /// No more OIDs after the given one (end of MIB view).
     ///
-    /// Return this when the requested OID is at or past the last OID
-    /// in your handler's subtree.
+    /// Return this when the requested range has no successor.
     EndOfMibView,
 }
 

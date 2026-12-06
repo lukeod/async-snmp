@@ -24,7 +24,9 @@ impl MibHandler for BytesHandler {
     fn get_next<'a>(
         &'a self,
         _: &'a RequestContext,
+        _prefix: &'a async_snmp::Oid,
         _: &'a async_snmp::Oid,
+        _before: Option<&'a async_snmp::Oid>,
     ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
         Box::pin(async { Ok(GetNextResult::EndOfMibView) })
     }

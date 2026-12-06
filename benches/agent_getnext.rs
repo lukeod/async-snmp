@@ -28,15 +28,22 @@ impl MibHandler for DelayedHandler {
     fn get_next<'a>(
         &'a self,
         _ctx: &'a RequestContext,
+        prefix: &'a Oid,
         oid: &'a Oid,
+        before: Option<&'a Oid>,
     ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
         Box::pin(async move {
-            tokio::time::sleep(self.delay).await;
-            Ok(if self.candidate > *oid {
-                GetNextResult::Value(VarBind::new(self.candidate.clone(), Value::Integer(1)))
-            } else {
-                GetNextResult::EndOfMibView
-            })
+            Ok(
+                if self.candidate > *oid
+                    && self.candidate.starts_with(prefix)
+                    && before.is_none_or(|bound| &self.candidate < bound)
+                {
+                    tokio::time::sleep(self.delay).await;
+                    GetNextResult::Value(VarBind::new(self.candidate.clone(), Value::Integer(1)))
+                } else {
+                    GetNextResult::EndOfMibView
+                },
+            )
         })
     }
 }

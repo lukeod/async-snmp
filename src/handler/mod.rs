@@ -25,7 +25,7 @@
 //!
 //! # Basic handler example
 //!
-//! A minimal handler that provides two scalar values:
+//! A minimal handler that provides one scalar value:
 //!
 //! ```rust
 //! use async_snmp::handler::{MibHandler, RequestContext, GetResult, GetNextResult, HandlerResult, BoxFuture};
@@ -43,10 +43,16 @@
 //!         })
 //!     }
 //!
-//!     fn get_next<'a>(&'a self, _ctx: &'a RequestContext, oid: &'a Oid) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
+//!     fn get_next<'a>(
+//!         &'a self,
+//!         _ctx: &'a RequestContext,
+//!         prefix: &'a Oid,
+//!         after: &'a Oid,
+//!         before: Option<&'a Oid>,
+//!     ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
 //!         Box::pin(async move {
 //!             let my_oid = oid!(1, 3, 6, 1, 4, 1, 99999, 1, 0);
-//!             if oid < &my_oid {
+//!             if after < &my_oid && my_oid.starts_with(prefix) && before.is_none_or(|bound| &my_oid < bound) {
 //!                 return Ok(GetNextResult::Value(VarBind::new(my_oid, Value::Integer(42))));
 //!             }
 //!             Ok(GetNextResult::EndOfMibView)
@@ -69,44 +75,9 @@
 //!
 //! # Using `OidTable` for GETNEXT
 //!
-//! For handlers with static or slowly-changing data, [`OidTable`] simplifies
-//! GETNEXT implementation by maintaining OIDs in sorted order:
-//!
-//! ```rust
-//! use async_snmp::handler::{MibHandler, RequestContext, GetResult, GetNextResult, HandlerResult, OidTable, BoxFuture};
-//! use async_snmp::{Oid, Value, VarBind, oid};
-//!
-//! struct StaticHandler {
-//!     table: OidTable<Value>,
-//! }
-//!
-//! impl StaticHandler {
-//!     fn new() -> Self {
-//!         let mut table = OidTable::new();
-//!         table.insert(oid!(1, 3, 6, 1, 4, 1, 99999, 1, 0), Value::Integer(100));
-//!         table.insert(oid!(1, 3, 6, 1, 4, 1, 99999, 2, 0), Value::OctetString("test".into()));
-//!         Self { table }
-//!     }
-//! }
-//!
-//! impl MibHandler for StaticHandler {
-//!     fn get<'a>(&'a self, _ctx: &'a RequestContext, oid: &'a Oid) -> BoxFuture<'a, HandlerResult<GetResult>> {
-//!         Box::pin(async move {
-//!             Ok(self.table.get(oid)
-//!                 .cloned()
-//!                 .map(GetResult::Value)
-//!                 .unwrap_or(GetResult::NoSuchObject))
-//!         })
-//!     }
-//!
-//!     fn get_next<'a>(&'a self, _ctx: &'a RequestContext, oid: &'a Oid) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
-//!         Box::pin(async move {
-//!             Ok(self.table.get_next(oid)
-//!                 .map(|(o, v)| GetNextResult::Value(VarBind::new(o.clone(), v.clone())))
-//!                 .unwrap_or(GetNextResult::EndOfMibView))
-//!         })
-//!     }
-//! }
+//! For handlers with static or slowly changing data, [`OidTable`] keeps OIDs
+//! in sorted order. Its example shows how to share a table across registrations
+//! and select a successor within the requested subtree.
 
 mod context;
 mod oid_table;

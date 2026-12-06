@@ -120,14 +120,16 @@ impl MibHandler for SnmpEngineHandler {
     fn get_next<'a>(
         &'a self,
         _ctx: &'a RequestContext,
+        _prefix: &'a Oid,
         oid: &'a Oid,
+        before: Option<&'a Oid>,
     ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
         Box::pin(async move {
             let mib = BuiltinMib::SnmpEngine;
             let prefix = Oid::from_slice(mib.prefix());
             for col in 1..=mib.scalar_count() {
                 let scalar_oid = prefix.child(col).child(0);
-                if oid < &scalar_oid {
+                if oid < &scalar_oid && before.is_none_or(|bound| &scalar_oid < bound) {
                     let value = self.get_column_value(col)?.unwrap();
                     return Ok(GetNextResult::Value(VarBind::new(scalar_oid, value)));
                 }
@@ -195,14 +197,16 @@ impl MibHandler for UsmStatsHandler {
     fn get_next<'a>(
         &'a self,
         _ctx: &'a RequestContext,
+        _prefix: &'a Oid,
         oid: &'a Oid,
+        before: Option<&'a Oid>,
     ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
         Box::pin(async move {
             let mib = BuiltinMib::UsmStats;
             let prefix = Oid::from_slice(mib.prefix());
             for col in 1..=mib.scalar_count() {
                 let scalar_oid = prefix.child(col).child(0);
-                if oid < &scalar_oid {
+                if oid < &scalar_oid && before.is_none_or(|bound| &scalar_oid < bound) {
                     let value = self.get_column_value(col).unwrap();
                     return Ok(GetNextResult::Value(VarBind::new(scalar_oid, value)));
                 }
@@ -260,14 +264,16 @@ impl MibHandler for MpdStatsHandler {
     fn get_next<'a>(
         &'a self,
         _ctx: &'a RequestContext,
+        _prefix: &'a Oid,
         oid: &'a Oid,
+        before: Option<&'a Oid>,
     ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
         Box::pin(async move {
             let mib = BuiltinMib::MpdStats;
             let prefix = Oid::from_slice(mib.prefix());
             for col in 1..=mib.scalar_count() {
                 let scalar_oid = prefix.child(col).child(0);
-                if oid < &scalar_oid {
+                if oid < &scalar_oid && before.is_none_or(|bound| &scalar_oid < bound) {
                     let value = self.get_column_value(col).unwrap();
                     return Ok(GetNextResult::Value(VarBind::new(scalar_oid, value)));
                 }
@@ -459,7 +465,11 @@ mod tests {
 
         let mut current = prefix.clone();
         let mut count = 0;
-        while let GetNextResult::Value(vb) = handler.get_next(&ctx, &current).await.unwrap() {
+        while let GetNextResult::Value(vb) = handler
+            .get_next(&ctx, &prefix, &current, None)
+            .await
+            .unwrap()
+        {
             count += 1;
             current = vb.oid;
         }
@@ -512,7 +522,11 @@ mod tests {
 
         let mut current = prefix.clone();
         let mut count = 0;
-        while let GetNextResult::Value(vb) = handler.get_next(&ctx, &current).await.unwrap() {
+        while let GetNextResult::Value(vb) = handler
+            .get_next(&ctx, &prefix, &current, None)
+            .await
+            .unwrap()
+        {
             count += 1;
             current = vb.oid;
         }
@@ -575,7 +589,11 @@ mod tests {
 
         let mut current = prefix.clone();
         let mut count = 0;
-        while let GetNextResult::Value(vb) = handler.get_next(&ctx, &current).await.unwrap() {
+        while let GetNextResult::Value(vb) = handler
+            .get_next(&ctx, &prefix, &current, None)
+            .await
+            .unwrap()
+        {
             count += 1;
             current = vb.oid;
         }

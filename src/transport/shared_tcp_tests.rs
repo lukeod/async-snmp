@@ -1242,6 +1242,8 @@ impl crate::handler::MibHandler for GateHandler {
         &'a self,
         _: &'a crate::handler::RequestContext,
         _: &'a crate::Oid,
+        _: &'a crate::Oid,
+        _before: Option<&'a crate::Oid>,
     ) -> crate::handler::BoxFuture<'a, crate::handler::HandlerResult<crate::handler::GetNextResult>>
     {
         Box::pin(async { Ok(crate::handler::GetNextResult::EndOfMibView) })

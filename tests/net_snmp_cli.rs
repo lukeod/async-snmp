@@ -137,7 +137,9 @@ impl MibHandler for Scalar {
     fn get_next<'a>(
         &'a self,
         _: &'a RequestContext,
+        _prefix: &'a Oid,
         oid: &'a Oid,
+        _before: Option<&'a Oid>,
     ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
         Box::pin(async move {
             Ok(if oid < &scalar() {

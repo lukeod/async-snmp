@@ -602,7 +602,9 @@ mod tests {
         fn get_next<'a>(
             &'a self,
             _ctx: &'a RequestContext,
+            _prefix: &'a Oid,
             _oid: &'a Oid,
+            _before: Option<&'a Oid>,
         ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
             self.get_next.fetch_add(1, Ordering::Relaxed);
             Box::pin(async {
@@ -2290,7 +2292,9 @@ mod tests {
             fn get_next<'a>(
                 &'a self,
                 _: &'a RequestContext,
+                _prefix: &'a Oid,
                 _: &'a Oid,
+                _before: Option<&'a Oid>,
             ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
                 Box::pin(async { Ok(GetNextResult::EndOfMibView) })
             }

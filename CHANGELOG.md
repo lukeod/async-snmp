@@ -22,6 +22,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whole-request writer with `set_handler(handler)` on either command builder.
   Implement `SetHandler` to validate ordered bindings and own the transaction
   through commit, rollback and cleanup. The former per-binding SET API is removed.
+- Remove `MibHandler::handles` and register a reader at each subtree prefix it
+  serves. `MibHandler::get_next` receives the registration prefix, the exclusive
+  cursor, and an optional exclusive upper bound. Search within those bounds
+  before fetching a value. GET, GETNEXT and GETBULK use the most specific
+  registration. Duplicate prefixes fail preparation. Disable a built-in group
+  before registering a replacement at its prefix.
 - SET completion precedes reply construction. Retrievals may wait for the
   writer to finish. A write survives a subsequent reply failure, and
   socketless processing reports the outcome and original construction error.
@@ -80,8 +86,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Built-in scalar GETs use the visibility of the `.0` instance to distinguish
-  `noSuchInstance` from `noSuchObject`.
+- GETs for missing built-in scalar instances use VACM visibility of the
+  canonical `.0` to distinguish `noSuchInstance` from `noSuchObject`. A custom
+  reader runs only for the requested OID.
 - SNMPv2c and SNMPv3 reject OCTET STRING varbinds larger than 65,535 octets
   on receive and send. An agent handler returning such a value produces an
   indexed `genErr` response.

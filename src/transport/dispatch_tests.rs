@@ -1109,7 +1109,9 @@ async fn command_only_proxy_uses_listener_endpoint_for_upstream_request() {
         fn get_next<'a>(
             &'a self,
             _: &'a RequestContext,
+            _prefix: &'a crate::Oid,
             _: &'a crate::Oid,
+            _before: Option<&'a crate::Oid>,
         ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
             Box::pin(async { Ok(GetNextResult::EndOfMibView) })
         }

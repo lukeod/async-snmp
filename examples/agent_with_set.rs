@@ -97,12 +97,16 @@ impl MibHandler for ConfigHandler {
     fn get_next<'a>(
         &'a self,
         _ctx: &'a RequestContext,
+        prefix: &'a Oid,
         oid: &'a Oid,
+        before: Option<&'a Oid>,
     ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
         Box::pin(async move {
             // Find the first OID strictly greater than the requested one.
             for candidate in Self::all_oids() {
                 if &candidate > oid
+                    && candidate.starts_with(prefix)
+                    && before.is_none_or(|bound| &candidate < bound)
                     && let GetResult::Value(v) = self.get_value(&candidate)
                 {
                     return Ok(GetNextResult::Value(VarBind::new(candidate, v)));

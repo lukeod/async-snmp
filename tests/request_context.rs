@@ -48,7 +48,9 @@ impl MibHandler for ContextCapture {
     fn get_next<'a>(
         &'a self,
         _ctx: &'a RequestContext,
+        _prefix: &'a Oid,
         _oid: &'a Oid,
+        _before: Option<&'a Oid>,
     ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
         Box::pin(async { Ok(GetNextResult::EndOfMibView) })
     }

@@ -125,16 +125,16 @@
 //!         })
 //!     }
 //!
-//!     fn get_next<'a>(&'a self, _ctx: &'a RequestContext, oid: &'a Oid) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
+//!     fn get_next<'a>(&'a self, _ctx: &'a RequestContext, prefix: &'a Oid, oid: &'a Oid, before: Option<&'a Oid>) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
 //!         Box::pin(async move {
 //!             // Return the lexicographically next OID after the given one
 //!             let sys_descr = oid!(1, 3, 6, 1, 2, 1, 1, 1, 0);
 //!             let sys_object_id = oid!(1, 3, 6, 1, 2, 1, 1, 2, 0);
 //!
-//!             if oid < &sys_descr {
+//!             if oid < &sys_descr && sys_descr.starts_with(prefix) && before.is_none_or(|bound| &sys_descr < bound) {
 //!                 return Ok(GetNextResult::Value(VarBind::new(sys_descr, Value::OctetString("My SNMP Agent".into()))));
 //!             }
-//!             if oid < &sys_object_id {
+//!             if oid < &sys_object_id && sys_object_id.starts_with(prefix) && before.is_none_or(|bound| &sys_object_id < bound) {
 //!                 return Ok(GetNextResult::Value(VarBind::new(sys_object_id, Value::ObjectIdentifier(oid!(1, 3, 6, 1, 4, 1, 99999)))));
 //!             }
 //!             Ok(GetNextResult::EndOfMibView)
@@ -479,6 +479,124 @@ pub(crate) struct RegisteredHandler {
     pub(crate) prefix: Oid,
     pub(crate) handler: Arc<dyn MibHandler>,
     builtin: Option<BuiltinMib>,
+    child_prefixes: Vec<Oid>,
+}
+
+impl RegisteredHandler {
+    fn new(prefix: Oid, handler: Arc<dyn MibHandler>, builtin: Option<BuiltinMib>) -> Self {
+        Self {
+            prefix,
+            handler,
+            builtin,
+            child_prefixes: Vec::new(),
+        }
+    }
+
+    /// Even an OID inside the prefix can be its last wire-valid descendant.
+    fn can_follow(&self, cursor: &Oid) -> bool {
+        self.prefix > *cursor
+            || (cursor.starts_with(&self.prefix)
+                && (cursor.len() < crate::oid::MAX_OID_LEN
+                    || cursor
+                        .arcs()
+                        .iter()
+                        .enumerate()
+                        .skip(self.prefix.len())
+                        .any(|(index, &arc)| arc < Self::max_wire_arc(cursor.arcs()[0], index))))
+    }
+
+    fn max_wire_arc(first: u32, index: usize) -> u32 {
+        match index {
+            0 => 2,
+            1 if first < 2 => 39,
+            _ => u32::MAX,
+        }
+    }
+
+    /// Is there a wire OID in this registration strictly between the bounds?
+    fn has_gap(&self, after: &Oid, before: &Oid) -> bool {
+        if after < &self.prefix || after.len() < crate::oid::MAX_OID_LEN {
+            let (lower, extension) = if after < &self.prefix {
+                (&self.prefix, 2usize.saturating_sub(self.prefix.len()))
+            } else {
+                (after, 1.max(2usize.saturating_sub(after.len())))
+            };
+            return lower
+                .arcs()
+                .iter()
+                .copied()
+                .chain(std::iter::repeat_n(0, extension))
+                .lt(before.arcs().iter().copied());
+        }
+        let arcs = after.arcs();
+        arcs.iter()
+            .enumerate()
+            .skip(self.prefix.len())
+            .rfind(|&(index, &arc)| arc < Self::max_wire_arc(arcs[0], index))
+            .is_some_and(|(index, &arc)| {
+                arcs[..index]
+                    .iter()
+                    .copied()
+                    .chain(std::iter::once(arc + 1))
+                    .chain(std::iter::repeat_n(0, 1usize.saturating_sub(index)))
+                    .lt(before.arcs().iter().copied())
+            })
+    }
+
+    /// Search the owned gaps between direct child registrations.
+    async fn successor(&self, ctx: &RequestContext, after: &Oid) -> HandlerResult<Option<VarBind>> {
+        let mut cursor = std::borrow::Cow::Borrowed(after);
+        let first_child = self
+            .child_prefixes
+            .partition_point(|child| child < after && !after.starts_with(child));
+        for child in &self.child_prefixes[first_child..] {
+            if &*cursor < child
+                && self.has_gap(&cursor, child)
+                && let Some(next) = self.probe(ctx, &cursor, Some(child)).await?
+            {
+                return Ok(Some(next));
+            }
+            // Advance past the whole child using its greatest wire OID
+            // (RFC 2578 §3.5).
+            cursor = std::borrow::Cow::Owned(Oid::new(
+                child.arcs().iter().copied().chain(
+                    (child.len()..crate::oid::MAX_OID_LEN)
+                        .map(|index| Self::max_wire_arc(child.arcs()[0], index)),
+                ),
+            ));
+        }
+        if self.can_follow(&cursor) {
+            return self.probe(ctx, &cursor, None).await;
+        }
+        Ok(None)
+    }
+
+    async fn probe(
+        &self,
+        ctx: &RequestContext,
+        after: &Oid,
+        before: Option<&Oid>,
+    ) -> HandlerResult<Option<VarBind>> {
+        let prefix = &self.prefix;
+        let GetNextResult::Value(next) = self.handler.get_next(ctx, prefix, after, before).await?
+        else {
+            return Ok(None);
+        };
+        if next.oid <= *after {
+            return Err(crate::handler::HandlerError::new(format!(
+                "GETNEXT handler registered at {prefix} returned non-increasing OID {} after {after}",
+                next.oid
+            )));
+        }
+        if !next.oid.starts_with(prefix) || before.is_some_and(|bound| &next.oid >= bound) {
+            return Err(crate::handler::HandlerError::new(format!(
+                "GETNEXT handler registered at {prefix} returned unowned OID {}",
+                next.oid
+            )));
+        }
+        next.oid.validate_for_wire()?;
+        Ok(Some(next))
+    }
 }
 
 /// Agent authorization policy selected by the builder.
@@ -526,7 +644,7 @@ impl AgentAuthorization {
 ///     fn get<'a>(&'a self, _: &'a RequestContext, _: &'a Oid) -> BoxFuture<'a, HandlerResult<GetResult>> {
 ///         Box::pin(async { Ok(GetResult::NoSuchObject) })
 ///     }
-///     fn get_next<'a>(&'a self, _: &'a RequestContext, _: &'a Oid) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
+///     fn get_next<'a>(&'a self, _: &'a RequestContext, _prefix: &'a Oid, _: &'a Oid, _: Option<&'a Oid>) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
 ///         Box::pin(async { Ok(GetNextResult::EndOfMibView) })
 ///     }
 /// }
@@ -1103,11 +1221,11 @@ impl AgentBuilder {
         self
     }
 
-    /// Register a MIB retrieval handler with an OID prefix.
+    /// Register a MIB retrieval handler for an OID subtree.
     ///
-    /// GET selects the longest registered prefix whose handler claims the OID
-    /// through [`MibHandler::handles`]. GETNEXT and GETBULK ask all readers for
-    /// candidates.
+    /// GET, GETNEXT and GETBULK use the longest matching prefix for each OID.
+    /// An overlapping registration owns its entire subtree even when empty.
+    /// Preparation rejects duplicate prefixes, including enabled built-ins.
     ///
     /// # Example
     ///
@@ -1128,7 +1246,7 @@ impl AgentBuilder {
     ///             }
     ///         })
     ///     }
-    ///     fn get_next<'a>(&'a self, _: &'a RequestContext, _: &'a Oid) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
+    ///     fn get_next<'a>(&'a self, _: &'a RequestContext, _prefix: &'a Oid, _: &'a Oid, _: Option<&'a Oid>) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
     ///         Box::pin(async { Ok(GetNextResult::EndOfMibView) })
     ///     }
     /// }
@@ -1147,11 +1265,8 @@ impl AgentBuilder {
     /// ```
     #[must_use]
     pub fn read_handler(mut self, prefix: Oid, handler: Arc<dyn MibHandler>) -> Self {
-        self.handlers.push(RegisteredHandler {
-            prefix,
-            handler,
-            builtin: None,
-        });
+        self.handlers
+            .push(RegisteredHandler::new(prefix, handler, None));
         self
     }
 
@@ -1745,8 +1860,8 @@ impl AgentBuilder {
             .map(|role| role.validate_attached(security_context_required))
             .transpose()?;
         // Stable validation precedence: deadline representability (which reads
-        // the monotonic clock), authorization, sink IDs, sizes/concurrency,
-        // security configuration, then address syntax and family.
+        // the monotonic clock), authorization, read registrations, sink IDs,
+        // sizes/concurrency, security configuration, then address syntax and family.
         crate::transport::checked_deadline(self.trap_send_timeout, "trap send timeout")?;
         crate::transport::checked_deadline(self.inform_timeout, "inform timeout")?;
         crate::transport::checked_deadline(self.response_send_timeout, "response send timeout")?;
@@ -1767,6 +1882,7 @@ impl AgentBuilder {
             &self.authorization,
             !self.communities.is_empty() || security_context_required,
         )?;
+        command::validate_read_registrations(&self.handlers, &self.disabled_builtins)?;
 
         let mut sink_ids = HashSet::with_capacity(self.trap_sinks.len());
         for (id, _, _) in &self.trap_sinks {
@@ -3149,28 +3265,25 @@ impl AgentProcessor {
                     Some(instance) => Some(instance),
                     None => return handler.handler.get(ctx, oid).await,
                 },
-                None => match handler.handler.get(ctx, oid).await? {
-                    GetResult::NoSuchObject => builtin_instance(),
-                    // NoSuchInstance already identifies a known custom object.
-                    result => return Ok(result),
-                },
+                None => {
+                    let result = handler.handler.get(ctx, oid).await?;
+                    if matches!(result, GetResult::Value(_)) {
+                        return Ok(result);
+                    }
+                    let Some(instance) = builtin_instance() else {
+                        return Ok(result);
+                    };
+                    Some(instance)
+                }
             },
             // VACM denied the requested OID or no handler claimed it.
             (_, None) => builtin_instance(),
         };
 
-        let Some(instance) = instance.filter(visible) else {
-            return Ok(GetResult::NoSuchObject);
-        };
-        match self.find_handler(&instance) {
-            // The built-in always implements its canonical instance. A custom
-            // override can claim the instance's OID without implementing it.
-            Some(owner) if owner.builtin.is_some() => Ok(GetResult::NoSuchInstance),
-            Some(owner) => match owner.handler.get(ctx, &instance).await? {
-                GetResult::NoSuchObject => Ok(GetResult::NoSuchObject),
-                GetResult::NoSuchInstance | GetResult::Value(_) => Ok(GetResult::NoSuchInstance),
-            },
-            None => Ok(GetResult::NoSuchObject),
+        if instance.as_ref().is_some_and(visible) {
+            Ok(GetResult::NoSuchInstance)
+        } else {
+            Ok(GetResult::NoSuchObject)
         }
     }
 
@@ -3180,8 +3293,7 @@ impl AgentProcessor {
         self.inner
             .handlers
             .iter()
-            .find(|&handler| handler.handler.handles(&handler.prefix, oid))
-            .map(|v| v as _)
+            .find(|handler| oid.starts_with(&handler.prefix))
     }
 
     /// Find the next OID accessible under VACM, skipping denied OIDs by
@@ -3225,15 +3337,18 @@ impl AgentProcessor {
         ))
     }
 
-    /// Get the next OID from any handler.
+    /// Get the next owned OID from registrations that can follow the cursor.
     async fn get_next_oid(
         &self,
         ctx: &RequestContext,
         oid: &Oid,
     ) -> HandlerResult<Option<VarBind>> {
-        // Custom `handles` implementations may establish non-prefix ownership,
-        // so a registration prefix cannot safely prune this minimum scan.
-        let handlers = &self.inner.handlers;
+        let handlers: Vec<_> = self
+            .inner
+            .handlers
+            .iter()
+            .filter(|handler| handler.can_follow(oid))
+            .collect();
         let mut best_result: Option<VarBind> = None;
         let mut completed = std::iter::repeat_with(|| None)
             .take(handlers.len())
@@ -3241,8 +3356,10 @@ impl AgentProcessor {
         let mut next_to_start = 0;
         let mut next_to_process = 0;
         let mut probes = FuturesUnordered::new();
-        let probe =
-            |index: usize| async move { (index, handlers[index].handler.get_next(ctx, oid).await) };
+        let probe = |index: usize| {
+            let handler = handlers[index];
+            async move { (index, handler.successor(ctx, oid).await) }
+        };
 
         while next_to_start < handlers.len() && probes.len() < MAX_CONCURRENT_GETNEXT_PROBES {
             probes.push(probe(next_to_start));
@@ -3253,21 +3370,7 @@ impl AgentProcessor {
             completed[index] = Some(result);
 
             while let Some(result) = completed[next_to_process].take() {
-                let handler = &handlers[next_to_process];
-                let prefix = &handler.prefix;
-                if let GetNextResult::Value(next) = result? {
-                    if next.oid <= *oid {
-                        return Err(crate::handler::HandlerError::new(format!(
-                            "GETNEXT handler registered at {prefix} returned non-increasing OID {} after {oid}",
-                            next.oid
-                        )));
-                    }
-                    if !handler.handler.handles(prefix, &next.oid) {
-                        return Err(crate::handler::HandlerError::new(format!(
-                            "GETNEXT handler registered at {prefix} returned unowned OID {}",
-                            next.oid
-                        )));
-                    }
+                if let Some(next) = result? {
                     match &best_result {
                         None => best_result = Some(next),
                         Some(current) if next.oid < current.oid => best_result = Some(next),
@@ -3360,7 +3463,9 @@ mod tests {
         fn get_next<'a>(
             &'a self,
             _ctx: &'a RequestContext,
+            _prefix: &'a Oid,
             oid: &'a Oid,
+            _before: Option<&'a Oid>,
         ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
             Box::pin(async move {
                 let oid1 = oid!(1, 3, 6, 1, 4, 1, 99999, 1, 0);
@@ -3425,7 +3530,9 @@ mod tests {
         fn get_next<'a>(
             &'a self,
             _ctx: &'a RequestContext,
+            _prefix: &'a Oid,
             _oid: &'a Oid,
+            _before: Option<&'a Oid>,
         ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
             Box::pin(async { Ok(GetNextResult::EndOfMibView) })
         }
@@ -3874,7 +3981,9 @@ mod tests {
             fn get_next<'a>(
                 &'a self,
                 _: &'a RequestContext,
+                _prefix: &'a Oid,
                 _: &'a Oid,
+                _before: Option<&'a Oid>,
             ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
                 Box::pin(async { Ok(GetNextResult::EndOfMibView) })
             }
@@ -4410,25 +4519,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_mib_handler_handles() {
-        let handler = TestHandler;
-        let prefix = oid!(1, 3, 6, 1, 4, 1, 99_999);
-
-        // OID within prefix
-        assert!(handler.handles(&prefix, &oid!(1, 3, 6, 1, 4, 1, 99_999, 1, 0)));
-
-        // Exact prefix match
-        assert!(handler.handles(&prefix, &oid!(1, 3, 6, 1, 4, 1, 99_999)));
-
-        // OID before prefix - should NOT be handled (GET/SET routing must not claim
-        // OIDs outside the registered subtree)
-        assert!(!handler.handles(&prefix, &oid!(1, 3, 6, 1, 4, 1, 99_998)));
-
-        // OID after prefix (not handled)
-        assert!(!handler.handles(&prefix, &oid!(1, 3, 6, 1, 4, 1, 100_000)));
-    }
-
     #[tokio::test]
     async fn test_test_handler_get() {
         let handler = TestHandler;
@@ -4452,11 +4542,12 @@ mod tests {
     #[tokio::test]
     async fn test_test_handler_get_next() {
         let handler = TestHandler;
+        let prefix = oid!(1, 3, 6, 1, 4, 1, 99999);
         let ctx = crate::test_support::request_context(PduType::GetNextRequest);
 
         // Before first OID
         let next = handler
-            .get_next(&ctx, &oid!(1, 3, 6, 1, 4, 1, 99999))
+            .get_next(&ctx, &prefix, &oid!(1, 3, 6, 1, 4, 1, 99999), None)
             .await
             .unwrap();
         assert!(next.is_value());
@@ -4466,7 +4557,7 @@ mod tests {
 
         // Between OIDs
         let next = handler
-            .get_next(&ctx, &oid!(1, 3, 6, 1, 4, 1, 99999, 1, 0))
+            .get_next(&ctx, &prefix, &oid!(1, 3, 6, 1, 4, 1, 99999, 1, 0), None)
             .await
             .unwrap();
         assert!(next.is_value());
@@ -4476,7 +4567,7 @@ mod tests {
 
         // After last OID
         let next = handler
-            .get_next(&ctx, &oid!(1, 3, 6, 1, 4, 1, 99999, 2, 0))
+            .get_next(&ctx, &prefix, &oid!(1, 3, 6, 1, 4, 1, 99999, 2, 0), None)
             .await
             .unwrap();
         assert!(next.is_end_of_mib_view());
@@ -4490,7 +4581,6 @@ mod tests {
         order: Arc<std::sync::Mutex<Vec<&'static str>>>,
         release: Option<Arc<tokio::sync::Notify>>,
         dropped: Option<Arc<std::sync::atomic::AtomicBool>>,
-        handles: bool,
     }
 
     impl MibHandler for SerialProbeHandler {
@@ -4505,7 +4595,9 @@ mod tests {
         fn get_next<'a>(
             &'a self,
             _ctx: &'a RequestContext,
+            prefix: &'a Oid,
             oid: &'a Oid,
+            before: Option<&'a Oid>,
         ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
             Box::pin(async move {
                 struct DropSignal(Option<Arc<std::sync::atomic::AtomicBool>>);
@@ -4530,15 +4622,15 @@ mod tests {
                 Ok(self
                     .candidates
                     .iter()
-                    .find(|candidate| *candidate > oid)
+                    .find(|candidate| {
+                        *candidate > oid
+                            && candidate.starts_with(prefix)
+                            && before.is_none_or(|bound| *candidate < bound)
+                    })
                     .cloned()
                     .map(|next| GetNextResult::Value(VarBind::new(next, Value::Integer(1))))
                     .unwrap_or(GetNextResult::EndOfMibView))
             })
-        }
-
-        fn handles(&self, _registered_prefix: &Oid, _oid: &Oid) -> bool {
-            self.handles
         }
     }
 
@@ -4556,8 +4648,288 @@ mod tests {
             order,
             release: None,
             dropped: None,
-            handles: true,
         }
+    }
+
+    struct TableReader(crate::handler::OidTable<Value>);
+
+    impl MibHandler for TableReader {
+        fn get<'a>(
+            &'a self,
+            _ctx: &'a RequestContext,
+            oid: &'a Oid,
+        ) -> BoxFuture<'a, HandlerResult<GetResult>> {
+            Box::pin(async move {
+                Ok(self
+                    .0
+                    .get(oid)
+                    .cloned()
+                    .map_or(GetResult::NoSuchObject, GetResult::Value))
+            })
+        }
+
+        fn get_next<'a>(
+            &'a self,
+            _ctx: &'a RequestContext,
+            prefix: &'a Oid,
+            after: &'a Oid,
+            before: Option<&'a Oid>,
+        ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
+            Box::pin(async move {
+                Ok(self
+                    .0
+                    .iter()
+                    .find(|(oid, _)| {
+                        *oid > after
+                            && oid.starts_with(prefix)
+                            && before.is_none_or(|bound| *oid < bound)
+                    })
+                    .map_or(GetNextResult::EndOfMibView, |(oid, value)| {
+                        GetNextResult::Value(VarBind::new(oid.clone(), value.clone()))
+                    }))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn get_and_walk_share_subtree_ownership() {
+        let root = oid!(1, 3, 6, 1, 4, 1, 99_999);
+        let parent = root.child(1);
+        let child = parent.child(2);
+        let empty = parent.child(3);
+        let grandchild = empty.child(2);
+        let other = root.child(2);
+        let first = parent.child(1);
+        let second = child.clone(); // The child owns its prefix itself.
+        let third = grandchild.child(1);
+        let fourth = parent.child(4);
+        let last = other.child(1);
+        let hidden = empty.child(1);
+        let parent_reader = Arc::new(TableReader(
+            [
+                (first.clone(), Value::Integer(1)),
+                (second.clone(), Value::Integer(-2)),
+                (hidden.clone(), Value::Integer(-3)),
+                (third.clone(), Value::Integer(-3)),
+                (fourth.clone(), Value::Integer(4)),
+                (last.clone(), Value::Integer(5)),
+            ]
+            .into_iter()
+            .collect(),
+        ));
+        let nested_reader = Arc::new(TableReader(
+            [
+                (second.clone(), Value::Integer(2)),
+                (third.clone(), Value::Integer(3)),
+            ]
+            .into_iter()
+            .collect(),
+        ));
+        let (agent, _runner, _) = Agent::builder()
+            .bind("127.0.0.1:0")
+            .community(b"public")
+            .without_builtin_handlers()
+            .read_handler(parent, parent_reader.clone())
+            .read_handler(child, nested_reader.clone())
+            .read_handler(
+                empty,
+                Arc::new(TableReader(crate::handler::OidTable::new())),
+            )
+            .read_handler(grandchild, nested_reader)
+            .read_handler(other, parent_reader)
+            .allow_all_access()
+            .prepare()
+            .await
+            .unwrap()
+            .into_parts();
+        let processor = agent.processor();
+        let get = crate::test_support::request_context(PduType::GetRequest);
+        let next = crate::test_support::request_context(PduType::GetNextRequest);
+        let bulk = crate::test_support::request_context(PduType::GetBulkRequest);
+        let expected = [first, second, third, fourth, last]
+            .into_iter()
+            .zip(1..=5)
+            .map(|(oid, value)| VarBind::new(oid, Value::Integer(value)))
+            .collect::<Vec<_>>();
+        let mut cursor = &root;
+        for binding in &expected {
+            let request = Pdu::get_next_request(7, std::slice::from_ref(cursor));
+            let response = processor
+                .dispatch_request(&next, &request)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(response.varbinds, std::slice::from_ref(binding));
+            let request = Pdu::get_request(8, std::slice::from_ref(&binding.oid));
+            let response = processor
+                .dispatch_request(&get, &request)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(response.varbinds, std::slice::from_ref(binding));
+            cursor = &binding.oid;
+        }
+
+        let request = Pdu::get_bulk(9, 0, 5, vec![VarBind::new(root, Value::Null)]).unwrap();
+        let response = processor
+            .dispatch_request(&bulk, &request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.varbinds, expected);
+
+        let request = Pdu::get_request(10, std::slice::from_ref(&hidden));
+        let response = processor
+            .dispatch_request(&get, &request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            response.varbinds,
+            [VarBind::new(hidden, Value::NoSuchObject)]
+        );
+    }
+
+    #[tokio::test]
+    async fn walk_skips_shadowed_builtin_value_before_reading_it() {
+        let engine = crate::AuthoritativeEngine::with_rollover_persistence_failure_for_test(
+            b"shadowed-engine-clock".as_slice(),
+        );
+        engine.set_elapsed_for_test(0);
+        let group = Oid::from_slice(BuiltinMib::SnmpEngine.prefix());
+        let boots = group.child(2).child(0);
+        let time_object = group.child(3);
+        let time = time_object.child(0);
+        let expected = VarBind::new(time.clone(), Value::Integer(42));
+        let reader = Arc::new(TableReader(
+            [(time.clone(), expected.value.clone())]
+                .into_iter()
+                .collect(),
+        ));
+        let (agent, _runner, _) = Agent::builder()
+            .bind("127.0.0.1:0")
+            .community(b"public")
+            .allow_all_access()
+            .authoritative_engine(engine.clone())
+            .read_handler(time.clone(), reader)
+            .prepare()
+            .await
+            .unwrap()
+            .into_parts();
+        engine.set_elapsed_for_test(u64::from(crate::v3::MAX_ENGINE_TIME) + 1);
+
+        let processor = agent.processor();
+        let requests = [
+            Pdu::get_request(1, std::slice::from_ref(&time)),
+            Pdu::get_next_request(2, std::slice::from_ref(&boots)),
+            Pdu::get_next_request(3, &[time_object]),
+            Pdu::get_bulk(4, 0, 1, vec![VarBind::new(boots, Value::Null)]).unwrap(),
+        ];
+        for request in requests {
+            let ctx = crate::test_support::request_context(request.pdu_type());
+            let response = processor
+                .dispatch_request(&ctx, &request)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(response.varbinds, std::slice::from_ref(&expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn read_registration_rejects_duplicate_prefixes() {
+        let prefix = Oid::from_slice(BuiltinMib::SnmpEngine.prefix());
+        let reader = Arc::new(TestHandler);
+
+        let result = CommandProcessor::builder()
+            .read_handler(prefix.clone(), reader.clone())
+            .build();
+        assert!(
+            matches!(result, Err(error) if error.to_string().contains("duplicate read handler prefix"))
+        );
+
+        let result = Agent::builder()
+            .bind("127.0.0.1:0")
+            .without_builtin_handler(BuiltinMib::SnmpEngine)
+            .read_handler(prefix.clone(), reader.clone())
+            .read_handler(prefix.clone(), reader.clone())
+            .prepare_with_dependencies(
+                |_, _| async { panic!("duplicate registrations must fail before binding") },
+                |_, _| async { panic!("resolver must not run") },
+                || panic!("engine ID must not be generated"),
+                || panic!("privacy salt must not be created"),
+            )
+            .await;
+        assert!(
+            matches!(result, Err(error) if error.to_string().contains("duplicate read handler prefix"))
+        );
+
+        let result = CommandProcessor::builder()
+            .without_builtin_handler(BuiltinMib::SnmpEngine)
+            .read_handler(prefix, reader)
+            .build();
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn get_next_prunes_subtrees_that_cannot_follow_the_cursor() {
+        let root = oid!(1, 3, 6, 1, 4, 1, 99_999);
+        let failure = root.child(1);
+        let drop = failure.child(1);
+        let last = Oid::new(drop.arcs().iter().copied().chain(std::iter::repeat_n(
+            u32::MAX,
+            crate::oid::MAX_OID_LEN - drop.len(),
+        )));
+        let sibling = root.child(2);
+        let next = sibling.child(1);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (agent, _runner, _) = Agent::builder()
+            .bind("127.0.0.1:0")
+            .community(b"public")
+            .without_builtin_handlers()
+            .read_handler(
+                failure.child(0),
+                Arc::new(SerialProbeHandler {
+                    error: Some("unexpected call"),
+                    ..serial_probe("failure", Vec::new(), calls.clone(), Default::default())
+                }),
+            )
+            .read_handler(drop, Arc::new(CountingDropHandler(calls.clone())))
+            .read_handler(
+                sibling,
+                Arc::new(TableReader(
+                    [(next.clone(), Value::Integer(1))].into_iter().collect(),
+                )),
+            )
+            .allow_all_access()
+            .prepare()
+            .await
+            .unwrap()
+            .into_parts();
+        let processor = agent.processor();
+        let next_ctx = crate::test_support::request_context(PduType::GetNextRequest);
+        let bulk_ctx = crate::test_support::request_context(PduType::GetBulkRequest);
+        for (ctx, request) in [
+            (
+                next_ctx,
+                Pdu::get_next_request(7, std::slice::from_ref(&last)),
+            ),
+            (
+                bulk_ctx,
+                Pdu::get_bulk(8, 0, 1, vec![VarBind::new(last, Value::Null)]).unwrap(),
+            ),
+        ] {
+            let response = processor
+                .dispatch_request(&ctx, &request)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                response.varbinds,
+                [VarBind::new(next.clone(), Value::Integer(1))]
+            );
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
 
     struct FixedNextHandler {
@@ -4576,7 +4948,9 @@ mod tests {
         fn get_next<'a>(
             &'a self,
             _ctx: &'a RequestContext,
+            _prefix: &'a Oid,
             _oid: &'a Oid,
+            _before: Option<&'a Oid>,
         ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
             Box::pin(async move {
                 Ok(GetNextResult::Value(VarBind::new(
@@ -4585,99 +4959,6 @@ mod tests {
                 )))
             })
         }
-    }
-
-    #[tokio::test]
-    async fn get_next_concurrent_probing_preserves_custom_ownership_contracts() {
-        let cursor = oid!(1, 3, 6, 1, 4, 1, 100);
-        for reverse_registration in [false, true] {
-            let order = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let nested_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let containing_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let nested = (
-                oid!(1, 3, 6, 1, 4, 1, 100, 2),
-                // The candidate is outside the registered prefix, but this
-                // handler's custom `handles` implementation owns it.
-                Arc::new(serial_probe(
-                    "nested",
-                    vec![oid!(1, 3, 6, 1, 4, 1, 100, 1)],
-                    nested_calls.clone(),
-                    order.clone(),
-                )) as Arc<dyn MibHandler>,
-            );
-            let containing = (
-                cursor.clone(),
-                Arc::new(serial_probe(
-                    "containing",
-                    vec![oid!(1, 3, 6, 1, 4, 1, 100, 3)],
-                    containing_calls.clone(),
-                    order.clone(),
-                )) as Arc<dyn MibHandler>,
-            );
-            let registrations = if reverse_registration {
-                vec![containing, nested]
-            } else {
-                vec![nested, containing]
-            };
-            let mut builder = Agent::builder()
-                .bind("127.0.0.1:0")
-                .community(b"public")
-                .without_builtin_handlers();
-            for (prefix, handler) in registrations {
-                builder = builder.read_handler(prefix, handler);
-            }
-            let (agent, _runner, _) = builder
-                .allow_all_access()
-                .prepare()
-                .await
-                .unwrap()
-                .into_parts();
-
-            let result = agent
-                .processor()
-                .get_next_oid(&test_ctx(), &cursor)
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(result.oid, oid!(1, 3, 6, 1, 4, 1, 100, 1));
-            assert_eq!(nested_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-            assert_eq!(
-                containing_calls.load(std::sync::atomic::Ordering::SeqCst),
-                1
-            );
-            assert_eq!(order.lock().unwrap().len(), 2);
-        }
-
-        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut builder = Agent::builder()
-            .bind("127.0.0.1:0")
-            .community(b"public")
-            .without_builtin_handlers();
-        for (id, suffix) in [("first", 3), ("second", 2)] {
-            builder = builder.read_handler(
-                cursor.clone(),
-                Arc::new(serial_probe(
-                    id,
-                    vec![cursor.child(suffix)],
-                    Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                    order.clone(),
-                )),
-            );
-        }
-        let (agent, _runner, _) = builder
-            .allow_all_access()
-            .prepare()
-            .await
-            .unwrap()
-            .into_parts();
-        let result = agent
-            .processor()
-            .get_next_oid(&test_ctx(), &cursor)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(result.oid, cursor.child(2));
-        assert_eq!(order.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -4739,49 +5020,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_bulk_preserves_non_prefix_ownership_after_crossing_registration_prefix() {
-        let root = oid!(1, 3, 6, 1, 4, 1, 700);
-        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
-            .community(b"public")
-            .without_builtin_handlers()
-            .read_handler(
-                root.child(2),
-                Arc::new(serial_probe(
-                    "custom",
-                    vec![root.child(1), root.child(3), root.child(4)],
-                    Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                    order.clone(),
-                )),
-            )
-            .allow_all_access()
-            .prepare()
-            .await
-            .unwrap()
-            .into_parts();
-        let ctx = crate::test_support::request_context(PduType::GetBulkRequest);
-        let request =
-            Pdu::get_bulk(11, 0, 2, vec![VarBind::new(root.child(1), Value::Null)]).unwrap();
-
-        let response = agent
-            .processor()
-            .dispatch_request(&ctx, &request)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            response
-                .varbinds
-                .iter()
-                .map(|varbind| varbind.oid.clone())
-                .collect::<Vec<_>>(),
-            [root.child(3), root.child(4)]
-        );
-        assert_eq!(*order.lock().unwrap(), ["custom", "custom"]);
-    }
-
-    #[tokio::test]
     async fn get_next_starts_independent_probes_and_selects_errors_in_handler_order() {
         use std::sync::atomic::Ordering;
 
@@ -4808,8 +5046,8 @@ mod tests {
             .bind("127.0.0.1:0")
             .community(b"public")
             .without_builtin_handlers()
-            .read_handler(prefix.clone(), Arc::new(first))
-            .read_handler(prefix.clone(), Arc::new(later))
+            .read_handler(prefix.child(1), Arc::new(first))
+            .read_handler(prefix.child(2), Arc::new(later))
             .allow_all_access()
             .prepare()
             .await
@@ -4861,8 +5099,8 @@ mod tests {
             .bind("127.0.0.1:0")
             .community(b"public")
             .without_builtin_handlers()
-            .read_handler(prefix.clone(), Arc::new(first))
-            .read_handler(prefix.clone(), Arc::new(later))
+            .read_handler(prefix.child(1), Arc::new(first))
+            .read_handler(prefix.child(2), Arc::new(later))
             .allow_all_access()
             .prepare()
             .await
@@ -4915,8 +5153,8 @@ mod tests {
             .bind("127.0.0.1:0")
             .community(b"public")
             .without_builtin_handlers()
-            .read_handler(prefix.clone(), Arc::new(first))
-            .read_handler(prefix.clone(), Arc::new(later))
+            .read_handler(prefix.child(1), Arc::new(first))
+            .read_handler(prefix.child(2), Arc::new(later))
             .allow_all_access()
             .prepare()
             .await
@@ -4952,9 +5190,9 @@ mod tests {
             .bind("127.0.0.1:0")
             .community(b"public")
             .without_builtin_handlers();
-        for _ in 0..=MAX_CONCURRENT_GETNEXT_PROBES {
+        for index in 0..=MAX_CONCURRENT_GETNEXT_PROBES {
             builder = builder.read_handler(
-                prefix.clone(),
+                prefix.child(index as u32),
                 Arc::new(SerialProbeHandler {
                     release: Some(release.clone()),
                     ..serial_probe("probe", Vec::new(), calls.clone(), order.clone())
@@ -5009,15 +5247,15 @@ mod tests {
             .community(b"public")
             .without_builtin_handlers()
             .read_handler(
-                prefix.clone(),
+                prefix.child(0),
                 Arc::new(SerialProbeHandler {
                     release: Some(first_release),
                     ..serial_probe("first", Vec::new(), calls.clone(), order.clone())
                 }),
             );
-        for _ in 1..MAX_CONCURRENT_GETNEXT_PROBES {
+        for index in 1..MAX_CONCURRENT_GETNEXT_PROBES {
             builder = builder.read_handler(
-                prefix.clone(),
+                prefix.child(index as u32),
                 Arc::new(serial_probe(
                     "fast",
                     Vec::new(),
@@ -5027,7 +5265,7 @@ mod tests {
             );
         }
         builder = builder.read_handler(
-            prefix.clone(),
+            prefix.child(MAX_CONCURRENT_GETNEXT_PROBES as u32),
             Arc::new(SerialProbeHandler {
                 release: Some(last_release),
                 ..serial_probe("last", Vec::new(), calls.clone(), order.clone())
@@ -5059,57 +5297,6 @@ mod tests {
         assert!(task.await.unwrap_err().is_cancelled());
     }
 
-    #[tokio::test]
-    async fn get_bulk_repeats_bounded_handler_probes_for_each_step() {
-        let prefix = oid!(1, 3, 6, 1, 4, 1, 400);
-        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
-            .community(b"public")
-            .without_builtin_handlers()
-            .read_handler(
-                prefix.clone(),
-                Arc::new(serial_probe(
-                    "first",
-                    vec![prefix.child(2), prefix.child(4)],
-                    Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                    order.clone(),
-                )),
-            )
-            .read_handler(
-                prefix.clone(),
-                Arc::new(serial_probe(
-                    "second",
-                    vec![prefix.child(1), prefix.child(3)],
-                    Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                    order.clone(),
-                )),
-            )
-            .allow_all_access()
-            .prepare()
-            .await
-            .unwrap()
-            .into_parts();
-        let ctx = crate::test_support::request_context(PduType::GetBulkRequest);
-        let pdu = Pdu::get_bulk(10, 0, 3, vec![VarBind::new(prefix.clone(), Value::Null)]).unwrap();
-
-        let response = agent
-            .processor()
-            .dispatch_request(&ctx, &pdu)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            response
-                .varbinds
-                .iter()
-                .map(|varbind| varbind.oid.clone())
-                .collect::<Vec<_>>(),
-            [prefix.child(1), prefix.child(2), prefix.child(3)]
-        );
-        assert_eq!(order.lock().unwrap().len(), 6);
-    }
-
     // Serves .99999.1.0 and fails everything past it, simulating a backing
     // store that is reachable for the first object and down for the rest.
     struct FailingBackendHandler;
@@ -5131,7 +5318,9 @@ mod tests {
         fn get_next<'a>(
             &'a self,
             _ctx: &'a RequestContext,
+            _prefix: &'a Oid,
             oid: &'a Oid,
+            _before: Option<&'a Oid>,
         ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
             Box::pin(async move {
                 let first = oid!(1, 3, 6, 1, 4, 1, 99999, 1, 0);
@@ -5305,7 +5494,9 @@ mod tests {
         fn get_next<'a>(
             &'a self,
             _ctx: &'a RequestContext,
+            _prefix: &'a Oid,
             oid: &'a Oid,
+            _before: Option<&'a Oid>,
         ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
             Box::pin(async move {
                 let next = if oid < &self.first {
@@ -5417,11 +5608,13 @@ mod tests {
         fn get_next<'a>(
             &'a self,
             ctx: &'a RequestContext,
+            prefix: &'a Oid,
             oid: &'a Oid,
+            before: Option<&'a Oid>,
         ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
             Box::pin(async move {
                 FailingBackendHandler
-                    .get_next(ctx, oid)
+                    .get_next(ctx, prefix, oid, before)
                     .await
                     .map_err(|err| HandlerError::drop_request(err.message().to_owned()))
             })
@@ -5653,10 +5846,12 @@ mod tests {
         fn get_next<'a>(
             &'a self,
             ctx: &'a RequestContext,
+            prefix: &'a Oid,
             oid: &'a Oid,
+            before: Option<&'a Oid>,
         ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
             self.0.fetch_add(1, Ordering::Relaxed);
-            DropBackendHandler.get_next(ctx, oid)
+            DropBackendHandler.get_next(ctx, prefix, oid, before)
         }
     }
 
@@ -5939,7 +6134,9 @@ mod tests {
         fn get_next<'a>(
             &'a self,
             _ctx: &'a RequestContext,
+            _prefix: &'a Oid,
             oid: &'a Oid,
+            _before: Option<&'a Oid>,
         ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
             Box::pin(async move {
                 for i in 1u32..=5 {
@@ -6104,7 +6301,9 @@ mod tests {
         fn get_next<'a>(
             &'a self,
             _ctx: &'a RequestContext,
+            _prefix: &'a Oid,
             _oid: &'a Oid,
+            _before: Option<&'a Oid>,
         ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
             Box::pin(async move {
                 // Nth call returns .99999.1.N; N strictly increases each call, so
@@ -6194,7 +6393,9 @@ mod tests {
         fn get_next<'a>(
             &'a self,
             _ctx: &'a RequestContext,
+            _prefix: &'a Oid,
             _oid: &'a Oid,
+            _before: Option<&'a Oid>,
         ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
             Box::pin(async move {
                 let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
@@ -6304,7 +6505,9 @@ mod tests {
         fn get_next<'a>(
             &'a self,
             _ctx: &'a RequestContext,
+            _prefix: &'a Oid,
             oid: &'a Oid,
+            _before: Option<&'a Oid>,
         ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
             Box::pin(async move {
                 let oid1 = oid!(1, 3, 6, 1, 4, 1, 99999, 1, 0);
@@ -6534,7 +6737,9 @@ mod tests {
         fn get_next<'a>(
             &'a self,
             _ctx: &'a RequestContext,
+            _prefix: &'a Oid,
             oid: &'a Oid,
+            _before: Option<&'a Oid>,
         ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
             Box::pin(async move {
                 let oid1 = oid!(1, 3, 6, 1, 4, 1, 99999, 1, 0);
@@ -6907,7 +7112,9 @@ mod tests {
         fn get_next<'a>(
             &'a self,
             _ctx: &'a RequestContext,
+            _prefix: &'a Oid,
             oid: &'a Oid,
+            _before: Option<&'a Oid>,
         ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
             Box::pin(async move {
                 let big1 = oid!(1, 3, 6, 1, 4, 1, 99999, 1, 0);
@@ -8606,7 +8813,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn builtin_get_exception_honors_visible_handler_drop() {
+    async fn builtin_get_only_honors_drop_for_the_requested_oid() {
         use crate::message::CommunityMessage;
 
         let object = Oid::from_slice(BuiltinMib::SnmpEngine.prefix()).child(1);
@@ -8620,21 +8827,29 @@ mod tests {
                 0,
             ),
             (missing.clone(), Some(missing.clone()), None, 1),
-            (instance.clone(), Some(instance.clone()), None, 1),
+            (
+                instance.clone(),
+                Some(instance.clone()),
+                Some(Value::NoSuchInstance),
+                0,
+            ),
             (
                 instance.clone(),
                 Some(missing.clone()),
                 Some(Value::NoSuchObject),
                 0,
             ),
-            (instance, None, None, 1),
+            (instance.clone(), None, Some(Value::NoSuchInstance), 0),
         ] {
             let calls = Arc::new(AtomicUsize::new(0));
             let builder = Agent::builder()
                 .bind("127.0.0.1:0")
                 .community("public")
-                .read_handler(custom_prefix, Arc::new(CountingDropHandler(calls.clone())));
-            let builder = if let Some(visible) = visible {
+                .read_handler(
+                    custom_prefix.clone(),
+                    Arc::new(CountingDropHandler(calls.clone())),
+                );
+            let builder = if let Some(ref visible) = visible {
                 builder.vacm(|vacm| {
                     vacm.group("public", SecurityModel::V2c, "readers")
                         .access(
@@ -8643,7 +8858,7 @@ mod tests {
                             SecurityLevel::NoAuthNoPriv,
                             |access| access.read_view("instance"),
                         )
-                        .view("instance", |view| view.include(visible))
+                        .view("instance", |view| view.include(visible.clone()))
                 })
             } else {
                 builder.allow_all_access()
@@ -8676,11 +8891,22 @@ mod tests {
                 );
             }
             assert_eq!(calls.load(Ordering::Relaxed), expected_calls);
+            if custom_prefix == instance && visible.as_ref().is_none_or(|oid| oid == &instance) {
+                let mut ctx = test_ctx();
+                ctx.set_vacm_access("readers".into(), "instance".into(), Bytes::new());
+                let error = agent
+                    .processor()
+                    .get_binding(&ctx, &instance)
+                    .await
+                    .unwrap_err();
+                assert!(error.is_drop_request());
+                assert_eq!(calls.load(Ordering::Relaxed), 1);
+            }
         }
     }
 
     #[tokio::test]
-    async fn builtin_get_exception_checks_custom_handlers_and_scalar_visibility() {
+    async fn builtin_get_exception_uses_scalar_visibility_without_reading_it() {
         use crate::message::CommunityMessage;
 
         struct Override {
@@ -8703,7 +8929,9 @@ mod tests {
             fn get_next<'a>(
                 &'a self,
                 _: &'a RequestContext,
+                _prefix: &'a Oid,
                 _: &'a Oid,
+                _before: Option<&'a Oid>,
             ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
                 Box::pin(async { Ok(GetNextResult::EndOfMibView) })
             }
@@ -8736,7 +8964,7 @@ mod tests {
                 &instance,
                 None,
                 Ok(GetResult::NoSuchObject),
-                Some(Value::NoSuchObject),
+                Some(Value::NoSuchInstance),
             ),
             (
                 &instance,
@@ -8744,7 +8972,13 @@ mod tests {
                 Ok(GetResult::NoSuchInstance),
                 Some(Value::NoSuchInstance),
             ),
-            (&instance, None, Err("backing store unavailable"), None),
+            (
+                &instance,
+                None,
+                Err("backing store unavailable"),
+                Some(Value::NoSuchInstance),
+            ),
+            (&missing, None, Err("backing store unavailable"), None),
             (
                 &missing,
                 None,
@@ -8765,9 +8999,15 @@ mod tests {
             ),
             (
                 &missing,
-                Some(&missing),
+                Some(&object),
                 Ok(GetResult::NoSuchInstance),
                 Some(Value::NoSuchInstance),
+            ),
+            (
+                &missing,
+                Some(&missing),
+                Ok(GetResult::NoSuchInstance),
+                Some(Value::NoSuchObject),
             ),
             (
                 &missing,
@@ -8776,7 +9016,9 @@ mod tests {
                 Some(Value::Integer(42)),
             ),
         ] {
-            let expected_calls = usize::from(visible.is_none_or(|oid| oid == custom_oid));
+            let expected_calls = usize::from(
+                *custom_oid == missing && visible.is_none_or(|oid| custom_oid.starts_with(oid)),
+            );
             let handler = Arc::new(Override {
                 oid: custom_oid.clone(),
                 calls: AtomicUsize::new(0),
@@ -8785,7 +9027,15 @@ mod tests {
             let builder = Agent::builder()
                 .bind("127.0.0.1:0")
                 .community("public")
-                .read_handler(custom_oid.clone(), handler.clone());
+                .read_handler(custom_oid.clone(), handler.clone())
+                .read_handler(
+                    other.clone(),
+                    Arc::new(Override {
+                        oid: other.clone(),
+                        calls: AtomicUsize::new(0),
+                        result: Ok(GetResult::NoSuchInstance),
+                    }),
+                );
             let builder = if let Some(visible) = visible {
                 builder.vacm(|vacm| {
                     vacm.group("public", SecurityModel::V2c, "readers")
@@ -8819,6 +9069,15 @@ mod tests {
                 .unwrap();
             if let Some(expected) = expected {
                 assert_eq!(response.error_fields(), Some((0, 0)));
+                let expected_other = if visible.is_none() {
+                    Value::NoSuchInstance
+                } else {
+                    Value::NoSuchObject
+                };
+                assert_eq!(
+                    response.varbinds[0],
+                    VarBind::new(other.clone(), expected_other)
+                );
                 assert_eq!(
                     response.varbinds[1],
                     VarBind::new(missing.clone(), expected)
@@ -8831,6 +9090,17 @@ mod tests {
                 assert_eq!(response.varbinds, request.varbinds);
             }
             assert_eq!(handler.calls.load(Ordering::Relaxed), expected_calls);
+
+            if *custom_oid == instance && visible.is_none_or(|oid| oid == &instance) {
+                let mut ctx = test_ctx();
+                ctx.set_vacm_access("readers".into(), "instance".into(), Bytes::new());
+                let actual = agent.processor().get_binding(&ctx, &instance).await;
+                assert_eq!(
+                    actual.map_err(|error| error.message().to_owned()),
+                    handler.result.clone().map_err(str::to_owned)
+                );
+                assert_eq!(handler.calls.load(Ordering::Relaxed), 1);
+            }
         }
     }
 

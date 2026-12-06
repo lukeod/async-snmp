@@ -278,7 +278,9 @@ mod tests {
         fn get_next<'a>(
             &'a self,
             _ctx: &'a crate::handler::RequestContext,
+            _prefix: &'a Oid,
             _oid: &'a Oid,
+            _before: Option<&'a Oid>,
         ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
             Box::pin(async { Ok(GetNextResult::EndOfMibView) })
         }

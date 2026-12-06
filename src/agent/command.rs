@@ -72,14 +72,14 @@ impl CommandProcessorBuilder {
         self
     }
 
-    /// Register a retrieval handler with an OID prefix. GET selects the longest
-    /// registered prefix whose handler claims the OID through [`MibHandler::handles`].
+    /// Register a retrieval handler for an OID subtree.
+    ///
+    /// GET, GETNEXT and GETBULK use the longest matching prefix for each OID.
+    /// An overlapping registration owns its entire subtree even when empty.
+    /// Preparation rejects duplicate prefixes, including enabled built-ins.
     pub fn read_handler(mut self, prefix: Oid, handler: Arc<dyn MibHandler>) -> Self {
-        self.handlers.push(RegisteredHandler {
-            prefix,
-            handler,
-            builtin: None,
-        });
+        self.handlers
+            .push(RegisteredHandler::new(prefix, handler, None));
         self
     }
 
@@ -155,6 +155,7 @@ impl CommandProcessorBuilder {
             &self.authorization,
             !self.communities.is_empty() || has_security_context,
         )?;
+        validate_read_registrations(&self.handlers, &self.disabled_builtins)?;
         if self.max_message_size > crate::MESSAGE_SIZE_MAXIMUM {
             return Err(
                 Error::Config("max_message_size exceeds the SNMP size range".into()).boxed(),
@@ -599,6 +600,33 @@ pub(super) struct ApplicationConfig {
     pub notification_fanout_limit: usize,
 }
 
+const BUILTIN_MIBS: [BuiltinMib; 3] = [
+    BuiltinMib::SnmpEngine,
+    BuiltinMib::UsmStats,
+    BuiltinMib::MpdStats,
+];
+
+pub(super) fn validate_read_registrations(
+    handlers: &[RegisteredHandler],
+    disabled_builtins: &HashSet<BuiltinMib>,
+) -> Result<()> {
+    let mut prefixes = HashSet::with_capacity(handlers.len() + BUILTIN_MIBS.len());
+    for mib in BUILTIN_MIBS {
+        if !disabled_builtins.contains(&mib) {
+            prefixes.insert(mib.prefix());
+        }
+    }
+    for handler in handlers {
+        if !prefixes.insert(handler.prefix.arcs()) {
+            return Err(Error::Config(
+                format!("duplicate read handler prefix {}", handler.prefix).into(),
+            )
+            .boxed());
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn prepare_application(mut config: ApplicationConfig) -> Result<Arc<AgentInner>> {
     let local_engine = config.local_engine;
     let security_context = config
@@ -610,39 +638,61 @@ pub(super) fn prepare_application(mut config: ApplicationConfig) -> Result<Arc<A
         decode_config: config.decode_config,
     });
 
-    // Register built-in handlers for any not disabled
-    if !config.disabled_builtins.contains(&BuiltinMib::SnmpEngine) {
-        config.handlers.push(RegisteredHandler {
-            prefix: Oid::from_slice(BuiltinMib::SnmpEngine.prefix()),
-            builtin: Some(BuiltinMib::SnmpEngine),
-            handler: Arc::new(builtins::SnmpEngineHandler {
+    for mib in BUILTIN_MIBS {
+        if config.disabled_builtins.contains(&mib) {
+            continue;
+        }
+        let handler: Arc<dyn MibHandler> = match mib {
+            BuiltinMib::SnmpEngine => Arc::new(builtins::SnmpEngineHandler {
                 state: Arc::clone(&state),
             }),
-        });
-    }
-    if !config.disabled_builtins.contains(&BuiltinMib::UsmStats) {
-        config.handlers.push(RegisteredHandler {
-            prefix: Oid::from_slice(BuiltinMib::UsmStats.prefix()),
-            builtin: Some(BuiltinMib::UsmStats),
-            handler: Arc::new(builtins::UsmStatsHandler {
+            BuiltinMib::UsmStats => Arc::new(builtins::UsmStatsHandler {
                 state: Arc::clone(&state),
             }),
-        });
-    }
-    if !config.disabled_builtins.contains(&BuiltinMib::MpdStats) {
-        config.handlers.push(RegisteredHandler {
-            prefix: Oid::from_slice(BuiltinMib::MpdStats.prefix()),
-            builtin: Some(BuiltinMib::MpdStats),
-            handler: Arc::new(builtins::MpdStatsHandler {
+            BuiltinMib::MpdStats => Arc::new(builtins::MpdStatsHandler {
                 state: Arc::clone(&state),
             }),
-        });
+        };
+        config.handlers.push(RegisteredHandler::new(
+            Oid::from_slice(mib.prefix()),
+            handler,
+            Some(mib),
+        ));
     }
 
     // Sort handlers by prefix length (longest first) for matching
     config
         .handlers
         .sort_by_key(|h| std::cmp::Reverse(h.prefix.len()));
+    let registrations: HashMap<_, _> = config
+        .handlers
+        .iter()
+        .enumerate()
+        .map(|(index, handler)| (handler.prefix.arcs(), index))
+        .collect();
+
+    // Record the nearest registered parent. Skipping its direct children
+    // also skips their descendants without probing the parent again.
+    let parents: Vec<_> = config
+        .handlers
+        .iter()
+        .map(|handler| {
+            let arcs = handler.prefix.arcs();
+            (0..arcs.len())
+                .rev()
+                .find_map(|len| registrations.get(&arcs[..len]).copied())
+        })
+        .collect();
+    drop(registrations);
+    for (index, parent) in parents.into_iter().enumerate() {
+        if let Some(parent) = parent {
+            let prefix = config.handlers[index].prefix.clone();
+            config.handlers[parent].child_prefixes.push(prefix);
+        }
+    }
+    for handler in &mut config.handlers {
+        handler.child_prefixes.sort_unstable();
+    }
 
     Ok(Arc::new(AgentInner {
         command_stop: config.command_stop,

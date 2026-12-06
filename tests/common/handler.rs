@@ -79,7 +79,9 @@ impl MibHandler for TestHandler {
     fn get_next<'a>(
         &'a self,
         _ctx: &'a RequestContext,
+        prefix: &'a Oid,
         oid: &'a Oid,
+        before: Option<&'a Oid>,
     ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
         let data = self.data.read().unwrap();
 
@@ -88,7 +90,9 @@ impl MibHandler for TestHandler {
         // so we use range(oid..) and skip if equal.
         let result = data
             .range(oid..)
-            .find(|(k, _)| *k > oid)
+            .find(|(k, _)| {
+                *k > oid && k.starts_with(prefix) && before.is_none_or(|bound| *k < bound)
+            })
             .map_or(GetNextResult::EndOfMibView, |(k, v)| {
                 GetNextResult::Value(VarBind::new(k.clone(), v.clone()))
             });
