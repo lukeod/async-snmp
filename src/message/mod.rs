@@ -136,6 +136,18 @@ impl Message {
         peer: Option<SocketAddr>,
         config: DecodeConfig,
     ) -> Result<DecodeOutcome<Self>> {
+        Self::decode_bounded_matching_version(data, maximum, peer, config, None)
+            .map(|decoded| decoded.expect("no version filter"))
+    }
+
+    /// Return `None` for a different supported version before decoding its body.
+    pub(crate) fn decode_bounded_matching_version(
+        data: Bytes,
+        maximum: usize,
+        peer: Option<SocketAddr>,
+        config: DecodeConfig,
+        expected_version: Option<Version>,
+    ) -> Result<Option<DecodeOutcome<Self>>> {
         if data.len() > maximum {
             let mut error = DecodeError::new(
                 0,
@@ -158,6 +170,9 @@ impl Message {
             tracing::debug!(target: "async_snmp::message", { offset = seq.offset(), kind = %DecodeErrorKind::UnknownVersion(version_num) }, "decode error");
             seq.malformed(DecodeErrorKind::UnknownVersion(version_num))
         })?;
+        if expected_version.is_some_and(|expected| version != expected) {
+            return Ok(None);
+        }
 
         let value = match version {
             Version::V1 | Version::V2c => {
@@ -168,10 +183,10 @@ impl Message {
         finalize_envelope(&seq, &decoder, config)?;
         drop(seq);
         drop(decoder);
-        Ok(DecodeOutcome {
+        Ok(Some(DecodeOutcome {
             value,
             anomalies: anomalies.into_inner(),
-        })
+        }))
     }
 }
 

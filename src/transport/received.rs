@@ -360,12 +360,7 @@ impl ReplyRoute {
     }
 
     pub(crate) fn timeout_error(&self, started: Instant) -> Box<crate::Error> {
-        crate::Error::Timeout {
-            target: self.peer_addr(),
-            elapsed: started.elapsed(),
-            retries: 0,
-        }
-        .boxed()
+        crate::Error::Timeout(crate::Timeout::new(self.peer_addr(), started.elapsed(), 0)).boxed()
     }
 
     pub(crate) async fn send_before(

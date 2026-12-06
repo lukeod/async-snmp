@@ -1144,7 +1144,7 @@ impl RequestTransport for UdpHandle {
         registration.udp_admission = Some(tokio::select! {
             biased;
             () = self.inner.responder.shutdown_token().cancelled() => return Err(Error::Closed { target: self.target }.boxed()),
-            () = tokio::time::sleep_until(registration.deadline()) => return Err(Error::Timeout { target: self.target, elapsed: admitted_at.elapsed(), retries: 0 }.boxed()),
+            () = tokio::time::sleep_until(registration.deadline()) => return Err(Error::Timeout(crate::Timeout::new(self.target, admitted_at.elapsed(), 0)).boxed()),
             permit = acquire => permit,
         });
         let registration =
@@ -1360,7 +1360,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(matches!(*error, Error::Timeout { .. }));
+        assert!(matches!(*error, Error::Timeout(_)));
         assert_eq!(service.inner.core.pending_counts(), (1, 0));
         let retry = RequestRegistration::v3(3, deadline_after(Duration::from_secs(3)))
             .with_correlation_window(window.clone())
@@ -1599,7 +1599,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(matches!(*error, Error::Timeout { .. }));
+        assert!(matches!(*error, Error::Timeout(_)));
         let mut bytes = [0; 16];
         assert_eq!(peer.recv_from(&mut bytes).await.unwrap().0, 4);
         drop(runner);
@@ -1998,7 +1998,7 @@ mod tests {
             .get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0))
             .await
             .expect_err("silent endpoint should time out");
-        assert!(matches!(*error, Error::Timeout { .. }));
+        assert!(matches!(*error, Error::Timeout(_)));
 
         assert_eq!(client.stats(), control.stats());
         assert_eq!(client.stats().expired_registrations, 1);
@@ -2021,7 +2021,7 @@ mod tests {
             .await
             .expect_err("stalled send must time out");
 
-        assert!(matches!(*error, Error::Timeout { .. }));
+        assert!(matches!(*error, Error::Timeout(_)));
         assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!(handle.stats().expired_registrations, 1);
 
@@ -2046,7 +2046,7 @@ mod tests {
             .await
             .expect_err("zero-timeout request must time out");
 
-        assert!(matches!(*error, Error::Timeout { .. }));
+        assert!(matches!(*error, Error::Timeout(_)));
         let mut received = [0u8; 16];
         assert!(
             tokio::time::timeout(Duration::from_millis(25), listener.recv_from(&mut received))
@@ -2357,7 +2357,7 @@ mod tests {
             .await
             .expect_err("zero-deadline receive should fail");
         assert!(
-            matches!(*err, Error::Timeout { .. }),
+            matches!(*err, Error::Timeout(_)),
             "expected Error::Timeout, got {err:?}"
         );
     }

@@ -883,11 +883,7 @@ async fn agent_trap_send_timeout_is_bounded_and_reported() {
         SinkStatus::Failed(error)
             if matches!(
                 &**error,
-                async_snmp::Error::Timeout {
-                    target,
-                    elapsed: Duration::ZERO,
-                    retries: 0,
-                } if *target == recv_addr
+                async_snmp::Error::Timeout(timeout) if timeout.target() == recv_addr && timeout.elapsed().is_zero() && timeout.retries() == 0
             )
     ));
 

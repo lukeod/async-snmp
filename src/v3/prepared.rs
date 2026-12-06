@@ -100,6 +100,7 @@ impl PreparedV3 {
         maximum: usize,
         source: SocketAddr,
         config: DecodeConfig,
+        message_id: &mut Option<i32>,
     ) -> Result<DecodeOutcome<RawV3Message>> {
         if self.matches(&wire)
             && self.config == config
@@ -109,9 +110,10 @@ impl PreparedV3 {
             for anomaly in &raw.anomalies {
                 anomaly.warn_header(Some(source));
             }
+            *message_id = Some(raw.value.global_data.msg_id);
             return Ok(raw);
         }
-        RawV3Message::decode_bounded_with_target(wire, maximum, source, config)
+        RawV3Message::decode_bounded_with_target(wire, maximum, source, config, message_id)
     }
     pub(crate) fn decode_usm(
         &mut self,

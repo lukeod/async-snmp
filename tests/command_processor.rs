@@ -770,7 +770,7 @@ async fn request_deadline_returns_while_commit_remains_owned() {
     tokio::time::advance(Duration::from_secs(1)).await;
     assert!(matches!(
         *task.await.unwrap().unwrap_err(),
-        Error::Timeout { .. }
+        Error::Timeout(_)
     ));
     assert_eq!(control.outstanding_mutations(), 1);
     control.request_shutdown();

@@ -24,9 +24,9 @@
 //! fn handle_error(result: Result<()>) {
 //!     match result {
 //!         Ok(()) => println!("Success"),
-//!         Err(e) => match &*e {
-//!             Error::Timeout { target, retries, .. } => {
-//!                 println!("{} unreachable after {} retries", target, retries);
+//!         Err(e) => match e.exchange_source() {
+//!             Error::Timeout(timeout) => {
+//!                 println!("{timeout}");
 //!             }
 //!             Error::Auth { target } => {
 //!                 println!("Authentication failed for {}", target);
@@ -38,6 +38,9 @@
 //! ```
 
 pub(crate) mod internal;
+mod timeout;
+
+pub use timeout::{Rejection, RejectionReason, RejectionStage, RejectionSummary, Timeout};
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -574,12 +577,8 @@ pub enum Error {
     },
 
     /// Request, send or acknowledgement exceeded its operation deadline.
-    #[error("timeout after {elapsed:?} waiting for {target} ({retries} retries)")]
-    Timeout {
-        target: SocketAddr,
-        elapsed: Duration,
-        retries: u32,
-    },
+    #[error("{0}")]
+    Timeout(Timeout),
 
     /// Client or Agent construction exceeded its single total deadline.
     #[error("construction timed out during {stage:?} after {elapsed:?} for {target}")]
@@ -748,7 +747,7 @@ impl Error {
             Self::SharedOperation { source } => source.kind(),
             Self::Exchange { source, .. } => source.kind(),
             Self::Network { .. } => ErrorKind::Network,
-            Self::Timeout { .. } => ErrorKind::Timeout,
+            Self::Timeout(_) => ErrorKind::Timeout,
             Self::ConstructionTimeout { .. } => ErrorKind::ConstructionTimeout,
             #[cfg(feature = "agent")]
             Self::AgentConstructionTimeout { .. } => ErrorKind::ConstructionTimeout,
@@ -1127,11 +1126,7 @@ mod tests {
                 ErrorKind::Network,
             ),
             (
-                Error::Timeout {
-                    target,
-                    elapsed: Duration::from_secs(1),
-                    retries: 2,
-                },
+                Error::Timeout(crate::Timeout::new(target, Duration::from_secs(1), 2)),
                 ErrorKind::Timeout,
             ),
             (

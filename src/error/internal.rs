@@ -9,10 +9,6 @@ pub(crate) enum AuthErrorKind {
     NoCredentials,
     /// No authentication key available.
     NoAuthKey,
-    /// HMAC verification failed.
-    HmacMismatch,
-    /// Could not locate auth params in message.
-    AuthParamsNotFound,
 }
 
 impl std::fmt::Display for AuthErrorKind {
@@ -20,8 +16,6 @@ impl std::fmt::Display for AuthErrorKind {
         match self {
             Self::NoCredentials => write!(f, "no credentials configured"),
             Self::NoAuthKey => write!(f, "no authentication key available"),
-            Self::HmacMismatch => write!(f, "HMAC verification failed"),
-            Self::AuthParamsNotFound => write!(f, "could not locate auth params in message"),
         }
     }
 }

@@ -496,7 +496,7 @@ async fn stale_frames_do_not_extend_deadline_or_close_session() {
         .await
         .unwrap_err();
     let elapsed = start.elapsed();
-    assert!(matches!(*error, Error::Timeout { .. }));
+    assert!(matches!(*error, Error::Timeout(_)));
     assert!(elapsed < Duration::from_millis(250), "elapsed {elapsed:?}");
     assert!(!transport.control().is_shutdown());
     server.abort();
@@ -1510,7 +1510,7 @@ async fn partial_write_uses_original_exchange_deadline_and_closes_session() {
     let error = exchange.await.unwrap().unwrap_err();
     assert_eq!(error.kind(), crate::ErrorKind::Timeout);
     assert!(
-        matches!(error.exchange_source(), Error::Timeout { elapsed, retries: 0, .. } if *elapsed >= exchange_timeout)
+        matches!(error.exchange_source(), Error::Timeout(timeout) if timeout.retries() == 0 && timeout.elapsed() >= exchange_timeout)
     );
     timeout(Duration::from_secs(2), running.control().wait_closed())
         .await

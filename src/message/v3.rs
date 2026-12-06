@@ -774,8 +774,16 @@ impl RawV3Message {
         maximum: usize,
         target: SocketAddr,
         config: DecodeConfig,
+        message_id: &mut Option<i32>,
     ) -> Result<DecodeOutcome<Self>> {
-        Self::decode_bounded(data, maximum, Some(target), config, HeaderWarnings::Emit)
+        Self::decode_bounded_recording_id(
+            data,
+            maximum,
+            Some(target),
+            config,
+            HeaderWarnings::Emit,
+            message_id,
+        )
     }
 
     pub(crate) fn decode_bounded(
@@ -784,6 +792,17 @@ impl RawV3Message {
         peer: Option<SocketAddr>,
         config: DecodeConfig,
         warnings: HeaderWarnings,
+    ) -> Result<DecodeOutcome<Self>> {
+        Self::decode_bounded_recording_id(data, maximum, peer, config, warnings, &mut None)
+    }
+
+    fn decode_bounded_recording_id(
+        data: Bytes,
+        maximum: usize,
+        peer: Option<SocketAddr>,
+        config: DecodeConfig,
+        warnings: HeaderWarnings,
+        message_id: &mut Option<i32>,
     ) -> Result<DecodeOutcome<Self>> {
         #[cfg(test)]
         crate::v3::prepared::test_counts::record(|counts| counts.raw += 1);
@@ -812,6 +831,7 @@ impl RawV3Message {
         }
 
         let global_data = MsgGlobalData::decode(&mut seq)?;
+        *message_id = Some(global_data.msg_id);
         let security_params = seq.read_octet_string()?;
         let security_params_offset = seq.offset().saturating_sub(security_params.len());
 

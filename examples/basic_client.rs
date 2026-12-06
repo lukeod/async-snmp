@@ -190,7 +190,7 @@ fn print_varbind(varbind: &async_snmp::VarBind) {
 
 /// Reports an SNMP operation error with relevant diagnostic details.
 fn handle_error(operation: &str, error: &Error) {
-    match error {
+    match error.exchange_source() {
         // Report an SNMP error-status returned by the agent.
         Error::Snmp {
             status, index, oid, ..
@@ -216,14 +216,8 @@ fn handle_error(operation: &str, error: &Error) {
         }
 
         // Report timeouts separately from other network errors.
-        Error::Timeout {
-            target,
-            elapsed,
-            retries,
-            ..
-        } => {
-            println!("{operation} failed: Timeout after {elapsed:?} ({retries} retries)");
-            println!("  -> Check if agent at {target} is reachable");
+        Error::Timeout(timeout) => {
+            println!("{operation} failed: {timeout}");
         }
 
         // Report other network errors and their target.

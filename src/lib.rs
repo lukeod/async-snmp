@@ -177,9 +177,7 @@
 //!                 eprintln!("Accepted {} messages", metadata.received_messages.len());
 //!             }
 //!             match error.exchange_source() {
-//!                 Error::Timeout { retries, .. } => {
-//!                     Err(format!("device did not respond after {retries} retries"))
-//!                 }
+//!                 Error::Timeout(timeout) => Err(timeout.to_string()),
 //!                 Error::Snmp { status: ErrorStatus::NoSuchName, .. } => {
 //!                     Err("OID is not supported by the device".to_owned())
 //!                 }
@@ -672,7 +670,8 @@ pub use compatibility::{
 };
 pub use error::{
     ConstructionStage, DecodeError, DecodeErrorKind, DecodeErrorOrigin, Error, ErrorKind,
-    ErrorStatus, Result, WalkAbortReason,
+    ErrorStatus, Rejection, RejectionReason, RejectionStage, RejectionSummary, Result, Timeout,
+    WalkAbortReason,
 };
 #[cfg(feature = "agent")]
 pub use handler::{

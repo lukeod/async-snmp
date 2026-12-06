@@ -185,11 +185,11 @@ impl UdpRegistration {
     pub(crate) fn timeout_error(&self, target: SocketAddr) -> Box<Error> {
         let now = Instant::now();
         self.owner.note_expired(&self.core.stats);
-        Error::Timeout {
+        Error::Timeout(crate::Timeout::new(
             target,
-            elapsed: self.owner.elapsed(now),
-            retries: self.owner.retries,
-        }
+            self.owner.elapsed(now),
+            self.owner.retries,
+        ))
         .boxed()
     }
 }
@@ -862,11 +862,11 @@ impl UdpCore {
                 registration.owner.note_expired(&self.stats);
                 let elapsed = registration.owner.elapsed(now);
                 tracing::debug!(target: "async_snmp::transport::udp", { request_id, %target, ?elapsed }, "transport timeout");
-                return Err(Error::Timeout {
+                return Err(Error::Timeout(crate::Timeout::new(
                     target,
                     elapsed,
-                    retries: registration.owner.retries,
-                }
+                    registration.owner.retries,
+                ))
                 .boxed());
             }
 
@@ -887,11 +887,11 @@ impl UdpCore {
                     registration.owner.note_expired(&self.stats);
                     let elapsed = registration.owner.elapsed(now);
                     tracing::debug!(target: "async_snmp::transport::udp", { request_id, %target, ?elapsed }, "transport timeout (slot missing)");
-                    return Err(Error::Timeout {
+                    return Err(Error::Timeout(crate::Timeout::new(
                         target,
                         elapsed,
-                        retries: registration.owner.retries,
-                    }
+                        registration.owner.retries,
+                    ))
                     .boxed());
                 }
             };
@@ -1312,9 +1312,8 @@ mod tests {
             .await
             .unwrap_err();
         match *err {
-            Error::Timeout {
-                elapsed, retries, ..
-            } => {
+            Error::Timeout(timeout_error) => {
+                let (elapsed, retries) = (timeout_error.elapsed(), timeout_error.retries());
                 assert!(elapsed >= timeout);
                 assert!(elapsed < Duration::from_secs(1));
                 assert_eq!(retries, 0);
@@ -1548,9 +1547,8 @@ mod tests {
             .await
             .unwrap_err();
         match *error {
-            Error::Timeout {
-                elapsed, retries, ..
-            } => {
+            Error::Timeout(timeout_error) => {
+                let (elapsed, retries) = (timeout_error.elapsed(), timeout_error.retries());
                 assert!(elapsed >= Duration::from_millis(1));
                 assert_eq!(retries, 0);
             }
@@ -1581,7 +1579,7 @@ mod tests {
             .wait_for_response(&registration, target)
             .await
             .unwrap_err();
-        assert!(matches!(*error, Error::Timeout { .. }));
+        assert!(matches!(*error, Error::Timeout(_)));
         let stats = core.stats();
         assert_eq!(stats.correlated_datagrams, 0);
         assert_eq!(stats.expired_registrations, 1);
@@ -1608,7 +1606,7 @@ mod tests {
             })
             .await
             .unwrap_err();
-        assert!(matches!(*error, Error::Timeout { .. }));
+        assert!(matches!(*error, Error::Timeout(_)));
         assert_eq!(validations, 0);
         assert_eq!(core.stats().expired_registrations, 1);
     }

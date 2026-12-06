@@ -3,6 +3,7 @@
 mod auth;
 mod builder;
 mod chunks;
+mod rejection;
 mod response_shape;
 mod retry;
 mod v3;
@@ -76,7 +77,7 @@ use crate::oid::Oid;
 use crate::pdu::{
     GetBulkPdu, NotificationPdu, Pdu, PduType, RequestPdu, TrapV1Address, TrapV1Notification,
 };
-use crate::transport::{Candidate, RequestTransport, UdpHandle, UdpStats};
+use crate::transport::{RequestTransport, UdpHandle, UdpStats};
 use crate::v3::{
     DerivedKeys, DesSaltState, EngineCache, EngineState, PrivProtocol, SaltCounter, UsmConfig,
 };
@@ -238,18 +239,63 @@ impl DiscoveryCoordinator {
 
 #[derive(Debug)]
 pub(crate) struct DiscoveryFlight {
-    outcome: Mutex<Option<DiscoveryOutcome>>,
+    completion: Mutex<Option<DiscoveryCompletion>>,
     complete: tokio::sync::Notify,
     retries: std::sync::atomic::AtomicU32,
+}
+
+#[derive(Debug)]
+struct DiscoveryCompletion {
+    published_at: tokio::time::Instant,
+    outcome: DiscoveryOutcome,
 }
 
 impl DiscoveryFlight {
     fn new() -> Self {
         Self {
-            outcome: Mutex::new(None),
+            completion: Mutex::new(None),
             complete: tokio::sync::Notify::new(),
             retries: std::sync::atomic::AtomicU32::new(0),
         }
+    }
+
+    fn publish(&self, outcome: DiscoveryOutcome) {
+        let mut completion = self
+            .completion
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *completion = Some(DiscoveryCompletion {
+            published_at: tokio::time::Instant::now(),
+            outcome,
+        });
+    }
+
+    fn published_before(&self, deadline: tokio::time::Instant) -> Result<Option<DiscoveryOutcome>> {
+        let completion = self
+            .completion
+            .lock()
+            .map_err(|_| Error::Config("discovery outcome lock poisoned".into()).boxed())?;
+        Ok(completion
+            .as_ref()
+            .filter(|completion| completion.published_at < deadline)
+            .map(|completion| completion.outcome.clone()))
+    }
+
+    async fn wait_until(&self, deadline: tokio::time::Instant) -> Result<Option<DiscoveryOutcome>> {
+        let notified = self.complete.notified();
+        if let Some(outcome) = self.published_before(deadline)? {
+            return Ok(Some(outcome));
+        }
+        if tokio::time::Instant::now() < deadline {
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(deadline) => {},
+                () = notified => {},
+            }
+        }
+        // Publication time determines the outcome even when both wakes are
+        // ready or the waiter was scheduled after its deadline.
+        self.published_before(deadline)
     }
 }
 
@@ -262,11 +308,7 @@ pub(crate) struct DiscoveredState {
 #[derive(Debug, Clone)]
 pub(crate) enum DiscoveryOutcome {
     Success(DiscoveredState),
-    Timeout {
-        target: SocketAddr,
-        elapsed: Duration,
-        retries: u32,
-    },
+    Timeout(crate::Timeout),
     Closed(SocketAddr),
     Network {
         target: SocketAddr,
@@ -293,15 +335,7 @@ impl DiscoveryOutcome {
             Ok(discovered) => (Self::Success(discovered.clone()), Ok(discovered)),
             Err(error) => {
                 let outcome = match &*error {
-                    Error::Timeout {
-                        target,
-                        elapsed,
-                        retries,
-                    } => Self::Timeout {
-                        target: *target,
-                        elapsed: *elapsed,
-                        retries: *retries,
-                    },
+                    Error::Timeout(timeout) => Self::Timeout(timeout.clone()),
                     Error::Closed { target } => Self::Closed(*target),
                     Error::Network { target, source } => Self::Network {
                         target: *target,
@@ -337,16 +371,7 @@ impl DiscoveryOutcome {
     fn into_result(self) -> Result<DiscoveredState> {
         match self {
             Self::Success(metadata) => Ok(metadata),
-            Self::Timeout {
-                target,
-                elapsed,
-                retries,
-            } => Err(Error::Timeout {
-                target,
-                elapsed,
-                retries,
-            }
-            .boxed()),
+            Self::Timeout(timeout) => Err(Error::Timeout(timeout).boxed()),
             Self::Closed(target) => Err(Error::Closed { target }.boxed()),
             Self::Network {
                 target,
@@ -840,6 +865,9 @@ impl<T: RequestTransport> Client<T> {
         )
     )]
     async fn send_and_recv(&self, request_id: i32, data: bytes::Bytes) -> Result<DecodedResponse> {
+        use crate::{RejectionReason, RejectionStage};
+        use rejection::{CandidateContext, Rejections, ValidationFailure};
+
         self.enforce_outbound_size(data.len(), None)?;
         let start = Instant::now();
         let exchange_deadline = self.start_exchange_deadline()?;
@@ -849,16 +877,9 @@ impl<T: RequestTransport> Client<T> {
             self.inner.config.retry.retries()
         };
         let mut retries = 0;
+        let mut rejections = Rejections::default();
 
         for attempt in 0..=max_attempts {
-            if attempt > 0 {
-                retries = attempt;
-            }
-            Span::current().record("snmp.attempt", attempt);
-            if attempt > 0 {
-                tracing::debug!(target: "async_snmp::client", "retrying request");
-            }
-
             // Register (or re-register) with fresh deadline before sending
             let version = self.inner.config.version();
             let community_version = match version {
@@ -867,67 +888,100 @@ impl<T: RequestTransport> Client<T> {
                 Version::V3 => unreachable!("community request path cannot use SNMPv3"),
             };
             let community = self.inner.config.community()?;
+            let attempt_deadline = self.transmission_deadline(exchange_deadline)?;
             let registration = crate::transport::RequestRegistration::community(
                 request_id,
-                self.transmission_deadline(exchange_deadline)?,
+                attempt_deadline,
                 community_version,
                 community.clone(),
                 self.inner.config.community_response_policy,
             )
             .with_decode_config(self.inner.config.decode_config);
+            if tokio::time::Instant::now() >= attempt_deadline {
+                break;
+            }
+            retries = attempt;
+            Span::current().record("snmp.attempt", attempt);
+            if attempt > 0 {
+                tracing::debug!(target: "async_snmp::client", "retrying request");
+            }
 
             // The transport registers before writing and preserves one deadline
             // through response rejection. TCP framing belongs to its session
             // driver and survives cancellation of this exchange.
             tracing::trace!(target: "async_snmp::client", { snmp.bytes = data.len() }, "sending request");
-            match self
-                .inner
-                .transport
-                .request_with(data.clone(), registration, |packet| {
+            let result = {
+                let validate_candidate = |packet: crate::ReceivedPacket| {
                     let (response_data, info) = packet.into_parts();
                     let source = info.peer_addr();
                     tracing::trace!(target: "async_snmp::client", { snmp.bytes = response_data.len() }, "received response candidate");
-                    let Ok(decoded) = Message::decode_bounded_with_target(
-                        response_data,
-                        self.inner.transport.receive_limits().accepted(),
-                        Some(source),
-                        self.inner.config.decode_config,
-                    ) else {
-                        return Ok(Candidate::Reject);
-                    };
-                    let response = decoded.value;
-                    if response.version() != version {
-                        return Ok(Candidate::Reject);
-                    }
-                    if let Message::Community(ref message) = response
-                        && !community.matches(message.community().as_bytes())
-                    {
-                        let accepted = match self.inner.config.community_response_policy {
-                            crate::transport::CommunityResponsePolicy::Exact => false,
-                            crate::transport::CommunityResponsePolicy::AllowMismatchFromTarget => {
-                                source == self.peer_addr()
-                            }
-                            crate::transport::CommunityResponsePolicy::AllowMismatchFromAnySource => true,
+                    let context = CandidateContext::new(info, Some(request_id));
+                    let validate = || {
+                        let decoded = Message::decode_bounded_matching_version(
+                            response_data,
+                            self.inner.transport.receive_limits().accepted(),
+                            Some(source),
+                            self.inner.config.decode_config,
+                            Some(version),
+                        )
+                        .map_err(|error| {
+                            ValidationFailure::decode(RejectionStage::Envelope, error)
+                        })?;
+                        let Some(decoded) = decoded else {
+                            return Err(ValidationFailure::Reject(
+                                RejectionStage::Envelope,
+                                RejectionReason::VersionMismatch,
+                            ));
                         };
-                        if !accepted {
-                            return Ok(Candidate::Reject);
+                        let response = decoded.value;
+                        let reject =
+                            |reason| ValidationFailure::Reject(RejectionStage::Correlation, reason);
+                        if let Message::Community(ref message) = response
+                            && !community.matches(message.community().as_bytes())
+                        {
+                            let accepted = match self.inner.config.community_response_policy {
+                                crate::transport::CommunityResponsePolicy::Exact => false,
+                                crate::transport::CommunityResponsePolicy::AllowMismatchFromTarget => {
+                                    source == self.peer_addr()
+                                }
+                                crate::transport::CommunityResponsePolicy::AllowMismatchFromAnySource => true,
+                            };
+                            if !accepted {
+                                return Err(reject(RejectionReason::CommunityMismatch));
+                            }
                         }
-                    }
-                    let Some(response_pdu) = response.into_pdu() else {
-                        return Ok(Candidate::Reject);
+                        let response_pdu = response
+                            .into_pdu()
+                            .filter(|pdu| pdu.pdu_type() == PduType::Response)
+                            .ok_or_else(|| reject(RejectionReason::UnexpectedPduType))?;
+                        if response_pdu.request_id != request_id {
+                            return Err(reject(RejectionReason::UnexpectedRequestId));
+                        }
+                        Ok(DecodedResponse {
+                            metadata: ResponseMetadata::from_received(
+                                info,
+                                response_pdu.pdu_type(),
+                                decoded.anomalies,
+                            ),
+                            pdu: response_pdu,
+                        })
                     };
-                    if response_pdu.pdu_type() != PduType::Response
-                        || response_pdu.request_id != request_id
-                    {
-                        return Ok(Candidate::Reject);
+                    rejections.evaluate(context, validate())
+                };
+                let exchange = self.inner.transport.request_with(
+                    data.clone(),
+                    registration,
+                    validate_candidate,
+                );
+                tokio::select! {
+                    biased;
+                    result = exchange => result,
+                    () = tokio::time::sleep_until(attempt_deadline) => {
+                        Err(Error::Timeout(crate::Timeout::new(self.peer_addr(), start.elapsed(), retries)).boxed())
                     }
-                    Ok(Candidate::Accept(DecodedResponse {
-                        metadata: ResponseMetadata::from_received(info, response_pdu.pdu_type(), decoded.anomalies),
-                        pdu: response_pdu,
-                    }))
-                })
-                .await
-            {
+                }
+            };
+            match result {
                 Ok(response) => {
                     if response.pdu.is_error() {
                         Span::current()
@@ -941,7 +995,7 @@ impl<T: RequestTransport> Client<T> {
                     Span::current().record("snmp.elapsed_ms", start.elapsed().as_millis() as u64);
                     return Ok(response);
                 }
-                Err(e) if matches!(*e, Error::Timeout { .. }) => {
+                Err(e) if matches!(*e, Error::Timeout(_)) => {
                     // Apply backoff delay before next retry (if not last attempt)
                     if attempt < max_attempts {
                         let delay = self.inner.config.retry.compute_delay(attempt);
@@ -969,12 +1023,7 @@ impl<T: RequestTransport> Client<T> {
         let elapsed = start.elapsed();
         Span::current().record("snmp.elapsed_ms", elapsed.as_millis() as u64);
         tracing::debug!(target: "async_snmp::client", { request_id, peer = %self.peer_addr(), ?elapsed, retries }, "request timed out");
-        Err(Error::Timeout {
-            target: self.peer_addr(),
-            elapsed,
-            retries,
-        }
-        .boxed())
+        Err(rejections.timeout(self.peer_addr(), elapsed, retries))
     }
 
     /// Send a standard request (GET, GETNEXT, SET) and wait for response.
@@ -1790,12 +1839,7 @@ mod tests {
             F: FnMut(crate::ReceivedPacket) -> Result<crate::transport::Candidate<T>> + Send,
         {
             self.calls.fetch_add(1, Ordering::Relaxed);
-            Err(Error::Timeout {
-                target: self.peer_addr(),
-                elapsed: Duration::ZERO,
-                retries: 0,
-            }
-            .boxed())
+            Err(Error::Timeout(crate::Timeout::new(self.peer_addr(), Duration::ZERO, 0)).boxed())
         }
 
         fn peer_addr(&self) -> SocketAddr {
@@ -1847,37 +1891,39 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn exchange_deadline_caps_retry_backoff() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let client = Client::new(
-            ImmediateTimeoutTransport {
-                calls: Arc::clone(&calls),
-            },
-            ClientConfig {
-                auth: Auth::v2c("public"),
-                request_timeout: Duration::from_secs(30),
-                exchange_timeout: Some(Duration::from_secs(5)),
-                retry: Retry::fixed(2, Duration::from_secs(10)).unwrap(),
-                ..ClientConfig::default()
-            },
-        )
-        .unwrap();
+    async fn exchange_deadline_caps_retry_backoff_and_late_wakeup() {
+        let budget = Duration::from_secs(5);
+        // Cover a delay capped at the deadline and one that finished earlier
+        // but whose exchange was not polled again until the deadline.
+        for delay in [Duration::from_secs(10), Duration::from_secs(2)] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let client = Client::new(
+                ImmediateTimeoutTransport {
+                    calls: Arc::clone(&calls),
+                },
+                ClientConfig {
+                    auth: Auth::v2c("public"),
+                    request_timeout: Duration::from_secs(30),
+                    exchange_timeout: Some(budget),
+                    retry: Retry::fixed(2, delay).unwrap(),
+                    ..ClientConfig::default()
+                },
+            )
+            .unwrap();
 
-        let requested_oid = oid!(1, 3, 6, 1, 2, 1, 1, 1, 0);
-        let started = tokio::time::Instant::now();
-        let request = client.get(&requested_oid);
-        tokio::pin!(request);
-        assert!(futures::poll!(request.as_mut()).is_pending());
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
+            let requested_oid = oid!(1, 3, 6, 1, 2, 1, 1, 1, 0);
+            let started = tokio::time::Instant::now();
+            let request = client.get(&requested_oid);
+            tokio::pin!(request);
+            assert!(futures::poll!(request.as_mut()).is_pending());
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
 
-        tokio::time::advance(Duration::from_secs(5)).await;
-        let error = request.await.unwrap_err();
-        assert!(matches!(*error, Error::Timeout { retries: 0, .. }));
-        assert_eq!(
-            tokio::time::Instant::now() - started,
-            Duration::from_secs(5)
-        );
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
+            tokio::time::advance(budget).await;
+            let error = request.await.unwrap_err();
+            assert!(matches!(*error, Error::Timeout(timeout) if timeout.retries() == 0));
+            assert_eq!(tokio::time::Instant::now() - started, budget);
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+        }
     }
 
     #[test]
@@ -3521,6 +3567,7 @@ mod tests {
         pdu_type: PduType,
         community: &'static [u8],
         respond_as_v1: bool,
+        first_candidate: Option<Bytes>,
         pending: Arc<Mutex<VecDeque<i32>>>,
     }
 
@@ -3530,6 +3577,7 @@ mod tests {
                 pdu_type,
                 community,
                 respond_as_v1,
+                first_candidate: None,
                 pending: Arc::new(Mutex::new(VecDeque::new())),
             }
         }
@@ -3581,12 +3629,28 @@ mod tests {
             T: Send,
             F: FnMut(crate::ReceivedPacket) -> Result<crate::transport::Candidate<T>> + Send,
         {
+            // Deliver candidates directly so these cases exercise the client
+            // checks independently of the transport correlation policy.
+            let registration = crate::transport::RequestRegistration::test_unchecked(
+                registration.request_id(),
+                registration
+                    .deadline()
+                    .saturating_duration_since(tokio::time::Instant::now()),
+            );
             crate::transport::request_with_scripted(
                 self,
                 data,
                 registration,
                 move |registration| {
-                    futures_util::stream::once(async move { self.recv(registration).await })
+                    use futures_util::StreamExt as _;
+
+                    let first = self
+                        .first_candidate
+                        .clone()
+                        .map(|bytes| Ok((bytes, self.peer_addr())));
+                    futures_util::stream::iter(first).chain(futures_util::stream::once(
+                        async move { self.recv(registration).await },
+                    ))
                 },
                 validate,
             )
@@ -3636,6 +3700,30 @@ mod tests {
         assert!(result.is_ok(), "expected Ok, got: {:?}", result.err());
     }
 
+    #[tokio::test]
+    async fn community_response_validation_ignores_v3_before_accepting_same_attempt() {
+        let mut transport = AdversarialTransport::new(PduType::Response, b"public", false);
+        transport.first_candidate = Some(
+            crate::message::V3Message::discovery_request(42, crate::MessageSize::new(484).unwrap())
+                .unwrap()
+                .encode()
+                .unwrap(),
+        );
+        let client = Client::new(
+            transport,
+            ClientConfig {
+                auth: crate::Auth::v2c("public"),
+                retry: Retry::none(),
+                ..ClientConfig::default()
+            },
+        )
+        .unwrap();
+
+        let response = client.get(&oid!(1, 3, 6, 1, 1)).await.unwrap();
+        assert_eq!(response.metadata.received_messages.len(), 1);
+        assert_eq!(response.single().unwrap().oid, oid!(1, 3, 6, 1, 1));
+    }
+
     /// RFC 3416 Section 4.2: an echoed request-type PDU with a matching
     /// request-id is not a Response and must be rejected.
     #[tokio::test(start_paused = true)]
@@ -3646,7 +3734,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(*err, Error::Timeout { .. }),
+            matches!(*err, Error::Timeout(_)),
             "expected Timeout after the rejected candidate, got: {err}"
         );
     }
@@ -3659,7 +3747,21 @@ mod tests {
             .get(&Oid::from_slice(&[1, 3, 6, 1, 1]))
             .await
             .unwrap_err();
-        assert!(matches!(*err, Error::Timeout { .. }));
+        let Error::Timeout(timeout) = *err else {
+            panic!("expected timeout after the rejected candidate, got {err}");
+        };
+        let summary = timeout.rejections().expect("validator rejection");
+        assert_eq!(summary.count(), 1);
+        assert_eq!(
+            summary.representative().stage(),
+            crate::RejectionStage::Correlation
+        );
+        assert_eq!(
+            summary.representative().reason(),
+            &crate::RejectionReason::CommunityMismatch
+        );
+        assert!(!summary.representative().hmac_verified());
+        assert_eq!(summary.representative().peer(), client.peer_addr());
     }
 
     #[tokio::test]
@@ -3685,7 +3787,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(*err, Error::Timeout { .. }),
+            matches!(*err, Error::Timeout(_)),
             "expected Timeout after the rejected candidate, got: {err}"
         );
     }

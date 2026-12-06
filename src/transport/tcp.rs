@@ -1235,12 +1235,7 @@ fn tcp_deadline(duration: Duration, description: &str) -> Result<Instant> {
     })
 }
 fn timeout_error(target: SocketAddr, elapsed: Duration) -> Box<Error> {
-    Error::Timeout {
-        target,
-        elapsed,
-        retries: 0,
-    }
-    .boxed()
+    Error::Timeout(crate::Timeout::new(target, elapsed, 0)).boxed()
 }
 fn construction_timeout(target: SocketAddr, started: Instant) -> Box<Error> {
     Error::ConstructionTimeout {

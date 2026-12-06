@@ -8,8 +8,9 @@ use async_snmp::message::{ScopedPdu, SecurityLevel, V3Message, V3MessageData};
 use async_snmp::transport::RequestTransport;
 use async_snmp::v3::{AuthProtocol, DiscoveredEngine, PrivProtocol, ReportStatus, report_oids};
 use async_snmp::{
-    Auth, Client, ClientConfig, DecodeConfig, EngineCache, ErrorStatus, MasterKeys, ReceiveLimits,
-    Retry, UsmConfig, Value, VarBind, oid,
+    Auth, Client, ClientConfig, CommunityVersion, DecodeConfig, DecodeErrorKind, DecodeErrorOrigin,
+    EngineCache, Error, ErrorKind, ErrorStatus, MasterKeys, ReceiveLimits, RejectionReason,
+    RejectionStage, Retry, TransportKind, UsmConfig, Value, VarBind, oid,
 };
 use bytes::Bytes;
 use common::v3::{
@@ -699,7 +700,7 @@ async fn v3_custom_transport_rejects_unauthenticated_candidate_then_accepts_resp
 }
 
 #[tokio::test]
-async fn rejected_candidate_then_valid_snmp_error_is_accepted_without_resend() {
+async fn rejected_candidate_then_valid_set_error_is_accepted_without_resend() {
     let level = SecurityLevel::AuthNoPriv;
     let engine = engine_for(level);
     let response_engine = engine.clone();
@@ -712,8 +713,8 @@ async fn rejected_candidate_then_valid_snmp_error_is_accepted_without_resend() {
                     .context_name("wrong-context")
                     .build()?;
                 let accepted = V3ReplyBuilder::response_to(request, &response_engine)
-                    .error_status(ErrorStatus::GenErr.as_i32())
-                    .error_index(1)
+                    .error_status(ErrorStatus::WrongType.as_i32())
+                    .error_index(2)
                     .build()?;
                 Ok(vec![rejected, accepted])
             }),
@@ -725,18 +726,224 @@ async fn rejected_candidate_then_valid_snmp_error_is_accepted_without_resend() {
     let client = custom_client(transport, level, Some("requested-context"));
 
     let error = client
-        .get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0))
+        .set_many(&[
+            (oid!(1, 3, 6, 1, 2, 1, 1, 4, 0), Value::Integer(7)),
+            (oid!(1, 3, 6, 1, 2, 1, 1, 6, 0), Value::Integer(8)),
+        ])
         .await
         .unwrap_err();
     assert!(matches!(
         *error,
-        async_snmp::Error::Snmp {
-            status: ErrorStatus::GenErr,
-            index: 1,
+        Error::Snmp {
+            status: ErrorStatus::WrongType,
+            index: 2,
             ..
         }
     ));
     assert_eq!(log.len(), 2, "candidate rejection must not resend");
+}
+
+#[tokio::test(start_paused = true)]
+async fn timeout_retains_verified_decode_rejection_across_retry_and_deadline() {
+    let level = SecurityLevel::AuthPriv;
+    let engine = engine_for(level);
+    let strict_reply_engine = engine.clone();
+    let second_reply_engine = engine.clone();
+    let target_oid = oid!(1, 3, 6, 1, 2, 1, 1, 1, 0);
+    let reply_oid = target_oid.clone();
+    let transport = ScriptedTransport::new(
+        engine.clone(),
+        vec![
+            discovery_step(engine),
+            ScriptStep::reply(move |request| {
+                V3ReplyBuilder::response_to(request, &strict_reply_engine)
+                    .varbinds(vec![VarBind::new(reply_oid, Value::Integer(9))])
+                    .first_integer_value_content(Bytes::from_static(&[0, 0, 9]))
+                    .build()
+            }),
+            ScriptStep::reply(move |request| {
+                V3ReplyBuilder::response_to(request, &second_reply_engine)
+                    .security_level(SecurityLevel::NoAuthNoPriv)
+                    .build()
+            }),
+        ],
+        100,
+        false,
+    )
+    .wait_after_rejection();
+    let peer = transport.peer_addr();
+    let log = transport.log();
+    let mut config = client_config(
+        auth_for(level),
+        Retry::fixed(1, Duration::from_millis(5)).unwrap(),
+        false,
+    );
+    config.decode_config = DecodeConfig::STRICT;
+    config.request_timeout = Duration::from_millis(50);
+    config.exchange_timeout = Some(Duration::from_millis(70));
+    let client = Client::new(transport, config).unwrap();
+    let started = tokio::time::Instant::now();
+
+    let error = client.get(&target_oid).await.unwrap_err();
+
+    assert_eq!(
+        tokio::time::Instant::now() - started,
+        Duration::from_millis(70)
+    );
+    assert_eq!(error.kind(), ErrorKind::Timeout);
+    let Error::Timeout(timeout) = error.exchange_source() else {
+        panic!("expected timeout, got {error}");
+    };
+    assert_eq!(timeout.retries(), 1);
+    let summary = timeout.rejections().expect("rejection evidence");
+    assert_eq!(summary.count(), 2);
+    let representative = summary.representative();
+    assert!(representative.hmac_verified());
+    assert_eq!(representative.stage(), RejectionStage::ScopedPdu);
+    assert_eq!(representative.peer(), peer);
+    assert_eq!(representative.transport(), TransportKind::Udp);
+    let requests = log.snapshot();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        representative.message_id(),
+        Some(requests[1].global_data.msg_id())
+    );
+    assert_eq!(
+        representative.request_id(),
+        Some(requests[1].scoped_pdu.as_ref().unwrap().pdu.request_id())
+    );
+    let RejectionReason::Decode(decode) = representative.reason() else {
+        panic!("expected client decode evidence");
+    };
+    assert_eq!(decode.origin, DecodeErrorOrigin::DecryptedScopedPdu);
+    assert_eq!(decode.offset, 53);
+    assert_eq!(decode.kind, DecodeErrorKind::RedundantIntegerSignOctets);
+    assert_eq!(decode.peer, Some(peer));
+}
+
+#[tokio::test]
+async fn v3_timeout_reports_supported_version_mismatch() {
+    use async_snmp::message::CommunityMessage;
+    use async_snmp::pdu::ResponsePdu;
+
+    let level = SecurityLevel::NoAuthNoPriv;
+    for during_discovery in [true, false] {
+        for version in [CommunityVersion::V1, CommunityVersion::V2c] {
+            let engine = engine_for(level);
+            let response = ResponsePdu::success(version.into(), 0, Vec::new()).unwrap();
+            let response = CommunityMessage::new(version, "public", response)
+                .unwrap()
+                .encode()
+                .unwrap();
+            let mut steps = Vec::new();
+            if !during_discovery {
+                steps.push(discovery_step(engine.clone()));
+            }
+            steps.push(ScriptStep::bytes(response));
+            let client = custom_client(
+                ScriptedTransport::new(engine, steps, 100, false),
+                level,
+                None,
+            );
+
+            let error = client
+                .get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0))
+                .await
+                .unwrap_err();
+            let Error::Timeout(timeout) = error.exchange_source() else {
+                panic!("expected timeout, got {error}");
+            };
+            let representative = timeout
+                .rejections()
+                .expect("rejection evidence")
+                .representative();
+            assert_eq!(representative.stage(), RejectionStage::Envelope);
+            assert_eq!(representative.reason(), &RejectionReason::VersionMismatch);
+            assert_eq!(representative.message_id(), None);
+        }
+    }
+}
+
+#[tokio::test]
+async fn v3_timeout_retains_decoded_header_id_on_envelope_error() {
+    let level = SecurityLevel::NoAuthNoPriv;
+    let message_id = 12345;
+    for during_discovery in [true, false] {
+        let engine = engine_for(level);
+        let mut steps = Vec::new();
+        if !during_discovery {
+            steps.push(discovery_step(engine.clone()));
+        }
+        let reply_engine = engine.clone();
+        steps.push(ScriptStep::reply(move |request| {
+            let builder = if during_discovery {
+                V3ReplyBuilder::report_to(
+                    request,
+                    &reply_engine,
+                    report_oids::unknown_engine_ids(),
+                    1,
+                )
+            } else {
+                V3ReplyBuilder::response_to(request, &reply_engine)
+            };
+            let mut response = builder.msg_id(message_id).build()?.to_vec();
+            response.push(0);
+            Ok(Bytes::from(response))
+        }));
+        let mut config = client_config(auth_for(level), Retry::none(), false);
+        config.decode_config = DecodeConfig::STRICT;
+        let client =
+            Client::new(ScriptedTransport::new(engine, steps, 100, false), config).unwrap();
+
+        let error = client
+            .get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0))
+            .await
+            .unwrap_err();
+        let Error::Timeout(timeout) = error.exchange_source() else {
+            panic!("expected timeout, got {error}");
+        };
+        let representative = timeout
+            .rejections()
+            .expect("rejection evidence")
+            .representative();
+        assert_eq!(representative.stage(), RejectionStage::Envelope);
+        assert_eq!(representative.message_id(), Some(message_id));
+        let RejectionReason::Decode(decode) = representative.reason() else {
+            panic!("expected decode error, got {:?}", representative.reason());
+        };
+        assert_eq!(decode.kind, DecodeErrorKind::TrailingData { remaining: 1 });
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn v3_exchange_deadline_prevents_retry_after_late_backoff_wakeup() {
+    let level = SecurityLevel::NoAuthNoPriv;
+    let engine = engine_for(level);
+    let transport = ScriptedTransport::new(
+        engine.clone(),
+        vec![discovery_step(engine), ScriptStep::silence()],
+        100,
+        false,
+    );
+    let log = transport.log();
+    let budget = Duration::from_millis(5);
+    let mut config = client_config(
+        auth_for(level),
+        Retry::fixed(1, Duration::from_millis(2)).unwrap(),
+        false,
+    );
+    config.exchange_timeout = Some(budget);
+    let client = Client::new(transport, config).unwrap();
+    let oid = oid!(1, 3, 6, 1, 2, 1, 1, 1, 0);
+    let operation = client.get(&oid);
+    tokio::pin!(operation);
+    assert!(futures::poll!(operation.as_mut()).is_pending());
+    assert_eq!(log.len(), 2);
+
+    tokio::time::advance(budget).await;
+    let error = operation.await.unwrap_err();
+    assert!(matches!(error.exchange_source(), Error::Timeout(timeout) if timeout.retries() == 0));
+    assert_eq!(log.len(), 2);
 }
 
 #[tokio::test]
@@ -1081,7 +1288,7 @@ async fn v3_discovery_rejects_noncanonical_security_and_report_shapes() {
             .await
             .unwrap_err();
         assert!(
-            matches!(error.exchange_source(), async_snmp::Error::Timeout { .. }),
+            matches!(error.exchange_source(), async_snmp::Error::Timeout(_)),
             "{case} should be rejected until timeout, got {error}"
         );
         assert_eq!(transport.log().len(), 1, "{case} must not continue");
@@ -1129,7 +1336,7 @@ async fn v3_discovery_rejects_trailing_usm_security_parameter_data() {
         .unwrap_err();
     assert!(matches!(
         error.exchange_source(),
-        async_snmp::Error::Timeout { .. }
+        async_snmp::Error::Timeout(_)
     ));
 }
 
@@ -1219,10 +1426,9 @@ async fn v3_udp_discovery_source_policy_is_builder_configurable() {
         .get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0))
         .await
         .unwrap_err();
-    assert!(matches!(
-        error.exchange_source(),
-        async_snmp::Error::Timeout { .. }
-    ));
+    assert!(
+        matches!(error.exchange_source(), Error::Timeout(timeout) if timeout.rejections().is_none())
+    );
     assert_eq!(log.len(), 1, "off-source discovery must not be adopted");
     peer.finish().await.unwrap();
 }
@@ -1265,7 +1471,7 @@ async fn v3_established_identity_ignores_ordinary_discovery_traffic() {
     let error = client.get(&oid).await.unwrap_err();
     assert!(matches!(
         error.exchange_source(),
-        async_snmp::Error::Timeout { .. }
+        async_snmp::Error::Timeout(_)
     ));
     assert_eq!(
         client.get(&oid).await.unwrap().varbinds[0].value.as_str(),
@@ -1407,7 +1613,7 @@ async fn v3_failed_rediscovery_preserves_live_identity_and_cache_mapping() {
     let error = client.rediscover_engine().await.unwrap_err();
     assert!(matches!(
         error.exchange_source(),
-        async_snmp::Error::Timeout { .. }
+        async_snmp::Error::Timeout(_)
     ));
     assert_eq!(
         cache.get(&client.peer_addr()).unwrap().engine_id().as_ref(),
@@ -1674,7 +1880,7 @@ async fn v3_exchange_errors_retain_discovery_and_correction_metadata() {
     assert_eq!(timeout_error.kind(), async_snmp::ErrorKind::Timeout);
     assert!(matches!(
         timeout_error.exchange_source(),
-        async_snmp::Error::Timeout { .. }
+        async_snmp::Error::Timeout(_)
     ));
     let history = &timeout_error.response_metadata().unwrap().received_messages;
     assert_eq!(history.len(), 2);
@@ -1827,6 +2033,176 @@ async fn v3_exchange_error_excludes_rejected_candidate_metadata() {
 }
 
 #[tokio::test]
+async fn time_correction_resets_candidate_evidence_but_retains_reports() {
+    let level = SecurityLevel::AuthNoPriv;
+    for correction_level in [level, SecurityLevel::NoAuthNoPriv] {
+        for reject_after_correction in [false, true] {
+            let engine = engine_for(level);
+            let report_engine = engine.clone();
+            let last = if reject_after_correction {
+                let reply_engine = engine.clone().boots_time(8, 10);
+                ScriptStep::reply(move |request| {
+                    V3ReplyBuilder::response_to(request, &reply_engine)
+                        .context_name("incorrect corrected context")
+                        .build()
+                })
+            } else {
+                ScriptStep::silence()
+            };
+            let transport = ScriptedTransport::new(
+                engine.clone(),
+                vec![
+                    discovery_step(engine),
+                    ScriptStep::replies(move |request| {
+                        let rejected = V3ReplyBuilder::response_to(request, &report_engine)
+                            .context_name("incorrect initial context")
+                            .build()?;
+                        let report = V3ReplyBuilder::report_to(
+                            request,
+                            &report_engine,
+                            report_oids::not_in_time_windows(),
+                            2,
+                        )
+                        .security_level(correction_level)
+                        .engine_boots(8)
+                        .engine_time(10)
+                        .build()?;
+                        Ok(vec![rejected, report])
+                    }),
+                    last,
+                ],
+                500,
+                false,
+            );
+            let log = transport.log();
+            let client = custom_client_with_compatibility(
+                transport,
+                level,
+                None,
+                correction_level == SecurityLevel::NoAuthNoPriv,
+            );
+
+            let error = client
+                .get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0))
+                .await
+                .unwrap_err();
+
+            let Error::Timeout(timeout) = error.exchange_source() else {
+                panic!("expected timeout, got {error}");
+            };
+            assert_eq!(timeout.retries(), 0);
+            let metadata = error.response_metadata().expect("Report metadata");
+            assert_eq!(metadata.received_messages.len(), 2);
+            assert!(
+                metadata
+                    .received_messages
+                    .iter()
+                    .all(|record| record.pdu_type == async_snmp::PduType::Report)
+            );
+            let requests = log.snapshot();
+            assert_eq!(requests.len(), 3);
+            let initial = &requests[1];
+            let corrected = &requests[2];
+            assert_ne!(initial.global_data.msg_id(), corrected.global_data.msg_id());
+            let request_id = |request: &common::v3::CapturedV3Request| {
+                request.scoped_pdu.as_ref().unwrap().pdu.request_id()
+            };
+            assert_ne!(request_id(initial), request_id(corrected));
+            if reject_after_correction {
+                let summary = timeout.rejections().expect("corrected request evidence");
+                assert_eq!(summary.count(), 1);
+                let rejection = summary.representative();
+                assert_eq!(rejection.reason(), &RejectionReason::ContextNameMismatch);
+                assert_eq!(rejection.message_id(), Some(corrected.global_data.msg_id()));
+                assert_eq!(rejection.request_id(), Some(request_id(corrected)));
+            } else {
+                assert!(timeout.rejections().is_none());
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn time_correction_at_deadline_keeps_evidence_if_corrected_attempt_never_starts() {
+    let level = SecurityLevel::AuthNoPriv;
+    let budget = Duration::from_millis(20);
+    for correction_level in [level, SecurityLevel::NoAuthNoPriv] {
+        let engine = engine_for(level);
+        let reply_engine = engine.clone();
+        let report_engine = engine.clone();
+        let transport = ScriptedTransport::new(
+            engine.clone(),
+            vec![
+                discovery_step(engine),
+                ScriptStep::reply(move |request| {
+                    V3ReplyBuilder::response_to(request, &reply_engine)
+                        .context_name("incorrect initial context")
+                        .build()
+                }),
+                ScriptStep::delayed_reply(budget, move |request| {
+                    V3ReplyBuilder::report_to(
+                        request,
+                        &report_engine,
+                        report_oids::not_in_time_windows(),
+                        2,
+                    )
+                    .security_level(correction_level)
+                    .engine_boots(8)
+                    .engine_time(10)
+                    .build()
+                }),
+            ],
+            700,
+            false,
+        );
+        let log = transport.log();
+        let mut config = client_config(
+            auth_for(level),
+            Retry::fixed(1, Duration::ZERO).unwrap(),
+            correction_level == SecurityLevel::NoAuthNoPriv,
+        );
+        config.exchange_timeout = Some(budget);
+        let client = Client::new(transport, config).unwrap();
+        let oid = oid!(1, 3, 6, 1, 2, 1, 1, 1, 0);
+        let operation = client.get(&oid);
+        tokio::pin!(operation);
+        assert!(futures::poll!(operation.as_mut()).is_pending());
+        assert_eq!(log.len(), 2);
+        assert!(futures::poll!(operation.as_mut()).is_pending());
+        assert_eq!(log.len(), 3);
+
+        // Both the transport response and the deadline are ready at the next
+        // poll. The Report completes this request, but no correction can start.
+        tokio::time::advance(budget).await;
+        let error = operation.await.unwrap_err();
+        let Error::Timeout(timeout) = error.exchange_source() else {
+            panic!("expected timeout, got {error}");
+        };
+        assert_eq!(timeout.retries(), 1);
+        let metadata = error.response_metadata().expect("accepted Reports");
+        assert_eq!(metadata.received_messages.len(), 2);
+        assert!(
+            metadata
+                .received_messages
+                .iter()
+                .all(|record| record.pdu_type == async_snmp::PduType::Report)
+        );
+        let summary = timeout.rejections().expect("original request evidence");
+        assert_eq!(summary.count(), 1);
+        assert_eq!(
+            summary.representative().reason(),
+            &RejectionReason::ContextNameMismatch
+        );
+        let requests = log.snapshot();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(
+            summary.representative().message_id(),
+            Some(requests[1].global_data.msg_id())
+        );
+    }
+}
+
+#[tokio::test]
 async fn v3_unauthenticated_time_report_compatibility_is_explicit() {
     let level = SecurityLevel::AuthNoPriv;
     let engine = engine_for(level);
@@ -1856,7 +2232,7 @@ async fn v3_unauthenticated_time_report_compatibility_is_explicit() {
         .await
         .unwrap_err();
     assert!(
-        matches!(err.exchange_source(), async_snmp::Error::Timeout { .. }),
+        matches!(err.exchange_source(), async_snmp::Error::Timeout(_)),
         "the compatibility path must remain disabled by default: {err}"
     );
     assert_eq!(log.len(), 2, "a disabled path must not send a correction");
@@ -1981,7 +2357,7 @@ async fn v3_udp_compatibility_respects_strict_source_policy() {
         .unwrap_err();
     assert!(matches!(
         err.exchange_source(),
-        async_snmp::Error::Timeout { .. }
+        async_snmp::Error::Timeout(_)
     ));
     assert_eq!(log.len(), 2, "an off-source Report must not add a send");
     peer.finish().await.unwrap();
@@ -2137,7 +2513,7 @@ async fn v3_failed_packet_local_correction_preserves_authenticated_time() {
         .unwrap_err();
     assert!(matches!(
         err.exchange_source(),
-        async_snmp::Error::Timeout { retries: 0, .. }
+        async_snmp::Error::Timeout(timeout) if timeout.retries() == 0
     ));
     let response = client.get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)).await.unwrap();
     assert_eq!(response.varbinds[0].value.as_str(), Some("state retained"));
@@ -2644,7 +3020,7 @@ async fn v3_malformed_reports_are_rejected_until_timeout_without_correction() {
             .await
             .unwrap_err();
         assert!(
-            matches!(err.exchange_source(), async_snmp::Error::Timeout { .. }),
+            matches!(err.exchange_source(), async_snmp::Error::Timeout(_)),
             "{case} should be rejected until timeout, got {err}"
         );
         assert_eq!(log.len(), 2, "{case} must not trigger correction");
@@ -2745,7 +3121,7 @@ async fn v3_failed_correction_preserves_authenticated_report_time() {
         .unwrap_err();
     assert!(matches!(
         err.exchange_source(),
-        async_snmp::Error::Timeout { retries: 0, .. }
+        async_snmp::Error::Timeout(timeout) if timeout.retries() == 0
     ));
 
     let response = client.get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)).await.unwrap();
@@ -2797,7 +3173,7 @@ async fn v3_noauth_client_rejects_authenticated_report() {
         .await
         .unwrap_err();
     assert!(
-        matches!(err.exchange_source(), async_snmp::Error::Timeout { .. }),
+        matches!(err.exchange_source(), async_snmp::Error::Timeout(_)),
         "expected timeout after candidate rejection, got: {err}"
     );
 
@@ -2852,7 +3228,7 @@ async fn v3_authenticated_wrong_username_does_not_mutate_time_or_retry() {
         .await
         .unwrap_err();
     assert!(
-        matches!(err.exchange_source(), async_snmp::Error::Timeout { .. }),
+        matches!(err.exchange_source(), async_snmp::Error::Timeout(_)),
         "wrong security name must be rejected until timeout, got: {err}"
     );
 
@@ -2909,7 +3285,7 @@ async fn v3_authenticated_wrong_engine_id_does_not_trigger_report_retry() {
         .await
         .unwrap_err();
     assert!(
-        matches!(err.exchange_source(), async_snmp::Error::Timeout { .. }),
+        matches!(err.exchange_source(), async_snmp::Error::Timeout(_)),
         "wrong authoritative engine must be rejected until timeout, got: {err}"
     );
 
@@ -2957,7 +3333,7 @@ async fn v3_auth_no_priv_client_rejects_auth_priv_without_time_mutation() {
         .await
         .unwrap_err();
     assert!(
-        matches!(err.exchange_source(), async_snmp::Error::Timeout { .. }),
+        matches!(err.exchange_source(), async_snmp::Error::Timeout(_)),
         "unsupported authPriv must be rejected until timeout, got: {err}"
     );
 
@@ -3020,7 +3396,7 @@ async fn v3_failed_hmac_precedes_plaintext_parse_and_time_update() {
         .await
         .unwrap_err();
     assert!(
-        matches!(err.exchange_source(), async_snmp::Error::Timeout { .. }),
+        matches!(err.exchange_source(), async_snmp::Error::Timeout(_)),
         "failed HMAC candidate must be rejected until timeout, got: {err}"
     );
 
@@ -3074,7 +3450,7 @@ async fn v3_auth_priv_timeliness_precedes_decryption() {
         .await
         .unwrap_err();
     assert!(
-        matches!(err.exchange_source(), async_snmp::Error::Timeout { .. }),
+        matches!(err.exchange_source(), async_snmp::Error::Timeout(_)),
         "stale ciphertext must be rejected until timeout, got: {err}"
     );
 
@@ -3136,7 +3512,7 @@ async fn v3_auth_client_rejects_unauthenticated_response() {
         .await
         .unwrap_err();
     assert!(
-        matches!(err.exchange_source(), async_snmp::Error::Timeout { .. }),
+        matches!(err.exchange_source(), async_snmp::Error::Timeout(_)),
         "expected timeout after candidate rejection, got: {err}"
     );
     peer.finish().await.unwrap();
@@ -3191,7 +3567,7 @@ async fn v3_auth_priv_client_rejects_auth_no_priv_response() {
         .await
         .unwrap_err();
     assert!(
-        matches!(err.exchange_source(), async_snmp::Error::Timeout { .. }),
+        matches!(err.exchange_source(), async_snmp::Error::Timeout(_)),
         "lower-security ordinary Response must not be accepted: {err}"
     );
     peer.finish().await.unwrap();
@@ -3392,7 +3768,7 @@ async fn v3_tcp_skips_wrong_response_msg_id_until_timeout() {
         .await
         .unwrap_err();
     assert!(
-        matches!(err.exchange_source(), async_snmp::Error::Timeout { .. }),
+        matches!(err.exchange_source(), async_snmp::Error::Timeout(_)),
         "wrong TCP msgID must be skipped under the request deadline, got: {err}"
     );
     peer.finish().await.unwrap();
@@ -3429,7 +3805,7 @@ async fn v3_tcp_skips_wrong_discovery_msg_id_until_timeout() {
         .unwrap_err();
     assert!(matches!(
         err.exchange_source(),
-        async_snmp::Error::Timeout { .. }
+        async_snmp::Error::Timeout(_)
     ));
     peer.finish().await.unwrap();
 }
@@ -3460,7 +3836,7 @@ async fn v3_custom_transport_rejects_prior_attempt_msg_id() {
         .await
         .unwrap_err();
     assert!(
-        matches!(err.exchange_source(), async_snmp::Error::Timeout { .. }),
+        matches!(err.exchange_source(), async_snmp::Error::Timeout(_)),
         "matching PDU request-id must not rescue a prior msgID: {err}"
     );
     let requests = log.snapshot();
@@ -3499,7 +3875,7 @@ async fn v3_custom_transport_rejects_future_discovery_msg_id() {
         .unwrap_err();
     assert!(matches!(
         err.exchange_source(),
-        async_snmp::Error::Timeout { .. }
+        async_snmp::Error::Timeout(_)
     ));
 }
 
@@ -3533,8 +3909,11 @@ async fn v3_discovery_usm_processing_precedes_parse_and_correlation() {
         .await
         .unwrap_err();
     match *err {
-        async_snmp::Error::Timeout { target, .. } => {
-            assert_eq!(target, std::net::SocketAddr::from(([127, 0, 0, 1], 161)));
+        async_snmp::Error::Timeout(timeout) => {
+            assert_eq!(
+                timeout.target(),
+                std::net::SocketAddr::from(([127, 0, 0, 1], 161))
+            );
         }
         _ => panic!("invalid discovery USM parameters must be rejected first: {err}"),
     }
@@ -3582,7 +3961,7 @@ async fn v3_wrong_report_msg_id_does_not_trigger_correction() {
         .await
         .unwrap_err();
     assert!(
-        matches!(err.exchange_source(), async_snmp::Error::Timeout { .. }),
+        matches!(err.exchange_source(), async_snmp::Error::Timeout(_)),
         "wrong-ID Report with request-id zero must not be acted on: {err}"
     );
     assert_eq!(
@@ -3645,7 +4024,7 @@ async fn v3_rejects_wrong_scoped_context_at_every_security_level() {
                 .await
                 .unwrap_err();
             assert!(
-                matches!(err.exchange_source(), async_snmp::Error::Timeout { .. }),
+                matches!(err.exchange_source(), async_snmp::Error::Timeout(_)),
                 "{level:?}, wrong_context_name={wrong_context_name}: {err}"
             );
         }
@@ -4012,7 +4391,7 @@ async fn v3_pre_correction_msg_id_rejected_after_correction() {
         .await
         .unwrap_err();
     assert!(
-        matches!(err.exchange_source(), async_snmp::Error::Timeout { .. }),
+        matches!(err.exchange_source(), async_snmp::Error::Timeout(_)),
         "correction resets the window; pre-correction msgID must not correlate: {err}"
     );
     assert_eq!(log.snapshot().len(), 3);
@@ -4220,7 +4599,7 @@ async fn v3_repeated_report_with_pre_correction_msg_id_is_not_acted_on() {
         .await
         .unwrap_err();
     assert!(
-        matches!(err.exchange_source(), async_snmp::Error::Timeout { .. }),
+        matches!(err.exchange_source(), async_snmp::Error::Timeout(_)),
         "a Report stamped with the pre-correction msgID must not trigger a second correction: {err}"
     );
     assert_eq!(
@@ -4286,7 +4665,7 @@ async fn v3_completed_operation_msg_id_not_accepted_for_next_operation() {
         .await
         .unwrap_err();
     assert!(
-        matches!(err.exchange_source(), async_snmp::Error::Timeout { .. }),
+        matches!(err.exchange_source(), async_snmp::Error::Timeout(_)),
         "a completed operation's msgID must not correlate to the next operation: {err}"
     );
     assert_eq!(log.snapshot().len(), 3);

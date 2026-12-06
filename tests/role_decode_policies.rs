@@ -69,12 +69,9 @@ impl RequestTransport for CommunityPolicyTransport {
         self.send(request).await?;
         loop {
             let Some(data) = self.replies.lock().unwrap().pop_front() else {
-                return Err(Error::Timeout {
-                    target: peer,
-                    elapsed: started.elapsed(),
-                    retries: 0,
-                }
-                .boxed());
+                return Err(
+                    Error::Timeout(async_snmp::Timeout::new(peer, started.elapsed(), 0)).boxed(),
+                );
             };
             if registration.evaluate_response_identity(&data, true)
                 == async_snmp::ResponseIdentity::Reject

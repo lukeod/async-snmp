@@ -1535,11 +1535,11 @@ mod tests {
                     WalkReply::StatusWithSuffix(status, suffix_len) => {
                         encode_status(status, suffix_len)
                     }
-                    WalkReply::Timeout => Err(Error::Timeout {
-                        target: peer,
-                        elapsed: std::time::Duration::from_secs(3),
-                        retries: 2,
-                    }
+                    WalkReply::Timeout => Err(Error::Timeout(crate::Timeout::new(
+                        peer,
+                        std::time::Duration::from_secs(3),
+                        2,
+                    ))
                     .boxed()),
                     WalkReply::Closed => Err(Error::Closed { target: peer }.boxed()),
                     WalkReply::Error(error) => Err(error),
@@ -2274,7 +2274,7 @@ mod tests {
             .collect()
             .await
             .unwrap_err();
-        assert!(matches!(*error, Error::Timeout { .. }));
+        assert!(matches!(*error, Error::Timeout(_)));
 
         let (client, _) = scripted_walk_client(
             Version::V2c,
@@ -2385,7 +2385,7 @@ mod tests {
         let mut walk = client.bulk_walk(walk_base(), 7).unwrap();
         assert_eq!(walk.next().await.unwrap().unwrap(), walk_binding(1));
         let error = walk.next().await.unwrap().unwrap_err();
-        assert!(matches!(*error, Error::Timeout { .. }));
+        assert!(matches!(*error, Error::Timeout(_)));
         assert!(walk.next().await.is_none());
         assert_eq!(
             detailed_requests(&requests),

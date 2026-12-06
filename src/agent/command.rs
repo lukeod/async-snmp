@@ -343,11 +343,11 @@ impl CommandProcessor {
             })
             .transpose()?;
         let timeout = || {
-            Error::Timeout {
-                target: info.peer_addr(),
-                elapsed: info.received_at().elapsed(),
-                retries: 0,
-            }
+            Error::Timeout(crate::Timeout::new(
+                info.peer_addr(),
+                info.received_at().elapsed(),
+                0,
+            ))
             .boxed()
         };
         let closed = || Error::Config("command application admission is closed".into()).boxed();

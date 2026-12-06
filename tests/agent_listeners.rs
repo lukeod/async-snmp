@@ -597,7 +597,7 @@ async fn command_only_agent_ignores_informs() {
         .send_inform(&oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1), 0, vec![])
         .await
         .unwrap_err();
-    assert!(matches!(error.exchange_source(), Error::Timeout { .. }));
+    assert!(matches!(error.exchange_source(), Error::Timeout(_)));
     client
         .get(&oid!(1, 3, 6, 1, 6, 3, 10, 2, 1, 1, 0))
         .await

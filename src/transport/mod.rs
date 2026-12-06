@@ -616,22 +616,14 @@ pub trait RequestTransport: Send + Sync {
                     .boxed()
                 })?;
             if tokio::time::Instant::now() >= deadline {
-                return Err(Error::Timeout {
-                    target: self.peer_addr(),
-                    elapsed: timeout,
-                    retries: 0,
-                }
-                .boxed());
+                return Err(
+                    Error::Timeout(crate::Timeout::new(self.peer_addr(), timeout, 0)).boxed(),
+                );
             }
             tokio::time::timeout_at(deadline, self.send(data))
                 .await
                 .map_err(|_| {
-                    Error::Timeout {
-                        target: self.peer_addr(),
-                        elapsed: timeout,
-                        retries: 0,
-                    }
-                    .boxed()
+                    Error::Timeout(crate::Timeout::new(self.peer_addr(), timeout, 0)).boxed()
                 })?
         }
     }
@@ -747,14 +739,7 @@ where
     let timeout = deadline.saturating_duration_since(started);
     let target = transport.peer_addr();
 
-    let timeout_error = || {
-        Error::Timeout {
-            target,
-            elapsed: timeout,
-            retries: 0,
-        }
-        .boxed()
-    };
+    let timeout_error = || Error::Timeout(crate::Timeout::new(target, timeout, 0)).boxed();
 
     // Match the production transports' precedence: an exhausted deadline wins
     // over a ready or malformed candidate and the scripted source is untouched.
@@ -857,11 +842,7 @@ mod cfg_test_transport_contract {
 
     fn timeout_fields(error: &Error) -> (SocketAddr, Duration, u32) {
         match error {
-            Error::Timeout {
-                target,
-                elapsed,
-                retries,
-            } => (*target, *elapsed, *retries),
+            Error::Timeout(timeout) => (timeout.target(), timeout.elapsed(), timeout.retries()),
             other => panic!("expected timeout, got {other}"),
         }
     }

@@ -16,8 +16,8 @@ use std::time::Duration;
 /// exchanges; the application remains responsible for selecting `C`.
 pub const MAX_RETRIES: u32 = 16;
 
-/// Wait before another retry without allowing zero-delay loops to monopolize
-/// the current Tokio worker.
+/// Wait for backoff and report whether the exchange still has time to retry.
+/// Zero-delay loops yield to other tasks on the current Tokio worker.
 pub(crate) async fn wait_for_retry(
     delay: Duration,
     deadline: Option<tokio::time::Instant>,
@@ -39,7 +39,7 @@ pub(crate) async fn wait_for_retry(
             return false;
         }
         tokio::time::sleep_until(wake).await;
-        true
+        tokio::time::Instant::now() < deadline
     } else {
         tokio::time::sleep(delay).await;
         true

@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Match `Error::Timeout(timeout)` through `Error::exchange_source()`. Use
+  `Timeout` accessors for the target, elapsed time and retry attempts started.
+  `timeout.rejections()` provides a count and one typed observation when the
+  client rejected response candidates. Custom request transports construct
+  plain timeouts with `Timeout::new`.
 - Register retrieval handlers with `read_handler(prefix, handler)` and one
   whole-request writer with `set_handler(handler)` on either command builder.
   Implement `SetHandler` to validate ordered bindings and own the transaction

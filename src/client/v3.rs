@@ -3,16 +3,17 @@
 //! Implements engine discovery, message construction, USM processing, protocol
 //! correction, and response validation for SNMPv3 clients.
 
+use crate::Version;
 use crate::ber::EncodeBuf;
-use crate::error::internal::{AuthErrorKind, CryptoErrorKind};
-use crate::error::{Error, Result};
+use crate::error::{DecodeErrorKind, Error, RejectionReason, RejectionStage, Result};
 use crate::format::hex;
 use crate::message::{
-    RawMsgData, RawV3Message, ScopedPdu, SecurityLevel, V3Message, combine_staged_v3_anomalies,
-    decode_scoped_pdu,
+    DecodeOutcome, RawMsgData, RawV3Message, ScopedPdu, SecurityLevel, V3Message,
+    combine_staged_v3_anomalies, decode_scoped_pdu,
 };
 use crate::pdu::{Pdu, PduType};
 use crate::transport::{Candidate, CorrelationWindow, RequestRegistration, RequestTransport};
+use crate::v3::prepared::PreparedV3;
 use crate::v3::{
     DiscoveredEngine, EngineCache, EngineState, ReportStatus, TimelinessPublicationOutcome,
     TimelinessStage, UsmSecurityParams, auth::verify_message, classify_report, validate_engine_id,
@@ -22,9 +23,10 @@ use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tracing::{Span, instrument};
 
+use super::rejection::{CandidateContext, Rejections, ValidationFailure, ValidationResult};
 use super::{Client, ClientEngine, DecodedResponse, ResponseMetadata};
 use super::{
     DiscoveredState, DiscoveryCoordinator, DiscoveryFlight, DiscoveryKey, DiscoveryOutcome,
@@ -55,10 +57,20 @@ struct EncodedV3Request {
 }
 
 impl EncodedV3Request {
-    fn matches_response_identity(&self, usm: &UsmSecurityParams, scoped: &ScopedPdu) -> bool {
-        usm.engine_id == self.authoritative_engine_id
-            && scoped.context_engine_id == self.context_engine_id
-            && scoped.context_name == self.context_name
+    fn response_identity_mismatch(
+        &self,
+        usm: &UsmSecurityParams,
+        scoped: &ScopedPdu,
+    ) -> Option<RejectionReason> {
+        if usm.engine_id != self.authoritative_engine_id {
+            Some(RejectionReason::AuthoritativeEngineMismatch)
+        } else if scoped.context_engine_id != self.context_engine_id {
+            Some(RejectionReason::ContextEngineMismatch)
+        } else if scoped.context_name != self.context_name {
+            Some(RejectionReason::ContextNameMismatch)
+        } else {
+            None
+        }
     }
 }
 
@@ -223,12 +235,13 @@ impl<T: RequestTransport> Client<T> {
                     flight: Arc::clone(&flight),
                     completed: false,
                 };
+                let mut rejections = Rejections::default();
                 let timeout_result = || {
-                    Err(Error::Timeout {
-                        target: self.peer_addr(),
-                        elapsed: timeout,
-                        retries: flight.retries.load(Ordering::Relaxed),
-                    }
+                    Err(Error::Timeout(crate::Timeout::new(
+                        self.peer_addr(),
+                        timeout,
+                        flight.retries.load(Ordering::Relaxed),
+                    ))
                     .boxed())
                 };
                 let result = if tokio::time::Instant::now() >= deadline {
@@ -239,15 +252,13 @@ impl<T: RequestTransport> Client<T> {
                         () = tokio::time::sleep_until(deadline) => timeout_result(),
                         result = async {
                             let _rediscovery_guard = self.inner.discovery_lock.lock().await;
-                            self.discover_engine_state_locked(&flight.retries).await
+                            self.discover_engine_state_locked(deadline, &flight.retries, &mut rejections).await
                         } => result,
                     }
                 };
+                let result = result.map_err(|error| rejections.attach(error));
                 let (outcome, result) = DiscoveryOutcome::share_result(result);
-                *flight
-                    .outcome
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner()) = Some(outcome);
+                flight.publish(outcome);
                 let participant_result = match result {
                     Ok(discovered) => self
                         .install_discovered_state(discovered.state, &discovered.metadata)
@@ -260,44 +271,15 @@ impl<T: RequestTransport> Client<T> {
                 return participant_result;
             }
 
-            let notified = flight.complete.notified();
-            if let Some(outcome) = flight
-                .outcome
-                .lock()
-                .map_err(|_| Error::Config("discovery outcome lock poisoned".into()).boxed())?
-                .clone()
-            {
+            if let Some(outcome) = flight.wait_until(deadline).await? {
                 let discovered = outcome.into_result()?;
                 self.install_discovered_state(discovered.state, &discovered.metadata)?;
                 return Ok(discovered.metadata);
             }
             if tokio::time::Instant::now() >= deadline {
-                return Err(Error::Timeout {
-                    target: self.peer_addr(),
-                    elapsed: timeout,
-                    retries: 0,
-                }
-                .boxed());
-            }
-            tokio::select! {
-                biased;
-                () = tokio::time::sleep_until(deadline) => return Err(Error::Timeout {
-                    target: self.peer_addr(),
-                    elapsed: timeout,
-                    retries: 0,
-                }.boxed()),
-                () = notified => {},
-            }
-
-            if let Some(outcome) = flight
-                .outcome
-                .lock()
-                .map_err(|_| Error::Config("discovery outcome lock poisoned".into()).boxed())?
-                .clone()
-            {
-                let discovered = outcome.into_result()?;
-                self.install_discovered_state(discovered.state, &discovered.metadata)?;
-                return Ok(discovered.metadata);
+                return Err(
+                    Error::Timeout(crate::Timeout::new(self.peer_addr(), timeout, 0)).boxed(),
+                );
             }
             // A cancelled leader clears the shared slot without publishing an
             // outcome. Re-enter so one surviving waiter takes over under the
@@ -348,7 +330,9 @@ impl<T: RequestTransport> Client<T> {
     /// each participant after this result has been published to the flight.
     async fn discover_engine_state_locked(
         &self,
+        deadline: tokio::time::Instant,
         retries_performed: &AtomicU32,
+        rejections: &mut Rejections,
     ) -> Result<DiscoveredState> {
         if let Some(state) = self
             .inner
@@ -374,7 +358,9 @@ impl<T: RequestTransport> Client<T> {
             });
         }
 
-        let discovery = self.discover_engine_response(retries_performed).await?;
+        let discovery = self
+            .discover_engine_response(deadline, retries_performed, rejections)
+            .await?;
         let state = if let Some(cache) = &self.inner.engine_cache {
             cache.insert_state(self.peer_addr(), discovery.engine_state)
         } else {
@@ -463,33 +449,39 @@ impl<T: RequestTransport> Client<T> {
             .checked_add(timeout)
             .ok_or_else(|| Error::Config("engine discovery timeout overflow".into()).boxed())?;
         let retries = AtomicU32::new(0);
+        let mut rejections = Rejections::default();
         let timeout_error = || {
-            Error::Timeout {
-                target: self.peer_addr(),
-                elapsed: timeout,
-                retries: retries.load(Ordering::Relaxed),
-            }
+            Error::Timeout(crate::Timeout::new(
+                self.peer_addr(),
+                timeout,
+                retries.load(Ordering::Relaxed),
+            ))
             .boxed()
         };
         if tokio::time::Instant::now() >= deadline {
             return Err(timeout_error());
         }
-        tokio::select! {
+        let result = tokio::select! {
             biased;
             () = tokio::time::sleep_until(deadline) => Err(timeout_error()),
             result = async {
                 let _guard = self.inner.discovery_lock.lock().await;
-                self.rediscover_engine_locked(&retries).await
+                self.rediscover_engine_locked(deadline, &retries, &mut rejections).await
             } => result,
-        }
+        };
+        result.map_err(|error| rejections.attach(error))
     }
 
     /// Perform explicit replacement while `discovery_lock` is held.
     async fn rediscover_engine_locked(
         &self,
+        deadline: tokio::time::Instant,
         retries_performed: &AtomicU32,
+        rejections: &mut Rejections,
     ) -> Result<ResponseMetadata> {
-        let discovery = self.discover_engine_response(retries_performed).await?;
+        let discovery = self
+            .discover_engine_response(deadline, retries_performed, rejections)
+            .await?;
         let engine_state = discovery.engine_state;
         let metadata = discovery.metadata;
         tracing::debug!(target: "async_snmp::client", { snmp.engine_id = %hex::Bytes(engine_state.engine_id()), snmp.msg_max_size = engine_state.msg_max_size().as_usize() }, "discovered engine identity");
@@ -522,11 +514,14 @@ impl<T: RequestTransport> Client<T> {
 
     async fn discover_engine_response(
         &self,
+        deadline: tokio::time::Instant,
         retries_performed: &AtomicU32,
+        rejections: &mut Rejections,
     ) -> Result<DiscoveryResponse> {
         tracing::debug!(target: "async_snmp::client", "performing engine discovery");
         let start = std::time::Instant::now();
-        let exchange_deadline = self.start_exchange_deadline()?;
+        let exchange_deadline = Some(deadline);
+        let retention_deadline = self.inner.config.exchange_timeout.map(|_| deadline);
 
         let max_attempts = if self.inner.transport.is_reliable() {
             0
@@ -539,11 +534,6 @@ impl<T: RequestTransport> Client<T> {
         let correlation_window = CorrelationWindow::new();
 
         'discovery: for attempt in 0..=max_attempts {
-            retries_performed.store(attempt, Ordering::Relaxed);
-            if attempt > 0 {
-                tracing::debug!(target: "async_snmp::client", "retrying engine discovery");
-            }
-
             let msg_id = self.next_request_id();
             let discovery_msg = V3Message::discovery_request(
                 msg_id,
@@ -556,9 +546,9 @@ impl<T: RequestTransport> Client<T> {
             let retry_delay =
                 (attempt < max_attempts).then(|| self.inner.config.retry.compute_delay(attempt));
             let registration_deadline = match retry_delay {
-                Some(delay) => {
-                    self.retry_retention_deadline(attempt_deadline, delay, exchange_deadline)?
-                }
+                Some(delay) => self
+                    .retry_retention_deadline(attempt_deadline, delay, retention_deadline)?
+                    .min(deadline),
                 None => attempt_deadline,
             };
             let registration = RequestRegistration::v3(msg_id, registration_deadline)
@@ -573,40 +563,38 @@ impl<T: RequestTransport> Client<T> {
                 .with_correlation_window(Arc::clone(&correlation_window))
                 .with_aliases(msg_id_window.iter().copied())?;
             msg_id_window.insert(msg_id);
+            if tokio::time::Instant::now() >= attempt_deadline {
+                break;
+            }
+            retries_performed.store(attempt, Ordering::Relaxed);
+            if attempt > 0 {
+                tracing::debug!(target: "async_snmp::client", "retrying engine discovery");
+            }
 
             let discovery_exchange =
                 self.inner
                     .transport
                     .request_with(discovery_data, registration, |packet| {
                         let (data, info, prepared) = packet.into_prepared();
-                        let source = info.peer_addr();
                         let mut prepared = prepared.filter(|p| p.matches(&data));
-                        let decode = match prepared.as_mut() {
-                            Some(p) => p.decode_raw(
+                        // The discovery probe's PDU request ID is zero.
+                        let mut context = CandidateContext::new(info, Some(0));
+                        let result = self
+                            .decode_candidate_envelope(
                                 data,
-                                self.inner.transport.receive_limits().accepted(),
-                                source,
-                                self.inner.config.decode_config,
-                            ),
-                            None => RawV3Message::decode_bounded_with_target(
-                                data,
-                                self.inner.transport.receive_limits().accepted(),
-                                source,
-                                self.inner.config.decode_config,
-                            ),
-                        };
-                        let Ok(decoded) = decode else {
-                            return Ok(Candidate::Reject);
-                        };
-                        match self.validate_discovery_response(
-                            decoded,
-                            &msg_id_window,
-                            info,
-                            prepared,
-                        ) {
-                            Ok(response) => Ok(Candidate::Accept(response)),
-                            Err(_) => Ok(Candidate::Reject),
-                        }
+                                info.peer_addr(),
+                                prepared.as_deref_mut(),
+                                &mut context.message_id,
+                            )
+                            .and_then(|decoded| {
+                                self.validate_discovery_response(
+                                    decoded,
+                                    &msg_id_window,
+                                    info,
+                                    prepared,
+                                )
+                            });
+                        rejections.evaluate(context, result)
                     });
             tokio::pin!(discovery_exchange);
             let exchange_result = tokio::select! {
@@ -640,7 +628,7 @@ impl<T: RequestTransport> Client<T> {
                     discovery_opt = Some(discovery);
                     break 'discovery;
                 }
-                Err(e) if matches!(*e, Error::Timeout { .. }) => {
+                Err(e) if matches!(*e, Error::Timeout(_)) => {
                     if attempt < max_attempts {
                         let delay = self.inner.config.retry.compute_delay(attempt);
                         if !delay.is_zero() {
@@ -657,11 +645,11 @@ impl<T: RequestTransport> Client<T> {
         }
 
         discovery_opt.ok_or_else(|| {
-            Error::Timeout {
-                target: self.peer_addr(),
-                elapsed: start.elapsed(),
-                retries: retries_performed.load(Ordering::Relaxed),
-            }
+            Error::Timeout(crate::Timeout::new(
+                self.peer_addr(),
+                start.elapsed(),
+                retries_performed.load(Ordering::Relaxed),
+            ))
             .boxed()
         })
     }
@@ -672,9 +660,9 @@ impl<T: RequestTransport> Client<T> {
         msg_id_window: &BTreeSet<i32>,
         info: crate::ReceivedMessageInfo,
         mut prepared: Option<Box<crate::v3::prepared::PreparedV3>>,
-    ) -> Result<DiscoveryResponse> {
+    ) -> ValidationResult<DiscoveryResponse> {
         let source = info.peer_addr();
-        let malformed = || Error::MalformedResponse { target: source }.boxed();
+        let reject = |reason| ValidationFailure::Reject(RejectionStage::Discovery, reason);
         let response = decoded.value;
 
         // Discovery is deliberately unauthenticated. Authenticated or private
@@ -682,7 +670,7 @@ impl<T: RequestTransport> Client<T> {
         // requires a received Report's reportableFlag to be treated as zero,
         // so that bit does not affect acceptance.
         if response.security_level() != SecurityLevel::NoAuthNoPriv {
-            return Err(malformed());
+            return Err(reject(RejectionReason::SecurityLevelMismatch));
         }
 
         // Decode and validate the candidate before parsing the plaintext PDU,
@@ -696,19 +684,15 @@ impl<T: RequestTransport> Client<T> {
                 source,
                 self.inner.config.decode_config,
             ),
-        }?;
+        }
+        .map_err(|error| ValidationFailure::decode(RejectionStage::UsmParameters, error))?;
         let decode_anomalies = combine_staged_v3_anomalies(decoded.anomalies, usm.anomalies);
         let usm = usm.value;
-        let discovered = DiscoveredEngine::new(
-            usm.engine_id.clone(),
-            response.global_data.msg_max_size,
-        )
-        .map_err(|_| {
-            tracing::debug!(target: "async_snmp::engine", { length = usm.engine_id.len() }, "discovery response contained invalid engine ID");
-            malformed()
-        })?;
+        let discovered =
+            DiscoveredEngine::new(usm.engine_id.clone(), response.global_data.msg_max_size)
+                .map_err(|_| reject(RejectionReason::InvalidEngineId))?;
         if !usm.username.is_empty() || !usm.auth_params.is_empty() || !usm.priv_params.is_empty() {
-            return Err(malformed());
+            return Err(reject(RejectionReason::InvalidSecurityParameters));
         }
 
         let RawMsgData::Plaintext {
@@ -716,7 +700,7 @@ impl<T: RequestTransport> Client<T> {
             offset,
         } = &response.msg_data
         else {
-            return Err(malformed());
+            return Err(reject(RejectionReason::InvalidSecurityParameters));
         };
         let scoped = decode_scoped_pdu(
             bytes.clone(),
@@ -724,31 +708,32 @@ impl<T: RequestTransport> Client<T> {
             source,
             None,
             self.inner.config.decode_config,
-        )?;
+        )
+        .map_err(|error| ValidationFailure::decode(RejectionStage::ScopedPdu, error))?;
         let decode_anomalies = combine_staged_v3_anomalies(decode_anomalies, scoped.anomalies);
         let scoped_pdu = scoped.value;
 
         // Bind the Internal-class Report to a transmitted discovery msgID only
         // after Security Model processing and scoped-PDU parsing.
         if !msg_id_window.contains(&response.global_data.msg_id) {
-            tracing::warn!(target: "async_snmp::client", { peer = %self.peer_addr(), actual_msg_id = response.global_data.msg_id }, "msgID is outside the discovery correlation window");
-            return Err(malformed());
+            return Err(reject(RejectionReason::UnexpectedMessageId));
         }
 
         // RFC 3414 section 4 learns the authoritative engine ID from USM.
         // Some agents echo the probe's empty contextEngineID in the Report.
         if !scoped_pdu.context_name.is_empty() {
-            return Err(malformed());
+            return Err(reject(RejectionReason::ContextNameMismatch));
         }
 
         if !matches!(
             classify_report(&scoped_pdu.pdu),
             Ok(ReportStatus::UnknownEngineId { .. })
         ) {
-            return Err(malformed());
+            return Err(reject(RejectionReason::InvalidReport));
         }
 
-        self.verify_provisioned_engine(&usm.engine_id)?;
+        self.verify_provisioned_engine(&usm.engine_id)
+            .map_err(|_| reject(RejectionReason::AuthoritativeEngineMismatch))?;
         Ok(DiscoveryResponse {
             engine_state: EngineState::from_discovery(discovered),
             metadata: ResponseMetadata::from_received(
@@ -886,34 +871,22 @@ impl<T: RequestTransport> Client<T> {
         response_usm: &UsmSecurityParams,
         received_level: SecurityLevel,
         prepared: Option<&crate::v3::prepared::PreparedV3>,
-    ) -> Result<Arc<()>> {
+    ) -> ValidationResult<Arc<()>> {
+        let reject = |reason| ValidationFailure::Reject(RejectionStage::Authentication, reason);
         let security = self
             .inner
             .config
             .usm_config()
             .ok_or_else(|| Error::Config("V3 security not configured".into()).boxed())?;
 
-        validate_engine_id(&response_usm.engine_id).map_err(|_| {
-            Error::Auth {
-                target: self.peer_addr(),
-            }
-            .boxed()
-        })?;
+        validate_engine_id(&response_usm.engine_id)
+            .map_err(|_| reject(RejectionReason::InvalidEngineId))?;
         response_usm
             .validate_for_security_level(received_level)
-            .map_err(|_| {
-                Error::Auth {
-                    target: self.peer_addr(),
-                }
-                .boxed()
-            })?;
+            .map_err(|_| reject(RejectionReason::InvalidSecurityParameters))?;
 
         if response_usm.username != security.username() {
-            tracing::warn!(target: "async_snmp::client", { peer = %self.peer_addr() }, "USM security name does not select the configured user");
-            return Err(Error::Auth {
-                target: self.peer_addr(),
-            }
-            .boxed());
+            return Err(reject(RejectionReason::SecurityNameMismatch));
         }
 
         let engine = self
@@ -925,11 +898,7 @@ impl<T: RequestTransport> Client<T> {
             .as_ref()
             .ok_or_else(|| Error::Config("engine not discovered".into()).boxed())?;
         if *engine.state.engine_id() != response_usm.engine_id {
-            tracing::warn!(target: "async_snmp::client", { peer = %self.peer_addr() }, "USM authoritative engine does not select the cached localized keys");
-            return Err(Error::Auth {
-                target: self.peer_addr(),
-            }
-            .boxed());
+            return Err(reject(RejectionReason::AuthoritativeEngineMismatch));
         }
         let generation = Arc::clone(&engine.generation);
 
@@ -937,32 +906,18 @@ impl<T: RequestTransport> Client<T> {
             if security.security_level().requires_auth()
                 && !self.inner.config.allow_unauthenticated_v3_time_correction
             {
-                tracing::warn!(target: "async_snmp::client", { peer = %self.peer_addr() }, "unauthenticated reply on authenticated session");
-                return Err(Error::Auth {
-                    target: self.peer_addr(),
-                }
-                .boxed());
+                return Err(reject(RejectionReason::SecurityLevelMismatch));
             }
             return Ok(generation);
         }
 
-        tracing::trace!(target: "async_snmp::client", "verifying HMAC authentication on response");
-
         let derived = &engine.derived_keys;
-        let auth_key = derived.auth_key.as_ref().ok_or_else(|| {
-            tracing::warn!(target: "async_snmp::client", { peer = %self.peer_addr(), kind = %AuthErrorKind::NoAuthKey }, "authentication failed");
-            Error::Auth {
-                target: self.peer_addr(),
-            }
-            .boxed()
-        })?;
-
+        let auth_key = derived
+            .auth_key
+            .as_ref()
+            .ok_or_else(|| reject(RejectionReason::MissingAuthenticationKey))?;
         if received_level.requires_priv() && derived.priv_key.is_none() {
-            tracing::warn!(target: "async_snmp::client", { peer = %self.peer_addr(), kind = %CryptoErrorKind::NoPrivKey }, "received security level is unsupported");
-            return Err(Error::Auth {
-                target: self.peer_addr(),
-            }
-            .boxed());
+            return Err(reject(RejectionReason::MissingPrivacyKey));
         }
 
         if prepared
@@ -972,27 +927,14 @@ impl<T: RequestTransport> Client<T> {
             return Ok(generation);
         }
 
-        let (offset, len) = UsmSecurityParams::find_auth_params_offset(response_data).ok_or_else(
-            || {
-                tracing::warn!(target: "async_snmp::client", { peer = %self.peer_addr(), kind = %AuthErrorKind::AuthParamsNotFound }, "authentication failed");
-                Error::Auth {
-                    target: self.peer_addr(),
-                }
-                .boxed()
-            },
-        )?;
-
+        let (offset, len) = UsmSecurityParams::find_auth_params_offset(response_data)
+            .ok_or_else(|| reject(RejectionReason::InvalidSecurityParameters))?;
         if !verify_message(auth_key, response_data, offset, len)
             .map_err(|e| Error::Config(e.to_string().into()).boxed())?
         {
-            tracing::warn!(target: "async_snmp::client", { peer = %self.peer_addr(), kind = %AuthErrorKind::HmacMismatch }, "authentication failed");
-            return Err(Error::Auth {
-                target: self.peer_addr(),
-            }
-            .boxed());
+            return Err(reject(RejectionReason::HmacMismatch));
         }
 
-        tracing::trace!(target: "async_snmp::client", { auth_params_offset = offset, auth_params_len = len }, "HMAC verification successful");
         Ok(generation)
     }
 
@@ -1032,12 +974,10 @@ impl<T: RequestTransport> Client<T> {
         &self,
         ciphertext: &Bytes,
         usm_params: &UsmSecurityParams,
-        source: std::net::SocketAddr,
+        source: SocketAddr,
         prepared: Option<&mut crate::v3::prepared::PreparedV3>,
         generation: &Arc<()>,
-    ) -> Result<crate::message::DecodeOutcome<ScopedPdu>> {
-        tracing::trace!(target: "async_snmp::client", { ciphertext_len = ciphertext.len() }, "decrypting response");
-
+    ) -> ValidationResult<crate::message::DecodeOutcome<ScopedPdu>> {
         let engine = self
             .inner
             .engine
@@ -1046,7 +986,10 @@ impl<T: RequestTransport> Client<T> {
         let engine = engine
             .as_ref()
             .filter(|engine| Arc::ptr_eq(&engine.generation, generation))
-            .ok_or_else(|| Error::Auth { target: source }.boxed())?;
+            .ok_or(ValidationFailure::Reject(
+                RejectionStage::Decryption,
+                RejectionReason::EngineIdentityConflict,
+            ))?;
         let cached = prepared
             .and_then(|p| p.crypto.as_mut())
             .filter(|crypto| crypto.matches_keys(&engine.derived_keys, &usm_params.engine_id))
@@ -1055,26 +998,28 @@ impl<T: RequestTransport> Client<T> {
             .derived_keys
             .priv_key
             .as_ref()
-            .ok_or_else(|| {
-                tracing::warn!(target: "async_snmp::client", { peer = %self.peer_addr(), kind = %CryptoErrorKind::NoPrivKey }, "decryption failed");
-                Error::Auth {
-                    target: self.peer_addr(),
-                }
-                .boxed()
+            .ok_or(ValidationFailure::Reject(
+                RejectionStage::Decryption,
+                RejectionReason::MissingPrivacyKey,
+            ))?;
+        let plaintext = cached
+            .map_or_else(
+                || {
+                    priv_key.decrypt(
+                        ciphertext,
+                        usm_params.engine_boots,
+                        usm_params.engine_time,
+                        &usm_params.priv_params,
+                    )
+                },
+                Ok,
+            )
+            .map_err(|_| {
+                ValidationFailure::Reject(
+                    RejectionStage::Decryption,
+                    RejectionReason::DecryptionFailed,
+                )
             })?;
-
-        let plaintext = cached.map_or_else(|| priv_key.decrypt(
-                ciphertext, usm_params.engine_boots, usm_params.engine_time, &usm_params.priv_params,
-            ), Ok).map_err(|e| {
-                tracing::warn!(target: "async_snmp::crypto", { peer = %self.peer_addr(), error = %e }, "decryption failed");
-                Error::Auth {
-                    target: self.peer_addr(),
-                }
-                .boxed()
-            })?;
-
-        tracing::trace!(target: "async_snmp::client", { plaintext_len = plaintext.len() }, "decrypted response");
-
         decode_scoped_pdu(
             plaintext,
             0,
@@ -1082,6 +1027,39 @@ impl<T: RequestTransport> Client<T> {
             Some(priv_key.protocol()),
             self.inner.config.decode_config,
         )
+        .map_err(|error| ValidationFailure::decode(RejectionStage::ScopedPdu, error))
+    }
+
+    fn decode_candidate_envelope(
+        &self,
+        data: Bytes,
+        source: SocketAddr,
+        prepared: Option<&mut PreparedV3>,
+        message_id: &mut Option<i32>,
+    ) -> ValidationResult<DecodeOutcome<RawV3Message>> {
+        let maximum = self.inner.transport.receive_limits().accepted();
+        let config = self.inner.config.decode_config;
+        let decoded = match prepared {
+            Some(prepared) => prepared.decode_raw(data, maximum, source, config, message_id),
+            None => {
+                RawV3Message::decode_bounded_with_target(data, maximum, source, config, message_id)
+            }
+        };
+        decoded.map_err(|error| match error.as_ref() {
+            Error::Decode(error)
+                if matches!(
+                    error.kind,
+                    DecodeErrorKind::UnknownVersion(version)
+                        if Version::from_i32(version).is_some()
+                ) =>
+            {
+                ValidationFailure::Reject(
+                    RejectionStage::Envelope,
+                    RejectionReason::VersionMismatch,
+                )
+            }
+            _ => ValidationFailure::decode(RejectionStage::Envelope, error),
+        })
     }
 
     fn validate_v3_candidate(
@@ -1091,135 +1069,140 @@ impl<T: RequestTransport> Client<T> {
         request: &EncodedV3Request,
         expected_pdu_id: i32,
         expected_level: SecurityLevel,
+        rejections: &mut Rejections,
     ) -> Result<Candidate<ValidatedV3Response>> {
         let (response_data, info, prepared) = packet.into_prepared();
         let source = info.peer_addr();
-        let mut prepared = prepared.filter(|p| p.matches(&response_data));
-        let decode = match prepared.as_mut() {
-            Some(p) => p.decode_raw(
+        let mut context = CandidateContext::new(info, Some(expected_pdu_id));
+        let inspect = || {
+            let mut prepared = prepared.filter(|p| p.matches(&response_data));
+            let decoded = self.decode_candidate_envelope(
                 response_data.clone(),
-                self.inner.transport.receive_limits().accepted(),
                 source,
-                self.inner.config.decode_config,
-            ),
-            None => RawV3Message::decode_bounded_with_target(
-                response_data.clone(),
-                self.inner.transport.receive_limits().accepted(),
-                source,
-                self.inner.config.decode_config,
-            ),
-        };
-        let Ok(decoded) = decode else {
-            return Ok(Candidate::Reject);
-        };
-        let trailing_bytes = decoded
-            .anomalies
-            .iter()
-            .find_map(|anomaly| match anomaly {
-                crate::DecodeAnomaly::TrailingBytes {
-                    original_length, ..
-                } => Some(*original_length),
-                _ => None,
-            })
-            .unwrap_or(0);
-        let envelope_len = response_data.len() - trailing_bytes;
-        let authenticated_message = response_data.slice(..envelope_len);
-        let mut decode_anomalies = decoded.anomalies;
-        let raw = decoded.value;
-        let received_level = raw.security_level();
-        let decode_usm = match prepared.as_mut() {
-            Some(p) => p.decode_usm(&raw, source, self.inner.config.decode_config),
-            None => UsmSecurityParams::decode_with_context(
-                raw.security_params.clone(),
-                raw.security_params_offset,
-                source,
-                self.inner.config.decode_config,
-            ),
-        };
-        let Ok(usm) = decode_usm else {
-            return Ok(Candidate::Reject);
-        };
-        decode_anomalies = combine_staged_v3_anomalies(decode_anomalies, usm.anomalies);
-        let usm = usm.value;
+                prepared.as_deref_mut(),
+                &mut context.message_id,
+            )?;
+            let trailing_bytes = decoded
+                .anomalies
+                .iter()
+                .find_map(|anomaly| match anomaly {
+                    crate::DecodeAnomaly::TrailingBytes {
+                        original_length, ..
+                    } => Some(*original_length),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            let envelope_len = response_data.len() - trailing_bytes;
+            let authenticated_message = response_data.slice(..envelope_len);
+            let mut decode_anomalies = decoded.anomalies;
+            let raw = decoded.value;
+            let received_level = raw.security_level();
+            let decode_usm = match prepared.as_mut() {
+                Some(p) => p.decode_usm(&raw, source, self.inner.config.decode_config),
+                None => UsmSecurityParams::decode_with_context(
+                    raw.security_params.clone(),
+                    raw.security_params_offset,
+                    source,
+                    self.inner.config.decode_config,
+                ),
+            };
+            let usm = decode_usm
+                .map_err(|error| ValidationFailure::decode(RejectionStage::UsmParameters, error))?;
+            decode_anomalies = combine_staged_v3_anomalies(decode_anomalies, usm.anomalies);
+            let usm = usm.value;
 
-        let validated_generation = match self.verify_response_security(
-            &authenticated_message,
-            &usm,
-            received_level,
-            prepared.as_deref(),
-        ) {
-            Ok(generation) => generation,
-            Err(error) if matches!(*error, Error::Config(_)) => return Err(error),
-            Err(_) => return Ok(Candidate::Reject),
-        };
+            let validated_generation = self.verify_response_security(
+                &authenticated_message,
+                &usm,
+                received_level,
+                prepared.as_deref(),
+            )?;
+            // A successful authentication covers both direct verification and
+            // matching the prepared packet's cached authentication and keys.
+            context.hmac_verified = received_level.requires_auth();
 
-        // RFC 3414 §3.2 Step 7(b): publish the authenticated clock and
-        // test the window before decrypting or processing the scoped PDU.
-        if received_level.requires_auth()
-            && self.process_authenticated_time(&validated_generation, &usm, TimelinessStage::Usm)?
-                != EngineTimelinessOutcome::Timely
-        {
-            return Ok(Candidate::Reject);
-        }
+            // RFC 3414 §3.2 Step 7(b): publish the authenticated clock and
+            // test the window before decrypting or processing the scoped PDU.
+            if context.hmac_verified {
+                let reason = match self.process_authenticated_time(
+                    &validated_generation,
+                    &usm,
+                    TimelinessStage::Usm,
+                )? {
+                    EngineTimelinessOutcome::Timely => None,
+                    EngineTimelinessOutcome::Stale => Some(RejectionReason::StaleEngineTime),
+                    EngineTimelinessOutcome::IdentityConflict => {
+                        Some(RejectionReason::EngineIdentityConflict)
+                    }
+                };
+                if let Some(reason) = reason {
+                    return Err(ValidationFailure::Reject(
+                        RejectionStage::Timeliness,
+                        reason,
+                    ));
+                }
+            }
 
-        let scoped_outcome = match &raw.msg_data {
-            RawMsgData::Plaintext { data, offset } => {
-                match decode_scoped_pdu(
+            let scoped_outcome = match &raw.msg_data {
+                RawMsgData::Plaintext { data, offset } => decode_scoped_pdu(
                     data.clone(),
                     *offset,
                     source,
                     None,
                     self.inner.config.decode_config,
-                ) {
-                    Ok(scoped) => scoped,
-                    Err(_) => return Ok(Candidate::Reject),
-                }
-            }
-            RawMsgData::Encrypted(ciphertext) => {
-                match self.decrypt_scoped_pdu(
+                )
+                .map_err(|error| ValidationFailure::decode(RejectionStage::ScopedPdu, error))?,
+                RawMsgData::Encrypted(ciphertext) => self.decrypt_scoped_pdu(
                     ciphertext,
                     &usm,
                     source,
                     prepared.as_deref_mut(),
                     &validated_generation,
-                ) {
-                    Ok(scoped) => scoped,
-                    Err(error) if matches!(*error, Error::Config(_)) => return Err(error),
-                    Err(_) => return Ok(Candidate::Reject),
+                )?,
+            };
+            decode_anomalies =
+                combine_staged_v3_anomalies(decode_anomalies, scoped_outcome.anomalies);
+            let scoped_pdu = scoped_outcome.value;
+
+            let reject = |reason| ValidationFailure::Reject(RejectionStage::Correlation, reason);
+            if !msg_ids.contains(&raw.global_data.msg_id) {
+                return Err(reject(RejectionReason::UnexpectedMessageId));
+            }
+
+            // RFC 3412 §7.2 step 12 correlates ordinary Responses to the
+            // request's USM authority and scoped context after USM processing.
+            if scoped_pdu.pdu.pdu_type() == PduType::Report {
+                if classify_report(&scoped_pdu.pdu).is_err() {
+                    return Err(reject(RejectionReason::InvalidReport));
+                }
+            } else {
+                if received_level != expected_level {
+                    return Err(reject(RejectionReason::SecurityLevelMismatch));
+                }
+                if let Some(reason) = request.response_identity_mismatch(&usm, &scoped_pdu) {
+                    return Err(reject(reason));
+                }
+                if scoped_pdu.pdu.pdu_type() != PduType::Response {
+                    return Err(reject(RejectionReason::UnexpectedPduType));
+                }
+                if scoped_pdu.pdu.request_id != expected_pdu_id {
+                    return Err(reject(RejectionReason::UnexpectedRequestId));
                 }
             }
+
+            Ok(ValidatedV3Response {
+                info,
+                usm,
+                received_level,
+                scoped_pdu,
+                authenticated_generation: received_level
+                    .requires_auth()
+                    .then_some(validated_generation),
+                decode_anomalies,
+            })
         };
-        decode_anomalies = combine_staged_v3_anomalies(decode_anomalies, scoped_outcome.anomalies);
-        let scoped_pdu = scoped_outcome.value;
-
-        if !msg_ids.contains(&raw.global_data.msg_id) {
-            return Ok(Candidate::Reject);
-        }
-
-        // RFC 3412 §7.2 step 12 correlates ordinary Responses to the
-        // request's USM authority and scoped context after USM processing.
-        if scoped_pdu.pdu.pdu_type() == PduType::Report {
-            if classify_report(&scoped_pdu.pdu).is_err() {
-                return Ok(Candidate::Reject);
-            }
-        } else if received_level != expected_level
-            || !request.matches_response_identity(&usm, &scoped_pdu)
-            || scoped_pdu.pdu.pdu_type() != PduType::Response
-            || scoped_pdu.pdu.request_id != expected_pdu_id
-        {
-            return Ok(Candidate::Reject);
-        }
-
-        Ok(Candidate::Accept(ValidatedV3Response {
-            info,
-            usm,
-            received_level,
-            scoped_pdu,
-            authenticated_generation: received_level
-                .requires_auth()
-                .then_some(validated_generation),
-            decode_anomalies,
-        }))
+        let result = inspect();
+        rejections.evaluate(context, result)
     }
 
     /// Send a V3 request and handle the response.
@@ -1298,9 +1281,15 @@ impl<T: RequestTransport> Client<T> {
         // Retransmissions retain prior msgIDs and transport admission for the
         // same authority. Corrections start a fresh exchange.
         let mut request_window = None;
+        let mut rejections = Rejections::default();
+        let mut retransmission_delay: Option<Duration> = None;
 
         loop {
-            Span::current().record("snmp.attempt", timeout_retries);
+            if exchange_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+                break;
+            }
+            let attempt_retries = timeout_retries + u32::from(retransmission_delay.is_some());
+            Span::current().record("snmp.attempt", attempt_retries);
             Span::current().record("snmp.protocol_correction", correction_used);
 
             // RFC 3412 Section 6.2: use fresh msgID for every transmission. Prior
@@ -1313,22 +1302,20 @@ impl<T: RequestTransport> Client<T> {
                 .build_v3_message(&pdu, msg_id, engine_time_override.as_ref(), scope)
                 .map_err(|error| error.with_prior_response_metadata(&exchange_metadata))?;
 
-            tracing::debug!(target: "async_snmp::client", { snmp.pdu_type = ?pdu.pdu_type(), snmp.varbind_count = pdu.varbinds.len(), snmp.msg_id = msg_id }, "sending V3 {} request", pdu.pdu_type());
-            tracing::trace!(target: "async_snmp::client", { snmp.bytes = request.data.len() }, "sending V3 request");
-
             let attempt_deadline = self
                 .transmission_deadline(exchange_deadline)
                 .map_err(|error| error.with_prior_response_metadata(&exchange_metadata))?;
             let can_timeout_retry =
-                engine_time_override.is_none() && timeout_retries < max_timeout_retries;
+                engine_time_override.is_none() && attempt_retries < max_timeout_retries;
             let retry_delay =
-                can_timeout_retry.then(|| self.inner.config.retry.compute_delay(timeout_retries));
+                can_timeout_retry.then(|| self.inner.config.retry.compute_delay(attempt_retries));
             let registration_deadline = match retry_delay {
                 Some(delay) => self
                     .retry_retention_deadline(attempt_deadline, delay, exchange_deadline)
                     .map_err(|error| error.with_prior_response_metadata(&exchange_metadata))?,
                 None => attempt_deadline,
             };
+            let starts_correction = correction_used && request_window.is_none();
             let window =
                 V3RequestWindow::select(&mut request_window, &request.authoritative_engine_id);
             let registration = RequestRegistration::v3(msg_id, registration_deadline)
@@ -1344,6 +1331,20 @@ impl<T: RequestTransport> Client<T> {
                 .with_aliases(window.msg_ids.iter().copied())
                 .map_err(|error| error.with_prior_response_metadata(&exchange_metadata))?;
             window.msg_ids.insert(msg_id);
+            if tokio::time::Instant::now() >= attempt_deadline {
+                break;
+            }
+            timeout_retries = attempt_retries;
+            // Both correction branches close the original window. Keep its
+            // evidence if the deadline prevents the corrected handoff.
+            if starts_correction {
+                rejections.clear();
+            }
+            if let Some(delay) = retransmission_delay.take() {
+                tracing::debug!(target: "async_snmp::client", { timeout_retries, delay_ms = delay.as_millis() as u64 }, "retransmitting V3 request after timeout");
+            }
+            tracing::debug!(target: "async_snmp::client", { snmp.pdu_type = ?pdu.pdu_type(), snmp.varbind_count = pdu.varbinds.len(), snmp.msg_id = msg_id }, "sending V3 {} request", pdu.pdu_type());
+            tracing::trace!(target: "async_snmp::client", { snmp.bytes = request.data.len() }, "sending V3 request");
 
             // Register, write and validate under one absolute exchange deadline;
             // reliable transports keep framing independent of this future.
@@ -1358,6 +1359,7 @@ impl<T: RequestTransport> Client<T> {
                             &request,
                             pdu.request_id,
                             security_level,
+                            &mut rejections,
                         )
                     },
                 );
@@ -1380,8 +1382,7 @@ impl<T: RequestTransport> Client<T> {
                                 if !retry {
                                     break;
                                 }
-                                timeout_retries += 1;
-                                tracing::debug!(target: "async_snmp::client", { timeout_retries, delay_ms = delay.as_millis() as u64 }, "retransmitting V3 request after timeout");
+                                retransmission_delay = Some(delay);
                                 continue;
                             }
                         }
@@ -1470,7 +1471,7 @@ impl<T: RequestTransport> Client<T> {
                             pdu.set_request_id(self.next_request_id());
                             request_window = None;
                             Span::current().record("snmp.protocol_correction", true);
-                            tracing::debug!(target: "async_snmp::client", { snmp.report_status = %status }, "sending SNMPv3 protocol correction");
+                            tracing::debug!(target: "async_snmp::client", { snmp.report_status = %status }, "accepted SNMPv3 protocol correction Report");
                             continue;
                         }
 
@@ -1497,7 +1498,7 @@ impl<T: RequestTransport> Client<T> {
                             pdu.set_request_id(self.next_request_id());
                             request_window = None;
                             Span::current().record("snmp.protocol_correction", true);
-                            tracing::debug!(target: "async_snmp::client", { snmp.report_status = %status }, "sending packet-local SNMPv3 compatibility correction");
+                            tracing::debug!(target: "async_snmp::client", { snmp.report_status = %status }, "accepted packet-local SNMPv3 compatibility correction Report");
                             continue;
                         }
 
@@ -1625,7 +1626,7 @@ impl<T: RequestTransport> Client<T> {
                         metadata: exchange_metadata,
                     });
                 }
-                Err(e) if matches!(*e, Error::Timeout { .. }) => {
+                Err(e) if matches!(*e, Error::Timeout(_)) => {
                     // A spoofable compatibility tuple is authorized for one
                     // authenticated packet only, not a retransmission.
                     if engine_time_override.is_some() || timeout_retries >= max_timeout_retries {
@@ -1642,8 +1643,7 @@ impl<T: RequestTransport> Client<T> {
                     if !super::retry::wait_for_retry(delay, exchange_deadline).await {
                         break;
                     }
-                    timeout_retries += 1;
-                    tracing::debug!(target: "async_snmp::client", { timeout_retries, delay_ms = delay.as_millis() as u64 }, "retransmitting V3 request after timeout");
+                    retransmission_delay = Some(delay);
                 }
                 Err(e) => {
                     Span::current().record("snmp.elapsed_ms", start.elapsed().as_millis() as u64);
@@ -1657,13 +1657,9 @@ impl<T: RequestTransport> Client<T> {
         let elapsed = start.elapsed();
         Span::current().record("snmp.elapsed_ms", elapsed.as_millis() as u64);
         tracing::debug!(target: "async_snmp::client", { request_id = pdu.request_id, peer = %self.peer_addr(), ?elapsed, retries = timeout_retries }, "request timed out");
-        Err(Error::Timeout {
-            target: self.peer_addr(),
-            elapsed,
-            retries: timeout_retries,
-        }
-        .boxed()
-        .with_prior_response_metadata(&exchange_metadata))
+        Err(rejections
+            .timeout(self.peer_addr(), elapsed, timeout_retries)
+            .with_prior_response_metadata(&exchange_metadata))
     }
 
     /// Ensure keys are derived against the local engine ID for V3 trap sending.
@@ -1792,10 +1788,11 @@ mod tests {
             )
             .unwrap();
         let keys = security.derive_keys(&engine_id).unwrap();
-        for (decode_config, changed_keys) in [
-            (crate::DecodeConfig::DEFAULT, false),
-            (crate::DecodeConfig::STRICT, false),
-            (crate::DecodeConfig::DEFAULT, true),
+        for (decode_config, changed_keys, response_request_id) in [
+            (crate::DecodeConfig::DEFAULT, false, 42),
+            (crate::DecodeConfig::STRICT, false, 42),
+            (crate::DecodeConfig::DEFAULT, false, 43),
+            (crate::DecodeConfig::DEFAULT, true, 42),
         ] {
             let client = Client::new(
                 TestTransport::new(),
@@ -1814,7 +1811,7 @@ mod tests {
                 .build_v3_message(&Pdu::get_request(42, &[]), 9, None, None)
                 .unwrap();
             let wire: Bytes = crate::v3::encode::encode_v3_message(
-                &Pdu::response(42, 0, 0, vec![]),
+                &Pdu::response(response_request_id, 0, 0, vec![]),
                 9,
                 &engine_id,
                 7,
@@ -1850,17 +1847,19 @@ mod tests {
             let info = crate::ReceivedMessageInfo::udp(
                 crate::EndpointId::new(),
                 client.inner.transport.local_addr(),
-                client.peer_addr(),
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 1161)),
                 None,
                 tokio::time::Instant::now(),
                 wire.len(),
             );
+            let mut rejections = Rejections::default();
             let (candidate, counts) = measure(|| {
                 let raw = RawV3Message::decode_bounded_with_target(
                     wire.clone(),
                     8192,
                     info.peer_addr(),
                     crate::DecodeConfig::DEFAULT,
+                    &mut None,
                 )
                 .unwrap();
                 let usm = UsmSecurityParams::decode_with_context(
@@ -1906,10 +1905,35 @@ mod tests {
                         &request,
                         42,
                         SecurityLevel::AuthPriv,
+                        &mut rejections,
                     )
                     .unwrap()
             });
-            assert_eq!(matches!(candidate, Candidate::Accept(_)), !changed_keys);
+            let expected_rejection = if changed_keys {
+                Some(RejectionReason::HmacMismatch)
+            } else if response_request_id != 42 {
+                Some(RejectionReason::UnexpectedRequestId)
+            } else {
+                None
+            };
+            assert_eq!(
+                matches!(candidate, Candidate::Accept(_)),
+                expected_rejection.is_none()
+            );
+            let error = rejections.timeout(client.peer_addr(), Duration::ZERO, 0);
+            let Error::Timeout(timeout) = *error else {
+                unreachable!("constructed timeout");
+            };
+            let rejection = timeout.rejections().map(|summary| summary.representative());
+            assert_eq!(
+                rejection.map(crate::Rejection::reason),
+                expected_rejection.as_ref()
+            );
+            if let Some(rejection) = rejection {
+                assert_eq!(rejection.hmac_verified(), !changed_keys);
+                assert_eq!(rejection.peer(), info.peer_addr());
+                assert_ne!(rejection.peer(), timeout.target());
+            }
             assert_eq!(
                 counts,
                 Counts {
@@ -2473,8 +2497,11 @@ mod tests {
 
         assert_eq!(first.context_engine_id, scoped.context_engine_id);
         assert_eq!(first.context_name, scoped.context_name);
-        assert!(second.matches_response_identity(&usm, &scoped));
-        assert!(!first.matches_response_identity(&usm, &scoped));
+        assert!(second.response_identity_mismatch(&usm, &scoped).is_none());
+        assert_eq!(
+            first.response_identity_mismatch(&usm, &scoped),
+            Some(RejectionReason::AuthoritativeEngineMismatch)
+        );
     }
 
     #[test]
@@ -2567,12 +2594,10 @@ mod tests {
             async move {
                 if count == 0 {
                     // First call: simulate a timeout
-                    Err(Error::Timeout {
-                        target: peer,
-                        elapsed: Duration::from_secs(5),
-                        retries: 0,
-                    }
-                    .boxed())
+                    Err(
+                        Error::Timeout(crate::Timeout::new(peer, Duration::from_secs(5), 0))
+                            .boxed(),
+                    )
                 } else {
                     Ok((build_discovery_response(&engine_id, request_id), peer))
                 }
@@ -2972,13 +2997,77 @@ mod tests {
             .ensure_engine_discovered()
             .await
             .expect_err("waiter deadline must expire");
-        assert!(matches!(*waiter_error, Error::Timeout { retries: 0, .. }));
+        assert!(
+            matches!(*waiter_error, Error::Timeout(timeout) if timeout.retries() == 0 && timeout.rejections().is_none())
+        );
         assert_eq!(calls.load(Ordering::Relaxed), 1);
 
         release.add_permits(1);
         assert!(leader.await.unwrap().is_ok());
         assert!(cache.get(&target).is_some());
         assert_eq!(cache.discovery_coordinator.flight_count(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn discovery_waiter_uses_publication_time_even_when_polled_late() {
+        let budget = Duration::from_millis(10);
+        for (publish_after_ms, notify) in [(5, true), (5, false), (10, true), (11, true)] {
+            let transport = TestTransport::new();
+            let peer = transport.peer_addr();
+            let config = ClientConfig {
+                auth: crate::Auth::Usm(UsmConfig::new("waiter")),
+                exchange_timeout: Some(budget),
+                retry: crate::Retry::none(),
+                ..ClientConfig::default()
+            };
+            let client = Client::new(transport, config).unwrap();
+            let (flight, leader) = client.inner.discovery_coordinator.acquire(peer);
+            assert!(leader);
+            let deadline = tokio::time::Instant::now() + budget;
+            let waiter = client.ensure_engine_discovered();
+            tokio::pin!(waiter);
+            assert!(futures::poll!(waiter.as_mut()).is_pending());
+
+            let mut summary = None;
+            crate::RejectionSummary::record(
+                &mut summary,
+                crate::Rejection {
+                    stage: RejectionStage::Discovery,
+                    peer,
+                    transport: crate::TransportKind::Udp,
+                    hmac_verified: false,
+                    reason: RejectionReason::InvalidReport,
+                    request_id: Some(0),
+                    message_id: Some(42),
+                },
+            );
+            let mut shared_timeout = crate::Timeout::new(peer, Duration::from_millis(20), 2);
+            shared_timeout.set_rejections(summary);
+            let publish_after = Duration::from_millis(publish_after_ms);
+            tokio::time::advance(publish_after).await;
+            flight.publish(DiscoveryOutcome::Timeout(shared_timeout.clone()));
+            if notify {
+                flight.complete.notify_waiters();
+            }
+            tokio::time::advance(Duration::from_millis(15) - publish_after).await;
+
+            let error = waiter.await.unwrap_err();
+            let Error::Timeout(timeout) = *error else {
+                panic!("expected discovery timeout, got {error}");
+            };
+            // The first lookup and a waiter already blocked on both futures
+            // use the same publication-time cutoff.
+            let published = flight.wait_until(deadline).await.unwrap();
+            if publish_after < budget {
+                assert_eq!(timeout, shared_timeout);
+                assert!(
+                    matches!(published, Some(DiscoveryOutcome::Timeout(value)) if value == shared_timeout)
+                );
+            } else {
+                assert_eq!(timeout, crate::Timeout::new(peer, budget, 0));
+                assert!(published.is_none());
+            }
+        }
     }
 
     #[tokio::test]
@@ -3160,12 +3249,10 @@ mod tests {
                 let peer = self.peer;
                 async move {
                     tokio::time::sleep(Duration::from_millis(5)).await;
-                    Err(Error::Timeout {
-                        target: peer,
-                        elapsed: Duration::from_secs(5),
-                        retries: 0,
-                    }
-                    .boxed())
+                    Err(
+                        Error::Timeout(crate::Timeout::new(peer, Duration::from_secs(5), 0))
+                            .boxed(),
+                    )
                 }
             }
         }
@@ -3228,9 +3315,8 @@ mod tests {
 
         let error = client.ensure_engine_discovered().await.unwrap_err();
         match *error {
-            Error::Timeout {
-                elapsed, retries, ..
-            } => {
+            Error::Timeout(timeout) => {
+                let (elapsed, retries) = (timeout.elapsed(), timeout.retries());
                 assert_eq!(retries, 2);
                 assert!(elapsed >= Duration::from_millis(15));
                 assert!(
@@ -3243,7 +3329,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn discovery_exchange_deadline_reports_only_performed_retries() {
+    async fn discovery_exchange_deadline_retains_rejection_and_performed_retries() {
         #[derive(Clone)]
         struct PendingDiscoveryTransport {
             peer: SocketAddr,
@@ -3257,15 +3343,27 @@ mod tests {
 
             async fn request_with<T, F>(
                 &self,
-                _data: bytes::Bytes,
+                data: bytes::Bytes,
                 _registration: RequestRegistration,
-                _validate: F,
+                mut validate: F,
             ) -> Result<T>
             where
                 T: Send,
                 F: FnMut(crate::ReceivedPacket) -> Result<Candidate<T>> + Send,
             {
                 self.calls.fetch_add(1, Ordering::Relaxed);
+                let info = crate::ReceivedMessageInfo::udp(
+                    crate::EndpointId::new(),
+                    self.local_addr(),
+                    self.peer,
+                    None,
+                    tokio::time::Instant::now(),
+                    data.len(),
+                );
+                assert!(matches!(
+                    validate(crate::ReceivedPacket::new(data, info))?,
+                    Candidate::Reject
+                ));
                 std::future::pending().await
             }
 
@@ -3304,9 +3402,23 @@ mod tests {
         };
         let client = Client::new(transport, config).unwrap();
 
-        let error = client.ensure_engine_discovered().await.unwrap_err();
-        assert!(matches!(*error, Error::Timeout { retries: 0, .. }));
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        for outcome in [
+            client.ensure_engine_discovered().await,
+            client.rediscover_engine().await,
+        ] {
+            let error = outcome.unwrap_err();
+            let Error::Timeout(timeout) = *error else {
+                panic!("expected discovery timeout, got {error}");
+            };
+            assert_eq!(timeout.retries(), 0);
+            let summary = timeout.rejections().expect("discovery candidate rejected");
+            assert_eq!(summary.count(), 1);
+            assert_eq!(
+                summary.representative().reason(),
+                &RejectionReason::InvalidEngineId
+            );
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 
     #[derive(Clone)]
@@ -3324,27 +3436,37 @@ mod tests {
 
         async fn request_with<T, F>(
             &self,
-            _data: bytes::Bytes,
+            data: bytes::Bytes,
             _registration: RequestRegistration,
-            _validate: F,
+            mut validate: F,
         ) -> Result<T>
         where
             T: Send,
             F: FnMut(crate::ReceivedPacket) -> Result<Candidate<T>> + Send,
         {
             self.calls.fetch_add(1, Ordering::Relaxed);
+            let info = crate::ReceivedMessageInfo::udp(
+                crate::EndpointId::new(),
+                self.local_addr(),
+                self.peer,
+                None,
+                tokio::time::Instant::now(),
+                data.len(),
+            );
+            assert!(matches!(
+                validate(crate::ReceivedPacket::new(data, info))?,
+                Candidate::Reject
+            ));
             self.entered.notify_waiters();
             self.release
                 .acquire()
                 .await
                 .expect("test release remains open")
                 .forget();
-            Err(Error::Timeout {
-                target: self.peer,
-                elapsed: Duration::from_millis(50),
-                retries: 0,
-            }
-            .boxed())
+            Err(
+                Error::Timeout(crate::Timeout::new(self.peer, Duration::from_millis(50), 0))
+                    .boxed(),
+            )
         }
 
         fn peer_addr(&self) -> SocketAddr {
@@ -3404,10 +3526,21 @@ mod tests {
         release.add_permits(1);
 
         let first_error = first.await.unwrap().unwrap_err();
-        assert!(matches!(*first_error, Error::Timeout { .. }));
+        let Error::Timeout(first_timeout) = *first_error else {
+            panic!("expected discovery timeout, got {first_error}");
+        };
+        let summary = first_timeout
+            .rejections()
+            .expect("discovery candidate rejected");
+        assert_eq!(summary.count(), 1);
+        assert_eq!(summary.representative().stage(), RejectionStage::Discovery);
+        assert_eq!(
+            summary.representative().reason(),
+            &RejectionReason::InvalidEngineId
+        );
         for waiter in waiters {
             let error = waiter.await.unwrap().unwrap_err();
-            assert!(matches!(*error, Error::Timeout { .. }));
+            assert!(matches!(*error, Error::Timeout(timeout) if timeout == first_timeout));
         }
         assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
@@ -3449,7 +3582,7 @@ mod tests {
         }
         release.add_permits(1);
         let error = waiter.await.unwrap().unwrap_err();
-        assert!(matches!(*error, Error::Timeout { .. }));
+        assert!(matches!(*error, Error::Timeout(_)));
         assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 
@@ -3496,7 +3629,7 @@ mod tests {
         }
         waiter_release.add_permits(1);
         let error = waiter.await.unwrap().unwrap_err();
-        assert!(matches!(*error, Error::Timeout { .. }));
+        assert!(matches!(*error, Error::Timeout(_)));
         assert_eq!(leader_calls.load(Ordering::Relaxed), 1);
         assert_eq!(waiter_calls.load(Ordering::Relaxed), 1);
         assert_eq!(cache.discovery_coordinator.flight_count(), 0);
@@ -3520,7 +3653,7 @@ mod tests {
         let client = Client::new(transport, config).unwrap();
 
         let error = client.ensure_engine_discovered().await.unwrap_err();
-        assert!(matches!(*error, Error::Timeout { retries: 0, .. }));
+        assert!(matches!(*error, Error::Timeout(timeout) if timeout.retries() == 0));
         assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
 
@@ -3546,12 +3679,7 @@ mod tests {
             F: FnMut(crate::ReceivedPacket) -> Result<Candidate<T>> + Send,
         {
             self.calls.fetch_add(1, Ordering::Relaxed);
-            Err(Error::Timeout {
-                target: self.peer,
-                elapsed: Duration::ZERO,
-                retries: 0,
-            }
-            .boxed())
+            Err(Error::Timeout(crate::Timeout::new(self.peer, Duration::ZERO, 0)).boxed())
         }
 
         fn peer_addr(&self) -> SocketAddr {
@@ -3671,7 +3799,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(matches!(*error, Error::Timeout { retries: 0, .. }));
+        assert!(matches!(*error, Error::Timeout(timeout) if timeout.retries() == 0));
         assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
@@ -3925,12 +4053,9 @@ mod response_validation_tests {
             );
             match validate(crate::ReceivedPacket::new(response, info))? {
                 Candidate::Accept(value) => Ok(value),
-                Candidate::Reject => Err(Error::Timeout {
-                    target: self.peer,
-                    elapsed: Duration::ZERO,
-                    retries: 0,
+                Candidate::Reject => {
+                    Err(Error::Timeout(crate::Timeout::new(self.peer, Duration::ZERO, 0)).boxed())
                 }
-                .boxed()),
             }
         }
 
@@ -4016,12 +4141,9 @@ mod response_validation_tests {
             );
             match validate(crate::ReceivedPacket::new(response, info))? {
                 Candidate::Accept(value) => Ok(value),
-                Candidate::Reject => Err(Error::Timeout {
-                    target: self.peer,
-                    elapsed: Duration::ZERO,
-                    retries: 0,
+                Candidate::Reject => {
+                    Err(Error::Timeout(crate::Timeout::new(self.peer, Duration::ZERO, 0)).boxed())
                 }
-                .boxed()),
             }
         }
 
@@ -4599,7 +4721,7 @@ mod response_validation_tests {
 
         let err = client.send_v3_and_recv(pdu, None).await.unwrap_err();
         assert!(
-            matches!(*err, Error::Timeout { .. }),
+            matches!(*err, Error::Timeout(_)),
             "single-response transport must exhaust the rejected unverifiable candidate, got: {err}"
         );
     }
@@ -4614,7 +4736,7 @@ mod response_validation_tests {
 
         let err = client.send_v3_and_recv(pdu, None).await.unwrap_err();
         assert!(
-            matches!(*err, Error::Timeout { .. }),
+            matches!(*err, Error::Timeout(_)),
             "expected Timeout after the rejected candidate, got: {err}"
         );
     }
@@ -4665,7 +4787,7 @@ mod response_validation_tests {
                 .send_v3_and_recv(Pdu::get_request(123, &[oid!(1, 3, 6, 1)]), None)
                 .await
                 .unwrap_err();
-            assert!(matches!(*error, Error::Timeout { .. }));
+            assert!(matches!(*error, Error::Timeout(_)));
             let engine = client.inner.engine.read().unwrap();
             let clock = engine.as_ref().unwrap().state.authenticated_time().unwrap();
             assert_eq!((clock.boots(), clock.latest_received_time()), (max, 10));
@@ -4689,7 +4811,7 @@ mod response_validation_tests {
             .send_v3_and_recv(Pdu::get_request(123, &[oid!(1, 3, 6, 1)]), None)
             .await
             .unwrap_err();
-        assert!(matches!(*error, Error::Timeout { .. }));
+        assert!(matches!(*error, Error::Timeout(_)));
         let engine = client.inner.engine.read().unwrap();
         let clock = engine.as_ref().unwrap().state.authenticated_time().unwrap();
         assert_eq!(clock.latest_received_time(), 1400);
@@ -4735,7 +4857,7 @@ mod response_validation_tests {
             .send_v3_and_recv(Pdu::get_request(123, &[oid!(1, 3, 6, 1)]), None)
             .await
             .unwrap_err();
-        assert!(matches!(*error, Error::Timeout { .. }));
+        assert!(matches!(*error, Error::Timeout(_)));
         let engine = client.inner.engine.read().unwrap();
         assert_eq!(
             engine
@@ -4844,7 +4966,7 @@ mod response_validation_tests {
 
         let err = client.send_v3_and_recv(pdu, None).await.unwrap_err();
         assert!(
-            matches!(*err, Error::Timeout { .. }),
+            matches!(*err, Error::Timeout(_)),
             "single-response transport must exhaust the rejected stale candidate, got: {err}"
         );
     }

@@ -128,11 +128,7 @@ enum PendingFailure {
 impl PendingFailure {
     fn error(self, target: SocketAddr, accepted_at: Instant) -> Box<Error> {
         match self {
-            Self::Expired => Error::Timeout {
-                target,
-                elapsed: accepted_at.elapsed(),
-                retries: 0,
-            },
+            Self::Expired => Error::Timeout(crate::Timeout::new(target, accepted_at.elapsed(), 0)),
             Self::Closed => Error::Closed { target },
         }
         .boxed()

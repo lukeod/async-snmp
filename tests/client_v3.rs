@@ -397,7 +397,7 @@ async fn v3_wrong_password_fails() {
     let result = client.get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)).await;
 
     assert!(
-        matches!(result, Err(ref e) if matches!(e.exchange_source(), Error::Timeout { .. })),
+        matches!(result, Err(ref e) if matches!(e.exchange_source(), Error::Timeout(_))),
         "expected timeout after candidate rejection, got {result:?}"
     );
 }
@@ -432,7 +432,7 @@ async fn v3_unknown_user_auth_fails() {
     let result = client.get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)).await;
 
     assert!(
-        matches!(result, Err(ref e) if matches!(e.exchange_source(), Error::Timeout { .. })),
+        matches!(result, Err(ref e) if matches!(e.exchange_source(), Error::Timeout(_))),
         "expected timeout after candidate rejection, got {result:?}"
     );
 }

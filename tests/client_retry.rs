@@ -170,7 +170,7 @@ async fn tcp_no_retry() {
         .get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0))
         .await
         .unwrap_err();
-    assert!(matches!(*error, Error::Timeout { retries: 0, .. }));
+    assert!(matches!(*error, Error::Timeout(timeout) if timeout.retries() == 0));
 
     drop(client);
     let frames = server.await.unwrap();

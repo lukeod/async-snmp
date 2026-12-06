@@ -225,8 +225,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .value
                 );
             }
-            Err(e) => match *e {
-                async_snmp::Error::Timeout { .. } => {
+            Err(e) => match e.exchange_source() {
+                async_snmp::Error::Timeout(_) => {
                     timeout += 1;
                     println!("  {addr}: timeout");
                 }

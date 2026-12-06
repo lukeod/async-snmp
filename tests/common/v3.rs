@@ -1013,6 +1013,7 @@ struct ScriptedTransportInner {
     next_id: AtomicI32,
     reliable: bool,
     receive_limits: ReceiveLimits,
+    wait_after_rejection: bool,
 }
 
 /// A custom transport that deliberately returns the next scripted bytes
@@ -1051,7 +1052,14 @@ impl ScriptedTransport {
             next_id: AtomicI32::new(first_request_id),
             reliable,
             receive_limits,
+            wait_after_rejection: false,
         }))
+    }
+
+    /// Leave an exhausted reply sequence pending for the client's own deadline.
+    pub fn wait_after_rejection(mut self) -> Self {
+        Arc::get_mut(&mut self.0).unwrap().wait_after_rejection = true;
+        self
     }
 
     pub fn log(&self) -> V3RequestLog {
@@ -1111,12 +1119,13 @@ impl RequestTransport for ScriptedTransport {
                         return Ok(value);
                     }
                 }
-                Err(Error::Timeout {
-                    target: self.0.peer,
-                    elapsed: Duration::ZERO,
-                    retries: 0,
+                if self.0.wait_after_rejection {
+                    return std::future::pending().await;
                 }
-                .boxed())
+                Err(
+                    Error::Timeout(async_snmp::Timeout::new(self.0.peer, Duration::ZERO, 0))
+                        .boxed(),
+                )
             }
             ScriptOutput::DelayedReply(delay, reply) => {
                 tokio::time::sleep(delay).await;
@@ -1130,24 +1139,21 @@ impl RequestTransport for ScriptedTransport {
                 );
                 match validate(async_snmp::ReceivedPacket::new(reply, info))? {
                     async_snmp::Candidate::Accept(value) => Ok(value),
-                    async_snmp::Candidate::Reject => Err(Error::Timeout {
-                        target: self.0.peer,
-                        elapsed: delay,
-                        retries: 0,
+                    async_snmp::Candidate::Reject => {
+                        Err(Error::Timeout(async_snmp::Timeout::new(self.0.peer, delay, 0)).boxed())
                     }
-                    .boxed()),
                 }
             }
             ScriptOutput::RepliesFromOtherSource(_) => Err(Error::Config(
                 "alternate-source script output is only supported by UDP peers".into(),
             )
             .boxed()),
-            ScriptOutput::Silence => Err(Error::Timeout {
-                target: self.0.peer,
-                elapsed: Duration::ZERO,
-                retries: 0,
+            ScriptOutput::Silence => {
+                Err(
+                    Error::Timeout(async_snmp::Timeout::new(self.0.peer, Duration::ZERO, 0))
+                        .boxed(),
+                )
             }
-            .boxed()),
             ScriptOutput::TransportError(error) => Err(error),
         }
     }

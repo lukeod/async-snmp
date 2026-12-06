@@ -354,12 +354,14 @@ pub(crate) fn process_prepared_v3_inbound(
             ctx.accepted_receive_size,
             source,
             ctx.decode_config,
+            &mut None,
         ),
         None => RawV3Message::decode_bounded_with_target(
             data.clone(),
             ctx.accepted_receive_size,
             source,
             ctx.decode_config,
+            &mut None,
         ),
     };
     let decoded = match decode {

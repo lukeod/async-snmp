@@ -77,30 +77,30 @@ impl RequestTransport for ExternalTransport {
         tokio::time::timeout_at(deadline, self.send(data))
             .await
             .map_err(|_| {
-                Error::Timeout {
-                    target: self.inner.peer,
-                    elapsed: started.elapsed(),
-                    retries: 0,
-                }
+                Error::Timeout(async_snmp::Timeout::new(
+                    self.inner.peer,
+                    started.elapsed(),
+                    0,
+                ))
                 .boxed()
             })??;
 
         loop {
             if tokio::time::Instant::now() >= deadline {
-                return Err(Error::Timeout {
-                    target: self.inner.peer,
-                    elapsed: started.elapsed(),
-                    retries: 0,
-                }
+                return Err(Error::Timeout(async_snmp::Timeout::new(
+                    self.inner.peer,
+                    started.elapsed(),
+                    0,
+                ))
                 .boxed());
             }
 
             let Some((data, source)) = self.inner.replies.lock().unwrap().pop_front() else {
-                return Err(Error::Timeout {
-                    target: self.inner.peer,
-                    elapsed: started.elapsed(),
-                    retries: 0,
-                }
+                return Err(Error::Timeout(async_snmp::Timeout::new(
+                    self.inner.peer,
+                    started.elapsed(),
+                    0,
+                ))
                 .boxed());
             };
             if data.len() > self.receive_limits().accepted() {
@@ -224,21 +224,21 @@ impl RequestTransport for ImmediateResponseTransport {
         tokio::time::timeout_at(deadline, self.send(data))
             .await
             .map_err(|_| {
-                Error::Timeout {
-                    target: self.inner.peer,
-                    elapsed: started.elapsed(),
-                    retries: 0,
-                }
+                Error::Timeout(async_snmp::Timeout::new(
+                    self.inner.peer,
+                    started.elapsed(),
+                    0,
+                ))
                 .boxed()
             })??;
         let (data, source) = tokio::time::timeout_at(deadline, receiver)
             .await
             .map_err(|_| {
-                Error::Timeout {
-                    target: self.inner.peer,
-                    elapsed: started.elapsed(),
-                    retries: 0,
-                }
+                Error::Timeout(async_snmp::Timeout::new(
+                    self.inner.peer,
+                    started.elapsed(),
+                    0,
+                ))
                 .boxed()
             })?
             .map_err(|_| Error::Config("custom transport response closed".into()).boxed())?;
@@ -444,11 +444,11 @@ impl RequestTransport for SlowExchangeTransport {
         })
         .await
         .unwrap_or_else(|_| {
-            Err(Error::Timeout {
-                target: self.peer_addr(),
-                elapsed: started.elapsed(),
-                retries: 0,
-            }
+            Err(Error::Timeout(async_snmp::Timeout::new(
+                self.peer_addr(),
+                started.elapsed(),
+                0,
+            ))
             .boxed())
         })
     }
@@ -491,11 +491,7 @@ async fn complete_exchange_deadline_includes_send_and_receive() {
     let error = request.await.unwrap_err();
     assert!(matches!(
         *error,
-        Error::Timeout {
-            elapsed,
-            retries: 0,
-            ..
-        } if elapsed == Duration::from_secs(5)
+        Error::Timeout(timeout) if timeout.retries() == 0 && timeout.elapsed() == Duration::from_secs(5)
     ));
 }
 
@@ -642,11 +638,7 @@ async fn custom_transport_inherits_bounded_standalone_send() {
     let error = send.await.unwrap_err();
     assert!(matches!(
         *error,
-        Error::Timeout {
-            elapsed,
-            retries: 0,
-            ..
-        } if elapsed == Duration::from_secs(5)
+        Error::Timeout(timeout) if timeout.retries() == 0 && timeout.elapsed() == Duration::from_secs(5)
     ));
 }
 
@@ -658,11 +650,7 @@ async fn zero_standalone_send_timeout_is_immediate() {
         .unwrap_err();
     assert!(matches!(
         *error,
-        Error::Timeout {
-            elapsed: Duration::ZERO,
-            retries: 0,
-            ..
-        }
+        Error::Timeout(timeout) if timeout.retries() == 0 && timeout.elapsed().is_zero()
     ));
 }
 
