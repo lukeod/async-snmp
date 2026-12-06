@@ -89,12 +89,9 @@ async fn main() -> ExitCode {
         }
     };
 
-    // V1 doesn't support GETBULK, force GETNEXT
-    let use_getnext = args.walk.getnext || matches!(version, Version::V1);
-
     // Verbose output: show request info before executing
     if args.output.verbose {
-        let operation = if use_getnext {
+        let operation = if args.walk.getnext || version == Version::V1 {
             OperationType::Walk
         } else {
             OperationType::BulkWalk {
@@ -114,7 +111,7 @@ async fn main() -> ExitCode {
 
     // Build and run the walk
     let start = Instant::now();
-    let result = run_walk(target.as_str(), &args, auth, oid, use_getnext).await;
+    let result = run_walk(target.as_str(), &args, auth, oid).await;
     let elapsed = start.elapsed();
 
     match result {
@@ -159,13 +156,11 @@ async fn run_walk(
     args: &Args,
     auth: Auth,
     oid: Oid,
-    use_getnext: bool,
 ) -> async_snmp::Result<Vec<VarBind>> {
-    // Set walk mode based on CLI flags
-    let method = if use_getnext {
+    let method = if args.walk.getnext {
         WalkMethod::GetNext
     } else {
-        WalkMethod::GetBulk
+        WalkMethod::Auto
     };
 
     let timeout = args
@@ -188,6 +183,5 @@ async fn run_walk(
         .connect()
         .await?;
 
-    // Use unified walk() which respects the walk_mode setting
     client.walk(oid)?.collect().await
 }

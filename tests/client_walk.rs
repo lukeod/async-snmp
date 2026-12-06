@@ -81,6 +81,23 @@ async fn walk_stops_at_boundary() {
     }
 }
 
+#[tokio::test]
+async fn direct_getbulk_with_zero_repetitions_returns_nonrepeaters() {
+    let agent = TestAgent::new().await;
+    let client = Client::builder(agent.addr().to_string(), Auth::v2c("public"))
+        .connect()
+        .await
+        .unwrap();
+    let system = oid!(1, 3, 6, 1, 2, 1, 1);
+
+    let result = client
+        .get_bulk(&[system.clone(), system], 1, 0)
+        .await
+        .unwrap();
+    assert_eq!(result.varbinds.len(), 1);
+    assert_eq!(result.varbinds[0].oid, oid!(1, 3, 6, 1, 2, 1, 1, 1, 0));
+}
+
 /// WALK on empty subtree returns nothing.
 #[tokio::test]
 async fn walk_empty_subtree_returns_nothing() {

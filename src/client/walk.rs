@@ -69,7 +69,7 @@ pub enum WalkMethod {
 pub struct WalkOptions {
     /// GETNEXT/GETBULK selection.
     pub method: WalkMethod,
-    /// GETBULK max-repetitions value.
+    /// GETBULK max-repetitions, from 1 through `i32::MAX`. GETNEXT ignores it.
     pub max_repetitions: u32,
     /// OID ordering validation policy.
     pub ordering: OidOrdering,
@@ -89,10 +89,24 @@ impl Default for WalkOptions {
 }
 
 impl WalkOptions {
-    pub(crate) fn validate(self, version: Version) -> Result<Self> {
-        Pdu::checked_get_bulk_fields(0, self.max_repetitions)?;
-        if version == Version::V1 && self.method == WalkMethod::GetBulk {
-            return Err(Error::Config("GETBULK is not supported in SNMPv1".into()).boxed());
+    /// Validate the options and return whether this walk uses GETBULK.
+    pub(super) fn validate(self, version: Version) -> Result<bool> {
+        let use_bulk = match self.method {
+            WalkMethod::Auto => version != Version::V1,
+            WalkMethod::GetNext => false,
+            WalkMethod::GetBulk => true,
+        };
+        if use_bulk {
+            Pdu::checked_get_bulk_fields(0, self.max_repetitions)?;
+            if version == Version::V1 {
+                return Err(Error::Config("GETBULK is not supported in SNMPv1".into()).boxed());
+            }
+            if self.max_repetitions == 0 {
+                return Err(Error::InvalidMessage(
+                    "GETBULK walks require positive max_repetitions".into(),
+                )
+                .boxed());
+            }
         }
         if self.ordering == OidOrdering::AllowNonIncreasing && self.result_limit.is_none() {
             return Err(Error::Config(
@@ -100,7 +114,7 @@ impl WalkOptions {
             )
             .boxed());
         }
-        Ok(self)
+        Ok(use_bulk)
     }
 }
 
@@ -408,16 +422,15 @@ struct GetBulkDriver<T: RequestTransport> {
 }
 
 impl<T: RequestTransport> GetBulkDriver<T> {
-    pub(crate) fn new(
+    fn new(
         client: Client<T>,
         oid: Oid,
         max_repetitions: u32,
         ordering: OidOrdering,
         max_results: Option<usize>,
-    ) -> Result<Self> {
-        Pdu::checked_get_bulk_fields(0, max_repetitions)?;
+    ) -> Self {
         let oid_tracker = OidTracker::new(ordering, &oid);
-        Ok(Self {
+        Self {
             client,
             base_oid: oid.clone(),
             current_oid: oid,
@@ -430,7 +443,7 @@ impl<T: RequestTransport> GetBulkDriver<T> {
             batch_yielded: false,
             buffer: VecDeque::new(),
             pending: None,
-        })
+        }
     }
 }
 
@@ -526,9 +539,6 @@ impl<T: RequestTransport + 'static> GetBulkDriver<T> {
                             self.batch_metadata.append(response.metadata);
                             if response.varbinds.is_empty() {
                                 let metadata = self.finish();
-                                if self.max_repetitions == 0 && result_limit.is_none() {
-                                    return Poll::Ready(None);
-                                }
                                 return Poll::Ready(Some(Err(Error::WalkAborted {
                                     target: self.client.peer_addr(),
                                     reason: WalkAbortReason::NoProgress,
@@ -627,13 +637,7 @@ impl<T: RequestTransport> WalkStream<T> {
         version: Version,
         options: WalkOptions,
     ) -> Result<Self> {
-        let options = options.validate(version)?;
-        let use_bulk = match options.method {
-            WalkMethod::Auto => version != Version::V1,
-            WalkMethod::GetNext => false,
-            WalkMethod::GetBulk => true,
-        };
-
+        let use_bulk = options.validate(version)?;
         let driver = if use_bulk {
             WalkDriver::GetBulk(GetBulkDriver::new(
                 client,
@@ -641,7 +645,7 @@ impl<T: RequestTransport> WalkStream<T> {
                 options.max_repetitions,
                 options.ordering,
                 options.result_limit,
-            )?)
+            ))
         } else {
             WalkDriver::GetNext(GetNextDriver::new(
                 client,
@@ -1256,39 +1260,6 @@ mod tests {
     }
 
     #[test]
-    fn bulk_walk_constructor_checks_max_repetitions_before_stream_creation() {
-        let base = oid!(1, 3, 6, 1);
-
-        for max_repetitions in [0, crate::pdu::MAX_GET_BULK_VALUE] {
-            let (client, requests) = empty_walk_client(None);
-            assert!(
-                GetBulkDriver::new(
-                    client,
-                    base.clone(),
-                    max_repetitions,
-                    OidOrdering::Strict,
-                    None,
-                )
-                .is_ok()
-            );
-            assert_requests(&requests, &[]);
-        }
-
-        let (client, requests) = empty_walk_client(None);
-        let error = GetBulkDriver::new(
-            client,
-            base,
-            crate::pdu::MAX_GET_BULK_VALUE + 1,
-            OidOrdering::Strict,
-            None,
-        )
-        .err()
-        .expect("out-of-range value must not construct a stream");
-        assert!(matches!(*error, Error::InvalidMessage(_)));
-        assert_requests(&requests, &[]);
-    }
-
-    #[test]
     fn explicit_constructors_share_the_two_public_stream_types() {
         fn plain<T: RequestTransport>(_: Result<WalkStream<T>>) {}
         fn metadata<T: RequestTransport>(_: Result<WalkMetadataStream<T>>) {}
@@ -1633,6 +1604,73 @@ mod tests {
             Client::new(transport, config).expect("valid client config"),
             requests,
         )
+    }
+
+    #[tokio::test]
+    async fn getnext_ignores_repetitions_in_defaults_and_operation_options() {
+        for (version, auth, method) in [
+            (Version::V1, crate::Auth::v1("public"), WalkMethod::Auto),
+            (
+                Version::V2c,
+                crate::Auth::v2c("public"),
+                WalkMethod::GetNext,
+            ),
+        ] {
+            for (configured, overridden) in [(0, u32::MAX), (u32::MAX, 0)] {
+                let reply = || match version {
+                    Version::V1 => WalkReply::Status(ErrorStatus::NoSuchName),
+                    _ => WalkReply::Response(vec![VarBind::new(walk_base(), Value::EndOfMibView)]),
+                };
+                let (transport, requests) =
+                    ScriptedWalkTransport::new(version, vec![reply(), reply()]);
+                let walk_options = WalkOptions {
+                    method,
+                    max_repetitions: configured,
+                    ..WalkOptions::default()
+                };
+                let client = Client::new(
+                    transport,
+                    ClientConfig {
+                        auth: auth.clone(),
+                        walk_options,
+                        ..ClientConfig::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(client.walk_options(), walk_options);
+                assert!(
+                    client
+                        .walk(walk_base())
+                        .unwrap()
+                        .collect()
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+
+                let mut walk = client
+                    .walk_with_metadata_and(
+                        walk_base(),
+                        WalkOptions {
+                            max_repetitions: overridden,
+                            ..walk_options
+                        },
+                    )
+                    .unwrap();
+                assert!(walk.next().await.is_none());
+                assert_eq!(
+                    detailed_requests(&requests),
+                    vec![
+                        (PduType::GetNextRequest, None),
+                        (PduType::GetNextRequest, None)
+                    ]
+                );
+                if version == Version::V2c {
+                    let error = client.bulk_walk_default(walk_base()).err().unwrap();
+                    assert!(matches!(*error, Error::InvalidMessage(_)));
+                }
+            }
+        }
     }
 
     fn walk_base() -> Oid {
@@ -2174,7 +2212,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn getbulk_empty_success_is_only_no_progress_for_positive_repetitions() {
+    async fn getbulk_empty_success_aborts_walk_and_result_limit_probe() {
         let (client, _) = scripted_walk_client(Version::V2c, 10, vec![WalkReply::Response(vec![])]);
         assert!(
             client
@@ -2185,22 +2223,13 @@ mod tests {
                 .is_empty()
         );
 
-        let (client, requests) =
-            scripted_walk_client(Version::V2c, 10, vec![WalkReply::Response(vec![])]);
-        let mut walk = client.bulk_walk(walk_base(), 0).unwrap();
-        assert!(walk.next().await.is_none());
-        assert_eq!(
-            detailed_requests(&requests),
-            vec![(PduType::GetBulkRequest, Some(0))]
-        );
-
-        for (limit, repetitions, sent_repetitions) in [(10, 8, 8), (0, 0, 1)] {
+        for (limit, sent_repetitions) in [(10, 8), (0, 1)] {
             let (client, requests) = scripted_walk_client(
                 Version::V2c,
                 limit,
                 vec![WalkReply::ResponseWithSuffix(vec![], 3)],
             );
-            let mut walk = client.bulk_walk(walk_base(), repetitions).unwrap();
+            let mut walk = client.bulk_walk(walk_base(), 8).unwrap();
             let error = walk.next().await.unwrap().unwrap_err();
             assert!(matches!(
                 error.exchange_source(),

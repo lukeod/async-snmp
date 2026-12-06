@@ -244,6 +244,7 @@ pub enum PduBody {
 }
 
 /// Largest valid value for either GETBULK parameter.
+#[cfg(test)]
 pub(crate) const MAX_GET_BULK_VALUE: u32 = i32::MAX as u32;
 
 /// Canonical PDU representation for standard and GETBULK operations.

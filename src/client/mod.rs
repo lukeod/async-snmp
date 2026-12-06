@@ -497,10 +497,12 @@ impl ClientConfig {
             );
         }
 
-        if self.walk_options.max_repetitions > crate::pdu::MAX_GET_BULK_VALUE {
-            return Err(Error::Config("max_repetitions exceeds i32::MAX".into()).boxed());
-        }
-        self.walk_options.validate(self.version())?;
+        self.walk_options
+            .validate(self.version())
+            .map_err(|error| match *error {
+                Error::InvalidMessage(message) => Error::Config(message).boxed(),
+                _ => error,
+            })?;
 
         let uses_des = self
             .usm_config()
@@ -1421,6 +1423,8 @@ impl<T: RequestTransport> Client<T> {
     /// - **Repeaters** (remaining OIDs): Each gets up to `max_repetitions` GETNEXTs,
     ///   returning multiple values per OID. Use for walking table columns.
     ///
+    /// Zero repetitions request successors for the non-repeaters only.
+    ///
     /// Returns the decoded bindings and response metadata in a [`BulkResponse`].
     ///
     /// # Arguments
@@ -1492,8 +1496,8 @@ impl<T: RequestTransport> Client<T> {
     /// when `EndOfMibView` is returned. All consumption methods observe this same
     /// GETNEXT/GETBULK sequence. A scalar instance OID is not retrieved as a
     /// fallback; use [`get()`](Self::get) to retrieve a scalar value.
-    /// A positive-repetition GETBULK response with zero bindings ends the
-    /// stream with [`WalkAbortReason::NoProgress`](crate::WalkAbortReason::NoProgress).
+    /// A GETBULK response with zero bindings ends the stream with
+    /// [`WalkAbortReason::NoProgress`](crate::WalkAbortReason::NoProgress).
     ///
     /// Uses the client's snapshotted [`WalkOptions`]. At a configured result limit,
     /// the stream inspects one look-ahead candidate and may make one extra
@@ -1524,8 +1528,8 @@ impl<T: RequestTransport> Client<T> {
     /// Walk using an operation-specific options snapshot.
     ///
     /// This override does not mutate the client default or teach the client a
-    /// persistent device capability. `GetBulk` on SNMPv1 is rejected here,
-    /// before the returned stream can perform transport I/O.
+    /// persistent device capability. Construction rejects GETBULK on SNMPv1
+    /// and GETBULK repetitions outside `1..=i32::MAX`.
     #[instrument(skip(self), fields(snmp.target = %self.peer_addr(), snmp.oid = %oid, snmp.walk_method = ?options.method))]
     pub fn walk_with(&self, oid: Oid, options: WalkOptions) -> Result<WalkStream<T>>
     where
@@ -1577,6 +1581,7 @@ impl<T: RequestTransport> Client<T> {
     }
 
     /// Explicit GETBULK convenience returning the common plain stream type.
+    /// Requires `1..=i32::MAX` repetitions.
     pub fn bulk_walk(&self, oid: Oid, max_repetitions: u32) -> Result<WalkStream<T>>
     where
         T: 'static,
@@ -1588,6 +1593,7 @@ impl<T: RequestTransport> Client<T> {
     }
 
     /// Explicit GETBULK convenience returning the common metadata stream type.
+    /// Requires `1..=i32::MAX` repetitions.
     pub fn bulk_walk_with_metadata(
         &self,
         oid: Oid,
@@ -2514,27 +2520,68 @@ mod tests {
     }
 
     #[test]
-    fn bulk_walk_parameter_range_is_checked_before_stream_construction() {
+    fn bulk_walk_repetitions_are_validated_before_request_side_effects() {
         let sends = Arc::new(AtomicUsize::new(0));
         let allocations = Arc::new(AtomicUsize::new(0));
         let transport = CountingTransport {
             sends: Arc::clone(&sends),
             allocations: Arc::clone(&allocations),
         };
-        let client = Client::new(transport, ClientConfig::default()).unwrap();
         let base = Oid::from_slice(&[1, 3, 6, 1]);
+        for auth in [Auth::v2c("public"), Auth::usm("user")] {
+            for result_limit in [None, Some(0)] {
+                let walk_options = WalkOptions {
+                    result_limit,
+                    ..WalkOptions::default()
+                };
+                let config = ClientConfig {
+                    auth: auth.clone(),
+                    walk_options,
+                    ..ClientConfig::default()
+                };
+                let client = Client::new(transport.clone(), config.clone()).unwrap();
+                for max_repetitions in [0, crate::pdu::MAX_GET_BULK_VALUE + 1] {
+                    for method in [WalkMethod::Auto, WalkMethod::GetBulk] {
+                        let options = WalkOptions {
+                            method,
+                            max_repetitions,
+                            ..walk_options
+                        };
+                        let error = client.walk_with(base.clone(), options).err().unwrap();
+                        assert!(matches!(*error, Error::InvalidMessage(_)));
+                        let error = client
+                            .walk_with_metadata_and(base.clone(), options)
+                            .err()
+                            .unwrap();
+                        assert!(matches!(*error, Error::InvalidMessage(_)));
 
-        assert!(client.bulk_walk(base.clone(), 0).is_ok());
-        assert!(
-            client
-                .bulk_walk(base.clone(), crate::pdu::MAX_GET_BULK_VALUE)
-                .is_ok()
-        );
-        let error = client
-            .bulk_walk(base, crate::pdu::MAX_GET_BULK_VALUE + 1)
-            .err()
-            .expect("out-of-range bulk walk must not return a stream");
-        assert!(matches!(*error, Error::InvalidMessage(_)));
+                        let error = Client::new(
+                            transport.clone(),
+                            ClientConfig {
+                                walk_options: options,
+                                ..config.clone()
+                            },
+                        )
+                        .err()
+                        .unwrap();
+                        assert!(matches!(*error, Error::Config(_)));
+                    }
+                    let error = client
+                        .bulk_walk(base.clone(), max_repetitions)
+                        .err()
+                        .unwrap();
+                    assert!(matches!(*error, Error::InvalidMessage(_)));
+                    let error = client
+                        .bulk_walk_with_metadata(base.clone(), max_repetitions)
+                        .err()
+                        .unwrap();
+                    assert!(matches!(*error, Error::InvalidMessage(_)));
+                }
+                for max_repetitions in [1, crate::pdu::MAX_GET_BULK_VALUE] {
+                    assert!(client.bulk_walk(base.clone(), max_repetitions).is_ok());
+                }
+            }
+        }
         assert_eq!(allocations.load(Ordering::Relaxed), 0);
         assert_eq!(sends.load(Ordering::Relaxed), 0);
     }

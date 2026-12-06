@@ -442,7 +442,7 @@ pub struct WalkArgs {
     #[arg(long = "getnext")]
     pub getnext: bool,
 
-    /// GETBULK max-repetitions.
+    /// GETBULK max-repetitions (1 through 2147483647). GETNEXT ignores it.
     #[arg(long = "max-rep", default_value = "10")]
     pub max_repetitions: u32,
 }

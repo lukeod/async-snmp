@@ -108,6 +108,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- GETBULK walks require positive repetitions, including with a zero result
+  limit. GETNEXT walks ignore the repetition setting. Direct GETBULK requests
+  still allow zero repetitions to retrieve only non-repeaters.
 - GETs for missing built-in scalar instances use VACM visibility of the
   canonical `.0` to distinguish `noSuchInstance` from `noSuchObject`. A custom
   reader runs only for the requested OID.
