@@ -1093,6 +1093,7 @@ impl Pdu {
     ///
     /// The response copies the `request_id` and variable bindings,
     /// sets `error_status` and `error_index` to 0, and changes the PDU type to Response.
+    #[cfg(any(test, feature = "agent"))]
     pub(crate) fn to_response(&self, version: Version) -> Result<Self> {
         Ok(ResponsePdu::success(version, self.request_id, self.varbinds.clone())?.into_raw())
     }
@@ -1142,10 +1143,6 @@ impl Pdu {
     pub fn is_confirmed(&self) -> bool {
         self.pdu_type().is_confirmed()
     }
-}
-
-fn validate_no_receive_only_values(version: Version, varbinds: &[VarBind]) -> Result<()> {
-    validate_outbound_values(version, PduDirection::Response, varbinds)
 }
 
 fn validate_request_values(kind: StandardPduType, varbinds: &[VarBind]) -> Result<()> {
@@ -1368,7 +1365,6 @@ impl ResponsePdu {
         error_index: Option<ErrorIndex>,
         varbinds: Vec<VarBind>,
     ) -> Result<Self> {
-        validate_no_receive_only_values(version, &varbinds)?;
         let wire_error_index = match error_index {
             Some(index) => i32::try_from(index.get())
                 .map_err(|_| invalid_outbound("error_index exceeds i32::MAX"))?,

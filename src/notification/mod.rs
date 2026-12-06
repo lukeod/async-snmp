@@ -288,7 +288,9 @@
 //! USM failure Reports follow their protocol rules.
 //!
 //! The processor checks the ordinary Response size for an admitted Inform before
-//! delivery. The managed receiver attempts to send a fitting empty-varbind
+//! delivery. If it fits, every echoed name and value must pass outbound Response
+//! validation before the processor delivers the notification. For an oversized
+//! candidate, the managed receiver attempts to send a fitting empty-varbind
 //! `tooBig` Response in either acknowledgement mode. If the alternate also
 //! exceeds the limit, the receiver counts a silent drop. Both outcomes end
 //! processing before delivery.

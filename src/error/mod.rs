@@ -383,6 +383,36 @@ impl std::fmt::Display for WalkAbortReason {
 
 impl std::error::Error for WalkAbortReason {}
 
+/// How a successful Inform acknowledgement differs from the transmitted bindings.
+///
+/// A count mismatch takes precedence. For equal counts, indexes identify the
+/// first differing binding, starting at zero and including the generated
+/// sysUpTime.0 and snmpTrapOID.0 bindings at indexes 0 and 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum InformEchoMismatch {
+    /// The acknowledgement contains a different number of bindings.
+    #[error("expected {expected} bindings, received {actual}")]
+    Count {
+        /// Number of bindings in the transmitted Inform.
+        expected: usize,
+        /// Number of bindings in the acknowledgement.
+        actual: usize,
+    },
+    /// The binding's OID differs from the transmitted OID at this position.
+    #[error("binding name differs at index {index}")]
+    Name {
+        /// Zero-based binding index.
+        index: usize,
+    },
+    /// The binding has the transmitted OID and a different typed value.
+    #[error("binding value differs at index {index}")]
+    Value {
+        /// Zero-based binding index.
+        index: usize,
+    },
+}
+
 /// A response-shape violation in a GETBULK walk.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -743,6 +773,15 @@ pub enum Error {
     #[error("malformed response from {target}")]
     MalformedResponse { target: SocketAddr },
 
+    /// A noError Inform acknowledgement failed to echo the transmitted bindings.
+    #[error("Inform acknowledgement from {target} has an echo mismatch: {reason}")]
+    InformEchoMismatch {
+        target: SocketAddr,
+        reason: InformEchoMismatch,
+        /// Metadata for the acknowledgement and preceding exchange messages.
+        metadata: Box<crate::client::ResponseMetadata>,
+    },
+
     /// A fixed-cardinality response violated the operation's shape requirements.
     ///
     /// The response retains every decoded binding and all structured anomaly
@@ -827,6 +866,7 @@ impl std::fmt::Display for SafeError<'_> {
         match self.0.exchange_source() {
             Error::Timeout(timeout) => std::fmt::Display::fmt(timeout, f),
             Error::Decode(error) => error.fmt_detail(f),
+            Error::InformEchoMismatch { reason, .. } => std::fmt::Display::fmt(reason, f),
             Error::ResponseShape { response, .. } => {
                 std::fmt::Display::fmt(&response.shape_summary(), f)
             }
@@ -856,7 +896,9 @@ impl Error {
             Self::Auth { .. } => ErrorKind::Auth,
             Self::Report { .. } => ErrorKind::Report,
             Self::Decode(_) => ErrorKind::Decode,
-            Self::MalformedResponse { .. } => ErrorKind::MalformedResponse,
+            Self::MalformedResponse { .. } | Self::InformEchoMismatch { .. } => {
+                ErrorKind::MalformedResponse
+            }
             Self::ResponseShape { .. } | Self::BulkResponseShape { .. } => ErrorKind::ResponseShape,
             Self::WalkAborted { .. } => ErrorKind::WalkAborted,
             Self::Config(_) => ErrorKind::Config,
@@ -889,6 +931,7 @@ impl Error {
             }
             Self::Exchange { metadata, .. }
             | Self::BulkResponseShape { metadata, .. }
+            | Self::InformEchoMismatch { metadata, .. }
             | Self::Snmp { metadata, .. }
             | Self::Report { metadata, .. } => Some(metadata.as_ref()),
             Self::ResponseShape { response, .. } => Some(&response.metadata),
@@ -942,6 +985,7 @@ impl Error {
         match self.as_mut() {
             Self::Exchange { metadata, .. }
             | Self::BulkResponseShape { metadata, .. }
+            | Self::InformEchoMismatch { metadata, .. }
             | Self::Snmp { metadata, .. }
             | Self::Report { metadata, .. } => {
                 let mut combined = prior.clone();
@@ -1273,6 +1317,14 @@ mod tests {
             ),
             (
                 Error::MalformedResponse { target },
+                ErrorKind::MalformedResponse,
+            ),
+            (
+                Error::InformEchoMismatch {
+                    target,
+                    reason: InformEchoMismatch::Name { index: 0 },
+                    metadata: Box::default(),
+                },
                 ErrorKind::MalformedResponse,
             ),
             (

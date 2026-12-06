@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Inform receivers validate the ordinary Response bindings before delivering an
+  event or issuing a pending acknowledgement. An unencodable echo fails during
+  processing. An oversized Inform can still receive an empty `tooBig` reply.
+- Inform senders report `Error::InformEchoMismatch` when a successful Response
+  changes the binding count, name or value. Name and value mismatches identify
+  the zero-based position in the full Inform, including its two prefix bindings.
+  The error retains exchange metadata and has kind `ErrorKind::MalformedResponse`.
 - `Error::Snmp` exposes a single `location: SnmpErrorLocation` in place of
   `index` and `oid`. Match `Binding { index, oid }` for a one-based position
   and OID from the transmitted request, including the failing chunk of a

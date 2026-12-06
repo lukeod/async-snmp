@@ -306,35 +306,53 @@ pub struct ProcessedNotification {
 
 /// An owned, validated Inform response capability.
 ///
-/// Its request, selected credential keys, local engine and transport limits are
-/// private and cannot be forged or retargeted. Credential replacement affects
+/// The ordinary Response PDU has already passed outbound validation, including
+/// every echoed name and value. Credential replacement affects
 /// later inputs; this capability retains the keys that validated its request.
 /// Encoding samples current authoritative time and current DES sender state.
 /// Completion consumes the capability. Dropping it sends/encodes nothing;
 /// retransmissions can produce independent capabilities and are not deduplicated.
 #[must_use = "encode after application acceptance, or drop without acknowledging"]
 pub struct InformResponse {
+    pdu: ResponsePdu,
+    context: InformReplyContext,
+}
+
+struct InformReplyContext {
     engine: LocalEngine,
-    limits: ProcessingLimits,
-    max_message_size: usize,
+    advertised: crate::MessageSize,
+    send_limit: usize,
     info: crate::ReceivedMessageInfo,
-    request: InformRequest,
+    envelope: InformEnvelope,
 }
 
-enum InformRequest {
-    Community { community: Community, pdu: Pdu },
-    V3(Box<V3InboundMessage>),
+struct InformRequest {
+    envelope: InformEnvelope,
+    pdu: Pdu,
 }
 
-enum InformResponseSize {
-    Fits,
+enum InformResponseSize<T = ()> {
+    Fits(T),
     Oversized(Option<Bytes>),
+}
+
+enum InformEnvelope {
+    Community(Community),
+    V3(Box<V3InformEnvelope>),
+}
+
+struct V3InformEnvelope {
+    global_data: crate::message::MsgGlobalData,
+    username: Bytes,
+    context_engine_id: Bytes,
+    context_name: Bytes,
+    derived_keys: crate::v3::DerivedKeys,
 }
 
 impl std::fmt::Debug for InformResponse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InformResponse")
-            .field("receive_info", &self.info)
+            .field("receive_info", &self.context.info)
             .finish_non_exhaustive()
     }
 }
@@ -372,34 +390,22 @@ impl std::fmt::Debug for EncodedInformResponse {
 }
 
 impl InformResponse {
-    fn limit(&self) -> usize {
-        let peer_limit = match &self.request {
-            InformRequest::Community { .. } => None,
-            InformRequest::V3(inbound) => Some(inbound.global_data.msg_max_size.as_usize()),
-        };
-        effective_limit(self.max_message_size.min(self.limits.send()), peer_limit)
-    }
-
     /// Encode the reply using captured request keys and current local engine
     /// state. This requires no socket, timer or runtime.
     /// If updated SNMPv3 boots or time push the ordinary response over the
     /// limit after admission, try the empty-varbind `tooBig` alternate.
     pub fn encode(self) -> Result<EncodedInformResponse> {
-        match &self.request {
-            InformRequest::Community { community, pdu } => self
-                .encode_community(community, pdu.to_response(Version::V2c)?)
+        let context = self.context;
+        let ordinary = self.pdu.into_raw();
+        match &context.envelope {
+            InformEnvelope::Community(community) => context
+                .encode_community(community, ordinary)
                 .map(EncodedInformResponse::Response),
-            InformRequest::V3(inbound) => {
-                let usm = self.response_usm(inbound)?;
-                let ordinary = inbound.scoped_pdu.pdu.to_response(Version::V3)?;
-                match self.check_response_size(
-                    Version::V3,
-                    &ordinary,
-                    |pdu| self.v3_response_size(inbound, pdu, &usm),
-                    |pdu| self.encode_v3(inbound, pdu, usm.clone()),
-                )? {
-                    InformResponseSize::Fits => self
-                        .encode_v3(inbound, ordinary, usm)
+            InformEnvelope::V3(v3) => {
+                let usm = context.response_usm(v3)?;
+                match context.check_v3_size(v3, &ordinary, &usm)? {
+                    InformResponseSize::Fits(()) => context
+                        .encode_v3(v3, ordinary, usm)
                         .map(EncodedInformResponse::Response),
                     InformResponseSize::Oversized(Some(bytes)) => {
                         Ok(EncodedInformResponse::TooBig(bytes))
@@ -409,12 +415,56 @@ impl InformResponse {
             }
         }
     }
+}
 
-    fn preflight(&self) -> Result<InformResponseSize> {
-        // RFC 3416 §4.2.7 sizes a Response with the Inform's original fields.
-        // The ordinary acknowledgement uses zero status and index on the wire.
-        match &self.request {
-            InformRequest::Community { community, pdu } => self.check_response_size(
+impl InformRequest {
+    fn v3(inbound: V3InboundMessage) -> Self {
+        Self {
+            envelope: InformEnvelope::V3(Box::new(V3InformEnvelope {
+                global_data: inbound.global_data,
+                username: inbound.usm_params.username,
+                context_engine_id: inbound.scoped_pdu.context_engine_id,
+                context_name: inbound.scoped_pdu.context_name,
+                derived_keys: inbound.derived_keys,
+            })),
+            pdu: inbound.scoped_pdu.pdu,
+        }
+    }
+
+    fn prepare(
+        self,
+        processor: &NotificationProcessor,
+        info: crate::ReceivedMessageInfo,
+        limits: ProcessingLimits,
+    ) -> Result<InformResponseSize<InformResponse>> {
+        let (version, peer_limit) = match &self.envelope {
+            InformEnvelope::Community(_) => (Version::V2c, None),
+            InformEnvelope::V3(v3) => (Version::V3, Some(v3.global_data.msg_max_size.as_usize())),
+        };
+        let context = InformReplyContext {
+            engine: processor.inner.local_engine.clone(),
+            advertised: limits.receive().advertised(),
+            send_limit: effective_limit(
+                processor.inner.max_message_size.min(limits.send()),
+                peer_limit,
+            ),
+            info,
+            envelope: self.envelope,
+        };
+        // RFC 3416 §4.2.7 sizes a Response with the received error fields.
+        // Only a fitting ordinary Response needs the received bindings.
+        if let InformResponseSize::Oversized(alternate) = context.check_size(&self.pdu)? {
+            return Ok(InformResponseSize::Oversized(alternate));
+        }
+        let pdu = ResponsePdu::success(version, self.pdu.request_id, self.pdu.varbinds)?;
+        Ok(InformResponseSize::Fits(InformResponse { context, pdu }))
+    }
+}
+
+impl InformReplyContext {
+    fn check_size(&self, pdu: &Pdu) -> Result<InformResponseSize> {
+        match &self.envelope {
+            InformEnvelope::Community(community) => self.check_response_size(
                 Version::V2c,
                 pdu,
                 |pdu| {
@@ -427,16 +477,22 @@ impl InformResponse {
                 },
                 |pdu| self.encode_community(community, pdu),
             ),
-            InformRequest::V3(inbound) => {
-                let usm = self.response_usm(inbound)?;
-                self.check_response_size(
-                    Version::V3,
-                    &inbound.scoped_pdu.pdu,
-                    |pdu| self.v3_response_size(inbound, pdu, &usm),
-                    |pdu| self.encode_v3(inbound, pdu, usm.clone()),
-                )
-            }
+            InformEnvelope::V3(v3) => self.check_v3_size(v3, pdu, &self.response_usm(v3)?),
         }
+    }
+
+    fn check_v3_size(
+        &self,
+        v3: &V3InformEnvelope,
+        pdu: &Pdu,
+        usm: &crate::v3::UsmSecurityParams,
+    ) -> Result<InformResponseSize> {
+        self.check_response_size(
+            Version::V3,
+            pdu,
+            |pdu| self.v3_response_size(v3, pdu, usm),
+            |pdu| self.encode_v3(v3, pdu, usm.clone()),
+        )
     }
 
     fn check_response_size(
@@ -446,9 +502,9 @@ impl InformResponse {
         encoded_size: impl Fn(&Pdu) -> Result<usize>,
         encode: impl FnOnce(Pdu) -> Result<Bytes>,
     ) -> Result<InformResponseSize> {
-        let limit = self.limit();
+        let limit = self.send_limit;
         if encoded_size(candidate)? <= limit {
-            return Ok(InformResponseSize::Fits);
+            return Ok(InformResponseSize::Fits(()));
         }
         let alternate =
             ResponsePdu::too_big(version, candidate.request_id(), Vec::new())?.into_raw();
@@ -464,13 +520,15 @@ impl InformResponse {
 
     fn encode_community(&self, community: &Community, pdu: Pdu) -> Result<Bytes> {
         let bytes = CommunityMessage::v2c(community.clone(), pdu)?.encode()?;
-        crate::message_size::enforce_outbound_size(bytes.len(), self.limit())?;
+        crate::message_size::enforce_outbound_size(bytes.len(), self.send_limit)?;
         Ok(bytes)
     }
 
-    fn response_usm(&self, inbound: &V3InboundMessage) -> Result<crate::v3::UsmSecurityParams> {
+    fn response_usm(&self, v3: &V3InformEnvelope) -> Result<crate::v3::UsmSecurityParams> {
         let (boots, time) = self.engine.current_boots_time()?;
-        if inbound.security_level.requires_auth() && boots == crate::v3::MAX_ENGINE_TIME {
+        if v3.global_data.msg_flags.security_level.requires_auth()
+            && boots == crate::v3::MAX_ENGINE_TIME
+        {
             return Err(Error::Auth {
                 target: self.info.peer_addr(),
             }
@@ -480,38 +538,35 @@ impl InformResponse {
             self.engine.inner.engine_id.clone(),
             boots,
             time,
-            inbound.usm_params.username.clone(),
+            v3.username.clone(),
         )
     }
 
     fn v3_response_size(
         &self,
-        inbound: &V3InboundMessage,
+        v3: &V3InformEnvelope,
         pdu: &Pdu,
         usm: &crate::v3::UsmSecurityParams,
     ) -> Result<usize> {
         crate::v3::encode::v3_response_encoded_size(
             pdu.standard_encoded_size(),
-            &inbound.global_data,
-            self.limits.receive().advertised(),
+            &v3.global_data,
+            self.advertised,
             usm,
-            (
-                &inbound.scoped_pdu.context_engine_id,
-                &inbound.scoped_pdu.context_name,
-            ),
-            Some(&inbound.derived_keys),
+            (&v3.context_engine_id, &v3.context_name),
+            Some(&v3.derived_keys),
             self.info.peer_addr(),
         )
     }
 
     fn encode_v3(
         &self,
-        inbound: &V3InboundMessage,
+        v3: &V3InformEnvelope,
         pdu: Pdu,
         usm: crate::v3::UsmSecurityParams,
     ) -> Result<Bytes> {
-        if inbound.security_level.requires_priv()
-            && inbound
+        if v3.global_data.msg_flags.security_level.requires_priv()
+            && v3
                 .derived_keys
                 .priv_key
                 .as_ref()
@@ -522,13 +577,13 @@ impl InformResponse {
         }
         let bytes = crate::v3::encode::encode_v3_response(
             pdu,
-            inbound.global_data.msg_id,
-            self.limits.receive().advertised(),
-            inbound.security_level,
+            v3.global_data.msg_id,
+            self.advertised,
+            v3.global_data.msg_flags.security_level,
             usm,
-            inbound.scoped_pdu.context_engine_id.clone(),
-            inbound.scoped_pdu.context_name.clone(),
-            Some(&inbound.derived_keys),
+            v3.context_engine_id.clone(),
+            v3.context_name.clone(),
+            Some(&v3.derived_keys),
             self.engine.salt_counter().as_deref(),
             self.engine
                 .des_salt_state()
@@ -536,7 +591,7 @@ impl InformResponse {
                 .map(crate::v3::encode::DesResponseSalt::State),
             self.info.peer_addr(),
         )?;
-        crate::message_size::enforce_outbound_size(bytes.len(), self.limit())?;
+        crate::message_size::enforce_outbound_size(bytes.len(), self.send_limit)?;
         Ok(bytes)
     }
 }
@@ -581,7 +636,8 @@ impl NotificationProcessor {
     /// Send Reports and early `tooBig` replies from the result on the incoming
     /// route. Their [`NotificationReply`] values include the original input IDs
     /// available to the receiver.
-    /// An accepted Inform carries an [`InformResponse`] for deferred encoding.
+    /// A fitting ordinary Inform Response must pass outbound binding validation
+    /// before delivery. An accepted Inform carries an [`InformResponse`] for deferred encoding.
     pub fn process(&self, input: ProcessingInput) -> Result<NotificationProcessResult> {
         let info = input.info();
         let trace_data =
@@ -606,11 +662,12 @@ impl NotificationProcessor {
         notification: Notification,
         info: crate::ReceivedMessageInfo,
         identity: NotificationWireIdentity,
-        response: Option<InformResponse>,
+        request: Option<InformRequest>,
+        limits: ProcessingLimits,
         failed_reply_ids: &mut Option<(Option<i32>, Option<i32>)>,
     ) -> Result<NotificationProcessResult> {
         if let Some(policy) = &self.inner.admission_policy {
-            let pdu_class = if response.is_some() {
+            let pdu_class = if request.is_some() {
                 NotificationPduClass::Inform
             } else {
                 NotificationPduClass::Trap
@@ -636,22 +693,27 @@ impl NotificationProcessor {
                 ));
             }
         }
-        if let Some(inform) = &response
-            && let InformResponseSize::Oversized(response) =
-                inform.preflight().inspect_err(|_| {
-                    *failed_reply_ids = Some((
-                        identity.request_id,
-                        identity.v3.as_ref().map(|v3| v3.msg_id),
-                    ));
-                })?
-        {
-            let response = response.map(|bytes| NotificationReply {
-                bytes,
-                request_id: identity.request_id,
-                message_id: identity.v3.as_ref().map(|v3| v3.msg_id),
-            });
-            return Ok(NotificationProcessResult::InformTooBig { response });
-        }
+        let response = if let Some(request) = request {
+            let prepared = request.prepare(self, info, limits).inspect_err(|_| {
+                *failed_reply_ids = Some((
+                    identity.request_id,
+                    identity.v3.as_ref().map(|v3| v3.msg_id),
+                ));
+            })?;
+            match prepared {
+                InformResponseSize::Fits(response) => Some(response),
+                InformResponseSize::Oversized(response) => {
+                    let response = response.map(|bytes| NotificationReply {
+                        bytes,
+                        request_id: identity.request_id,
+                        message_id: identity.v3.as_ref().map(|v3| v3.msg_id),
+                    });
+                    return Ok(NotificationProcessResult::InformTooBig { response });
+                }
+            }
+        } else {
+            None
+        };
         Ok(NotificationProcessResult::Accepted(Box::new(
             ProcessedNotification {
                 notification,
@@ -709,7 +771,7 @@ impl NotificationProcessor {
                     crate::transport::diagnostic_ids(&wire).1,
                     NotificationRejection::OutsideRole,
                 )),
-                V3Inbound::Message(inbound) => {
+                V3Inbound::Message(mut inbound) => {
                     let scoped = &inbound.scoped_pdu;
                     let pdu = &scoped.pdu;
                     let rejection = if matches!(pdu.pdu_type(), PduType::Response | PduType::Report)
@@ -777,7 +839,7 @@ impl NotificationProcessor {
                             trap_oid,
                             varbinds,
                             request_id: pdu.request_id,
-                            decode_anomalies: inbound.decode_anomalies.clone(),
+                            decode_anomalies: std::mem::take(&mut inbound.decode_anomalies),
                         }
                     } else {
                         Notification::TrapV3 {
@@ -789,16 +851,16 @@ impl NotificationProcessor {
                             trap_oid,
                             varbinds,
                             request_id: pdu.request_id,
-                            decode_anomalies: inbound.decode_anomalies.clone(),
+                            decode_anomalies: std::mem::take(&mut inbound.decode_anomalies),
                         }
                     };
-                    let response =
-                        inform.then(|| self.response(info, limits, InformRequest::V3(inbound)));
+
                     self.admit_notification(
                         notification,
                         info,
                         identity,
-                        response,
+                        inform.then(|| InformRequest::v3(*inbound)),
+                        limits,
                         failed_reply_ids,
                     )
                 }
@@ -839,6 +901,7 @@ impl NotificationProcessor {
                     v3: None,
                 },
                 None,
+                limits,
                 failed_reply_ids,
             ),
             CommunityPdu::Standard(pdu) if version == Version::V2c => {
@@ -873,9 +936,7 @@ impl NotificationProcessor {
                         decode_anomalies: anomalies,
                     }
                 };
-                let response = inform.then(|| {
-                    self.response(info, limits, InformRequest::Community { community, pdu })
-                });
+
                 self.admit_notification(
                     notification,
                     info,
@@ -884,7 +945,11 @@ impl NotificationProcessor {
                         request_id: Some(request_id),
                         v3: None,
                     },
-                    response,
+                    inform.then_some(InformRequest {
+                        envelope: InformEnvelope::Community(community),
+                        pdu,
+                    }),
+                    limits,
                     failed_reply_ids,
                 )
             }
@@ -894,21 +959,6 @@ impl NotificationProcessor {
                 None,
                 NotificationRejection::OutsideRole,
             )),
-        }
-    }
-
-    fn response(
-        &self,
-        info: crate::ReceivedMessageInfo,
-        limits: ProcessingLimits,
-        request: InformRequest,
-    ) -> InformResponse {
-        InformResponse {
-            engine: self.inner.local_engine.clone(),
-            info,
-            limits,
-            max_message_size: self.inner.max_message_size,
-            request,
         }
     }
 

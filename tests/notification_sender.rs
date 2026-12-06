@@ -1746,8 +1746,8 @@ async fn agent_malformed_v3_inform_acknowledgement_retains_metadata_once() {
                 )),
             ),
         )
-        .inform_timeout(Duration::from_millis(50))
-        .inform_retry(Retry::none())
+        .inform_timeout(Duration::from_secs(2))
+        .inform_retry(Retry::fixed(1, Duration::ZERO).unwrap())
         .allow_all_access()
         .spawn()
         .await
@@ -1764,6 +1764,16 @@ async fn agent_malformed_v3_inform_acknowledgement_retains_metadata_once() {
     let SinkStatus::Failed(error) = &sink.status else {
         panic!("malformed Inform acknowledgement unexpectedly succeeded")
     };
+    assert!(matches!(
+        error.exchange_source(),
+        async_snmp::Error::InformEchoMismatch {
+            reason: async_snmp::InformEchoMismatch::Count {
+                expected: 2,
+                actual: 0
+            },
+            ..
+        }
+    ));
     assert_eq!(error.kind(), async_snmp::ErrorKind::MalformedResponse);
     assert_eq!(sink.metadata, *error.response_metadata().unwrap());
     assert_eq!(
@@ -1778,6 +1788,11 @@ async fn agent_malformed_v3_inform_acknowledgement_retains_metadata_once() {
             .collect::<Vec<_>>(),
         [1, 2]
     );
+    let requests = peer.log().snapshot();
+    let [_, inform] = requests.as_slice() else {
+        panic!("expected discovery and a single Inform");
+    };
+    assert_eq!(inform.authentication_valid, Some(true));
     peer.finish().await.unwrap();
 }
 

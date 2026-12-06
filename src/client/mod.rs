@@ -71,7 +71,7 @@ impl Client<UdpHandle> {
         self.inner.transport.stats()
     }
 }
-use crate::error::{Error, ErrorStatus, Result, SnmpErrorLocation};
+use crate::error::{Error, ErrorStatus, InformEchoMismatch, Result, SnmpErrorLocation};
 use crate::message::{CommunityMessage, Message, SecurityLevel};
 use crate::oid::Oid;
 use crate::pdu::{
@@ -135,7 +135,7 @@ pub(super) struct DecodedResponse {
 }
 
 impl DecodedResponse {
-    fn finish(self, target: SocketAddr, request_varbinds: &[VarBind]) -> Result<Self> {
+    fn finish(self, target: SocketAddr, request: &Pdu) -> Result<Self> {
         let (status, raw) = self.pdu.error_fields().expect("response PDU layout");
         tracing::debug!(target: "async_snmp::client", {
             snmp.pdu_type = ?self.pdu.pdu_type(),
@@ -144,13 +144,23 @@ impl DecodedResponse {
             snmp.error_index = raw,
         }, "received {} response", self.pdu.pdu_type());
         if status == 0 {
+            if request.pdu_type() == PduType::InformRequest
+                && let Some(reason) = inform_echo_mismatch(&request.varbinds, &self.pdu.varbinds)
+            {
+                return Err(Error::InformEchoMismatch {
+                    target,
+                    reason,
+                    metadata: Box::new(self.metadata),
+                }
+                .boxed());
+            }
             return Ok(self);
         }
 
         // RFC 3416 §4.2.4 assigns positions in the corresponding request PDU.
         let location = if raw == 0 {
             SnmpErrorLocation::Unindexed
-        } else if let Some((index, binding)) = ErrorIndex::resolve(raw, request_varbinds) {
+        } else if let Some((index, binding)) = ErrorIndex::resolve(raw, &request.varbinds) {
             SnmpErrorLocation::Binding {
                 index,
                 oid: Box::new(binding.oid.clone()),
@@ -158,7 +168,7 @@ impl DecodedResponse {
         } else {
             SnmpErrorLocation::Invalid {
                 raw,
-                request_len: request_varbinds.len(),
+                request_len: request.varbinds.len(),
             }
         };
         Err(Error::Snmp {
@@ -169,6 +179,24 @@ impl DecodedResponse {
         }
         .boxed())
     }
+}
+
+fn inform_echo_mismatch(request: &[VarBind], response: &[VarBind]) -> Option<InformEchoMismatch> {
+    if request.len() != response.len() {
+        return Some(InformEchoMismatch::Count {
+            expected: request.len(),
+            actual: response.len(),
+        });
+    }
+    for (index, (expected, actual)) in request.iter().zip(response).enumerate() {
+        if expected.oid != actual.oid {
+            return Some(InformEchoMismatch::Name { index });
+        }
+        if expected.value != actual.value {
+            return Some(InformEchoMismatch::Value { index });
+        }
+    }
+    None
 }
 
 impl<T: RequestTransport> Clone for Client<T> {
@@ -956,7 +984,7 @@ impl<T: RequestTransport> Client<T> {
         let response = self.send_and_recv(request_id, data).await?;
 
         let request = message.pdu().standard().expect("standard request PDU");
-        response.finish(self.peer_addr(), &request.varbinds)
+        response.finish(self.peer_addr(), request)
     }
 
     fn apply_response_shape_policy(
@@ -1333,7 +1361,9 @@ impl<T: RequestTransport> Client<T> {
     /// timeout logic as other request types.
     ///
     /// Returns metadata for discovery, correction Reports, and the
-    /// acknowledgement in exchange order.
+    /// acknowledgement in exchange order. A noError acknowledgement with a
+    /// different binding count, name or value returns [`Error::InformEchoMismatch`]
+    /// under either response-shape policy.
     ///
     /// SNMPv3 uses the configured local engine ID and the USM configuration's
     /// context name as the notification scope. Use [`Self::send_inform_with_scope`]
@@ -1392,20 +1422,11 @@ impl<T: RequestTransport> Client<T> {
 
             let request_id = self.next_request_id();
             let pdu = NotificationPdu::inform(version, request_id, uptime, trap_oid, varbinds)?;
-            let expected_varbinds = pdu.as_raw().varbinds().to_vec();
             let response = if version == Version::V3 {
                 self.send_v3_and_recv(pdu.into_raw(), scope).await?
             } else {
                 self.send_request(pdu.into_raw()).await?
             };
-            if response.pdu.varbinds != expected_varbinds {
-                let metadata = response.metadata;
-                return Err(Error::MalformedResponse {
-                    target: self.peer_addr(),
-                }
-                .boxed()
-                .with_prior_response_metadata(&metadata));
-            }
             Ok(response.metadata)
         }
         .await
@@ -1651,22 +1672,19 @@ mod tests {
     #[test]
     fn error_location_uses_the_signed_index_and_the_request_bindings() {
         let target = "127.0.0.1:161".parse().unwrap();
-        let request = [
-            VarBind::null(oid!(1, 3, 6, 1, 1)),
-            VarBind::null(oid!(1, 3, 6, 1, 2)),
-        ];
+        let request = Pdu::get_request(1, &[oid!(1, 3, 6, 1, 1), oid!(1, 3, 6, 1, 2)]);
         let echo = [
-            request[1].clone(),
-            request[0].clone(),
+            request.varbinds[1].clone(),
+            request.varbinds[0].clone(),
             VarBind::null(oid!(1, 3, 6, 1, 3)),
         ];
         let binding = |index, offset: usize| SnmpErrorLocation::Binding {
-            index: ErrorIndex::new(index, request.len()).unwrap(),
-            oid: Box::new(request[offset].oid.clone()),
+            index: ErrorIndex::new(index, request.varbinds.len()).unwrap(),
+            oid: Box::new(request.varbinds[offset].oid.clone()),
         };
         let invalid = |raw| SnmpErrorLocation::Invalid {
             raw,
-            request_len: request.len(),
+            request_len: request.varbinds.len(),
         };
         for (raw, response_bindings, expected) in [
             (0, &echo[..], SnmpErrorLocation::Unindexed),
@@ -2912,15 +2930,59 @@ mod tests {
             let mut changed = expected.clone();
             changed[2].value = Value::Integer(8);
 
-            for response in [Vec::new(), renamed, reordered, changed] {
-                let error = scripted_client(vec![response], policy)
+            let mut excess = renamed.clone();
+            excess.push(additional.clone());
+            for (response, expected_reason, detail) in [
+                (
+                    Vec::new(),
+                    InformEchoMismatch::Count {
+                        expected: 3,
+                        actual: 0,
+                    },
+                    "expected 3 bindings, received 0",
+                ),
+                (
+                    excess,
+                    InformEchoMismatch::Count {
+                        expected: 3,
+                        actual: 4,
+                    },
+                    "expected 3 bindings, received 4",
+                ),
+                (
+                    renamed,
+                    InformEchoMismatch::Name { index: 0 },
+                    "binding name differs at index 0",
+                ),
+                (
+                    reordered,
+                    InformEchoMismatch::Name { index: 0 },
+                    "binding name differs at index 0",
+                ),
+                (
+                    changed,
+                    InformEchoMismatch::Value { index: 2 },
+                    "binding value differs at index 2",
+                ),
+            ] {
+                let client = scripted_client(vec![response], policy);
+                let error = client
                     .send_inform(&trap_oid, 123, vec![additional.clone()])
                     .await
                     .expect_err("a malformed Inform acknowledgement must be rejected");
                 assert!(matches!(
                     error.exchange_source(),
-                    Error::MalformedResponse { .. }
+                    Error::InformEchoMismatch { target, reason, .. }
+                        if *target == client.peer_addr() && *reason == expected_reason
                 ));
+                assert_eq!(crate::error::SafeError(&error).to_string(), detail);
+                assert_eq!(
+                    error.to_string(),
+                    format!(
+                        "Inform acknowledgement from {} has an echo mismatch: {detail}",
+                        client.peer_addr()
+                    )
+                );
             }
         }
     }

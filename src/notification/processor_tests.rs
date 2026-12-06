@@ -125,7 +125,179 @@ fn socketless_notification_rejections_have_safe_decision_events() {
     assert!(!output.contains("notification-panic-secret"));
 }
 
+// Construct the received bindings directly to exercise values and names that
+// the structured outbound Inform constructor rejects.
+fn community_notification(
+    kind: crate::PduType,
+    varbinds: &[crate::VarBind],
+    extra_binding: Option<&[u8]>,
+) -> Bytes {
+    let mut buf = crate::ber::EncodeBuf::new();
+    buf.push_sequence(|buf| {
+        buf.push_constructed(kind.tag(), |buf| {
+            buf.push_sequence(|buf| {
+                if let Some(binding) = extra_binding {
+                    buf.push_sequence(|buf| {
+                        buf.push_bytes(binding);
+                        Ok(())
+                    })?;
+                }
+                for binding in varbinds.iter().rev() {
+                    binding.encode(buf)?;
+                }
+                Ok(())
+            })?;
+            buf.push_integer(0);
+            buf.push_integer(0);
+            buf.push_integer(42);
+            Ok(())
+        })?;
+        buf.push_octet_string(b"public")?;
+        buf.push_integer(Version::V2c.as_i32());
+        Ok(())
+    })
+    .unwrap();
+    buf.finish()
+}
+
+#[test]
+fn inform_preflight_validates_every_echoed_binding() {
+    let local = engine();
+    let processor = NotificationProcessor::builder()
+        .local_engine(local.clone())
+        .build()
+        .unwrap();
+    let prefix = pdu(Version::V2c);
+    use crate::ErrorKind::{InvalidMessage, InvalidOid};
+    // Each row contains the BER name and value of the additional binding.
+    for (binding, kind) in [
+        (&[0x06, 0, 0x05, 0][..], InvalidOid),
+        (&[0x06, 1, 43, 0x06, 0], InvalidOid),
+        (&[0x06, 1, 43, 0x47, 1, 1], InvalidMessage), // UInteger32
+        (&[0x06, 1, 43, 0x45, 1, 1], InvalidMessage), // NsapAddress
+        (&[0x06, 1, 43, 0x03, 1, 0], InvalidMessage), // unknown BIT STRING
+    ] {
+        let wire = community_notification(
+            crate::PduType::InformRequest,
+            prefix.varbinds(),
+            Some(binding),
+        );
+        let error = processor
+            .process(input(wire, ProcessingLimits::UDP))
+            .unwrap_err();
+        assert_eq!(error.kind(), kind);
+    }
+    assert_eq!(
+        local.inner.snmp_in_asn_parse_errs.load(Ordering::Relaxed),
+        0
+    );
+    assert_eq!(local.inner.snmp_silent_drops.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn receive_only_inform_binding_obeys_admission_and_size_precedence() {
+    let local = engine();
+    let processor = NotificationProcessor::builder()
+        .local_engine(local.clone())
+        .build()
+        .unwrap();
+    let prefix = pdu(Version::V2c);
+    let binding = [0x06, 1, 43, 0x47, 1, 7];
+    let wire = community_notification(
+        crate::PduType::InformRequest,
+        prefix.varbinds(),
+        Some(&binding),
+    );
+    let denied = NotificationProcessor::builder()
+        .admission_policy(|_| NotificationAdmissionDecision::Reject)
+        .build()
+        .unwrap();
+    assert!(matches!(
+        denied
+            .process(input(wire.clone(), ProcessingLimits::UDP))
+            .unwrap(),
+        NotificationProcessResult::Rejected(NotificationRejection::PolicyDenied)
+    ));
+
+    let limits = |limit| ProcessingLimits::new(crate::UDP_RECEIVE_LIMITS, limit).unwrap();
+    let ordinary_len = wire.len();
+    assert_eq!(
+        processor
+            .process(input(wire.clone(), limits(ordinary_len)))
+            .unwrap_err()
+            .kind(),
+        crate::ErrorKind::InvalidMessage
+    );
+    let result = processor
+        .process(input(wire.clone(), limits(ordinary_len - 1)))
+        .unwrap();
+    let NotificationProcessResult::InformTooBig {
+        response: Some(reply),
+    } = result
+    else {
+        panic!("expected an empty tooBig alternate");
+    };
+    let decoded = CommunityMessage::decode(reply.bytes, crate::DecodeConfig::STRICT)
+        .unwrap()
+        .value;
+    let pdu = decoded.pdu().standard().unwrap();
+    assert_eq!(pdu.request_id(), 42);
+    assert_eq!(
+        pdu.error_fields(),
+        Some((crate::ErrorStatus::TooBig.as_i32(), 0))
+    );
+    assert!(pdu.varbinds().is_empty());
+    assert_eq!(local.inner.snmp_silent_drops.load(Ordering::Relaxed), 0);
+    assert!(matches!(
+        processor.process(input(wire, limits(1))).unwrap(),
+        NotificationProcessResult::InformTooBig { response: None }
+    ));
+    assert_eq!(local.inner.snmp_silent_drops.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        local.inner.snmp_in_asn_parse_errs.load(Ordering::Relaxed),
+        0
+    );
+
+    let trap = community_notification(crate::PduType::TrapV2, prefix.varbinds(), Some(&binding));
+    let NotificationProcessResult::Accepted(event) = processor
+        .process(input(trap, ProcessingLimits::UDP))
+        .unwrap()
+    else {
+        panic!("expected a Trap");
+    };
+    assert!(event.inform_response.is_none());
+    assert_eq!(
+        event.notification.varbinds()[0].value,
+        crate::Value::UInteger32(7)
+    );
+}
+
+#[test]
+fn inform_echo_preserves_tolerated_names_and_duplicate_bindings() {
+    let processor = NotificationProcessor::builder().build().unwrap();
+    let mut request = pdu(Version::V2c);
+    request.varbinds[0].oid = oid!(1, 3, 6, 1, 9);
+    request.varbinds.push(request.varbinds[0].clone());
+    let wire = community_notification(crate::PduType::InformRequest, request.varbinds(), None);
+    let bytes = ordinary_bytes(response(
+        processor
+            .process(input(wire, ProcessingLimits::UDP))
+            .unwrap(),
+    ));
+    let decoded = CommunityMessage::decode(bytes, crate::DecodeConfig::STRICT)
+        .unwrap()
+        .value;
+    let reply = decoded.pdu().standard().unwrap();
+    assert_eq!(reply.pdu_type(), crate::PduType::Response);
+    assert_eq!(reply.error_fields(), Some((0, 0)));
+    assert_eq!(reply.varbinds(), request.varbinds());
+}
+
 fn wire_no_auth(id: &[u8], user: &str) -> Bytes {
+    wire_no_auth_pdu(id, user, pdu(Version::V3))
+}
+
+fn wire_no_auth_pdu(id: &[u8], user: &str, request: crate::Pdu) -> Bytes {
     let usm = UsmSecurityParams::new(
         Bytes::copy_from_slice(id),
         1,
@@ -141,11 +313,48 @@ fn wire_no_auth(id: &[u8], user: &str) -> Bytes {
         )
         .unwrap(),
         usm.encode().unwrap(),
-        ScopedPdu::new(Bytes::copy_from_slice(id), Bytes::new(), pdu(Version::V3)),
+        ScopedPdu::new(Bytes::copy_from_slice(id), Bytes::new(), request),
     )
     .unwrap()
     .encode()
     .unwrap()
+}
+
+#[test]
+fn fitting_v3_inform_reports_echo_construction_failure_with_original_ids() {
+    let local = engine();
+    let context =
+        crate::UsmSecurityContext::new([crate::UsmUserEntry::new(crate::UsmUser::new("user"))])
+            .unwrap();
+    let processor = NotificationProcessor::builder()
+        .local_engine(local.clone())
+        .security_context(context)
+        .admit_all_notifications()
+        .build()
+        .unwrap();
+    let mut request = pdu(Version::V3);
+    request
+        .varbinds
+        .push(crate::VarBind::new(oid!(1, 3), crate::Value::Counter32(7)));
+    let mut wire = wire_no_auth_pdu(local.engine_id(), "user", request).to_vec();
+    let value_offset = wire.len() - 3;
+    assert_eq!(
+        &wire[value_offset..],
+        &[crate::ber::tag::application::COUNTER32, 1, 7]
+    );
+    wire[value_offset] = crate::ber::tag::application::UINTEGER32;
+    let (log, _guard) = crate::util::capture_traces();
+    let error = processor
+        .process(input(wire.into(), ProcessingLimits::UDP))
+        .unwrap_err();
+    assert_eq!(error.kind(), crate::ErrorKind::InvalidMessage);
+    let output = std::fs::read_to_string(log.path()).unwrap();
+    assert_reply_construction_failure_trace(&output, "invalid_message", 71);
+    assert_eq!(
+        local.inner.snmp_in_asn_parse_errs.load(Ordering::Relaxed),
+        0
+    );
+    assert_eq!(local.inner.snmp_silent_drops.load(Ordering::Relaxed), 0);
 }
 
 #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
@@ -184,8 +393,7 @@ fn signed_input_for_pdu(
     input(Bytes::from(encoded), ProcessingLimits::UDP)
 }
 
-#[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
-fn assert_reply_construction_failure_trace(output: &str, reason: &str) {
+fn assert_reply_construction_failure_trace(output: &str, reason: &str, message_id: i32) {
     let mut failures = output
         .lines()
         .filter(|line| line.contains("notification reply failed"));
@@ -200,7 +408,7 @@ fn assert_reply_construction_failure_trace(output: &str, reason: &str) {
         "DEBUG",
         "stage=\"reply_construction\"",
         reason,
-        "message_id=77",
+        &format!("message_id={message_id}"),
         "request_id=42",
         "peer=127.0.0.1:40000",
         "transport=Udp",
@@ -360,7 +568,7 @@ fn encrypted_usm_report_construction_failure_retains_ids_and_persistence_error()
     );
     assert_eq!(receiver.usm_stats().unknown_engine_ids, 1);
     let output = std::fs::read_to_string(log.path()).unwrap();
-    assert_reply_construction_failure_trace(&output, "authoritative_engine_persistence");
+    assert_reply_construction_failure_trace(&output, "authoritative_engine_persistence", 77);
     assert!(!output.contains("storage unavailable"));
 }
 
@@ -384,7 +592,7 @@ fn encrypted_mpd_report_construction_failure_retains_ids_and_encoding_error() {
     );
     assert_eq!(local.snmp_unknown_pdu_handlers(), 1);
     let output = std::fs::read_to_string(log.path()).unwrap();
-    assert_reply_construction_failure_trace(&output, "configuration");
+    assert_reply_construction_failure_trace(&output, "configuration", 77);
     assert!(!output.contains("durable DES sender state"));
 }
 
@@ -410,7 +618,7 @@ fn encrypted_inform_too_big_construction_failure_retains_ids_and_encoding_error(
         matches!(*error, Error::Config(ref cause) if cause.contains("durable DES sender state"))
     );
     let output = std::fs::read_to_string(log.path()).unwrap();
-    assert_reply_construction_failure_trace(&output, "configuration");
+    assert_reply_construction_failure_trace(&output, "configuration", 77);
     assert!(!output.contains("durable DES sender state"));
 }
 

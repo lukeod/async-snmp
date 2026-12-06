@@ -676,8 +676,8 @@ pub use compatibility::{
 };
 pub use error::{
     BulkResponseShapeAnomaly, ConstructionStage, DecodeError, DecodeErrorKind, DecodeErrorOrigin,
-    Error, ErrorKind, ErrorStatus, Rejection, RejectionReason, RejectionStage, RejectionSummary,
-    Result, SnmpErrorLocation, Timeout, WalkAbortReason,
+    Error, ErrorKind, ErrorStatus, InformEchoMismatch, Rejection, RejectionReason, RejectionStage,
+    RejectionSummary, Result, SnmpErrorLocation, Timeout, WalkAbortReason,
 };
 #[cfg(feature = "agent")]
 pub use handler::{

@@ -1620,7 +1620,7 @@ impl<T: RequestTransport> Client<T> {
                         pdu: response_pdu,
                         metadata: exchange_metadata,
                     }
-                    .finish(self.peer_addr(), &pdu.varbinds);
+                    .finish(self.peer_addr(), &pdu);
                 }
                 Err(e) if matches!(*e, Error::Timeout(_)) => {
                     // A spoofable compatibility tuple is authorized for one

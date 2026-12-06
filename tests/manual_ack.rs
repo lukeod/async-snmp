@@ -241,6 +241,61 @@ async fn tcp_pending_saturation_preserves_session_and_drop_releases_outstanding_
 }
 
 #[tokio::test]
+async fn unencodable_inform_leaves_the_manual_ack_slot_available() {
+    use async_snmp::ber::tag::application::{GAUGE32, UINTEGER32};
+
+    let (observer, mut observations) = TransportObserver::channel(8).unwrap();
+    let mut receiver = manual()
+        .listener(ListenerSource::Tcp(
+            TcpListenerSource::bind("127.0.0.1:0").observer(observer),
+        ))
+        .spawn()
+        .await
+        .unwrap();
+    let mut peer = TcpStream::connect(receiver.bound_addresses()[0].local_addr)
+        .await
+        .unwrap();
+
+    // UInteger32 has the same contents as Gauge32 but is receive-only.
+    let mut inform = wire_with_varbinds(
+        1,
+        vec![VarBind::new(
+            oid!(1, 3, 6, 1, 4, 1, 9, 1),
+            Value::Gauge32(7),
+        )],
+    )
+    .to_vec();
+    let value = inform.last_chunk_mut::<3>().unwrap();
+    assert_eq!(*value, [GAUGE32, 1, 7]);
+    value[0] = UINTEGER32;
+    peer.write_all(&inform).await.unwrap();
+    let disposition = tokio::time::timeout(WAIT, async {
+        loop {
+            if let ObservationEvent::Disposition { disposition, .. } =
+                observations.recv().await.unwrap()
+            {
+                break disposition;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(disposition, MessageDisposition::Rejected);
+
+    peer.write_all(&wire(2)).await.unwrap();
+    let next = event(&mut receiver).await;
+    assert_eq!(next.wire_identity.request_id, Some(2));
+    assert!(matches!(
+        pending(next).acknowledge().await,
+        InformAckOutcome::Sent
+    ));
+    let reply = tcp_reply(&mut peer).await;
+    assert_eq!(reply.pdu().standard().unwrap().request_id(), 2);
+    assert_eq!(receiver.control().overload_drops(), 0);
+    receiver.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn oversized_tcp_inform_gets_toobig_while_the_event_queue_is_full() {
     let trap = CommunityMessage::v2c(
         "public",
