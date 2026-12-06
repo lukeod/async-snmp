@@ -313,7 +313,12 @@ impl ScopedPdu {
         }
     }
 
-    /// Create with empty context (most common case).
+    /// Create with an empty `contextEngineID` and `contextName`, as used in
+    /// initial USM discovery.
+    ///
+    /// For an ordinary command, use [`Self::new`] with the responder's
+    /// registered context engine ID. An empty context name selects the
+    /// default context.
     #[must_use]
     pub fn with_empty_context(pdu: impl Into<Pdu>) -> Self {
         Self {

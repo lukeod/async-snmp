@@ -370,11 +370,8 @@ impl AgentProcessor {
         }
 
         // Select the registered command application before checking the
-        // context name or invoking VACM. An empty scoped engine ID is a
-        // compatibility alias for this local engine.
-        let ctx_engine_id = &scoped_pdu.context_engine_id;
-        if !accepts_request_pdu(pdu.pdu_type())
-            || (!ctx_engine_id.is_empty() && ctx_engine_id != &engine.engine_id)
+        // context name or invoking VACM (RFC 3413 §3.2).
+        if !accepts_request_pdu(pdu.pdu_type()) || scoped_pdu.context_engine_id != engine.engine_id
         {
             return Ok(CommandReply::from_reply(
                 DispatchFailure::UnknownPduHandler.report(
@@ -2776,10 +2773,8 @@ mod tests {
         }
     }
 
-    /// An empty scopedPDU contextEngineID selects the default (local) context
-    /// and is dispatched normally.
     #[tokio::test]
-    async fn test_v3_empty_context_engine_id_dispatched() {
+    async fn test_v3_empty_context_engine_id_reports_unknown_pdu_handler() {
         let engine_id = b"\x80\x00\x00\x00\x01agenteng".to_vec();
         let (agent, _runner, _) = Agent::builder()
             .bind("127.0.0.1:0")
@@ -2794,18 +2789,27 @@ mod tests {
         let msg = build_noauth_msg(&engine_id, b"noauthuser", b"");
         let source: SocketAddr = "127.0.0.1:9999".parse().unwrap();
 
-        let response = agent
+        let report = agent
             .processor()
             .handle_v3(msg, source)
             .await
             .unwrap()
-            .expect("empty contextEngineID must produce a Response");
+            .expect("a reportable request with an empty contextEngineID produces a Report");
         assert_eq!(agent.snmp_unknown_contexts(), 0);
+        assert_eq!(agent.snmp_unknown_pdu_handlers(), 1);
 
-        let decoded = V3Message::decode(response, crate::DecodeConfig::default())
+        let decoded = V3Message::decode(report, crate::DecodeConfig::default())
             .unwrap()
             .value;
-        assert_eq!(decoded.pdu().unwrap().pdu_type(), PduType::Response);
+        let scoped = decoded.scoped_pdu().unwrap();
+        assert_eq!(scoped.context_engine_id, engine_id);
+        assert!(scoped.context_name.is_empty());
+        assert_eq!(scoped.pdu.pdu_type(), PduType::Report);
+        assert_eq!(scoped.pdu.request_id, 77);
+        assert_eq!(
+            scoped.pdu.varbinds[0].oid,
+            oid!(1, 3, 6, 1, 6, 3, 11, 2, 1, 3, 0)
+        );
     }
 
     /// RFC 3414 Section 3.2 orders Step 5 before Step 7: even when engine boots

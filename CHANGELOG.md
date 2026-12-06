@@ -71,9 +71,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `NotificationSinkSummary` exposes both security levels. Update exhaustive
   `SinkSkipReason` matches for `OperationNotConfigured`.
 
-- Named SNMPv3 command contexts require explicit `command_context` registration
-  on the agent or command processor. Declare every served name, including
-  names admitted by VACM prefix rules. The empty context remains available.
+- SNMPv3 commands require the agent's registered `contextEngineID`. Set it to
+  the responder's engine ID after USM discovery. The empty context name selects
+  the default context. Declare each other name with `command_context`,
+  including names admitted by VACM prefix rules.
 
 - SNMPv3 Informs identify the originating engine in the scoped PDU and continue
   using the receiver's authoritative engine for USM. Standalone clients must

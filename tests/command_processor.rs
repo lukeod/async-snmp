@@ -526,7 +526,9 @@ async fn named_context_existence_precedes_vacm_and_set_preflight() {
         .build()
         .unwrap();
 
-    let input = |user, name: Bytes, request| v3_input_with_scope(&local, user, b"", name, request);
+    let input = |user, name: Bytes, request| {
+        v3_input_with_scope(&local, user, local.engine_id(), name, request)
+    };
     let unknown_oid = oid!(1, 3, 6, 1, 6, 3, 12, 1, 5, 0);
     for (counter, user, request) in [
         (
@@ -588,6 +590,32 @@ async fn named_context_existence_precedes_vacm_and_set_preflight() {
     assert!(processor.process(capped).await.unwrap().is_none());
     assert_eq!(state.tests.load(Ordering::SeqCst), 0);
     assert_eq!(state.gets.load(Ordering::SeqCst), 0);
+    let request = get(Version::V3);
+    let request_id = request.request_id();
+    let empty_engine = v3_input_with_scope(
+        &local,
+        "user",
+        b"",
+        Bytes::from_static(b"tenants/known"),
+        request,
+    );
+    let report = processor.process(empty_engine).await.unwrap().unwrap();
+    let report = V3Message::decode(report.bytes, async_snmp::DecodeConfig::DEFAULT)
+        .unwrap()
+        .value;
+    assert_eq!(report.global_data().msg_id(), 71);
+    let scoped = report.scoped_pdu().unwrap();
+    assert_eq!(scoped.context_engine_id.as_ref(), local.engine_id());
+    assert!(scoped.context_name.is_empty());
+    assert_eq!(scoped.pdu.request_id(), request_id);
+    assert_eq!(
+        async_snmp::v3::classify_report(&scoped.pdu).unwrap(),
+        async_snmp::v3::ReportStatus::Other {
+            oid: oid!(1, 3, 6, 1, 6, 3, 11, 2, 1, 3, 0),
+            value: Value::Counter32(1),
+        }
+    );
+    assert_eq!(state.gets.load(Ordering::SeqCst), 0);
     let reply = processor
         .process(input(
             "user",
@@ -599,7 +627,7 @@ async fn named_context_existence_precedes_vacm_and_set_preflight() {
         .unwrap();
     assert_eq!(v3_pdu(reply.bytes).varbinds()[0].value, Value::Integer(42));
     assert_eq!(state.gets.load(Ordering::SeqCst), 1);
-    assert_eq!(local.snmp_unknown_pdu_handlers(), 0);
+    assert_eq!(local.snmp_unknown_pdu_handlers(), 1);
 }
 
 #[tokio::test]
