@@ -89,8 +89,9 @@ impl HandlerError {
     /// earlier GETBULK repetitions. The agent logs response suppression at
     /// debug level.
     ///
-    /// GETNEXT/GETBULK probe all registered handlers, so the marker can suppress
-    /// a response even when another handler offers an accessible value.
+    /// GETNEXT and GETBULK skip registrations whose subtrees cannot follow the
+    /// cursor. A probed handler can suppress a response even when another handler
+    /// offers an accessible value.
     /// SET and INFORM processing are unaffected. SNMPv3 discovery and security
     /// processing occur before handler dispatch and may still generate Reports.
     ///
