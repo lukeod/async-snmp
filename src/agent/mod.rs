@@ -1216,6 +1216,7 @@ impl AgentBuilder {
     /// GET, GETNEXT and GETBULK use the longest matching prefix for each OID.
     /// An overlapping registration owns its entire subtree even when empty.
     /// Preparation rejects duplicate prefixes, including enabled built-ins.
+    /// Every prefix must be able to contain a wire-valid OID.
     ///
     /// # Example
     ///
@@ -4823,6 +4824,43 @@ mod tests {
             .read_handler(prefix, reader)
             .build();
         assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn read_registration_requires_a_wire_valid_subtree() {
+        let reader = Arc::new(TestHandler);
+        for prefix in [
+            Oid::from_slice(&[3]),
+            Oid::from_slice(&[1, 40]),
+            Oid::from_slice(&[0; crate::oid::MAX_OID_LEN + 1]),
+        ] {
+            let socketless = CommandProcessor::builder()
+                .read_handler(prefix.clone(), reader.clone())
+                .build();
+            let managed = Agent::builder()
+                .bind("127.0.0.1:0")
+                .read_handler(prefix.clone(), reader.clone())
+                .prepare()
+                .await;
+            for error in [socketless.err(), managed.err()] {
+                let error = error.expect("a prefix with no wire OIDs must fail preparation");
+                assert!(matches!(
+                    *error,
+                    Error::Config(message)
+                        if message.starts_with(&format!("invalid read handler prefix {prefix} ("))
+                ));
+            }
+        }
+
+        CommandProcessor::builder()
+            .read_handler(Oid::from_slice(&[]), reader.clone())
+            .read_handler(Oid::from_slice(&[0]), reader.clone())
+            .read_handler(Oid::from_slice(&[1]), reader.clone())
+            .read_handler(Oid::from_slice(&[2]), reader.clone())
+            .read_handler(Oid::from_slice(&[2, u32::MAX]), reader.clone())
+            .read_handler(Oid::from_slice(&[0; crate::oid::MAX_OID_LEN]), reader)
+            .build()
+            .unwrap();
     }
 
     #[tokio::test]

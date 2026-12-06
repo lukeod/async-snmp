@@ -77,6 +77,7 @@ impl CommandProcessorBuilder {
     /// GET, GETNEXT and GETBULK use the longest matching prefix for each OID.
     /// An overlapping registration owns its entire subtree even when empty.
     /// Preparation rejects duplicate prefixes, including enabled built-ins.
+    /// Every prefix must be able to contain a wire-valid OID.
     pub fn read_handler(mut self, prefix: Oid, handler: Arc<dyn MibHandler>) -> Self {
         self.handlers
             .push(RegisteredHandler::new(prefix, handler, None));
@@ -617,11 +618,19 @@ pub(super) fn validate_read_registrations(
         }
     }
     for handler in handlers {
-        if !prefixes.insert(handler.prefix.arcs()) {
-            return Err(Error::Config(
-                format!("duplicate read handler prefix {}", handler.prefix).into(),
-            )
-            .boxed());
+        let prefix = &handler.prefix;
+        // A one-arc prefix is valid if it can be extended to a wire OID.
+        let validation = match prefix.arcs() {
+            &[first] => Oid::from_slice(&[first, 0]).validate_all(),
+            _ => prefix.validate_all(),
+        };
+        validation.map_err(|error| {
+            Error::Config(format!("invalid read handler prefix {prefix} ({error})").into()).boxed()
+        })?;
+        if !prefixes.insert(prefix.arcs()) {
+            return Err(
+                Error::Config(format!("duplicate read handler prefix {prefix}").into()).boxed(),
+            );
         }
     }
     Ok(())

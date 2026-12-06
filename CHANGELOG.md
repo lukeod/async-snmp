@@ -36,8 +36,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   serves. `MibHandler::get_next` receives the registration prefix, the exclusive
   cursor, and an optional exclusive upper bound. Search within those bounds
   before fetching a value. GET, GETNEXT and GETBULK use the most specific
-  registration. Duplicate prefixes fail preparation. Disable a built-in group
-  before registering a replacement at its prefix.
+  registration. Preparation rejects duplicate prefixes and prefixes that cannot
+  contain a wire-valid OID. Disable a built-in group before registering a
+  replacement at its prefix.
 - SET completion precedes reply construction. Retrievals may wait for the
   writer to finish. A write survives a subsequent reply failure, and
   socketless processing reports the outcome and original construction error.
