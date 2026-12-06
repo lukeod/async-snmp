@@ -1061,8 +1061,13 @@ impl<T: RequestTransport> Client<T> {
     }
 
     /// GETNEXT for a single OID.
-    #[instrument(skip(self), fields(snmp.target = %self.peer_addr(), snmp.oid = %oid))]
     pub async fn get_next(&self, oid: &Oid) -> Result<FixedCardinalityResponse> {
+        let response = self.get_next_classified(oid).await?;
+        self.apply_response_shape_policy(response)
+    }
+
+    #[instrument(name = "get_next", skip(self), fields(snmp.target = %self.peer_addr(), snmp.oid = %oid))]
+    async fn get_next_classified(&self, oid: &Oid) -> Result<FixedCardinalityResponse> {
         let request_id = self.next_request_id();
         let pdu = RequestPdu::get_next(
             self.inner.config.version(),
@@ -1078,7 +1083,7 @@ impl<T: RequestTransport> Client<T> {
             0,
         );
         classified.metadata = response.metadata;
-        self.apply_response_shape_policy(classified)
+        Ok(classified)
     }
 
     /// GETNEXT for multiple OIDs.

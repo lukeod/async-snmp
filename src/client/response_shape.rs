@@ -639,7 +639,7 @@ mod tests {
 
     #[test]
     fn getnext_exception_and_successor_rules_are_checked() {
-        let cursors = [oid(1), oid(2), oid(3), oid(4)];
+        let cursors = [oid(1), oid(2), oid(3), oid(4), oid(6)];
         let response = classify(
             RequestShape::GetNext(&cursors),
             vec![
@@ -647,11 +647,12 @@ mod tests {
                 VarBind::new(oid(9), Value::EndOfMibView),
                 VarBind::new(oid(3), Value::NoSuchInstance),
                 VarBind::new(oid(5), Value::Integer(1)),
+                VarBind::new(Oid::empty(), Value::EndOfMibView),
             ],
             0,
             0,
         );
-        assert_eq!(response.anomalies.len(), 3);
+        assert_eq!(response.anomalies.len(), 4);
         assert!(matches!(
             response.anomalies[0],
             ResponseShapeAnomaly::GetNextNotSuccessor { .. }
@@ -663,6 +664,10 @@ mod tests {
         assert!(matches!(
             response.anomalies[2],
             ResponseShapeAnomaly::GetNextUnexpectedException { .. }
+        ));
+        assert!(matches!(
+            &response.anomalies[3],
+            ResponseShapeAnomaly::GetNextEndOfMibNameMismatch { actual, .. } if actual.is_empty()
         ));
     }
 

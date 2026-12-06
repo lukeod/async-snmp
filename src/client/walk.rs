@@ -19,7 +19,10 @@ use crate::varbind::VarBind;
 use crate::version::Version;
 
 use super::Client;
-use super::response_shape::{BulkResponse, ResponseMetadata};
+use super::response_shape::{
+    BulkResponse, FixedCardinalityResponse, ResponseMetadata, ResponseShapeAnomaly,
+    ResponseShapePolicy,
+};
 
 /// One walked binding and the response metadata associated with it.
 ///
@@ -149,6 +152,9 @@ pub enum OidOrdering {
     /// OIDs in a `HashSet` to detect cycles, terminating with an error if the
     /// same OID is returned twice.
     ///
+    /// For GETNEXT walks, this permits a single non-increasing ordinary binding
+    /// within the subtree under either [`ResponseShapePolicy`].
+    ///
     /// **Warning**: This uses O(n) memory where n = number of walk results.
     /// Always set [`WalkOptions::result_limit`] and install it with
     /// [`ClientBuilder::walk_options`](crate::ClientBuilder::walk_options) to
@@ -256,14 +262,8 @@ struct GetNextDriver<T: RequestTransport> {
     /// Count of results returned so far.
     count: usize,
     done: bool,
-    pending: Option<
-        Pin<
-            Box<
-                dyn std::future::Future<Output = Result<crate::client::FixedCardinalityResponse>>
-                    + Send,
-            >,
-        >,
-    >,
+    pending:
+        Option<Pin<Box<dyn std::future::Future<Output = Result<FixedCardinalityResponse>> + Send>>>,
 }
 
 impl<T: RequestTransport> GetNextDriver<T> {
@@ -283,6 +283,20 @@ impl<T: RequestTransport> GetNextDriver<T> {
             count: 0,
             done: false,
             pending: None,
+        }
+    }
+
+    fn accepts_response(&self, response: &FixedCardinalityResponse) -> bool {
+        let [binding] = response.varbinds.as_slice() else {
+            return false;
+        };
+        match response.anomalies.as_slice() {
+            [] => true,
+            [ResponseShapeAnomaly::GetNextNotSuccessor { .. }] => {
+                matches!(self.oid_tracker, OidTracker::Relaxed { .. })
+                    && binding.oid.starts_with(&self.base_oid)
+            }
+            _ => false,
         }
     }
 }
@@ -305,7 +319,7 @@ impl<T: RequestTransport + 'static> GetNextDriver<T> {
             let client = self.client.clone();
             let oid = self.current_oid.clone();
 
-            let fut = Box::pin(async move { client.get_next(&oid).await });
+            let fut = Box::pin(async move { client.get_next_classified(&oid).await });
             self.pending = Some(fut);
         }
 
@@ -317,16 +331,19 @@ impl<T: RequestTransport + 'static> GetNextDriver<T> {
                 self.pending = None;
 
                 match result {
-                    Ok(response) if result_limit.is_some() && response.varbinds.is_empty() => {
+                    Ok(response)
+                        if result_limit.is_some()
+                            && response.varbinds.is_empty()
+                            && self.client.inner.config.response_shape_policy
+                                == ResponseShapePolicy::Compatible =>
+                    {
                         if let Some(history) = history {
                             history.append(response.metadata);
                         }
                         self.done = true;
                         Poll::Ready(None)
                     }
-                    Ok(response)
-                        if response.anomalies.is_empty() && response.varbinds.len() == 1 =>
-                    {
+                    Ok(response) if self.accepts_response(&response) => {
                         let item_metadata = response.metadata;
                         retain_response_metadata(history, &item_metadata);
                         let vb = response.varbinds.into_iter().next().unwrap();
@@ -1703,6 +1720,133 @@ mod tests {
         crate::DecodeAnomaly::TrailingBytes {
             original_length: length,
             canonical_length: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn getnext_relaxed_ordering_applies_to_walks_in_both_shape_modes() {
+        for policy in [ResponseShapePolicy::Compatible, ResponseShapePolicy::Strict] {
+            let (transport, _) = ScriptedWalkTransport::new(
+                Version::V2c,
+                vec![
+                    WalkReply::Response(vec![walk_binding(2)]),
+                    WalkReply::Response(vec![walk_binding(1)]),
+                    WalkReply::Response(vec![out_of_subtree_binding()]),
+                    WalkReply::Response(vec![walk_binding(1)]),
+                ],
+            );
+            let client = Client::new(
+                transport,
+                ClientConfig {
+                    auth: crate::Auth::v2c("public"),
+                    response_shape_policy: policy,
+                    walk_options: WalkOptions {
+                        method: WalkMethod::GetNext,
+                        ordering: OidOrdering::AllowNonIncreasing,
+                        result_limit: Some(2),
+                        ..WalkOptions::default()
+                    },
+                    ..ClientConfig::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                client.walk(walk_base()).unwrap().collect().await.unwrap(),
+                vec![walk_binding(2), walk_binding(1)]
+            );
+
+            let direct = client.get_next(&walk_binding(2).oid).await;
+            let response = match policy {
+                ResponseShapePolicy::Compatible => direct.unwrap(),
+                ResponseShapePolicy::Strict => match *direct.unwrap_err() {
+                    Error::ResponseShape { response, .. } => *response,
+                    error => panic!("expected a strict GETNEXT shape error, got {error:?}"),
+                },
+            };
+            assert_eq!(response.varbinds, vec![walk_binding(1)]);
+            assert!(matches!(
+                response.anomalies.as_slice(),
+                [ResponseShapeAnomaly::GetNextNotSuccessor { .. }]
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn getnext_relaxed_ordering_keeps_cycle_detection_and_result_limit() {
+        for (limit, expected, yielded) in [
+            (
+                1,
+                WalkAbortReason::ResultLimitExceeded { limit: 1 },
+                &[2][..],
+            ),
+            (3, WalkAbortReason::Cycle, &[2, 1][..]),
+        ] {
+            let (client, _) = scripted_walk_client(
+                Version::V2c,
+                limit,
+                vec![
+                    WalkReply::Response(vec![walk_binding(2)]),
+                    WalkReply::Response(vec![walk_binding(1)]),
+                    WalkReply::Response(vec![walk_binding(2)]),
+                ],
+            );
+            let mut walk = client
+                .walk_with(
+                    walk_base(),
+                    WalkOptions {
+                        method: WalkMethod::GetNext,
+                        ordering: OidOrdering::AllowNonIncreasing,
+                        result_limit: Some(limit),
+                        ..WalkOptions::default()
+                    },
+                )
+                .unwrap();
+            for &index in yielded {
+                assert_eq!(walk.next().await.unwrap().unwrap(), walk_binding(index));
+            }
+            let error = walk.next().await.unwrap().unwrap_err();
+            assert!(matches!(
+                error.exchange_source(),
+                Error::WalkAborted { reason, .. } if *reason == expected
+            ));
+            assert!(walk.next().await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn getnext_relaxed_ordering_still_rejects_invalid_walk_replies() {
+        for reply in [
+            vec![],
+            vec![walk_binding(1), walk_binding(2)],
+            vec![VarBind::new(walk_base(), Value::EndOfMibView)],
+            vec![VarBind::new(walk_base(), Value::NoSuchInstance)],
+            vec![VarBind::new(oid!(1, 3, 6, 1, 2, 1), Value::Integer(1))],
+        ] {
+            let (client, _) = scripted_walk_client(
+                Version::V2c,
+                10,
+                vec![
+                    WalkReply::Response(vec![walk_binding(2)]),
+                    WalkReply::Response(reply),
+                ],
+            );
+            let mut walk = client
+                .walk_with(
+                    walk_base(),
+                    WalkOptions {
+                        method: WalkMethod::GetNext,
+                        ordering: OidOrdering::AllowNonIncreasing,
+                        result_limit: Some(10),
+                        ..WalkOptions::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(walk.next().await.unwrap().unwrap(), walk_binding(2));
+            assert!(matches!(
+                *walk.next().await.unwrap().unwrap_err(),
+                Error::ResponseShape { .. }
+            ));
+            assert!(walk.next().await.is_none());
         }
     }
 
