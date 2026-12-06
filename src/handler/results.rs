@@ -5,13 +5,10 @@
 //!
 //! - [`GetResult`] - Result of a GET operation
 //! - [`GetNextResult`] - Result of a GETNEXT operation
-//! - [`SetTestError`] / [`SetTestResult`] - SET validation failures and prepared state
-//! - [`SetCommitResult`] / [`SetUndoResult`] - Phase-specific apply and rollback results
 //! - [`HandlerError`] / [`HandlerResult`] - Handler processing failures or intentional request drops
 
 use std::borrow::Cow;
 
-use crate::error::ErrorStatus;
 use crate::value::Value;
 use crate::varbind::VarBind;
 
@@ -167,147 +164,6 @@ impl<E: std::error::Error + Send + Sync + 'static> From<E> for HandlerError {
 /// Ordinary errors produce `genErr`; [`HandlerError::drop_request`] explicitly
 /// suppresses the entire retrieval response for any SNMP version.
 pub type HandlerResult<T> = Result<T, HandlerError>;
-
-/// Result of preparing one SET varbind.
-///
-/// `Ok` carries request-owned state that the agent retains through the commit
-/// phase. `Err` is the protocol failure for this varbind and must not leave a
-/// reservation behind.
-pub type SetTestResult = Result<Box<dyn super::PreparedSet>, SetTestError>;
-
-/// A protocol validation failure from the SET test phase.
-///
-/// This type deliberately cannot represent successful validation, or failures
-/// that only make sense after commit begins. Consequently `Err` from
-/// [`MibHandler::test_set`](super::MibHandler::test_set) can never accidentally
-/// encode `noError`, `commitFailed`, or `undoFailed`.
-///
-/// ```compile_fail
-/// use async_snmp::{SetCommitError, SetTestResult};
-///
-/// let _: SetTestResult = Err(SetCommitError::Failed);
-/// ```
-///
-/// Commit- and undo-only failures are likewise different types:
-///
-/// ```compile_fail
-/// use async_snmp::{SetCommitError, SetTestError};
-///
-/// let _: SetTestError = SetCommitError::Failed;
-/// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SetTestError {
-    /// Validation or its backing service failed without a more specific status.
-    ///
-    /// Maps to `genErr`. Use a more specific variant whenever the failure is a
-    /// protocol validation outcome rather than an internal/backend failure.
-    GeneralFailure,
-    /// Access denied by the handler's application policy.
-    NoAccess,
-    /// Object is inherently read-only.
-    NotWritable,
-    /// Value has the wrong ASN.1 type.
-    WrongType,
-    /// Value violates a length constraint.
-    WrongLength,
-    /// Value encoding is invalid.
-    WrongEncoding,
-    /// Value fails semantic validation.
-    WrongValue,
-    /// The requested object or row cannot be created.
-    NoCreation,
-    /// Value conflicts with other state or varbinds.
-    InconsistentValue,
-    /// A reservation needed for the transaction is unavailable.
-    ResourceUnavailable,
-    /// Row or instance name is inconsistent with existing data.
-    InconsistentName,
-}
-
-impl SetTestError {
-    /// Convert this validation failure to its protocol response status.
-    #[must_use]
-    pub const fn to_error_status(self) -> ErrorStatus {
-        match self {
-            Self::GeneralFailure => ErrorStatus::GenErr,
-            Self::NoAccess => ErrorStatus::NoAccess,
-            Self::NotWritable => ErrorStatus::NotWritable,
-            Self::WrongType => ErrorStatus::WrongType,
-            Self::WrongLength => ErrorStatus::WrongLength,
-            Self::WrongEncoding => ErrorStatus::WrongEncoding,
-            Self::WrongValue => ErrorStatus::WrongValue,
-            Self::NoCreation => ErrorStatus::NoCreation,
-            Self::InconsistentValue => ErrorStatus::InconsistentValue,
-            Self::ResourceUnavailable => ErrorStatus::ResourceUnavailable,
-            Self::InconsistentName => ErrorStatus::InconsistentName,
-        }
-    }
-}
-
-/// Result of applying one prepared SET varbind.
-///
-/// Validation failures cannot be returned from this phase:
-///
-/// ```compile_fail
-/// use async_snmp::{SetCommitResult, SetTestError};
-///
-/// let _: SetCommitResult = Err(SetTestError::GeneralFailure);
-/// ```
-pub type SetCommitResult = Result<(), SetCommitError>;
-
-/// Failure from the SET commit phase.
-///
-/// The dedicated type prevents a commit callback from returning validation or
-/// undo-only statuses. The agent maps this failure to `commitFailed` and uses
-/// the failed varbind's one-based index.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SetCommitError {
-    /// Applying the prepared change failed and may have partially mutated state.
-    Failed,
-}
-
-impl SetCommitError {
-    /// Convert this commit failure to its protocol response status.
-    #[must_use]
-    pub const fn to_error_status(self) -> ErrorStatus {
-        match self {
-            Self::Failed => ErrorStatus::CommitFailed,
-        }
-    }
-}
-
-/// Result of rolling back one attempted SET commit.
-///
-/// Commit failures cannot be returned from this phase:
-///
-/// ```compile_fail
-/// use async_snmp::{SetCommitError, SetUndoResult};
-///
-/// let _: SetUndoResult = Err(SetCommitError::Failed);
-/// ```
-pub type SetUndoResult = Result<(), SetUndoError>;
-
-/// Failure from the SET undo phase.
-///
-/// The dedicated type prevents an undo callback from returning validation or
-/// commit-only statuses. The agent maps this failure to `undoFailed` with
-/// error-index zero for SNMPv2c/v3. For SNMPv1, RFC 2576 downgrades the status
-/// to `genErr` and uses the failed undo binding's one-based index.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SetUndoError {
-    /// Rolling back the attempted change failed.
-    Failed,
-}
-
-impl SetUndoError {
-    /// Convert this undo failure to its protocol response status.
-    #[must_use]
-    pub const fn to_error_status(self) -> ErrorStatus {
-        match self {
-            Self::Failed => ErrorStatus::UndoFailed,
-        }
-    }
-}
 
 /// Result of a GET operation on a specific OID (RFC 3416).
 ///
@@ -509,49 +365,6 @@ mod tests {
         if let GetNextResult::Value(inner) = result {
             assert_eq!(inner.oid, oid!(1, 3, 6, 1));
         }
-    }
-
-    #[test]
-    fn set_phase_errors_map_exhaustively() {
-        fn test_status(error: SetTestError) -> ErrorStatus {
-            match error {
-                SetTestError::GeneralFailure => ErrorStatus::GenErr,
-                SetTestError::NoAccess => ErrorStatus::NoAccess,
-                SetTestError::NotWritable => ErrorStatus::NotWritable,
-                SetTestError::WrongType => ErrorStatus::WrongType,
-                SetTestError::WrongLength => ErrorStatus::WrongLength,
-                SetTestError::WrongEncoding => ErrorStatus::WrongEncoding,
-                SetTestError::WrongValue => ErrorStatus::WrongValue,
-                SetTestError::NoCreation => ErrorStatus::NoCreation,
-                SetTestError::InconsistentValue => ErrorStatus::InconsistentValue,
-                SetTestError::ResourceUnavailable => ErrorStatus::ResourceUnavailable,
-                SetTestError::InconsistentName => ErrorStatus::InconsistentName,
-            }
-        }
-
-        for error in [
-            SetTestError::GeneralFailure,
-            SetTestError::NoAccess,
-            SetTestError::NotWritable,
-            SetTestError::WrongType,
-            SetTestError::WrongLength,
-            SetTestError::WrongEncoding,
-            SetTestError::WrongValue,
-            SetTestError::NoCreation,
-            SetTestError::InconsistentValue,
-            SetTestError::ResourceUnavailable,
-            SetTestError::InconsistentName,
-        ] {
-            assert_eq!(error.to_error_status(), test_status(error));
-        }
-        assert_eq!(
-            SetCommitError::Failed.to_error_status(),
-            ErrorStatus::CommitFailed
-        );
-        assert_eq!(
-            SetUndoError::Failed.to_error_status(),
-            ErrorStatus::UndoFailed
-        );
     }
 
     #[test]

@@ -53,7 +53,7 @@ fn bench_io_backed_handlers(c: &mut Criterion) {
                 .without_builtin_handlers();
             for index in 1..=handler_count {
                 let prefix = cursor.child(index);
-                builder = builder.handler(
+                builder = builder.read_handler(
                     prefix.clone(),
                     Arc::new(DelayedHandler {
                         candidate: prefix.child(0),

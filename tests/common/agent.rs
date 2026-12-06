@@ -69,7 +69,8 @@ impl TestAgent {
             .bind(bind_addr)
             .community(b"public")
             .cancellation_token(cancel.clone())
-            .handler(oid!(1, 3, 6), handler.clone())
+            .read_handler(oid!(1, 3, 6), handler.clone())
+            .set_handler(handler.clone())
             .without_builtin_handlers()
             .allow_all_access()
             .spawn()
@@ -263,7 +264,8 @@ impl TestAgentBuilder {
         let mut builder = Agent::builder()
             .bind("127.0.0.1:0")
             .cancellation_token(cancel.clone())
-            .handler(oid!(1, 3, 6), handler.clone());
+            .read_handler(oid!(1, 3, 6), handler.clone())
+            .set_handler(handler.clone());
 
         for community in &self.communities {
             builder = builder.community(community);

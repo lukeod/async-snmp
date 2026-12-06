@@ -11,6 +11,7 @@ pub struct CommandProcessorBuilder {
     communities: Vec<crate::Community>,
     command_contexts: HashSet<Bytes>,
     handlers: Vec<RegisteredHandler>,
+    set_handler: Option<Arc<dyn crate::SetHandler>>,
     authorization: AgentAuthorization,
     max_message_size: usize,
     decode_config: crate::DecodeConfig,
@@ -27,6 +28,7 @@ impl Default for CommandProcessorBuilder {
             communities: Vec::new(),
             command_contexts: HashSet::new(),
             handlers: Vec::new(),
+            set_handler: None,
             authorization: AgentAuthorization::Unset,
             max_message_size: crate::MESSAGE_SIZE_MAXIMUM,
             decode_config: crate::DecodeConfig::DEFAULT,
@@ -70,13 +72,21 @@ impl CommandProcessorBuilder {
         self
     }
 
-    /// Register a handler, selected by longest matching OID prefix.
-    pub fn handler(mut self, prefix: Oid, handler: Arc<dyn MibHandler>) -> Self {
+    /// Register a retrieval handler with an OID prefix. GET selects the longest
+    /// registered prefix whose handler claims the OID through [`MibHandler::handles`].
+    pub fn read_handler(mut self, prefix: Oid, handler: Arc<dyn MibHandler>) -> Self {
         self.handlers.push(RegisteredHandler {
             prefix,
             handler,
             builtin: None,
         });
+        self
+    }
+
+    /// Install the application writer for all SET requests. A later call replaces it.
+    /// Without a writer the application is read-only.
+    pub fn set_handler(mut self, handler: Arc<dyn crate::SetHandler>) -> Self {
+        self.set_handler = Some(handler);
         self
     }
 
@@ -188,6 +198,7 @@ impl CommandProcessorBuilder {
             security_context: self.security_context.unwrap_or_default(),
             communities: self.communities,
             handlers: self.handlers,
+            set_handler: self.set_handler,
             command_contexts: self.command_contexts,
             authorization: self.authorization,
             max_message_size: self.max_message_size,
@@ -217,10 +228,11 @@ impl CommandProcessorBuilder {
 /// Socketless v1/v2c/v3 command responder sharing the managed Agent's handlers,
 /// VACM, security processing and exact response finalization.
 ///
-/// Clones share one SET coordinator, admission limit and tracked request registry.
+/// Clones share the command gate, admission limit and tracked request registry.
+/// Concurrent retrievals may wait for a SET to complete.
 /// Each admitted request runs in an owned Tokio task. Dropping its caller future,
 /// reaching a deadline or requesting shutdown signals cancellation but retains
-/// commit/undo/free work until it exits while the runtime remains alive/driven.
+/// the SET callback through completion while the runtime remains alive.
 /// Runtime teardown or process failure cannot guarantee asynchronous cleanup.
 /// Use [`CommandControl::request_shutdown`] before bounded
 /// [`CommandControl::drain_mutations`] or [`CommandControl::drain_requests`].
@@ -249,13 +261,23 @@ pub struct CommandResponse {
     pub bytes: Bytes,
     /// Original input metadata and reception identity.
     pub receive_info: crate::ReceivedMessageInfo,
+    set_outcome: Option<crate::SetOutcome>,
 }
 impl std::fmt::Debug for CommandResponse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CommandResponse")
             .field("encoded_len", &self.bytes.len())
             .field("receive_info", &self.receive_info)
+            .field("set_outcome", &self.set_outcome)
             .finish()
+    }
+}
+
+impl CommandResponse {
+    /// The outcome reported by the SET callback, when a writer ran.
+    #[must_use]
+    pub fn set_outcome(&self) -> Option<&crate::SetOutcome> {
+        self.set_outcome.as_ref()
     }
 }
 
@@ -373,7 +395,11 @@ impl CommandProcessor {
                         result = &mut request => result,
                     }
                 } else { request.await };
-                let _ = sender.send(outcome.map(|bytes| bytes.map(|bytes| CommandResponse { bytes, receive_info: info })));
+                let _ = sender.send(outcome.map(|reply| reply.map(|reply| CommandResponse {
+                    bytes: reply.bytes,
+                    receive_info: info,
+                    set_outcome: reply.set_outcome,
+                })));
             });
         }
         let result = if let Some(deadline) = deadline {
@@ -552,6 +578,7 @@ pub(super) struct ApplicationConfig {
     pub security_context: crate::UsmSecurityContext,
     pub communities: Vec<crate::Community>,
     pub handlers: Vec<RegisteredHandler>,
+    pub set_handler: Option<Arc<dyn crate::SetHandler>>,
     pub command_contexts: HashSet<Bytes>,
     pub authorization: AgentAuthorization,
     pub max_message_size: usize,
@@ -626,9 +653,10 @@ pub(super) fn prepare_application(mut config: ApplicationConfig) -> Result<Arc<A
             .filter_map(|handler| handler.builtin)
             .collect(),
         handlers: config.handlers,
+        set_handler: config.set_handler,
         command_contexts: config.command_contexts,
         state,
-        set_coordinator: tokio::sync::Mutex::new(()),
+        command_gate: tokio::sync::RwLock::new(()),
         concurrency_limit: config.concurrency_limit,
         authorization: config.authorization,
         cancel: config.cancel,

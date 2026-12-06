@@ -9,9 +9,8 @@ use async_snmp::transport::TcpOptions;
 #[cfg(feature = "agent")]
 use async_snmp::{
     Agent, AgentBuilder, BoxFuture, GetNextResult, GetResult, NotificationSendStream,
-    NotificationSinkId, NotificationSinkIdError, NotificationSinkSummary, PreparedSet,
-    RequestContext, SetCommitError, SetCommitResult, SetTestError, SetTestResult, SetUndoError,
-    SetUndoResult, oid,
+    NotificationSinkId, NotificationSinkIdError, NotificationSinkSummary, SetFailure, SetHandler,
+    SetRequest, SetResult, SetValidationError, oid,
 };
 use async_snmp::{
     Auth, AuthoritativeEngine, AuthoritativeEnginePersistenceError,
@@ -324,71 +323,32 @@ fn authoritative_persistence_retains_nested_source_chain() {
 
 #[cfg(feature = "agent")]
 #[test]
-fn prepared_set_lifecycle_types_are_public() {
-    struct PublicPreparedSet;
+fn whole_set_handler_types_are_public() {
+    struct PublicWriter;
 
-    impl PreparedSet for PublicPreparedSet {
-        fn commit<'a>(
-            &'a mut self,
-            _ctx: &'a RequestContext,
-            _oid: &'a Oid,
-            _value: &'a Value,
-        ) -> BoxFuture<'a, SetCommitResult> {
-            Box::pin(async { Ok(()) })
-        }
-
-        fn undo<'a>(
-            &'a mut self,
-            _ctx: &'a RequestContext,
-            _oid: &'a Oid,
-            _value: &'a Value,
-        ) -> BoxFuture<'a, SetUndoResult> {
-            Box::pin(async { Ok(()) })
+    impl SetHandler for PublicWriter {
+        fn set<'a>(&'a self, request: SetRequest<'a>) -> BoxFuture<'a, SetResult> {
+            Box::pin(async move {
+                let binding = request.bindings().next().unwrap();
+                Err(binding.reject(SetValidationError::NotWritable))
+            })
         }
     }
 
-    let prepared: SetTestResult = Ok(Box::new(PublicPreparedSet));
-    assert!(prepared.is_ok());
-
-    fn expected_test_status(failure: SetTestError) -> async_snmp::ErrorStatus {
-        match failure {
-            SetTestError::GeneralFailure => async_snmp::ErrorStatus::GenErr,
-            SetTestError::NoAccess => async_snmp::ErrorStatus::NoAccess,
-            SetTestError::NotWritable => async_snmp::ErrorStatus::NotWritable,
-            SetTestError::WrongType => async_snmp::ErrorStatus::WrongType,
-            SetTestError::WrongLength => async_snmp::ErrorStatus::WrongLength,
-            SetTestError::WrongEncoding => async_snmp::ErrorStatus::WrongEncoding,
-            SetTestError::WrongValue => async_snmp::ErrorStatus::WrongValue,
-            SetTestError::NoCreation => async_snmp::ErrorStatus::NoCreation,
-            SetTestError::InconsistentValue => async_snmp::ErrorStatus::InconsistentValue,
-            SetTestError::ResourceUnavailable => async_snmp::ErrorStatus::ResourceUnavailable,
-            SetTestError::InconsistentName => async_snmp::ErrorStatus::InconsistentName,
-        }
-    }
-
-    for failure in [
-        SetTestError::GeneralFailure,
-        SetTestError::NoAccess,
-        SetTestError::NotWritable,
-        SetTestError::WrongType,
-        SetTestError::WrongLength,
-        SetTestError::WrongEncoding,
-        SetTestError::WrongValue,
-        SetTestError::NoCreation,
-        SetTestError::InconsistentValue,
-        SetTestError::ResourceUnavailable,
-        SetTestError::InconsistentName,
-    ] {
-        assert_eq!(failure.to_error_status(), expected_test_status(failure));
-    }
-    assert_eq!(
-        SetCommitError::Failed.to_error_status(),
-        async_snmp::ErrorStatus::CommitFailed
+    let writer: std::sync::Arc<dyn SetHandler> = std::sync::Arc::new(PublicWriter);
+    let _agent = async_snmp::Agent::builder().set_handler(writer.clone());
+    let _command = async_snmp::CommandProcessor::builder().set_handler(writer);
+    let sentinel = std::io::Error::other("private database error");
+    let failure = SetFailure::RolledBack {
+        index: None,
+        cause: Box::new(sentinel),
+    };
+    assert!(
+        std::error::Error::source(&failure)
+            .unwrap()
+            .is::<std::io::Error>()
     );
-    assert_eq!(
-        SetUndoError::Failed.to_error_status(),
-        async_snmp::ErrorStatus::UndoFailed
-    );
+    assert!(!format!("{failure:?} {failure}").contains("private database error"));
 }
 
 #[test]

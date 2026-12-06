@@ -12,9 +12,9 @@ use async_snmp::v3::UsmSecurityParams;
 use async_snmp::{
     AuthoritativeEngine, BoxFuture, CommandProcessor, CommandProcessorBuilder, Error, GetBulkPdu,
     GetNextResult, GetResult, HandlerResult, LocalEngine, MessageSize, MibHandler, NotificationPdu,
-    Oid, Pdu, PreparedSet, ProcessingInput, ProcessingLimits, ReceiveLimits, ReceivedMessageInfo,
-    ReceivedPacket, RequestContext, RequestPdu, SecurityLevel, SetCommitResult, SetTestResult,
-    SetUndoResult, UsmSecurityContext, UsmUser, UsmUserEntry, Value, VarBind, Version, oid,
+    Oid, Pdu, ProcessingInput, ProcessingLimits, ReceiveLimits, ReceivedMessageInfo,
+    ReceivedPacket, RequestContext, RequestPdu, SecurityLevel, SetHandler, SetRequest, SetResult,
+    SetValidationError, UsmSecurityContext, UsmUser, UsmUserEntry, Value, VarBind, Version, oid,
 };
 use bytes::Bytes;
 use tokio::sync::Semaphore;
@@ -106,8 +106,8 @@ struct State {
     tests: AtomicUsize,
     commits: AtomicUsize,
     finalized: AtomicUsize,
-    freed: AtomicUsize,
-    block_test: AtomicBool,
+    released: AtomicUsize,
+    block_validation: AtomicBool,
     active_commits: AtomicUsize,
     max_commits: AtomicUsize,
     panic_commit: AtomicBool,
@@ -126,8 +126,8 @@ impl Default for State {
             tests: AtomicUsize::new(0),
             commits: AtomicUsize::new(0),
             finalized: AtomicUsize::new(0),
-            freed: AtomicUsize::new(0),
-            block_test: AtomicBool::new(false),
+            released: AtomicUsize::new(0),
+            block_validation: AtomicBool::new(false),
             active_commits: AtomicUsize::new(0),
             max_commits: AtomicUsize::new(0),
             panic_commit: AtomicBool::new(false),
@@ -141,61 +141,6 @@ impl Default for State {
     }
 }
 struct Handler(Arc<State>);
-struct Mutation {
-    state: Arc<State>,
-    value: i32,
-}
-impl PreparedSet for Mutation {
-    fn commit<'a>(
-        &'a mut self,
-        _ctx: &'a RequestContext,
-        _oid: &'a Oid,
-        _value: &'a Value,
-    ) -> BoxFuture<'a, SetCommitResult> {
-        Box::pin(async move {
-            let count = self.state.active_commits.fetch_add(1, Ordering::SeqCst) + 1;
-            self.state.max_commits.fetch_max(count, Ordering::SeqCst);
-            self.state.started.add_permits(1);
-            if self.state.block_commit.load(Ordering::SeqCst) {
-                self.state.release.acquire().await.unwrap().forget();
-            }
-            assert!(
-                !self.state.panic_commit.load(Ordering::SeqCst),
-                "injected commit panic"
-            );
-            self.state.value.store(self.value, Ordering::SeqCst);
-            self.state.commits.fetch_add(1, Ordering::SeqCst);
-            self.state.active_commits.fetch_sub(1, Ordering::SeqCst);
-            Ok(())
-        })
-    }
-    fn undo<'a>(
-        &'a mut self,
-        _ctx: &'a RequestContext,
-        _oid: &'a Oid,
-        _value: &'a Value,
-    ) -> BoxFuture<'a, SetUndoResult> {
-        Box::pin(async { Ok(()) })
-    }
-    fn free<'a>(
-        &'a mut self,
-        _ctx: &'a RequestContext,
-        _oid: &'a Oid,
-        _value: &'a Value,
-    ) -> BoxFuture<'a, ()> {
-        self.state.freed.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async {})
-    }
-    fn finalize<'a>(
-        &'a mut self,
-        _ctx: &'a RequestContext,
-        _oid: &'a Oid,
-        _value: &'a Value,
-    ) -> BoxFuture<'a, ()> {
-        self.state.finalized.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async {})
-    }
-}
 impl MibHandler for Handler {
     fn get<'a>(
         &'a self,
@@ -234,34 +179,58 @@ impl MibHandler for Handler {
             }
         })
     }
-    fn test_set<'a>(
-        &'a self,
-        _ctx: &'a RequestContext,
-        _oid: &'a Oid,
-        value: &'a Value,
-    ) -> BoxFuture<'a, SetTestResult> {
-        self.0.tests.fetch_add(1, Ordering::SeqCst);
-        let value = if let Value::Integer(value) = value {
-            *value
-        } else {
-            0
-        };
+}
+
+impl SetHandler for Handler {
+    fn set<'a>(&'a self, request: SetRequest<'a>) -> BoxFuture<'a, SetResult> {
         Box::pin(async move {
-            if self.0.block_test.load(Ordering::SeqCst) {
+            self.0.tests.fetch_add(1, Ordering::SeqCst);
+            if self.0.block_validation.load(Ordering::SeqCst) {
                 self.0.started.add_permits(1);
                 self.0.release.acquire().await.unwrap().forget();
+                if request.context().is_cancelled() {
+                    self.0.released.fetch_add(1, Ordering::SeqCst);
+                    let binding = request.bindings().next().unwrap();
+                    return Err(binding.reject(SetValidationError::ResourceUnavailable));
+                }
             }
-            Ok(Box::new(Mutation {
-                state: self.0.clone(),
-                value,
-            }) as Box<dyn PreparedSet>)
+
+            let mut next = self.0.value.load(Ordering::SeqCst);
+            for binding in request.bindings() {
+                if binding.oid() != &object() {
+                    return Err(binding.reject(SetValidationError::NotWritable));
+                }
+                let Value::Integer(value) = binding.value() else {
+                    return Err(binding.reject(SetValidationError::WrongType));
+                };
+                next = *value;
+            }
+
+            let count = self.0.active_commits.fetch_add(1, Ordering::SeqCst) + 1;
+            self.0.max_commits.fetch_max(count, Ordering::SeqCst);
+            self.0.started.add_permits(1);
+            if self.0.block_commit.load(Ordering::SeqCst) {
+                self.0.release.acquire().await.unwrap().forget();
+            }
+            assert!(
+                !self.0.panic_commit.load(Ordering::SeqCst),
+                "injected commit panic"
+            );
+            self.0.value.store(next, Ordering::SeqCst);
+            self.0.commits.fetch_add(1, Ordering::SeqCst);
+            self.0.active_commits.fetch_sub(1, Ordering::SeqCst);
+            self.0.finalized.fetch_add(1, Ordering::SeqCst);
+            Ok(())
         })
     }
 }
+
 fn builder(state: Arc<State>) -> CommandProcessorBuilder {
+    let handler = Arc::new(Handler(state));
     CommandProcessor::builder()
         .community("public")
-        .handler(prefix(), Arc::new(Handler(state)))
+        .read_handler(prefix(), handler.clone())
+        .set_handler(handler)
         .allow_all_access()
         .without_builtin_handlers()
 }
@@ -343,7 +312,7 @@ async fn v2c_command_role_ignores_informs_with_read_only_vacm() {
 
     let processor = CommandProcessor::builder()
         .community("public")
-        .handler(prefix(), Arc::new(Handler(Arc::new(State::default()))))
+        .read_handler(prefix(), Arc::new(Handler(Arc::new(State::default()))))
         .vacm(|vacm| {
             vacm.group("public", SecurityModel::V2c, "readers")
                 .access(
@@ -531,7 +500,8 @@ async fn named_context_existence_precedes_vacm_and_set_preflight() {
         .security_context(context)
         .command_context("tenants/known")
         .max_message_size(250)
-        .handler(prefix(), Arc::new(Handler(state.clone())))
+        .read_handler(prefix(), Arc::new(Handler(state.clone())))
+        .set_handler(Arc::new(Handler(state.clone())))
         .vacm(|vacm| {
             vacm.group("user", SecurityModel::Usm, "members")
                 .access(
@@ -1080,9 +1050,9 @@ async fn in_flight_holds_do_not_authorize_departed_endpoint_admission() {
 }
 
 #[tokio::test]
-async fn cancelled_precommit_wait_retains_and_frees_prepared_state() {
+async fn cancelled_writer_retains_validation_cleanup() {
     let state = Arc::new(State::default());
-    state.block_test.store(true, Ordering::SeqCst);
+    state.block_validation.store(true, Ordering::SeqCst);
     let processor = builder(state.clone()).build().unwrap();
     let _registration = processor
         .local_engine()
@@ -1104,7 +1074,7 @@ async fn cancelled_precommit_wait_retains_and_frees_prepared_state() {
     assert_eq!(control.outstanding_mutations(), 1);
     state.release.add_permits(1);
     control.drain_mutations(WAIT).await.unwrap();
-    assert_eq!(state.freed.load(Ordering::SeqCst), 1);
+    assert_eq!(state.released.load(Ordering::SeqCst), 1);
     assert_eq!(state.commits.load(Ordering::SeqCst), 0);
     assert_eq!(state.finalized.load(Ordering::SeqCst), 0);
 }
@@ -1191,4 +1161,685 @@ fn explicit_usm_context_cannot_bypass_engine_or_access_prerequisites() {
             .build()
             .is_err()
     );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransactionMode {
+    Commit,
+    RolledBack,
+    DeferredConstraint,
+    IncompleteRollback,
+    UnattributedIncompleteRollback,
+    InvalidUndoIndex,
+    LostCommitAcknowledgement,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("private backend detail")]
+struct BackendFailure(TransactionMode);
+
+struct TransactionHandler {
+    values: std::sync::Mutex<[i32; 2]>,
+    mode: TransactionMode,
+    calls: AtomicUsize,
+    reads: AtomicUsize,
+    rollback_gate: Option<(Semaphore, Semaphore)>,
+}
+
+impl TransactionHandler {
+    fn new(mode: TransactionMode) -> Self {
+        Self {
+            values: std::sync::Mutex::new([10, 20]),
+            mode,
+            calls: AtomicUsize::new(0),
+            reads: AtomicUsize::new(0),
+            rollback_gate: None,
+        }
+    }
+}
+
+fn object_two() -> Oid {
+    oid!(1, 3, 6, 1, 4, 1, 99999, 2, 0)
+}
+
+fn assignment_slot(oid: &Oid) -> Option<usize> {
+    if oid == &object() {
+        Some(0)
+    } else if oid == &object_two() {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+impl MibHandler for TransactionHandler {
+    fn get<'a>(
+        &'a self,
+        _: &'a RequestContext,
+        oid: &'a Oid,
+    ) -> BoxFuture<'a, HandlerResult<GetResult>> {
+        Box::pin(async move {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            Ok(
+                assignment_slot(oid).map_or(GetResult::NoSuchObject, |slot| {
+                    GetResult::Value(Value::Integer(self.values.lock().unwrap()[slot]))
+                }),
+            )
+        })
+    }
+
+    fn get_next<'a>(
+        &'a self,
+        _: &'a RequestContext,
+        _: &'a Oid,
+    ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
+        Box::pin(async { Ok(GetNextResult::EndOfMibView) })
+    }
+}
+
+impl SetHandler for TransactionHandler {
+    fn set<'a>(&'a self, request: SetRequest<'a>) -> BoxFuture<'a, SetResult> {
+        use async_snmp::SetFailure;
+
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let mut assignments = Vec::new();
+            for binding in request.bindings() {
+                let Some(slot) = assignment_slot(binding.oid()) else {
+                    return Err(binding.reject(SetValidationError::NotWritable));
+                };
+                let Value::Integer(value) = binding.value() else {
+                    return Err(binding.reject(SetValidationError::WrongType));
+                };
+                assignments.push((slot, *value, binding.index()));
+            }
+            let original = *self.values.lock().unwrap();
+            let cause = || Box::new(BackendFailure(self.mode));
+            for &(slot, value, index) in &assignments {
+                if slot == 1
+                    && matches!(
+                        self.mode,
+                        TransactionMode::RolledBack
+                            | TransactionMode::IncompleteRollback
+                            | TransactionMode::UnattributedIncompleteRollback
+                            | TransactionMode::InvalidUndoIndex
+                    )
+                {
+                    if let Some((started, released)) = &self.rollback_gate {
+                        started.add_permits(1);
+                        released.acquire().await.unwrap().forget();
+                    }
+                    if self.mode != TransactionMode::RolledBack {
+                        let undo_index = match self.mode {
+                            TransactionMode::IncompleteRollback => Some(assignments[0].2),
+                            TransactionMode::InvalidUndoIndex => {
+                                Some(async_snmp::ErrorIndex::new(7, 7).unwrap())
+                            }
+                            _ => None,
+                        };
+                        return Err(SetFailure::IncompleteRollback {
+                            index: undo_index,
+                            cause: cause(),
+                        });
+                    }
+                    *self.values.lock().unwrap() = original;
+                    return Err(SetFailure::RolledBack {
+                        index: Some(index),
+                        cause: cause(),
+                    });
+                }
+                self.values.lock().unwrap()[slot] = value;
+            }
+            match self.mode {
+                TransactionMode::DeferredConstraint => {
+                    *self.values.lock().unwrap() = original;
+                    Err(SetFailure::RolledBack {
+                        index: None,
+                        cause: cause(),
+                    })
+                }
+                TransactionMode::LostCommitAcknowledgement => {
+                    Err(SetFailure::CommitOutcomeUnknown { cause: cause() })
+                }
+                _ => Ok(()),
+            }
+        })
+    }
+}
+
+fn transaction_bindings() -> Vec<VarBind> {
+    vec![
+        VarBind::new(object(), Value::Integer(30)),
+        VarBind::new(object_two(), Value::Integer(40)),
+    ]
+}
+
+fn transaction_processor(handler: Arc<TransactionHandler>) -> CommandProcessor {
+    CommandProcessor::builder()
+        .local_engine(local_engine())
+        .security_context(
+            UsmSecurityContext::new([UsmUserEntry::new(UsmUser::new("user"))]).unwrap(),
+        )
+        .community("public")
+        .read_handler(prefix(), handler.clone())
+        .set_handler(handler)
+        .allow_all_access()
+        .build()
+        .unwrap()
+}
+
+fn transaction_input(processor: &CommandProcessor, version: Version, pdu: Pdu) -> ProcessingInput {
+    if version == Version::V3 {
+        let local = processor.local_engine();
+        v3_input_with_scope(&local, "user", local.engine_id(), Bytes::new(), pdu)
+    } else {
+        community(version, pdu, limits())
+    }
+}
+
+#[tokio::test]
+async fn socketless_set_outcomes_keep_backend_cause_and_version_mapping() {
+    use async_snmp::{ErrorStatus, SetFailure, SetOutcome};
+
+    for version in [Version::V1, Version::V2c, Version::V3] {
+        for (mode, status, index, values) in [
+            (
+                TransactionMode::RolledBack,
+                ErrorStatus::CommitFailed,
+                2,
+                [10, 20],
+            ),
+            (
+                TransactionMode::DeferredConstraint,
+                ErrorStatus::CommitFailed,
+                0,
+                [10, 20],
+            ),
+            (
+                TransactionMode::IncompleteRollback,
+                ErrorStatus::UndoFailed,
+                0,
+                [30, 20],
+            ),
+            (
+                TransactionMode::UnattributedIncompleteRollback,
+                ErrorStatus::UndoFailed,
+                0,
+                [30, 20],
+            ),
+        ] {
+            let handler = Arc::new(TransactionHandler::new(mode));
+            let processor = transaction_processor(handler.clone());
+            let _capacity = processor
+                .local_engine()
+                .register_receive_capacity(limits().receive().advertised());
+            let request = RequestPdu::set(version, 12, transaction_bindings())
+                .unwrap()
+                .into_raw();
+            let response = processor
+                .process(transaction_input(&processor, version, request.clone()))
+                .await
+                .unwrap()
+                .unwrap();
+            let Some(SetOutcome::Failed(failure)) = response.set_outcome() else {
+                panic!("expected a structured transaction failure");
+            };
+            let backend = std::error::Error::source(failure)
+                .and_then(|cause| cause.downcast_ref::<BackendFailure>())
+                .unwrap();
+            assert_eq!(backend.0, mode);
+            match (mode, failure) {
+                (
+                    TransactionMode::RolledBack,
+                    SetFailure::RolledBack {
+                        index: Some(index), ..
+                    },
+                ) => assert_eq!(index.get(), 2),
+                (
+                    TransactionMode::DeferredConstraint,
+                    SetFailure::RolledBack { index: None, .. },
+                ) => {}
+                (
+                    TransactionMode::IncompleteRollback,
+                    SetFailure::IncompleteRollback {
+                        index: Some(index), ..
+                    },
+                ) => assert_eq!(index.get(), 1),
+                (
+                    TransactionMode::UnattributedIncompleteRollback,
+                    SetFailure::IncompleteRollback { index: None, .. },
+                ) => {}
+                _ => panic!("unexpected local result {failure:?}"),
+            }
+            assert!(!format!("{response:?} {failure}").contains("private backend detail"));
+            let pdu = if version == Version::V3 {
+                v3_pdu(response.bytes)
+            } else {
+                decoded(response.bytes)
+            };
+            let fields = if version == Version::V1 {
+                let index = if matches!(mode, TransactionMode::IncompleteRollback) {
+                    1
+                } else {
+                    index
+                };
+                (ErrorStatus::GenErr.as_i32(), index)
+            } else {
+                (status.as_i32(), index)
+            };
+            assert_eq!(pdu.error_fields(), Some(fields));
+            assert_eq!(pdu.request_id(), request.request_id());
+            assert_eq!(pdu.varbinds(), request.varbinds());
+            assert_eq!(*handler.values.lock().unwrap(), values);
+        }
+
+        let handler = Arc::new(TransactionHandler::new(
+            TransactionMode::LostCommitAcknowledgement,
+        ));
+        let processor = transaction_processor(handler.clone());
+        let _capacity = processor
+            .local_engine()
+            .register_receive_capacity(limits().receive().advertised());
+        let request = RequestPdu::set(version, 14, transaction_bindings())
+            .unwrap()
+            .into_raw();
+        let error = processor
+            .process(transaction_input(&processor, version, request))
+            .await
+            .unwrap_err();
+        assert!(matches!(&*error, Error::SetFailed {
+            failure: SetFailure::CommitOutcomeUnknown { cause },
+            request_id: 14, ..
+        } if cause.is::<BackendFailure>()));
+        assert!(!format!("{error:?} {error}").contains("private backend detail"));
+        assert_eq!(*handler.values.lock().unwrap(), [30, 40]);
+    }
+}
+
+#[tokio::test]
+async fn two_binding_set_commits_via_both_builders_and_retains_duplicate_positions() {
+    use async_snmp::{Agent, Auth, Client, ErrorStatus, Retry, SetFailure, SetOutcome};
+
+    let handler = Arc::new(TransactionHandler::new(TransactionMode::Commit));
+    let processor = transaction_processor(handler.clone());
+    let _capacity = processor
+        .local_engine()
+        .register_receive_capacity(limits().receive().advertised());
+    let version = Version::V2c;
+    let empty = RequestPdu::set(version, 12, vec![]).unwrap().into_raw();
+    let response = processor
+        .process(transaction_input(&processor, version, empty))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(decoded(response.bytes).error_fields(), Some((0, 0)));
+    assert_eq!(handler.calls.load(Ordering::SeqCst), 0);
+
+    let request = RequestPdu::set(version, 13, transaction_bindings())
+        .unwrap()
+        .into_raw();
+    let response = processor
+        .process(transaction_input(&processor, version, request))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        response.set_outcome(),
+        Some(SetOutcome::Committed)
+    ));
+    assert_eq!(*handler.values.lock().unwrap(), [30, 40]);
+
+    let duplicates = vec![
+        VarBind::new(object(), Value::Integer(70)),
+        VarBind::new(
+            object(),
+            Value::OctetString(Bytes::from_static(b"wrong type")),
+        ),
+    ];
+    let request = RequestPdu::set(version, 14, duplicates.clone())
+        .unwrap()
+        .into_raw();
+    let response = processor
+        .process(transaction_input(&processor, version, request))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(response.set_outcome(), Some(SetOutcome::Failed(
+        SetFailure::Rejected { index, reason: SetValidationError::WrongType },
+    )) if index.get() == 2));
+    let pdu = decoded(response.bytes);
+    assert_eq!(
+        pdu.error_fields(),
+        Some((ErrorStatus::WrongType.as_i32(), 2))
+    );
+    assert_eq!(pdu.varbinds(), duplicates);
+    assert_eq!(*handler.values.lock().unwrap(), [30, 40]);
+
+    let managed_handler = Arc::new(TransactionHandler::new(TransactionMode::Commit));
+    let agent = Agent::builder()
+        .bind("127.0.0.1:0")
+        .community("public")
+        .allow_all_access()
+        .read_handler(prefix(), managed_handler.clone())
+        .set_handler(managed_handler.clone())
+        .spawn()
+        .await
+        .unwrap();
+    let client = Client::builder(
+        agent.bound_addresses()[0].local_addr.to_string(),
+        Auth::v2c("public"),
+    )
+    .request_timeout(WAIT)
+    .retry(Retry::none())
+    .connect()
+    .await
+    .unwrap();
+    let assignments = [
+        (object(), Value::Integer(30)),
+        (object_two(), Value::Integer(40)),
+    ];
+    client.set_many(&assignments).await.unwrap();
+    let values = client.get_many(&[object(), object_two()]).await.unwrap();
+    assert_eq!(
+        values
+            .varbinds
+            .iter()
+            .map(|binding| binding.value.clone())
+            .collect::<Vec<_>>(),
+        [Value::Integer(30), Value::Integer(40)]
+    );
+    let duplicate_assignments = [
+        (object(), Value::Integer(70)),
+        (
+            object(),
+            Value::OctetString(Bytes::from_static(b"wrong type")),
+        ),
+    ];
+    let error = client.set_many(&duplicate_assignments).await.unwrap_err();
+    assert!(matches!(
+        error.exchange_source(),
+        Error::Snmp {
+            status: ErrorStatus::WrongType,
+            index: 2,
+            ..
+        }
+    ));
+    assert_eq!(*managed_handler.values.lock().unwrap(), [30, 40]);
+    assert_eq!(managed_handler.calls.load(Ordering::SeqCst), 2);
+    agent.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn retrieval_and_cancelled_writer_wait_for_rollback_cleanup() {
+    for mode in [
+        TransactionMode::RolledBack,
+        TransactionMode::IncompleteRollback,
+    ] {
+        let handler = Arc::new(TransactionHandler {
+            rollback_gate: Some((Semaphore::new(0), Semaphore::new(0))),
+            ..TransactionHandler::new(mode)
+        });
+        let processor = transaction_processor(handler.clone());
+        let _capacity = processor
+            .local_engine()
+            .register_receive_capacity(limits().receive().advertised());
+        let version = Version::V2c;
+        let write = || {
+            RequestPdu::set(version, 15, transaction_bindings())
+                .unwrap()
+                .into_raw()
+        };
+
+        let active = processor.clone();
+        let input = transaction_input(&active, version, write());
+        let writer = tokio::spawn(async move { active.process(input).await });
+        let (started, released) = handler.rollback_gate.as_ref().unwrap();
+        entered(started).await;
+        assert_eq!(*handler.values.lock().unwrap(), [30, 20]);
+
+        let pending = processor.clone();
+        let input = transaction_input(&pending, version, write());
+        let queued_writer = tokio::spawn(async move { pending.process(input).await });
+        let reader = processor.clone();
+        let input = transaction_input(&reader, version, get(version));
+        let retrieval = tokio::spawn(async move { reader.process(input).await });
+        let control = processor.control();
+        tokio::time::timeout(WAIT, async {
+            while control.outstanding_requests() < 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(handler.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(handler.reads.load(Ordering::SeqCst), 0);
+        queued_writer.abort();
+        queued_writer.await.unwrap_err();
+        released.add_permits(1);
+        tokio::time::timeout(WAIT, writer)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let response = tokio::time::timeout(WAIT, retrieval)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let value = if matches!(mode, TransactionMode::RolledBack) {
+            10
+        } else {
+            30
+        };
+        assert_eq!(
+            decoded(response.bytes).varbinds()[0].value,
+            Value::Integer(value)
+        );
+        control.shutdown(WAIT).await.unwrap();
+        assert_eq!(handler.calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn manager_times_out_when_commit_acknowledgement_is_unknown() {
+    use async_snmp::{Agent, Auth, Client, ErrorKind, Retry};
+
+    let handler = Arc::new(TransactionHandler::new(
+        TransactionMode::LostCommitAcknowledgement,
+    ));
+    let agent = Agent::builder()
+        .bind("127.0.0.1:0")
+        .community("public")
+        .allow_all_access()
+        .read_handler(prefix(), handler.clone())
+        .set_handler(handler.clone())
+        .spawn()
+        .await
+        .unwrap();
+    let client = Client::builder(
+        agent.bound_addresses()[0].local_addr.to_string(),
+        Auth::v2c("public"),
+    )
+    .request_timeout(Duration::from_millis(100))
+    .retry(Retry::none())
+    .connect()
+    .await
+    .unwrap();
+    let error = client
+        .set_many(&[
+            (object(), Value::Integer(30)),
+            (object_two(), Value::Integer(40)),
+        ])
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Timeout);
+    assert_eq!(handler.calls.load(Ordering::SeqCst), 1);
+    let values = client.get_many(&[object(), object_two()]).await.unwrap();
+    assert_eq!(values.varbinds[0].value, Value::Integer(30));
+    assert_eq!(values.varbinds[1].value, Value::Integer(40));
+    agent.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn vacm_denied_second_binding_never_reaches_writer() {
+    use async_snmp::{ErrorStatus, SecurityModel};
+
+    let handler = Arc::new(TransactionHandler::new(TransactionMode::Commit));
+    let processor = CommandProcessor::builder()
+        .community("public")
+        .set_handler(handler.clone())
+        .vacm(|vacm| {
+            vacm.group("public", SecurityModel::V2c, "operators")
+                .access(
+                    "operators",
+                    SecurityModel::V2c,
+                    SecurityLevel::NoAuthNoPriv,
+                    |access| access.write_view("first"),
+                )
+                .view("first", |view| view.include(object()))
+        })
+        .build()
+        .unwrap();
+    let _capacity = processor
+        .local_engine()
+        .register_receive_capacity(limits().receive().advertised());
+    let request = RequestPdu::set(Version::V2c, 17, transaction_bindings())
+        .unwrap()
+        .into_raw();
+    let response = processor
+        .process(transaction_input(&processor, Version::V2c, request))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(response.set_outcome().is_none());
+    assert_eq!(
+        decoded(response.bytes).error_fields(),
+        Some((ErrorStatus::NoAccess.as_i32(), 2))
+    );
+    assert_eq!(handler.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(*handler.values.lock().unwrap(), [10, 20]);
+}
+
+#[tokio::test]
+async fn read_only_set_reports_the_first_bindings_failure() {
+    use async_snmp::{ErrorStatus, SecurityModel};
+
+    for (version, model) in [
+        (Version::V1, SecurityModel::V1),
+        (Version::V2c, SecurityModel::V2c),
+    ] {
+        let processor = CommandProcessor::builder()
+            .community("public")
+            .vacm(|vacm| {
+                vacm.group("public", model, "operators")
+                    .access("operators", model, SecurityLevel::NoAuthNoPriv, |access| {
+                        access.write_view("first")
+                    })
+                    .view("first", |view| view.include(object()))
+            })
+            .build()
+            .unwrap();
+        let _capacity = processor
+            .local_engine()
+            .register_receive_capacity(limits().receive().advertised());
+
+        let allowed_first = transaction_bindings();
+        let mut denied_first = allowed_first.clone();
+        denied_first.reverse();
+        for (bindings, status) in [
+            (allowed_first, ErrorStatus::NotWritable),
+            (denied_first, ErrorStatus::NoAccess),
+        ] {
+            let request = RequestPdu::set(version, 17, bindings.clone())
+                .unwrap()
+                .into_raw();
+            let response = processor
+                .process(community(version, request, limits()))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(response.set_outcome().is_none());
+            let response = decoded(response.bytes);
+            let status = if version == Version::V1 {
+                status.to_v1()
+            } else {
+                status
+            };
+            assert_eq!(response.error_fields(), Some((status.as_i32(), 1)));
+            assert_eq!(response.varbinds(), bindings);
+        }
+    }
+}
+
+#[tokio::test]
+async fn socketless_rejects_undo_index_outside_request_even_when_wire_uses_zero() {
+    use async_snmp::{SetFailure, SetOutcome};
+
+    let handler = Arc::new(TransactionHandler::new(TransactionMode::InvalidUndoIndex));
+    let processor = transaction_processor(handler);
+    let _capacity = processor
+        .local_engine()
+        .register_receive_capacity(limits().receive().advertised());
+    for version in [Version::V2c, Version::V3] {
+        let request = RequestPdu::set(version, 23, transaction_bindings())
+            .unwrap()
+            .into_raw();
+        let error = processor
+            .process(transaction_input(&processor, version, request))
+            .await
+            .unwrap_err();
+        let Error::SetReply(reply) = error.as_ref() else {
+            panic!("{error:?}")
+        };
+        assert!(matches!(
+            reply.outcome(),
+            SetOutcome::Failed(SetFailure::IncompleteRollback { index: Some(index), cause })
+                if index.get() == 7 && cause.is::<BackendFailure>(),
+        ));
+        assert!(matches!(reply.cause(), Error::InvalidMessage(_)));
+    }
+}
+
+#[tokio::test]
+async fn manager_receives_terminal_failure_for_transaction_wide_rollback() {
+    use async_snmp::{Agent, Auth, Client, ErrorStatus, Retry};
+
+    let handler = Arc::new(TransactionHandler::new(TransactionMode::DeferredConstraint));
+    let agent = Agent::builder()
+        .bind("127.0.0.1:0")
+        .community("public")
+        .allow_all_access()
+        .read_handler(prefix(), handler.clone())
+        .set_handler(handler.clone())
+        .spawn()
+        .await
+        .unwrap();
+    for (auth, expected) in [
+        (Auth::v1("public"), ErrorStatus::GenErr),
+        (Auth::v2c("public"), ErrorStatus::CommitFailed),
+    ] {
+        let client = Client::builder(agent.bound_addresses()[0].local_addr.to_string(), auth)
+            .request_timeout(WAIT)
+            .retry(Retry::none())
+            .connect()
+            .await
+            .unwrap();
+        let error = client
+            .set_many(&[
+                (object(), Value::Integer(30)),
+                (object_two(), Value::Integer(40)),
+            ])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error.exchange_source(), Error::Snmp { status, index: 0, oid: None, .. } if *status == expected)
+        );
+        let response = client.get_many(&[object(), object_two()]).await.unwrap();
+        assert_eq!(response.varbinds[0].value, Value::Integer(10));
+        assert_eq!(response.varbinds[1].value, Value::Integer(20));
+    }
+    assert_eq!(handler.calls.load(Ordering::SeqCst), 2);
+    agent.shutdown().await.unwrap();
 }

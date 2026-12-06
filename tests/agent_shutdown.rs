@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_snmp::handler::{
-    BoxFuture, GetNextResult, GetResult, HandlerResult, MibHandler, PreparedSet, RequestContext,
-    SetCommitResult, SetTestResult, SetUndoResult,
+    BoxFuture, GetNextResult, GetResult, HandlerResult, MibHandler, RequestContext, SetHandler,
+    SetRequest, SetResult,
 };
 use async_snmp::{Agent, AgentControl, Auth, Client, Oid, Retry, Value, oid};
 use tokio::sync::Semaphore;
@@ -37,13 +37,14 @@ async fn start_agent(
     JoinHandle<async_snmp::Result<()>>,
     AgentControl,
 ) {
-    start_agent_on(handler, max_concurrent_requests, false).await
+    start_agent_on(handler, max_concurrent_requests, false, None).await
 }
 
 async fn start_agent_on(
     handler: Arc<dyn MibHandler>,
     max_concurrent_requests: Option<usize>,
     tcp: bool,
+    writer: Option<Arc<dyn SetHandler>>,
 ) -> (
     SocketAddr,
     CancellationToken,
@@ -51,7 +52,7 @@ async fn start_agent_on(
     AgentControl,
 ) {
     let cancel = CancellationToken::new();
-    let agent = Agent::builder()
+    let mut builder = Agent::builder()
         .listener(if tcp {
             async_snmp::ListenerSource::tcp("127.0.0.1:0")
         } else {
@@ -59,13 +60,14 @@ async fn start_agent_on(
         })
         .community(b"public")
         .cancellation_token(cancel.clone())
-        .handler(oid!(1, 3, 6, 1, 4, 1, 99999), handler)
+        .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), handler)
         .max_concurrent_requests(max_concurrent_requests.unwrap_or(4096))
         .without_builtin_handlers()
-        .allow_all_access()
-        .prepare()
-        .await
-        .expect("agent should build");
+        .allow_all_access();
+    if let Some(writer) = writer {
+        builder = builder.set_handler(writer);
+    }
+    let agent = builder.prepare().await.expect("agent should build");
     let (agent, runner, _) = agent.into_parts();
     let control = agent.control();
     let addr = agent.bound_addresses()[0].local_addr;
@@ -189,38 +191,14 @@ struct BlockingSetHandler {
     committed: Arc<AtomicBool>,
 }
 
-struct BlockingPreparedSet {
-    commit_started: Arc<Semaphore>,
-    release_commit: Arc<Semaphore>,
-    committed: Arc<AtomicBool>,
-}
-
-impl PreparedSet for BlockingPreparedSet {
-    fn commit<'a>(
-        &'a mut self,
-        _ctx: &'a RequestContext,
-        _oid: &'a Oid,
-        _value: &'a Value,
-    ) -> BoxFuture<'a, SetCommitResult> {
+impl SetHandler for BlockingSetHandler {
+    fn set<'a>(&'a self, _request: SetRequest<'a>) -> BoxFuture<'a, SetResult> {
         self.commit_started.add_permits(1);
         Box::pin(async move {
-            self.release_commit
-                .acquire()
-                .await
-                .expect("release semaphore should remain open")
-                .forget();
+            self.release_commit.acquire().await.unwrap().forget();
             self.committed.store(true, Ordering::SeqCst);
             Ok(())
         })
-    }
-
-    fn undo<'a>(
-        &'a mut self,
-        _ctx: &'a RequestContext,
-        _oid: &'a Oid,
-        _value: &'a Value,
-    ) -> BoxFuture<'a, SetUndoResult> {
-        Box::pin(async { Ok(()) })
     }
 }
 
@@ -240,21 +218,6 @@ impl MibHandler for BlockingSetHandler {
     ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
         Box::pin(async { Ok(GetNextResult::EndOfMibView) })
     }
-
-    fn test_set<'a>(
-        &'a self,
-        _ctx: &'a RequestContext,
-        _oid: &'a Oid,
-        _value: &'a Value,
-    ) -> BoxFuture<'a, SetTestResult> {
-        Box::pin(async move {
-            Ok(Box::new(BlockingPreparedSet {
-                commit_started: self.commit_started.clone(),
-                release_commit: self.release_commit.clone(),
-                committed: self.committed.clone(),
-            }) as Box<dyn PreparedSet>)
-        })
-    }
 }
 
 #[tokio::test]
@@ -267,7 +230,8 @@ async fn cancellation_does_not_abort_set_commit() {
         release_commit: release_commit.clone(),
         committed: committed.clone(),
     });
-    let (addr, cancel, run_task, _control) = start_agent(handler, Some(1)).await;
+    let (addr, cancel, run_task, _control) =
+        start_agent_on(handler.clone(), Some(1), false, Some(handler)).await;
     let client = client(addr).await;
 
     let request_task =
@@ -302,14 +266,11 @@ async fn attached_role_finishes_while_agent_drains_blocked_set() {
         .listener(async_snmp::ListenerSource::tcp("127.0.0.1:0"))
         .community("public")
         .allow_all_access()
-        .handler(
-            oid!(1, 3, 6, 1, 4, 1, 99999),
-            Arc::new(BlockingSetHandler {
-                commit_started: started.clone(),
-                release_commit: release.clone(),
-                committed: committed.clone(),
-            }),
-        )
+        .set_handler(Arc::new(BlockingSetHandler {
+            commit_started: started.clone(),
+            release_commit: release.clone(),
+            committed: committed.clone(),
+        }))
         .notifications(async_snmp::NotificationReceiver::builder())
         .spawn()
         .await
@@ -354,7 +315,8 @@ async fn externally_aborting_run_does_not_abort_set_commit() {
         release_commit: release_commit.clone(),
         committed: committed.clone(),
     });
-    let (addr, _cancel, run_task, control) = start_agent(handler, Some(1)).await;
+    let (addr, _cancel, run_task, control) =
+        start_agent_on(handler.clone(), Some(1), false, Some(handler)).await;
     let client = client(addr).await;
 
     let request_task =
@@ -518,7 +480,8 @@ async fn tcp_shutdown_preserves_admitted_set_response_and_abort_retains_cleanup(
             release_commit: release.clone(),
             committed: committed.clone(),
         });
-        let (addr, cancel, task, control) = start_agent_on(handler, Some(1), true).await;
+        let (addr, cancel, task, control) =
+            start_agent_on(handler.clone(), Some(1), true, Some(handler)).await;
         let client = Client::builder(addr.to_string(), Auth::v2c("public"))
             .retry(Retry::none())
             .request_timeout(TEST_TIMEOUT)
@@ -566,14 +529,11 @@ async fn udp_and_tcp_share_set_coordinator() {
         .community(b"public")
         .allow_all_access()
         .max_concurrent_requests(2)
-        .handler(
-            oid!(1, 3, 6, 1, 4, 1, 99999),
-            Arc::new(BlockingSetHandler {
-                commit_started: started.clone(),
-                release_commit: release.clone(),
-                committed: Arc::new(AtomicBool::new(false)),
-            }),
-        )
+        .set_handler(Arc::new(BlockingSetHandler {
+            commit_started: started.clone(),
+            release_commit: release.clone(),
+            committed: Arc::new(AtomicBool::new(false)),
+        }))
         .spawn()
         .await
         .unwrap();
@@ -619,14 +579,11 @@ async fn final_public_handle_drop_retains_tcp_mutation_until_commit_completes() 
         .listener(async_snmp::ListenerSource::tcp("127.0.0.1:0"))
         .community(b"public")
         .allow_all_access()
-        .handler(
-            oid!(1, 3, 6, 1, 4, 1, 99999),
-            Arc::new(BlockingSetHandler {
-                commit_started: started.clone(),
-                release_commit: release.clone(),
-                committed: committed.clone(),
-            }),
-        )
+        .set_handler(Arc::new(BlockingSetHandler {
+            commit_started: started.clone(),
+            release_commit: release.clone(),
+            committed: committed.clone(),
+        }))
         .prepare()
         .await
         .unwrap()
@@ -656,15 +613,13 @@ async fn final_public_handle_drop_retains_tcp_mutation_until_commit_completes() 
 async fn mutation_drain_reports_retained_commit_panic() {
     let started = Arc::new(Semaphore::new(0));
     let release = Arc::new(Semaphore::new(0));
-    let (addr, cancel, root, control) = start_agent(
-        Arc::new(BlockingSetHandler {
-            commit_started: started.clone(),
-            release_commit: release.clone(),
-            committed: Arc::new(AtomicBool::new(false)),
-        }),
-        Some(1),
-    )
-    .await;
+    let handler = Arc::new(BlockingSetHandler {
+        commit_started: started.clone(),
+        release_commit: release.clone(),
+        committed: Arc::new(AtomicBool::new(false)),
+    });
+    let (addr, cancel, root, control) =
+        start_agent_on(handler.clone(), Some(1), false, Some(handler)).await;
     let client = client(addr).await;
     let request = tokio::spawn(async move { client.set(&test_oid(), Value::Integer(1)).await });
     wait_for(&started).await;

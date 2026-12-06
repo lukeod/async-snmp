@@ -64,7 +64,8 @@ impl LossyAgent {
             .bind("127.0.0.1:0")
             .community(b"public")
             .cancellation_token(cancel.clone())
-            .handler(oid!(1, 3, 6), handler.clone())
+            .read_handler(oid!(1, 3, 6), handler.clone())
+            .set_handler(handler.clone())
             .allow_all_access()
             .spawn()
             .await
@@ -134,7 +135,8 @@ impl SlowAgent {
             .bind("127.0.0.1:0")
             .community(b"public")
             .cancellation_token(cancel.clone())
-            .handler(oid!(1, 3, 6), handler.clone())
+            .read_handler(oid!(1, 3, 6), handler.clone())
+            .set_handler(handler.clone())
             .allow_all_access()
             .spawn()
             .await
@@ -206,7 +208,8 @@ impl PausableAgent {
             .bind("127.0.0.1:0")
             .community(b"public")
             .cancellation_token(cancel.clone())
-            .handler(oid!(1, 3, 6), handler.clone())
+            .read_handler(oid!(1, 3, 6), handler.clone())
+            .set_handler(handler.clone())
             .allow_all_access()
             .spawn()
             .await

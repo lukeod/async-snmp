@@ -4,8 +4,8 @@
 //! for GETNEXT operations.
 
 use async_snmp::handler::{
-    BoxFuture, GetNextResult, GetResult, HandlerResult, MibHandler, PreparedSet, RequestContext,
-    SetCommitResult, SetTestResult, SetUndoResult,
+    BoxFuture, GetNextResult, GetResult, HandlerResult, MibHandler, RequestContext, SetHandler,
+    SetRequest, SetResult, SetValidationError,
 };
 use async_snmp::{Oid, Value, VarBind};
 use std::collections::BTreeMap;
@@ -17,47 +17,6 @@ use std::sync::{Arc, RwLock};
 /// The `BTreeMap` provides correct lexicographic ordering for GETNEXT.
 pub struct TestHandler {
     data: Arc<RwLock<BTreeMap<Oid, Value>>>,
-}
-
-struct PreparedMapSet {
-    data: Arc<RwLock<BTreeMap<Oid, Value>>>,
-    previous: Option<Value>,
-}
-
-impl PreparedSet for PreparedMapSet {
-    fn commit<'a>(
-        &'a mut self,
-        _ctx: &'a RequestContext,
-        oid: &'a Oid,
-        value: &'a Value,
-    ) -> BoxFuture<'a, SetCommitResult> {
-        self.data
-            .write()
-            .unwrap()
-            .insert(oid.clone(), value.clone());
-        Box::pin(async { Ok(()) })
-    }
-
-    fn undo<'a>(
-        &'a mut self,
-        _ctx: &'a RequestContext,
-        oid: &'a Oid,
-        _value: &'a Value,
-    ) -> BoxFuture<'a, SetUndoResult> {
-        let previous = self.previous.take();
-        Box::pin(async move {
-            let mut data = self.data.write().unwrap();
-            match previous {
-                Some(previous) => {
-                    data.insert(oid.clone(), previous);
-                }
-                None => {
-                    data.remove(oid);
-                }
-            }
-            Ok(())
-        })
-    }
 }
 
 impl TestHandler {
@@ -136,18 +95,23 @@ impl MibHandler for TestHandler {
 
         Box::pin(async move { Ok(result) })
     }
+}
 
-    fn test_set<'a>(
-        &'a self,
-        _ctx: &'a RequestContext,
-        oid: &'a Oid,
-        _value: &'a Value,
-    ) -> BoxFuture<'a, SetTestResult> {
-        let prepared = PreparedMapSet {
-            data: self.data.clone(),
-            previous: self.data.read().unwrap().get(oid).cloned(),
-        };
-        Box::pin(async move { Ok(Box::new(prepared) as Box<dyn PreparedSet>) })
+impl SetHandler for TestHandler {
+    fn set<'a>(&'a self, request: SetRequest<'a>) -> BoxFuture<'a, SetResult> {
+        Box::pin(async move {
+            let root = async_snmp::oid!(1, 3, 6);
+            for binding in request.bindings() {
+                if !binding.oid().starts_with(&root) {
+                    return Err(binding.reject(SetValidationError::NotWritable));
+                }
+            }
+            let mut data = self.data.write().unwrap();
+            for binding in request.bindings() {
+                data.insert(binding.oid().clone(), binding.value().clone());
+            }
+            Ok(())
+        })
     }
 }
 

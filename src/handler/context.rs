@@ -195,9 +195,6 @@ pub struct RequestContext {
     /// Level-triggered advisory cancellation for this request.
     cancellation: CancellationToken,
 
-    /// Agent-owned phase record used to protect mutation cleanup.
-    phase: Arc<AtomicU8>,
-
     /// Source address of the request.
     ///
     /// Use this for logging or additional access control beyond VACM.
@@ -309,7 +306,6 @@ impl RequestContext {
             admitted_at: lifecycle.admitted_at,
             deadline: lifecycle.deadline,
             cancellation: lifecycle.cancellation,
-            phase: lifecycle.phase,
             source,
             version,
             security_model,
@@ -371,7 +367,6 @@ impl RequestContext {
             admitted_at: lifecycle.admitted_at,
             deadline: lifecycle.deadline,
             cancellation: lifecycle.cancellation,
-            phase: lifecycle.phase,
             source,
             version: Version::V3,
             security_model: SecurityModel::Usm,
@@ -418,10 +413,8 @@ impl RequestContext {
     ///
     /// The token is cancelled when the request deadline expires or agent
     /// shutdown begins. Cancellation-aware handlers should return normally
-    /// after releasing their own resources. For SET, cancellation is observed
-    /// before commit; once commit begins, undo, free, and finalize callbacks
-    /// remain protected and must run to completion even though this token stays
-    /// cancelled.
+    /// after releasing their resources. An admitted SET callback stays owned
+    /// while it establishes the transaction outcome and completes cleanup.
     #[must_use]
     pub fn cancellation_token(&self) -> CancellationToken {
         self.cancellation.clone()
@@ -435,15 +428,9 @@ impl RequestContext {
 
     /// Wait until request cancellation is signalled.
     ///
-    /// This is advisory. In a protected SET terminal callback it remains
-    /// signalled but does not authorize abandoning rollback or cleanup.
+    /// For an admitted SET callback this is advisory and cleanup must finish.
     pub async fn cancelled(&self) {
         self.cancellation.cancelled().await;
-    }
-
-    pub(crate) fn protect_set(&self) {
-        self.phase
-            .store(RequestTaskPhase::SetProtected as u8, Ordering::Release);
     }
 
     pub(crate) fn set_vacm_access(
@@ -555,8 +542,7 @@ impl RequestContext {
 pub(crate) enum RequestTaskPhase {
     Unclassified,
     Retrieval,
-    SetPreCommit,
-    SetProtected,
+    Set,
     Other,
 }
 
@@ -632,7 +618,7 @@ impl RequestLifecycle {
             PduType::GetRequest | PduType::GetNextRequest | PduType::GetBulkRequest => {
                 RequestTaskPhase::Retrieval
             }
-            PduType::SetRequest => RequestTaskPhase::SetPreCommit,
+            PduType::SetRequest => RequestTaskPhase::Set,
             _ => RequestTaskPhase::Other,
         };
         self.phase.store(phase as u8, Ordering::Release);

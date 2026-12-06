@@ -23,7 +23,7 @@ To upgrade from v0.18, see the [v0.19 migration guide](docs/migrations/0.19.md).
 - Trap and inform sending and receiving
 - UDP, shared UDP, and TCP transports
 - An optional SNMP agent with UDP/TCP listener sets, explicit runners, asynchronous
-  handlers, two-phase SET processing, and View-based Access Control Model (VACM) support
+  handlers, whole-request SET transactions, and View-based Access Control Model (VACM) support
 - Optional MIB parsing, OID resolution, and value formatting through
   [mib-rs](https://github.com/lukeod/mib-rs)
 - Automatic `tooBig` recovery for GET and GETNEXT batches

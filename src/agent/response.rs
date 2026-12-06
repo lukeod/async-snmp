@@ -1,6 +1,6 @@
 //! V3 response building for the SNMP agent.
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::message::MsgGlobalData;
 use crate::pdu::{Pdu, PduDirection};
 use crate::response_finalizer::{
@@ -86,8 +86,12 @@ impl V3Response<'_> {
         request: &Pdu,
         response: Pdu,
         mut reserved_des_salt: Option<DesSaltReservation>,
+        writer_completed: bool,
     ) -> Result<FinalizedResponse> {
         let Some(usm) = self.current_usm()? else {
+            if writer_completed {
+                return Err(Error::AuthoritativeEngineBootsLatched.boxed());
+            }
             return Ok(FinalizedResponse::Dropped);
         };
         if is_get_bulk_response(Version::V3, request, &response) {
@@ -244,7 +248,7 @@ impl AgentProcessor {
             (&context_engine_id, &context_name),
             derived_keys,
         )
-        .finalize(&request, response_pdu, None)
+        .finalize(&request, response_pdu, None, false)
     }
 }
 
@@ -284,7 +288,7 @@ mod tests {
             .bind("127.0.0.1:0")
             .community(b"public")
             .engine_boots(engine_boots)
-            .handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(DummyHandler))
+            .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(DummyHandler))
             .allow_all_access()
             .prepare()
             .await
@@ -443,7 +447,7 @@ mod tests {
                 (&engine_id, &Bytes::new()),
                 Some(&keys),
             )
-            .finalize(&request, candidate, None)
+            .finalize(&request, candidate, None, false)
             .unwrap();
         assert!(
             matches!(result, FinalizedResponse::Alternate(bytes) if bytes.len() <= incoming.msg_max_size.as_usize())
@@ -605,7 +609,7 @@ mod tests {
             .bind("127.0.0.1:0")
             .community(b"public")
             .max_message_size(1400)
-            .handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(DummyHandler))
+            .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(DummyHandler))
             .allow_all_access()
             .prepare()
             .await
@@ -658,7 +662,7 @@ mod tests {
                 (&Bytes::from_static(b"engine"), &Bytes::new()),
                 None,
             )
-            .finalize(&request, dummy_response_pdu(), None)
+            .finalize(&request, dummy_response_pdu(), None, false)
             .unwrap()
             .expect("route response fits");
         assert!(result.len() <= limits.send);
@@ -682,7 +686,7 @@ mod tests {
                 (&Bytes::from_static(b"engine"), &Bytes::new()),
                 None,
             )
-            .finalize(&request, dummy_response_pdu(), None)
+            .finalize(&request, dummy_response_pdu(), None, false)
             .unwrap();
         assert!(matches!(
             result,

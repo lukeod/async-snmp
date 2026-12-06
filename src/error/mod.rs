@@ -443,6 +443,12 @@ pub enum ErrorKind {
     InvalidMessage,
     /// Invalid OID.
     InvalidOid,
+    /// Application SET failure without a wire response.
+    #[cfg(feature = "agent")]
+    SetFailed,
+    /// An authenticated reply cannot use an authoritative engine with latched boots.
+    #[cfg(feature = "agent")]
+    AuthoritativeEngineBootsLatched,
 }
 
 impl ErrorKind {
@@ -469,6 +475,10 @@ impl ErrorKind {
             Self::RandomSource => "random_source",
             Self::InvalidMessage => "invalid_message",
             Self::InvalidOid => "invalid_oid",
+            #[cfg(feature = "agent")]
+            Self::SetFailed => "set_failed",
+            #[cfg(feature = "agent")]
+            Self::AuthoritativeEngineBootsLatched => "authoritative_engine_boots_latched",
         }
     }
 }
@@ -704,6 +714,29 @@ pub enum Error {
     /// Invalid OID format.
     #[error("invalid OID: {0}")]
     InvalidOid(Box<str>),
+
+    /// The application could not establish the outcome of a SET.
+    #[cfg(feature = "agent")]
+    #[error("{failure}")]
+    SetFailed {
+        /// The local SET failure and its backend cause.
+        #[source]
+        failure: crate::SetFailure,
+        /// The original request identifier.
+        request_id: i32,
+        /// The original SNMPv3 message identifier, when applicable.
+        message_id: Option<i32>,
+    },
+
+    /// The agent could not construct a reply after the SET completed.
+    #[cfg(feature = "agent")]
+    #[error(transparent)]
+    SetReply(Box<crate::SetReplyError>),
+
+    /// The authoritative engine reached maximum boots before an authenticated SET reply.
+    #[cfg(feature = "agent")]
+    #[error("authoritative engine boots latched before the authenticated reply")]
+    AuthoritativeEngineBootsLatched,
 }
 
 impl Error {
@@ -735,6 +768,12 @@ impl Error {
             Self::RandomSource { .. } => ErrorKind::RandomSource,
             Self::InvalidMessage(_) => ErrorKind::InvalidMessage,
             Self::InvalidOid(_) => ErrorKind::InvalidOid,
+            #[cfg(feature = "agent")]
+            Self::SetFailed { .. } => ErrorKind::SetFailed,
+            #[cfg(feature = "agent")]
+            Self::SetReply(error) => error.cause().kind(),
+            #[cfg(feature = "agent")]
+            Self::AuthoritativeEngineBootsLatched => ErrorKind::AuthoritativeEngineBootsLatched,
         }
     }
 
@@ -773,6 +812,8 @@ impl Error {
             }
             Self::SharedOperation { source } => source.exchange_source(),
             Self::Exchange { source, .. } => source.exchange_source(),
+            #[cfg(feature = "agent")]
+            Self::SetReply(error) => error.cause().exchange_source(),
             _ => self,
         }
     }

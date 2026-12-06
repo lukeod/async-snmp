@@ -225,7 +225,7 @@ impl Drop for AgentRunCleanup {
 }
 
 /// Owned root runner. Network children abort with it; admitted mutation tasks
-/// stay in the independently retained application registry through commit/undo/free.
+/// stay in the independently retained application registry through completion.
 #[must_use = "drive or drop the agent runner"]
 pub struct AgentRunner {
     processor: AgentProcessor,
@@ -404,7 +404,7 @@ impl AgentRunner {
                     }
                 };
                 match processor.handle_processing_input_with_lifecycle(input, lifecycle).await {
-                    Ok(Some(bytes)) => { let _ = processor.send_response(bytes, &reply).await; },
+                    Ok(Some(response)) => { let _ = processor.send_response(response.bytes, &reply).await; },
                     Ok(None) => {},
                     Err(error) => tracing::debug!(%error, "agent request rejected"),
                 }

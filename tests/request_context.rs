@@ -132,7 +132,7 @@ async fn agent_captures_complete_v1_and_v2c_contexts() {
         .bind("127.0.0.1:0")
         .community(V1_COMMUNITY)
         .community(V2C_COMMUNITY)
-        .handler(oid!(1, 3, 6, 1, 4, 1, 99999), capture.clone())
+        .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), capture.clone())
         .without_builtin_handlers()
         .vacm(|vacm| {
             vacm.group(V1_COMMUNITY, SecurityModel::V1, V1_GROUP)
@@ -235,7 +235,7 @@ async fn agent_captures_complete_v3_contexts_at_every_security_level() {
             .and_then(|user| user.localize(b"context-test-engine".as_slice()))
         })
         .unwrap()
-        .handler(oid!(1, 3, 6, 1, 4, 1, 99999), capture.clone())
+        .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), capture.clone())
         .without_builtin_handlers()
         .vacm(|vacm| {
             let vacm = vacm.group(USERNAME, SecurityModel::Usm, GROUP);

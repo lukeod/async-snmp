@@ -3,8 +3,8 @@
 #![cfg(feature = "agent")]
 
 use async_snmp::handler::{
-    BoxFuture, GetNextResult, GetResult, HandlerResult, MibHandler, PreparedSet, RequestContext,
-    SetCommitResult, SetTestError, SetTestResult, SetUndoResult,
+    BoxFuture, GetNextResult, GetResult, HandlerResult, MibHandler, RequestContext, SetHandler,
+    SetRequest, SetResult, SetValidationError,
 };
 use async_snmp::{
     Agent, AuthoritativeEngine, InformAckOutcome, ListenerSource, NotificationReceiver, Oid,
@@ -120,35 +120,6 @@ fn target(bound: &async_snmp::BoundListener) -> String {
     )
 }
 struct Scalar(Arc<AtomicI32>);
-struct Change {
-    state: Arc<AtomicI32>,
-    value: i32,
-    previous: i32,
-}
-impl PreparedSet for Change {
-    fn commit<'a>(
-        &'a mut self,
-        _: &'a RequestContext,
-        _: &'a Oid,
-        _: &'a Value,
-    ) -> BoxFuture<'a, SetCommitResult> {
-        Box::pin(async move {
-            self.previous = self.state.swap(self.value, Ordering::SeqCst);
-            Ok(())
-        })
-    }
-    fn undo<'a>(
-        &'a mut self,
-        _: &'a RequestContext,
-        _: &'a Oid,
-        _: &'a Value,
-    ) -> BoxFuture<'a, SetUndoResult> {
-        Box::pin(async move {
-            self.state.store(self.previous, Ordering::SeqCst);
-            Ok(())
-        })
-    }
-}
 impl MibHandler for Scalar {
     fn get<'a>(
         &'a self,
@@ -179,36 +150,33 @@ impl MibHandler for Scalar {
             })
         })
     }
-    fn test_set<'a>(
-        &'a self,
-        _: &'a RequestContext,
-        oid: &'a Oid,
-        value: &'a Value,
-    ) -> BoxFuture<'a, SetTestResult> {
+}
+impl SetHandler for Scalar {
+    fn set<'a>(&'a self, request: SetRequest<'a>) -> BoxFuture<'a, SetResult> {
         Box::pin(async move {
-            if oid != &scalar() {
-                return Err(SetTestError::NotWritable);
+            let mut next = self.0.load(Ordering::SeqCst);
+            for binding in request.bindings() {
+                if binding.oid() != &scalar() {
+                    return Err(binding.reject(SetValidationError::NotWritable));
+                }
+                let Value::Integer(value) = binding.value() else {
+                    return Err(binding.reject(SetValidationError::WrongType));
+                };
+                next = *value;
             }
-            let Value::Integer(value) = value else {
-                return Err(SetTestError::WrongType);
-            };
-            Ok(Box::new(Change {
-                state: self.0.clone(),
-                value: *value,
-                previous: 0,
-            }) as Box<dyn PreparedSet>)
+            self.0.store(next, Ordering::SeqCst);
+            Ok(())
         })
     }
 }
 fn command_builder() -> async_snmp::agent::AgentBuilder {
+    let handler = Arc::new(Scalar(Arc::new(AtomicI32::new(42))));
     Agent::builder()
         .community("public")
         .allow_all_access()
         .authoritative_engine(engine())
-        .handler(
-            oid!(1, 3, 6, 1, 4, 1, 99999),
-            Arc::new(Scalar(Arc::new(AtomicI32::new(42)))),
-        )
+        .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), handler.clone())
+        .set_handler(handler)
         .listener(ListenerSource::udp("127.0.0.1:0"))
         .listener(ListenerSource::tcp("127.0.0.1:0"))
 }

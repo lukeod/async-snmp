@@ -2,21 +2,18 @@
 //!
 //! Defines the interface for implementing SNMP agent handlers:
 //!
-//! - [`MibHandler`] - Trait for handling GET, GETNEXT, and SET operations
+//! - [`MibHandler`] - Trait for GET, GETNEXT and GETBULK
 //! - [`RequestContext`] - Information about the incoming request
-//! - [`PreparedSet`], [`SetTestResult`] - Request-owned SET transaction state
+//! - [`SetHandler`], [`SetResult`] - Whole-request SET processing
 //! - [`GetResult`], [`GetNextResult`] - Read operation results
-//! - [`SetTestResult`], [`SetCommitResult`], [`SetUndoResult`] - SET phase results
 //! - [`HandlerError`], [`HandlerResult`] - Processing failures or intentional response suppression
 //! - [`OidTable`] - Helper for implementing GETNEXT with sorted OID storage
 //!
 //! # Overview
 //!
-//! Handlers are registered with an [`Agent`](crate::agent::Agent) using a prefix OID.
-//! GET and SET use the handler with the longest matching prefix. GETNEXT and
-//! GETBULK probe registered handlers to find the lexicographic successor.
-//! Each handler implements the [`MibHandler`] trait to respond to GET, GETNEXT,
-//! and optionally SET operations.
+//! Register readers by OID prefix. GET uses the selected reader.
+//! GETNEXT and GETBULK probe registered readers for the lexicographic successor.
+//! Register one [`SetHandler`] to handle all writable objects in a command processor.
 //!
 //! GET and GETNEXT return [`HandlerResult`], so `?` works on any
 //! [`std::error::Error`] inside a handler. `Ok` carries the protocol answer —
@@ -62,31 +59,13 @@
 //! `GetNextResult::EndOfMibView`, explicitly. `From<Value>` and
 //! `From<VarBind>` provide conversions for unambiguous value results.
 //!
-//! # SET operations and multi-phase protocol
+//! # SET operations
 //!
-//! SET operations follow a multi-phase protocol as defined in RFC 3416, modeled
-//! after net-snmp's RESERVE/ACTION/COMMIT/FREE/UNDO phases:
-//!
-//! 1. **Test Phase**: [`MibHandler::test_set`] is called for ALL varbinds before any
-//!    commits. Each successful test returns a request-owned [`PreparedSet`]. If a
-//!    test fails, [`PreparedSet::free`] cleans earlier successful reservations
-//!    in reverse order; a failing test must not leave resources behind.
-//!
-//! 2. **Commit Phase**: [`PreparedSet::commit`] is called for each varbind in order.
-//!    A failed commit may have partially mutated state, so [`PreparedSet::undo`]
-//!    cleans every attempted binding in reverse order, including the failed
-//!    attempt. Later prepared bindings receive [`PreparedSet::free`] in reverse
-//!    order. Cleanup continues if undo fails.
-//!
-//! 3. **Finalization Phase**: after all commits succeed, [`PreparedSet::finalize`]
-//!    releases rollback data and reservations in reverse order.
-//!
-//! Explicit terminal callbacks perform normal protocol cleanup. Prepared
-//! objects may implement idempotent `Drop` for synchronous reservation/resource
-//! fallback on cancellation or panic, but `Drop` cannot await rollback or
-//! promise transactional atomicity after commit starts.
-//! By default, handlers are read-only (returning [`SetTestError::NotWritable`]).
-//! See [`MibHandler`] documentation for implementation details.
+//! The writer validates all bindings and owns atomic application, rollback and
+//! cleanup. It receives ordered bindings once per admitted nonempty request.
+//! The agent retains the callback through cancellation and encodes a reply
+//! after the writer completes. Agent and socketless builders support the same
+//! writer interface.
 //!
 //! # Using `OidTable` for GETNEXT
 //!
@@ -132,16 +111,18 @@
 mod context;
 mod oid_table;
 mod results;
+mod set;
 mod traits;
 
 pub use context::{RequestContext, SecurityName};
 pub(crate) use context::{RequestLifecycle, RequestTaskPhase};
 pub use oid_table::OidTable;
-pub use results::{
-    GetNextResult, GetResult, HandlerError, HandlerResult, SetCommitError, SetCommitResult,
-    SetTestError, SetTestResult, SetUndoError, SetUndoResult,
+pub use results::{GetNextResult, GetResult, HandlerError, HandlerResult};
+pub use set::{
+    SetBinding, SetFailure, SetHandler, SetOutcome, SetReplyError, SetRequest, SetResult,
+    SetValidationError,
 };
-pub use traits::{BoxFuture, MibHandler, PreparedSet};
+pub use traits::{BoxFuture, MibHandler};
 
 /// Concrete security model used to authenticate an SNMP request (RFC 3411).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

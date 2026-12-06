@@ -6,7 +6,7 @@
 //! # Components
 //!
 //! - Async [`MibHandler`] methods
-//! - Multi-phase SET processing (`test`/`commit`/`undo`/`free`) under RFC 3416
+//! - Application-owned whole-request SET transactions under RFC 3416
 //! - Optional View-based Access Control Model (VACM, RFC 3415)
 //! - Trap and inform delivery through [`Agent::send_trap`] and
 //!   [`Agent::send_inform`]
@@ -17,7 +17,7 @@
 //! agent with `into_parts()` to run its owned runner in an application supervisor,
 //! or use `spawn()` / `spawn_on()` and retain the returned owner. Each listener has
 //! an identified entry in `bound_addresses()`. UDP and TCP listeners share one
-//! engine, USM state, VACM configuration, handler tree and SET coordinator.
+//! engine, USM state, VACM configuration, readers and SET writer.
 //!
 //! For caller-owned I/O, [`CommandProcessor`] provides the same application,
 //! security and SET processing without listeners. `build()` requires no runtime
@@ -147,7 +147,7 @@
 //!     let agent = Agent::builder()
 //!         .bind("0.0.0.0:1161")
 //!         .community(b"public")
-//!         .handler(oid!(1, 3, 6, 1, 2, 1, 1), Arc::new(SystemMibHandler))
+//!         .read_handler(oid!(1, 3, 6, 1, 2, 1, 1), Arc::new(SystemMibHandler))
 //!         .allow_all_access()
 //!         .spawn()
 //!         .await?;
@@ -312,8 +312,7 @@ struct RequestTaskControl {
 impl RequestTaskControl {
     fn is_mutation(&self) -> bool {
         let phase = self.phase.load(Ordering::Acquire);
-        phase == RequestTaskPhase::SetPreCommit as u8
-            || phase == RequestTaskPhase::SetProtected as u8
+        phase == RequestTaskPhase::Set as u8
     }
 
     fn is_retrieval(&self) -> bool {
@@ -536,7 +535,7 @@ impl AgentAuthorization {
 /// let agent = Agent::builder()
 ///     .bind("0.0.0.0:1161")  // Use non-privileged port
 ///     .community(b"public")
-///     .handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(MyHandler))
+///     .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(MyHandler))
 ///     .allow_all_access()
 ///     .spawn()
 ///     .await?;
@@ -558,6 +557,7 @@ pub struct AgentBuilder {
     security_context: Option<crate::UsmSecurityContext>,
     command_contexts: HashSet<Bytes>,
     handlers: Vec<RegisteredHandler>,
+    set_handler: Option<Arc<dyn crate::SetHandler>>,
     local_engine: Option<crate::LocalEngine>,
     authoritative_engine: Option<AuthoritativeEngine>,
     des_salt_state: Option<DesSaltState>,
@@ -613,6 +613,7 @@ struct ValidatedAgentBuilder {
     local_engine: Option<crate::LocalEngine>,
     command_contexts: HashSet<Bytes>,
     handlers: Vec<RegisteredHandler>,
+    set_handler: Option<Arc<dyn crate::SetHandler>>,
     max_message_size: usize,
     decode_config: crate::DecodeConfig,
     concurrency_limit: Arc<Semaphore>,
@@ -771,6 +772,7 @@ impl AgentBuilder {
             security_context: None,
             command_contexts: HashSet::new(),
             handlers: Vec::new(),
+            set_handler: None,
             local_engine: None,
             authoritative_engine: None,
             des_salt_state: None,
@@ -1101,10 +1103,11 @@ impl AgentBuilder {
         self
     }
 
-    /// Register a MIB handler for an OID subtree.
+    /// Register a MIB retrieval handler with an OID prefix.
     ///
-    /// Handlers are matched by longest prefix. When a request comes in,
-    /// the handler with the longest matching prefix is used.
+    /// GET selects the longest registered prefix whose handler claims the OID
+    /// through [`MibHandler::handles`]. GETNEXT and GETBULK ask all readers for
+    /// candidates.
     ///
     /// # Example
     ///
@@ -1135,7 +1138,7 @@ impl AgentBuilder {
     ///     .bind("0.0.0.0:1161")
     ///     .community(b"public")
     ///     // Register handler for system MIB subtree
-    ///     .handler(oid!(1, 3, 6, 1, 2, 1, 1), Arc::new(SystemHandler))
+    ///     .read_handler(oid!(1, 3, 6, 1, 2, 1, 1), Arc::new(SystemHandler))
     ///     .allow_all_access()
     ///     .spawn()
     ///     .await?;
@@ -1143,12 +1146,19 @@ impl AgentBuilder {
     /// # }
     /// ```
     #[must_use]
-    pub fn handler(mut self, prefix: Oid, handler: Arc<dyn MibHandler>) -> Self {
+    pub fn read_handler(mut self, prefix: Oid, handler: Arc<dyn MibHandler>) -> Self {
         self.handlers.push(RegisteredHandler {
             prefix,
             handler,
             builtin: None,
         });
+        self
+    }
+
+    /// Install the application writer for all SET requests. A later call replaces it.
+    /// Without a writer the application is read-only.
+    pub fn set_handler(mut self, handler: Arc<dyn crate::SetHandler>) -> Self {
+        self.set_handler = Some(handler);
         self
     }
 
@@ -1643,6 +1653,7 @@ impl AgentBuilder {
             security_context,
             communities: config.communities,
             handlers: config.handlers,
+            set_handler: config.set_handler,
             command_contexts: config.command_contexts,
             max_message_size: config.max_message_size,
             decode_config: config.decode_config,
@@ -1991,6 +2002,7 @@ impl AgentBuilder {
             security_context: self.security_context,
             local_engine: self.local_engine,
             handlers: self.handlers,
+            set_handler: self.set_handler,
             command_contexts: self.command_contexts,
             max_message_size: self.max_message_size,
             decode_config: self.decode_config,
@@ -2200,10 +2212,11 @@ pub(crate) struct AgentInner {
     pub(crate) security_context: crate::UsmSecurityContext,
     command_contexts: HashSet<Bytes>,
     pub(crate) handlers: Vec<RegisteredHandler>,
+    pub(crate) set_handler: Option<Arc<dyn crate::SetHandler>>,
     enabled_builtins: Box<[BuiltinMib]>,
     pub(crate) state: Arc<AgentState>,
-    /// Serializes complete SET transactions without restricting retrieval.
-    pub(crate) set_coordinator: tokio::sync::Mutex<()>,
+    /// Isolates SET transactions from other SETs and whole retrieval PDUs.
+    command_gate: tokio::sync::RwLock<()>,
     pub(crate) concurrency_limit: Arc<Semaphore>,
     pub(crate) authorization: AgentAuthorization,
     /// Cancellation token for graceful shutdown.
@@ -2676,13 +2689,14 @@ impl AgentProcessor {
     ) -> Result<Option<Bytes>> {
         self.handle_prepared_request_with_lifecycle(data, source, lifecycle, None)
             .await
+            .map(|reply| reply.map(|reply| reply.bytes))
     }
 
     async fn handle_processing_input_with_lifecycle(
         &self,
         input: crate::ProcessingInput,
         lifecycle: RequestLifecycle,
-    ) -> Result<Option<Bytes>> {
+    ) -> Result<Option<request::CommandReply>> {
         let (packet, limits) = input.into_parts();
         let (data, info, prepared) = packet.into_prepared();
         self.handle_prepared_request_with_lifecycle(
@@ -2700,7 +2714,7 @@ impl AgentProcessor {
         source: SocketAddr,
         lifecycle: RequestLifecycle,
         prepared: Option<Box<crate::v3::prepared::PreparedV3>>,
-    ) -> Result<Option<Bytes>> {
+    ) -> Result<Option<request::CommandReply>> {
         let lifecycle = lifecycle.with_phase_notifier(self.inner.task_changed.clone());
         let result = self
             .handle_request_inner(data, source, lifecycle, prepared)
@@ -2734,7 +2748,7 @@ impl AgentProcessor {
         source: SocketAddr,
         lifecycle: RequestLifecycle,
         prepared: Option<Box<crate::v3::prepared::PreparedV3>>,
-    ) -> Result<Option<Bytes>> {
+    ) -> Result<Option<request::CommandReply>> {
         match crate::message::peek_version(data.clone(), source)? {
             Version::V1 => self.handle_v1_with_lifecycle(data, source, lifecycle).await,
             Version::V2c => {
@@ -2760,8 +2774,17 @@ impl AgentProcessor {
         )
     }
 
-    /// Dispatch a request accepted by the command role.
+    /// Dispatch a retrieval PDU accepted by the command role.
     async fn dispatch_request(&self, ctx: &RequestContext, pdu: &Pdu) -> Result<Option<Pdu>> {
+        // Hold read access across all bindings, including parallel GETBULK probes.
+        let _guard = match self.inner.command_gate.try_read() {
+            Ok(guard) => guard,
+            Err(_) => tokio::select! {
+                biased;
+                () = ctx.cancelled() => return Ok(None),
+                guard = self.inner.command_gate.read() => guard,
+            },
+        };
         match pdu.pdu_type() {
             PduType::GetRequest => self.handle_get(ctx, pdu).await,
             PduType::GetNextRequest => self.handle_get_next(ctx, pdu).await,
@@ -2776,7 +2799,6 @@ impl AgentProcessor {
                 }
                 self.handle_get_bulk(ctx, pdu).await
             }
-            PduType::SetRequest => self.handle_set(ctx, pdu).await.map(Some),
             _ => {
                 // Should not happen - filtered earlier
                 pdu.to_error_response(ctx.version(), ErrorStatus::GenErr, 0)
@@ -3277,9 +3299,8 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use crate::handler::{
-        BoxFuture, GetNextResult, GetResult, HandlerError, HandlerResult, MibHandler, PreparedSet,
-        RequestContext, SecurityModel, SetCommitError, SetCommitResult, SetTestError,
-        SetTestResult, SetUndoResult,
+        BoxFuture, GetNextResult, GetResult, HandlerError, HandlerResult, MibHandler,
+        RequestContext, SecurityModel, SetFailure, SetHandler, SetRequest, SetResult,
     };
     use crate::message::SecurityLevel;
     use crate::oid;
@@ -3425,92 +3446,37 @@ mod tests {
         calls: Arc<std::sync::Mutex<Vec<(&'static str, Oid)>>>,
     }
 
-    struct ProtectedSetPrepared {
-        mode: ProtectedSetMode,
-        cleanup_started: Arc<Semaphore>,
-        release_cleanup: Arc<Semaphore>,
-        calls: Arc<std::sync::Mutex<Vec<(&'static str, Oid)>>>,
-    }
-
-    impl PreparedSet for ProtectedSetPrepared {
-        fn commit<'a>(
-            &'a mut self,
-            _ctx: &'a RequestContext,
-            oid: &'a Oid,
-            _value: &'a Value,
-        ) -> BoxFuture<'a, SetCommitResult> {
+    impl SetHandler for ProtectedSetHandler {
+        fn set<'a>(&'a self, request: SetRequest<'a>) -> BoxFuture<'a, SetResult> {
             Box::pin(async move {
-                self.calls.lock().unwrap().push(("commit", oid.clone()));
-                if matches!(self.mode, ProtectedSetMode::Undo) && oid == &protected_set_oid(2) {
-                    Err(SetCommitError::Failed)
+                let bindings: Vec<_> = request.bindings().collect();
+                self.calls.lock().unwrap().extend(
+                    bindings
+                        .iter()
+                        .map(|binding| ("commit", binding.oid().clone())),
+                );
+                let cleanup = match self.mode {
+                    ProtectedSetMode::Undo => "undo",
+                    ProtectedSetMode::Finalize => "finalize",
+                };
+                for binding in bindings.iter().rev() {
+                    self.calls
+                        .lock()
+                        .unwrap()
+                        .push((cleanup, binding.oid().clone()));
+                    if binding.index().get() == 2 {
+                        self.cleanup_started.add_permits(1);
+                        self.release_cleanup.acquire().await.unwrap().forget();
+                    }
+                }
+                if matches!(self.mode, ProtectedSetMode::Undo) {
+                    Err(SetFailure::RolledBack {
+                        index: Some(bindings[1].index()),
+                        cause: Box::new(std::io::Error::other("test assignment failed")),
+                    })
                 } else {
                     Ok(())
                 }
-            })
-        }
-
-        fn undo<'a>(
-            &'a mut self,
-            _ctx: &'a RequestContext,
-            oid: &'a Oid,
-            _value: &'a Value,
-        ) -> BoxFuture<'a, SetUndoResult> {
-            Box::pin(async move {
-                self.calls.lock().unwrap().push(("undo", oid.clone()));
-                if matches!(self.mode, ProtectedSetMode::Undo) && oid == &protected_set_oid(2) {
-                    self.cleanup_started.add_permits(1);
-                    self.release_cleanup.acquire().await.unwrap().forget();
-                }
-                Ok(())
-            })
-        }
-
-        fn finalize<'a>(
-            &'a mut self,
-            _ctx: &'a RequestContext,
-            oid: &'a Oid,
-            _value: &'a Value,
-        ) -> BoxFuture<'a, ()> {
-            Box::pin(async move {
-                self.calls.lock().unwrap().push(("finalize", oid.clone()));
-                if matches!(self.mode, ProtectedSetMode::Finalize) && oid == &protected_set_oid(2) {
-                    self.cleanup_started.add_permits(1);
-                    self.release_cleanup.acquire().await.unwrap().forget();
-                }
-            })
-        }
-    }
-
-    impl MibHandler for ProtectedSetHandler {
-        fn get<'a>(
-            &'a self,
-            _ctx: &'a RequestContext,
-            _oid: &'a Oid,
-        ) -> BoxFuture<'a, HandlerResult<GetResult>> {
-            Box::pin(async { Ok(GetResult::NoSuchObject) })
-        }
-
-        fn get_next<'a>(
-            &'a self,
-            _ctx: &'a RequestContext,
-            _oid: &'a Oid,
-        ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
-            Box::pin(async { Ok(GetNextResult::EndOfMibView) })
-        }
-
-        fn test_set<'a>(
-            &'a self,
-            _ctx: &'a RequestContext,
-            _oid: &'a Oid,
-            _value: &'a Value,
-        ) -> BoxFuture<'a, SetTestResult> {
-            Box::pin(async move {
-                Ok(Box::new(ProtectedSetPrepared {
-                    mode: self.mode,
-                    cleanup_started: self.cleanup_started.clone(),
-                    release_cleanup: self.release_cleanup.clone(),
-                    calls: self.calls.clone(),
-                }) as Box<dyn PreparedSet>)
             })
         }
     }
@@ -3547,15 +3513,12 @@ mod tests {
         let (agent, runner, _) = Agent::builder()
             .bind("127.0.0.1:0")
             .community(b"public")
-            .handler(
-                oid!(1, 3, 6, 1, 4, 1, 99999),
-                Arc::new(ProtectedSetHandler {
-                    mode,
-                    cleanup_started: cleanup_started.clone(),
-                    release_cleanup: release_cleanup.clone(),
-                    calls: calls.clone(),
-                }),
-            )
+            .set_handler(Arc::new(ProtectedSetHandler {
+                mode,
+                cleanup_started: cleanup_started.clone(),
+                release_cleanup: release_cleanup.clone(),
+                calls: calls.clone(),
+            }))
             .without_builtin_handlers()
             .shutdown_policy(AgentShutdownPolicy::AbortCancellationSafeRetrievalsAfter(
                 grace,
@@ -3634,7 +3597,7 @@ mod tests {
         let (agent, runner, _) = Agent::builder()
             .bind("127.0.0.1:0")
             .community(b"public")
-            .handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(TestHandler))
+            .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(TestHandler))
             .without_builtin_handlers()
             .allow_all_access()
             .prepare()
@@ -3730,7 +3693,7 @@ mod tests {
         let (agent, runner, _) = Agent::builder()
             .bind("127.0.0.1:0")
             .community(b"public")
-            .handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(TestHandler))
+            .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(TestHandler))
             .without_builtin_handlers()
             .allow_all_access()
             .prepare()
@@ -3844,7 +3807,7 @@ mod tests {
         let (agent, runner, _) = Agent::builder()
             .bind("127.0.0.1:0")
             .community(b"public")
-            .handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(TestHandler))
+            .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(TestHandler))
             .without_builtin_handlers()
             .max_concurrent_requests(1)
             .response_send_timeout(Duration::from_millis(20))
@@ -3895,7 +3858,7 @@ mod tests {
         let (agent, runner, _) = Agent::builder()
             .bind("127.0.0.1:0")
             .community(b"public")
-            .handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(handler))
+            .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(handler))
             .without_builtin_handlers()
             .allow_all_access()
             .prepare()
@@ -3933,7 +3896,7 @@ mod tests {
         let (agent, runner, _) = Agent::builder()
             .bind("127.0.0.1:0")
             .community(b"public")
-            .handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(handler))
+            .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(handler))
             .without_builtin_handlers()
             .max_concurrent_requests(1)
             .request_deadline(Some(budget))
@@ -3992,7 +3955,7 @@ mod tests {
         let (agent, runner, _) = Agent::builder()
             .bind("127.0.0.1:0")
             .community(b"public")
-            .handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(handler))
+            .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(handler))
             .without_builtin_handlers()
             .allow_all_access()
             .prepare()
@@ -4030,7 +3993,7 @@ mod tests {
         let (agent, runner, _) = Agent::builder()
             .bind("127.0.0.1:0")
             .community(b"public")
-            .handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(handler))
+            .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(handler))
             .without_builtin_handlers()
             .max_concurrent_requests(1)
             .shutdown_policy(AgentShutdownPolicy::AbortCancellationSafeRetrievalsAfter(
@@ -4107,7 +4070,7 @@ mod tests {
         let (agent, runner, _) = Agent::builder()
             .bind("127.0.0.1:0")
             .community(b"public")
-            .handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(handler))
+            .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(handler))
             .without_builtin_handlers()
             .allow_all_access()
             .prepare()
@@ -4144,7 +4107,7 @@ mod tests {
         let (agent, runner, _) = Agent::builder()
             .bind("127.0.0.1:0")
             .community(b"public")
-            .handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(TestHandler))
+            .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(TestHandler))
             .without_builtin_handlers()
             .response_send_timeout(Duration::ZERO)
             .allow_all_access()
@@ -4180,7 +4143,7 @@ mod tests {
         let (agent, runner, _) = Agent::builder()
             .bind("0.0.0.0:0")
             .community(b"public")
-            .handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(TestHandler))
+            .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(TestHandler))
             .without_builtin_handlers()
             .allow_all_access()
             .prepare()
@@ -4279,19 +4242,36 @@ mod tests {
     #[test]
     fn test_agent_builder_handler() {
         let builder =
-            AgentBuilder::new().handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(TestHandler));
+            AgentBuilder::new().read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(TestHandler));
         assert_eq!(builder.handlers.len(), 1);
     }
 
     #[tokio::test]
-    async fn test_mib_handler_default_set() {
-        let handler = TestHandler;
-        let ctx = crate::test_support::request_context(PduType::SetRequest);
-
-        let result = handler
-            .test_set(&ctx, &oid!(1, 3, 6, 1), &Value::Integer(1))
-            .await;
-        assert!(matches!(result, Err(SetTestError::NotWritable)));
+    async fn agent_without_writer_rejects_nonempty_set() {
+        let agent = Agent::builder()
+            .bind("127.0.0.1:0")
+            .community("public")
+            .allow_all_access()
+            .prepare()
+            .await
+            .unwrap()
+            .into_parts()
+            .0;
+        let reply = agent
+            .processor()
+            .handle_request(encoded_set(17), "127.0.0.1:1161".parse().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let pdu = crate::message::CommunityMessage::decode(reply, crate::DecodeConfig::DEFAULT)
+            .unwrap()
+            .value
+            .into_pdu()
+            .unwrap();
+        assert_eq!(
+            pdu.error_fields(),
+            Some((ErrorStatus::NotWritable.as_i32(), 1))
+        );
     }
 
     #[test]
@@ -4508,7 +4488,7 @@ mod tests {
                 .community(b"public")
                 .without_builtin_handlers();
             for (prefix, handler) in registrations {
-                builder = builder.handler(prefix, handler);
+                builder = builder.read_handler(prefix, handler);
             }
             let (agent, _runner, _) = builder
                 .allow_all_access()
@@ -4538,7 +4518,7 @@ mod tests {
             .community(b"public")
             .without_builtin_handlers();
         for (id, suffix) in [("first", 3), ("second", 2)] {
-            builder = builder.handler(
+            builder = builder.read_handler(
                 cursor.clone(),
                 Arc::new(serial_probe(
                     id,
@@ -4587,7 +4567,7 @@ mod tests {
                 .bind("127.0.0.1:0")
                 .community(b"public")
                 .without_builtin_handlers()
-                .handler(prefix, Arc::new(FixedNextHandler { candidate }))
+                .read_handler(prefix, Arc::new(FixedNextHandler { candidate }))
                 .allow_all_access()
                 .prepare()
                 .await
@@ -4630,7 +4610,7 @@ mod tests {
             .bind("127.0.0.1:0")
             .community(b"public")
             .without_builtin_handlers()
-            .handler(
+            .read_handler(
                 root.child(2),
                 Arc::new(serial_probe(
                     "custom",
@@ -4692,8 +4672,8 @@ mod tests {
             .bind("127.0.0.1:0")
             .community(b"public")
             .without_builtin_handlers()
-            .handler(prefix.clone(), Arc::new(first))
-            .handler(prefix.clone(), Arc::new(later))
+            .read_handler(prefix.clone(), Arc::new(first))
+            .read_handler(prefix.clone(), Arc::new(later))
             .allow_all_access()
             .prepare()
             .await
@@ -4745,8 +4725,8 @@ mod tests {
             .bind("127.0.0.1:0")
             .community(b"public")
             .without_builtin_handlers()
-            .handler(prefix.clone(), Arc::new(first))
-            .handler(prefix.clone(), Arc::new(later))
+            .read_handler(prefix.clone(), Arc::new(first))
+            .read_handler(prefix.clone(), Arc::new(later))
             .allow_all_access()
             .prepare()
             .await
@@ -4799,8 +4779,8 @@ mod tests {
             .bind("127.0.0.1:0")
             .community(b"public")
             .without_builtin_handlers()
-            .handler(prefix.clone(), Arc::new(first))
-            .handler(prefix.clone(), Arc::new(later))
+            .read_handler(prefix.clone(), Arc::new(first))
+            .read_handler(prefix.clone(), Arc::new(later))
             .allow_all_access()
             .prepare()
             .await
@@ -4837,7 +4817,7 @@ mod tests {
             .community(b"public")
             .without_builtin_handlers();
         for _ in 0..=MAX_CONCURRENT_GETNEXT_PROBES {
-            builder = builder.handler(
+            builder = builder.read_handler(
                 prefix.clone(),
                 Arc::new(SerialProbeHandler {
                     release: Some(release.clone()),
@@ -4892,7 +4872,7 @@ mod tests {
             .bind("127.0.0.1:0")
             .community(b"public")
             .without_builtin_handlers()
-            .handler(
+            .read_handler(
                 prefix.clone(),
                 Arc::new(SerialProbeHandler {
                     release: Some(first_release),
@@ -4900,7 +4880,7 @@ mod tests {
                 }),
             );
         for _ in 1..MAX_CONCURRENT_GETNEXT_PROBES {
-            builder = builder.handler(
+            builder = builder.read_handler(
                 prefix.clone(),
                 Arc::new(serial_probe(
                     "fast",
@@ -4910,7 +4890,7 @@ mod tests {
                 )),
             );
         }
-        builder = builder.handler(
+        builder = builder.read_handler(
             prefix.clone(),
             Arc::new(SerialProbeHandler {
                 release: Some(last_release),
@@ -4951,7 +4931,7 @@ mod tests {
             .bind("127.0.0.1:0")
             .community(b"public")
             .without_builtin_handlers()
-            .handler(
+            .read_handler(
                 prefix.clone(),
                 Arc::new(serial_probe(
                     "first",
@@ -4960,7 +4940,7 @@ mod tests {
                     order.clone(),
                 )),
             )
-            .handler(
+            .read_handler(
                 prefix.clone(),
                 Arc::new(serial_probe(
                     "second",
@@ -5031,7 +5011,7 @@ mod tests {
         AgentBuilder::new()
             .bind("127.0.0.1:0")
             .community(b"public")
-            .handler(
+            .read_handler(
                 oid!(1, 3, 6, 1, 4, 1, 99999),
                 Arc::new(FailingBackendHandler),
             )
@@ -5219,7 +5199,7 @@ mod tests {
             .engine_id(engine_id.to_vec())
             .usm_user("user", Ok)
             .unwrap()
-            .handler(
+            .read_handler(
                 prefix.clone(),
                 Arc::new(OversizedOctetStringHandler {
                     first: first.clone(),
@@ -5345,7 +5325,7 @@ mod tests {
                 .unwrap()
                 .without_builtin_handlers()
                 .allow_all_access()
-                .handler(root.clone(), handler)
+                .read_handler(root.clone(), handler)
                 .prepare()
                 .await
                 .unwrap()
@@ -5445,7 +5425,7 @@ mod tests {
             .allow_all_access()
             .max_concurrent_requests(1)
             .without_builtin_handlers()
-            .handler(root.clone(), Arc::new(CountingDropHandler(calls.clone())))
+            .read_handler(root.clone(), Arc::new(CountingDropHandler(calls.clone())))
             .prepare()
             .await
             .unwrap()
@@ -5554,7 +5534,7 @@ mod tests {
             .bind("127.0.0.1:0")
             .community(b"public")
             .without_builtin_handlers()
-            .handler(root.clone(), Arc::new(CountingDropHandler(calls.clone())))
+            .read_handler(root.clone(), Arc::new(CountingDropHandler(calls.clone())))
             .vacm(|v| {
                 v.group("public", SecurityModel::V2c, "readers")
                     .access(
@@ -5624,8 +5604,8 @@ mod tests {
                 .community(b"public")
                 .without_builtin_handlers()
                 .allow_all_access()
-                .handler(root.clone(), Arc::new(FiveOidHandler))
-                .handler(drop_prefix, Arc::new(CountingDropHandler(calls.clone())))
+                .read_handler(root.clone(), Arc::new(FiveOidHandler))
+                .read_handler(drop_prefix, Arc::new(CountingDropHandler(calls.clone())))
                 .prepare()
                 .await
                 .unwrap()
@@ -5713,7 +5693,7 @@ mod tests {
                 .and_then(|user| user.localize(b"handler-drop-engine".as_slice()))
             })
             .unwrap()
-            .handler(root.clone(), Arc::new(CountingDropHandler(calls.clone())))
+            .read_handler(root.clone(), Arc::new(CountingDropHandler(calls.clone())))
             .prepare()
             .await
             .unwrap()
@@ -5847,7 +5827,7 @@ mod tests {
         Agent::builder()
             .bind("127.0.0.1:0")
             .community(b"public")
-            .handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(FiveOidHandler))
+            .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(FiveOidHandler))
             .vacm(|v| {
                 v.group("public", SecurityModel::V2c, "readers")
                     .access(
@@ -6008,7 +5988,7 @@ mod tests {
         let (agent, _runner, _) = Agent::builder()
             .bind("127.0.0.1:0")
             .community(b"public")
-            .handler(
+            .read_handler(
                 oid!(1, 3, 6, 1, 4, 1, 99999),
                 Arc::new(CountingRangeHandler {
                     calls: calls.clone(),
@@ -6101,7 +6081,7 @@ mod tests {
         let agent = Agent::builder()
             .bind("127.0.0.1:0")
             .community(b"public")
-            .handler(
+            .read_handler(
                 oid!(1, 3, 6, 1, 4, 1, 99999),
                 Arc::new(Counter64RangeHandler {
                     calls: calls.clone(),
@@ -6215,7 +6195,7 @@ mod tests {
         Agent::builder()
             .bind("127.0.0.1:0")
             .community(b"public")
-            .handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(ThreeOidHandler))
+            .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(ThreeOidHandler))
             .vacm(|v| {
                 v.group("public", SecurityModel::V2c, "readers")
                     .access(
@@ -6317,7 +6297,7 @@ mod tests {
         let (agent, _runner, _) = Agent::builder()
             .bind("127.0.0.1:0")
             .community(b"public")
-            .handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(TestHandler))
+            .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(TestHandler))
             .allow_all_access()
             .prepare()
             .await
@@ -6362,7 +6342,7 @@ mod tests {
         let (agent, _runner, _) = Agent::builder()
             .bind("127.0.0.1:0")
             .community(b"public")
-            .handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(TestHandler))
+            .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(TestHandler))
             .allow_all_access()
             .prepare()
             .await
@@ -6442,7 +6422,7 @@ mod tests {
         Agent::builder()
             .bind("127.0.0.1:0")
             .community(b"public")
-            .handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(Counter64Handler))
+            .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(Counter64Handler))
             .allow_all_access()
             .prepare()
             .await
@@ -6522,7 +6502,7 @@ mod tests {
             .bind("127.0.0.1:0")
             .community(b"public")
             .max_message_size(65507) // agent allows large responses
-            .handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(FiveOidHandler))
+            .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(FiveOidHandler))
             .allow_all_access()
             .prepare()
             .await
@@ -6706,7 +6686,7 @@ mod tests {
             .community(b"public")
             .max_message_size(limit)
             .engine_id(vec![0x11u8; 17])
-            .handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(FiveOidHandler))
+            .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(FiveOidHandler))
             .allow_all_access()
             .prepare()
             .await
@@ -6828,7 +6808,7 @@ mod tests {
             .bind("127.0.0.1:0")
             .community(b"public")
             .max_message_size(65507)
-            .handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(MixedSizeHandler))
+            .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(MixedSizeHandler))
             .without_builtin_handlers()
             .allow_all_access()
             .prepare()
@@ -6907,7 +6887,7 @@ mod tests {
             .bind("127.0.0.1:0")
             .community(b"public")
             .max_message_size(65507)
-            .handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(MixedSizeHandler))
+            .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(MixedSizeHandler))
             .without_builtin_handlers()
             .allow_all_access()
             .prepare()
@@ -6957,7 +6937,7 @@ mod tests {
             .bind("127.0.0.1:0")
             .community(b"public")
             .max_message_size(65507)
-            .handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(MixedSizeHandler))
+            .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(MixedSizeHandler))
             .without_builtin_handlers()
             .allow_all_access()
             .prepare()
@@ -7012,7 +6992,7 @@ mod tests {
             .bind("127.0.0.1:0")
             .community(b"public")
             .max_message_size(65507)
-            .handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(FiveOidHandler))
+            .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(FiveOidHandler))
             .without_builtin_handlers()
             .allow_all_access()
             .prepare()
@@ -7256,7 +7236,7 @@ mod tests {
             .usm_user("user", Ok)
             .unwrap()
             .authoritative_engine(engine.clone())
-            .handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(TestHandler))
+            .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(TestHandler))
             .without_builtin_handlers()
             .allow_all_access()
             .prepare()
@@ -8505,7 +8485,7 @@ mod tests {
             let (agent, _runner, _) = Agent::builder()
                 .bind("127.0.0.1:0")
                 .community("public")
-                .handler(
+                .read_handler(
                     custom_oid.clone(),
                     Arc::new(CountingDropHandler(calls.clone())),
                 )
@@ -8677,7 +8657,7 @@ mod tests {
             .bind("127.0.0.1:0")
             .community(b"public")
             .max_message_size(80)
-            .handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(FiveOidHandler))
+            .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(FiveOidHandler))
             .without_builtin_handlers()
             .allow_all_access()
             .prepare()
@@ -8756,7 +8736,7 @@ mod tests {
             .bind("127.0.0.1:0")
             .community(b"public")
             .max_message_size(150)
-            .handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(FiveOidHandler))
+            .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(FiveOidHandler))
             .without_builtin_handlers()
             .allow_all_access()
             .prepare()

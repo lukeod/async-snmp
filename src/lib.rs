@@ -50,7 +50,7 @@
 //! - GET, GETNEXT, GETBULK, SET, WALK, and BULKWALK operations
 //! - Trap and inform sending and receiving through [`notification`]
 //! - Per-client UDP, shared UDP, and TCP transports
-//! - An SNMP agent with async handlers, two-phase SET processing, VACM, and
+//! - An SNMP agent with async readers, whole-request SET processing, VACM, and
 //!   built-in engine/USM/MPD objects when the `agent` feature is enabled
 //! - Automatic `tooBig` recovery for GET and GETNEXT batches
 //!
@@ -677,8 +677,8 @@ pub use error::{
 #[cfg(feature = "agent")]
 pub use handler::{
     BoxFuture, GetNextResult, GetResult, HandlerError, HandlerResult, MibHandler, OidTable,
-    PreparedSet, RequestContext, SecurityModel, SecurityName, SetCommitError, SetCommitResult,
-    SetTestError, SetTestResult, SetUndoError, SetUndoResult,
+    RequestContext, SecurityModel, SecurityName, SetBinding, SetFailure, SetHandler, SetOutcome,
+    SetReplyError, SetRequest, SetResult, SetValidationError,
 };
 pub use message::SecurityLevel;
 pub use message_size::{

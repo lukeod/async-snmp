@@ -111,7 +111,7 @@ fn transport_pipeline(criterion: &mut Criterion) {
             .bind("127.0.0.1:0")
             .community(b"public")
             .allow_all_access()
-            .handler(prefix.clone(), Arc::new(ValueHandler(vec![42; 32].into())))
+            .read_handler(prefix.clone(), Arc::new(ValueHandler(vec![42; 32].into())))
             .spawn()
             .await
             .unwrap();
@@ -132,7 +132,7 @@ fn transport_pipeline(criterion: &mut Criterion) {
     for privacy in [false, true] {
         let (agent, manager, client) = runtime.block_on(async {
             let agent = secure_builder(b"benchmark-device")
-                .handler(prefix.clone(), Arc::new(ValueHandler(vec![42; 512].into())))
+                .read_handler(prefix.clone(), Arc::new(ValueHandler(vec![42; 512].into())))
                 .spawn()
                 .await
                 .unwrap();
@@ -197,7 +197,7 @@ fn transport_pipeline(criterion: &mut Criterion) {
                 .community(b"public")
                 .max_message_size(65_507)
                 .allow_all_access()
-                .handler(
+                .read_handler(
                     prefix.clone(),
                     Arc::new(ValueHandler(vec![42; value_len].into())),
                 )

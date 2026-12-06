@@ -697,7 +697,14 @@ impl Pdu {
                             "noError, tooBig, undoFailed, and authorizationError Responses require error_index zero",
                         ));
                     }
-                } else if error_index == 0 {
+                } else if error_index == 0
+                    && (self.varbinds.is_empty()
+                        || !matches!(
+                            (version, ErrorStatus::from_i32(error_status)),
+                            (Version::V1, ErrorStatus::GenErr)
+                                | (Version::V2c | Version::V3, ErrorStatus::CommitFailed)
+                        ))
+                {
                     return Err(invalid_outbound(
                         "this Response error_status requires a nonzero error_index",
                     ));
@@ -1343,7 +1350,9 @@ impl ResponsePdu {
     /// Construct a validated Response PDU.
     ///
     /// `error_index` must be `None` for noError, tooBig, undoFailed, and
-    /// authorizationError. All other errors require a checked one-based index.
+    /// authorizationError. For a transaction-wide SET rollback, v1 genErr and
+    /// v2c/v3 commitFailed may use `None` with the echoed request bindings.
+    /// Other errors require a checked one-based index.
     pub fn new(
         version: Version,
         request_id: i32,
@@ -1351,43 +1360,13 @@ impl ResponsePdu {
         error_index: Option<ErrorIndex>,
         varbinds: Vec<VarBind>,
     ) -> Result<Self> {
-        let status_value = status.as_i32();
-        if version == Version::V1 && status_value > ErrorStatus::GenErr.as_i32() {
-            return Err(invalid_outbound(
-                "error status is not valid in an SNMPv1 response",
-            ));
-        }
-        let requires_no_index = matches!(
-            status,
-            OutboundErrorStatus::NoError
-                | OutboundErrorStatus::TooBig
-                | OutboundErrorStatus::UndoFailed
-                | OutboundErrorStatus::AuthorizationError
-        );
-        if requires_no_index != error_index.is_none() {
-            return Err(invalid_outbound(
-                "error status and error_index combination is invalid",
-            ));
-        }
-        if let Some(index) = error_index
-            && usize::try_from(index.get()).map_or(true, |index| index > varbinds.len())
-        {
-            return Err(invalid_outbound(
-                "error_index does not identify a variable binding",
-            ));
-        }
-        if version != Version::V1 && status == OutboundErrorStatus::TooBig && !varbinds.is_empty() {
-            return Err(invalid_outbound(
-                "SNMPv2c and SNMPv3 tooBig responses require an empty variable-binding list",
-            ));
-        }
         validate_no_receive_only_values(version, &varbinds)?;
         let wire_error_index = match error_index {
             Some(index) => i32::try_from(index.get())
                 .map_err(|_| invalid_outbound("error_index exceeds i32::MAX"))?,
             None => 0,
         };
-        let pdu = Pdu::response(request_id, status_value, wire_error_index, varbinds);
+        let pdu = Pdu::response(request_id, status.as_i32(), wire_error_index, varbinds);
         pdu.validate_outbound(version, PduDirection::Response)?;
         Ok(Self { version, pdu })
     }
@@ -3459,6 +3438,28 @@ mod tests {
                 .encode_for(&mut EncodeBuf::new(), Version::V1, PduDirection::Response,)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn outbound_transaction_wide_set_errors_require_version_specific_status_and_bindings() {
+        let binding = VarBind::new(oid!(1, 3, 6, 1, 4, 1, 99999, 1, 0), Value::Integer(10));
+        for version in [Version::V1, Version::V2c, Version::V3] {
+            for (status, eligible) in [
+                (OutboundErrorStatus::GenErr, version == Version::V1),
+                (OutboundErrorStatus::CommitFailed, version != Version::V1),
+            ] {
+                for bindings in [vec![], vec![binding.clone()]] {
+                    let accepted = eligible && !bindings.is_empty();
+                    let checked = ResponsePdu::new(version, 1, status, None, bindings.clone());
+                    let raw = ResponsePdu::try_from_raw(
+                        version,
+                        Pdu::response(1, status.as_i32(), 0, bindings),
+                    );
+                    assert_eq!(checked.is_ok(), accepted);
+                    assert_eq!(raw.is_ok(), accepted);
+                }
+            }
+        }
     }
 
     #[test]

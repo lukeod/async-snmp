@@ -188,7 +188,7 @@ async fn tcp_budget_reserves_space_for_a_maximum_sized_reply() {
             .allow_all_access()
             .buffered_bytes(2048)
             .max_message_size(1024)
-            .handler(
+            .read_handler(
                 oid!(1, 3, 6, 1, 4, 1, 99999),
                 Arc::new(BytesHandler(Value::OctetString(vec![42; 960].into()))),
             )
@@ -350,7 +350,7 @@ async fn tcp_can_reply_above_udp_limit_and_reports_its_capacity() {
         .listener(ListenerSource::Tcp(
             TcpListenerSource::bind("127.0.0.1:0").session_options(options),
         ))
-        .handler(
+        .read_handler(
             oid!(1, 3, 6, 1, 4, 1, 99999),
             Arc::new(BytesHandler(Value::Opaque(vec![42; 90_000].into()))),
         )

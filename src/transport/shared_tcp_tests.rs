@@ -1263,7 +1263,7 @@ async fn commands_and_notifications_share_tcp_session_admission() {
         .client_exchanges(true)
         .listener(ListenerSource::Tcp(source))
         .notifications(NotificationReceiver::builder().community("public"))
-        .handler(
+        .read_handler(
             prefix.clone(),
             Arc::new(GateHandler(gate.clone(), entered.clone())),
         )
@@ -1306,7 +1306,7 @@ async fn closing_command_role_resumes_paused_session_notifications() {
         .client_exchanges(false)
         .max_concurrent_requests(1)
         .listener(ListenerSource::tcp("127.0.0.1:0"))
-        .handler(
+        .read_handler(
             oid!(1, 3, 6, 1, 4, 1, 99999),
             Arc::new(GateHandler(gate.clone(), entered.clone())),
         )

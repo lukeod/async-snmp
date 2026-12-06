@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Register retrieval handlers with `read_handler(prefix, handler)` and one
+  whole-request writer with `set_handler(handler)` on either command builder.
+  Implement `SetHandler` to validate ordered bindings and own the transaction
+  through commit, rollback and cleanup. The former per-binding SET API is removed.
+- SET completion precedes reply construction. Retrievals may wait for the
+  writer to finish. A write survives a subsequent reply failure, and
+  socketless processing reports the outcome and original construction error.
+  SNMPv1 also checks that the largest indexed SET reply can fit before invoking
+  the writer. The SNMPv1 `tooBig` response retains the request bindings.
+- A confirmed SET rollback without an attributable binding returns
+  `commitFailed` in SNMPv2c/v3 or `genErr` in SNMPv1 with error-index 0.
+  Incomplete rollback uses `undoFailed` with error-index 0 in SNMPv2c/v3
+  or `genErr` in SNMPv1, with error-index 0 if the failed binding is unknown.
+  An unknown commit outcome suppresses the wire reply and exposes the backend
+  cause locally. Managers can retry after a timeout and submit the write again.
+
 - Authenticated USM users on managed agents and notification receivers require
   final keys bound to the authoritative engine ID. Provision them off-device
   from passwords or master keys and deploy only the final keys. Restarts reuse

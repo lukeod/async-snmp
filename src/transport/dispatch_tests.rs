@@ -981,7 +981,7 @@ async fn command_only_proxy_uses_listener_endpoint_for_upstream_request() {
         .community(b"public")
         .allow_all_access()
         .client_exchanges(true)
-        .handler(oid!(1, 3, 6, 1, 4, 1, 99999), proxy.clone())
+        .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), proxy.clone())
         .prepare()
         .await
         .unwrap();

@@ -5,12 +5,12 @@ use std::net::SocketAddr;
 
 #[cfg(test)]
 use crate::Value;
-use crate::error::Result;
-use crate::handler::{RequestContext, RequestLifecycle};
+use crate::error::{Error, Result};
+use crate::handler::{RequestContext, RequestLifecycle, SetOutcome};
 use crate::message::CommunityMessage;
-use crate::pdu::PduType;
 #[cfg(test)]
 use crate::pdu::ResponsePdu;
+use crate::pdu::{Pdu, PduType};
 use crate::response_finalizer::{FinalizedResponse, finalize_response, finalize_too_big};
 use crate::v3::process::{
     DispatchFailure, MpdCounters, V3Inbound, V3LocalContext, V3Role, process_prepared_v3_inbound,
@@ -21,6 +21,40 @@ use super::AgentProcessor;
 #[cfg(test)]
 use super::RESPONSE_OVERHEAD;
 use super::response::V3SetPreflight;
+use super::set_handler::{CommandResult, set_reply_error};
+
+pub(super) struct CommandReply {
+    pub(super) bytes: Bytes,
+    pub(super) set_outcome: Option<SetOutcome>,
+}
+
+impl CommandReply {
+    fn plain(bytes: Bytes) -> Self {
+        Self {
+            bytes,
+            set_outcome: None,
+        }
+    }
+
+    fn finish(
+        encoded: Result<FinalizedResponse>,
+        set_outcome: Option<SetOutcome>,
+        request_id: i32,
+        message_id: Option<i32>,
+    ) -> Result<Option<Self>> {
+        match (encoded.map(FinalizedResponse::into_bytes), set_outcome) {
+            (Ok(Some(bytes)), set_outcome) => Ok(Some(Self { bytes, set_outcome })),
+            (Ok(None), None) => Ok(None),
+            (Err(cause), None) => Err(cause),
+            (encoded, Some(outcome)) => {
+                let cause = encoded.err().unwrap_or_else(|| {
+                    Error::InvalidMessage("SET reply could not fit after processing".into()).boxed()
+                });
+                Err(set_reply_error(outcome, cause, request_id, message_id))
+            }
+        }
+    }
+}
 
 impl AgentProcessor {
     /// Handle `SNMPv1` request.
@@ -28,6 +62,7 @@ impl AgentProcessor {
     pub(super) async fn handle_v1(&self, data: Bytes, source: SocketAddr) -> Result<Option<Bytes>> {
         self.handle_v1_with_lifecycle(data, source, RequestLifecycle::standalone())
             .await
+            .map(|reply| reply.map(|reply| reply.bytes))
     }
 
     pub(super) async fn handle_v1_with_lifecycle(
@@ -35,7 +70,7 @@ impl AgentProcessor {
         data: Bytes,
         source: SocketAddr,
         lifecycle: RequestLifecycle,
-    ) -> Result<Option<Bytes>> {
+    ) -> Result<Option<CommandReply>> {
         self.handle_community(data, source, CommunityVersion::V1, lifecycle)
             .await
     }
@@ -49,6 +84,7 @@ impl AgentProcessor {
     ) -> Result<Option<Bytes>> {
         self.handle_v2c_with_lifecycle(data, source, RequestLifecycle::standalone())
             .await
+            .map(|reply| reply.map(|reply| reply.bytes))
     }
 
     pub(super) async fn handle_v2c_with_lifecycle(
@@ -56,7 +92,7 @@ impl AgentProcessor {
         data: Bytes,
         source: SocketAddr,
         lifecycle: RequestLifecycle,
-    ) -> Result<Option<Bytes>> {
+    ) -> Result<Option<CommandReply>> {
         self.handle_community(data, source, CommunityVersion::V2c, lifecycle)
             .await
     }
@@ -68,7 +104,7 @@ impl AgentProcessor {
         source: SocketAddr,
         community_version: CommunityVersion,
         lifecycle: RequestLifecycle,
-    ) -> Result<Option<Bytes>> {
+    ) -> Result<Option<CommandReply>> {
         let limits = lifecycle.endpoint_limits;
         let state = &self.inner.state;
         let silent_drops = &state.local_engine.inner.snmp_silent_drops;
@@ -132,17 +168,17 @@ impl AgentProcessor {
 
         let local_limit = state.max_message_size.min(limits.send);
         // RFC 3416 §4.2.5 requires the largest possible echoed response to
-        // fit before any binding is processed. SNMPv1 checks the exact echo.
+        // fit before processing. Apply the same preflight to SNMPv1 so an
+        // indexed application error can also be transmitted.
         if pdu.pdu_type() == PduType::SetRequest {
             use crate::ber::{integer_content_len, tlv_encoded_len};
 
             let success = pdu.to_response(version)?;
-            let preflight = if version == Version::V2c
-                && tlv_encoded_len(
-                    tlv_encoded_len(integer_content_len(version.as_i32()))
-                        + tlv_encoded_len(msg.community().as_bytes().len())
-                        + pdu.max_set_response_pdu_size()?,
-                ) > local_limit
+            let preflight = if tlv_encoded_len(
+                tlv_encoded_len(integer_content_len(version.as_i32()))
+                    + tlv_encoded_len(msg.community().as_bytes().len())
+                    + pdu.max_set_response_pdu_size()?,
+            ) > local_limit
             {
                 finalize_too_big(version, pdu, local_limit, silent_drops, encode)?
             } else {
@@ -158,12 +194,12 @@ impl AgentProcessor {
             };
             match preflight {
                 FinalizedResponse::Candidate(_) => {}
-                finalized => return Ok(finalized.into_bytes()),
+                finalized => return Ok(finalized.into_bytes().map(CommandReply::plain)),
             }
         }
 
-        let response_pdu = if self.resolve_vacm(&mut ctx) {
-            let Some(response) = self.dispatch_request(&ctx, pdu).await? else {
+        let command = if self.resolve_vacm(&mut ctx) {
+            let Some(response) = self.process_command(&ctx, pdu, None).await? else {
                 return Ok(None);
             };
             response
@@ -176,18 +212,22 @@ impl AgentProcessor {
             } else {
                 (crate::error::ErrorStatus::AuthorizationError, 0)
             };
-            pdu.to_error_response(version, status, error_index)?
+            CommandResult::plain(pdu.to_error_response(version, status, error_index)?)
         };
-        let finalized = finalize_response(
-            version,
-            pdu,
-            response_pdu,
-            local_limit,
+        CommandReply::finish(
+            finalize_response(
+                version,
+                pdu,
+                command.pdu,
+                local_limit,
+                None,
+                silent_drops,
+                encode,
+            ),
+            command.set_outcome,
+            pdu.request_id,
             None,
-            silent_drops,
-            encode,
-        )?;
-        Ok(finalized.into_bytes())
+        )
     }
 
     /// Handle `SNMPv3` request.
@@ -209,6 +249,7 @@ impl AgentProcessor {
     ) -> Result<Option<Bytes>> {
         self.handle_prepared_v3_with_lifecycle(data, source, lifecycle, None)
             .await
+            .map(|reply| reply.map(|reply| reply.bytes))
     }
 
     pub(super) async fn handle_prepared_v3_with_lifecycle(
@@ -217,7 +258,7 @@ impl AgentProcessor {
         source: SocketAddr,
         lifecycle: RequestLifecycle,
         prepared: Option<Box<crate::v3::prepared::PreparedV3>>,
-    ) -> Result<Option<Bytes>> {
+    ) -> Result<Option<CommandReply>> {
         let limits = lifecycle.endpoint_limits;
         let state = &self.inner.state;
         let engine = &state.local_engine.inner;
@@ -244,7 +285,7 @@ impl AgentProcessor {
         // Enrolled remote Traps pass USM even when there is no Trap handler.
         let role = V3Role::Receiver(&self.inner.security_context);
         let inbound = match process_prepared_v3_inbound(data, &usm_ctx, &role, prepared)? {
-            V3Inbound::Failed { report, .. } => return Ok(report),
+            V3Inbound::Failed { report, .. } => return Ok(report.map(CommandReply::plain)),
             V3Inbound::RemoteNotInTimeWindow | V3Inbound::Ignored => return Ok(None),
             V3Inbound::Message(inbound) => inbound,
         };
@@ -266,13 +307,15 @@ impl AgentProcessor {
         if !accepts_request_pdu(pdu.pdu_type())
             || (!ctx_engine_id.is_empty() && ctx_engine_id != &engine.engine_id)
         {
-            return DispatchFailure::UnknownPduHandler.report(
-                &state.local_engine,
-                &inbound,
-                limits,
-                state.max_message_size,
-                source,
-            );
+            return DispatchFailure::UnknownPduHandler
+                .report(
+                    &state.local_engine,
+                    &inbound,
+                    limits,
+                    state.max_message_size,
+                    source,
+                )
+                .map(|report| report.map(CommandReply::plain));
         }
         if !scoped_pdu.context_name.is_empty()
             && !self
@@ -280,13 +323,15 @@ impl AgentProcessor {
                 .command_contexts
                 .contains(&scoped_pdu.context_name)
         {
-            return DispatchFailure::UnknownContext.report(
-                &state.local_engine,
-                &inbound,
-                limits,
-                state.max_message_size,
-                source,
-            );
+            return DispatchFailure::UnknownContext
+                .report(
+                    &state.local_engine,
+                    &inbound,
+                    limits,
+                    state.max_message_size,
+                    source,
+                )
+                .map(|report| report.map(CommandReply::plain));
         }
 
         // Build request context
@@ -313,27 +358,51 @@ impl AgentProcessor {
         let reserved_des_salt = if pdu.pdu_type() == PduType::SetRequest {
             match response.preflight_set(pdu)? {
                 V3SetPreflight::Ready(salt) => salt,
-                V3SetPreflight::Rejected(bytes) => return Ok(bytes),
+                V3SetPreflight::Rejected(bytes) => return Ok(bytes.map(CommandReply::plain)),
             }
         } else {
             None
         };
 
-        let response_pdu = if self.resolve_vacm(&mut ctx) {
-            let Some(response) = self.dispatch_request(&ctx, pdu).await? else {
+        let message_id = Some(global_data.msg_id());
+        let command = if self.resolve_vacm(&mut ctx) {
+            let Some(response) = self.process_command(&ctx, pdu, message_id).await? else {
                 return Ok(None);
             };
             response
         } else {
-            pdu.to_error_response(
+            CommandResult::plain(pdu.to_error_response(
                 Version::V3,
                 crate::error::ErrorStatus::AuthorizationError,
                 0,
-            )?
+            )?)
         };
-        response
-            .finalize(pdu, response_pdu, reserved_des_salt)
-            .map(FinalizedResponse::into_bytes)
+        CommandReply::finish(
+            response.finalize(
+                pdu,
+                command.pdu,
+                reserved_des_salt,
+                command.set_outcome.is_some(),
+            ),
+            command.set_outcome,
+            pdu.request_id,
+            message_id,
+        )
+    }
+
+    async fn process_command(
+        &self,
+        ctx: &RequestContext,
+        pdu: &Pdu,
+        message_id: Option<i32>,
+    ) -> Result<Option<CommandResult>> {
+        if pdu.pdu_type() == PduType::SetRequest {
+            self.handle_set(ctx, pdu, message_id).await
+        } else {
+            self.dispatch_request(ctx, pdu)
+                .await
+                .map(|response| response.map(CommandResult::plain))
+        }
     }
 
     /// Populate VACM group and view fields on a request context.
@@ -407,9 +476,8 @@ mod tests {
     use crate::Agent;
     use crate::agent::PreparedAgent;
     use crate::handler::{
-        BoxFuture, GetNextResult, GetResult, HandlerResult, MibHandler, PreparedSet,
-        RequestContext, SecurityModel, SetCommitError, SetCommitResult, SetTestResult,
-        SetUndoResult,
+        BoxFuture, GetNextResult, GetResult, HandlerResult, MibHandler, RequestContext,
+        SecurityModel, SetFailure, SetHandler, SetRequest, SetResult,
     };
     use crate::message::{MsgFlags, MsgGlobalData, ScopedPdu, SecurityLevel, V3Message};
     use crate::oid;
@@ -425,32 +493,10 @@ mod tests {
     struct CallbackCounts {
         get: AtomicU32,
         get_next: AtomicU32,
-        test_set: AtomicU32,
-        commit_set: Arc<AtomicU32>,
+        set_calls: AtomicU32,
+        commit_set: AtomicU32,
+        received_bindings: Mutex<Vec<(u32, VarBind)>>,
         decode_anomalies: Mutex<Vec<Vec<crate::DecodeAnomaly>>>,
-    }
-
-    struct CountCommit(Arc<AtomicU32>);
-
-    impl PreparedSet for CountCommit {
-        fn commit<'a>(
-            &'a mut self,
-            _ctx: &'a RequestContext,
-            _oid: &'a Oid,
-            _value: &'a Value,
-        ) -> BoxFuture<'a, SetCommitResult> {
-            self.0.fetch_add(1, Ordering::Relaxed);
-            Box::pin(async { Ok(()) })
-        }
-
-        fn undo<'a>(
-            &'a mut self,
-            _ctx: &'a RequestContext,
-            _oid: &'a Oid,
-            _value: &'a Value,
-        ) -> BoxFuture<'a, SetUndoResult> {
-            Box::pin(async { Ok(()) })
-        }
     }
 
     impl MibHandler for CallbackCounts {
@@ -480,21 +526,39 @@ mod tests {
                 )))
             })
         }
+    }
 
-        fn test_set<'a>(
-            &'a self,
-            ctx: &'a RequestContext,
-            _oid: &'a Oid,
-            _value: &'a Value,
-        ) -> BoxFuture<'a, SetTestResult> {
-            self.test_set.fetch_add(1, Ordering::Relaxed);
+    impl SetHandler for CallbackCounts {
+        fn set<'a>(&'a self, request: SetRequest<'a>) -> BoxFuture<'a, SetResult> {
+            self.set_calls.fetch_add(1, Ordering::Relaxed);
+            *self.received_bindings.lock().unwrap() = observed_bindings(&request);
             self.decode_anomalies
                 .lock()
                 .unwrap()
-                .push(ctx.decode_anomalies().to_vec());
-            Box::pin(async move {
-                Ok(Box::new(CountCommit(self.commit_set.clone())) as Box<dyn PreparedSet>)
+                .push(request.context().decode_anomalies().to_vec());
+            self.commit_set.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn observed_bindings(request: &SetRequest<'_>) -> Vec<(u32, VarBind)> {
+        request
+            .bindings()
+            .map(|binding| {
+                (
+                    binding.index().get(),
+                    VarBind::new(binding.oid().clone(), binding.value().clone()),
+                )
             })
+            .collect()
+    }
+
+    fn assert_observed_bindings(observed: &Mutex<Vec<(u32, VarBind)>>, expected: &[VarBind]) {
+        let bindings = observed.lock().unwrap();
+        assert_eq!(bindings.len(), expected.len());
+        for (offset, ((index, binding), expected)) in bindings.iter().zip(expected).enumerate() {
+            assert_eq!(*index as usize, offset + 1);
+            assert_eq!(binding, expected);
         }
     }
 
@@ -580,7 +644,8 @@ mod tests {
         Agent::builder()
             .bind("127.0.0.1:0")
             .community(b"public")
-            .handler(oid!(1, 3, 6, 1, 4, 1, 99999), callbacks)
+            .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), callbacks.clone())
+            .set_handler(callbacks)
             .allow_all_access()
             .prepare()
             .await
@@ -595,7 +660,8 @@ mod tests {
             let (strict, _runner, _) = Agent::builder()
                 .bind("127.0.0.1:0")
                 .community(b"public")
-                .handler(oid!(1, 3, 6, 1, 4, 1, 99999), callbacks)
+                .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), callbacks.clone())
+                .set_handler(callbacks)
                 .allow_all_access()
                 .decode_config(crate::DecodeConfig::STRICT)
                 .prepare()
@@ -632,7 +698,8 @@ mod tests {
             let (strict, _runner, _) = Agent::builder()
                 .bind("127.0.0.1:0")
                 .community(b"public")
-                .handler(oid!(1, 3, 6, 1, 4, 1, 99999), strict_callbacks.clone())
+                .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), strict_callbacks.clone())
+                .set_handler(strict_callbacks.clone())
                 .allow_all_access()
                 .decode_config(crate::DecodeConfig::STRICT)
                 .prepare()
@@ -646,7 +713,7 @@ mod tests {
                 Version::V3 => unreachable!(),
             };
             assert!(result.is_err());
-            assert_eq!(strict_callbacks.test_set.load(Ordering::Relaxed), 0);
+            assert_eq!(strict_callbacks.set_calls.load(Ordering::Relaxed), 0);
 
             let mut targeted = crate::DecodeConfig::STRICT;
             targeted.truncate_numeric_values = true;
@@ -654,7 +721,8 @@ mod tests {
             let (agent, _runner, _) = Agent::builder()
                 .bind("127.0.0.1:0")
                 .community(b"public")
-                .handler(oid!(1, 3, 6, 1, 4, 1, 99999), callbacks.clone())
+                .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), callbacks.clone())
+                .set_handler(callbacks.clone())
                 .allow_all_access()
                 .decode_config(targeted)
                 .prepare()
@@ -669,7 +737,7 @@ mod tests {
             }
             .unwrap();
             assert!(response.is_some());
-            assert_eq!(callbacks.test_set.load(Ordering::Relaxed), 1);
+            assert_eq!(callbacks.set_calls.load(Ordering::Relaxed), 1);
             assert_eq!(callbacks.commit_set.load(Ordering::Relaxed), 1);
             assert!(matches!(
                 callbacks.decode_anomalies.lock().unwrap().as_slice(),
@@ -697,7 +765,8 @@ mod tests {
         let builder = Agent::builder()
             .bind("127.0.0.1:0")
             .community(b"public")
-            .handler(oid!(1, 3, 6, 1, 4, 1, 99999), callbacks);
+            .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), callbacks.clone())
+            .set_handler(callbacks);
         let builder = match state {
             MissingVacmState::Group => builder.vacm(|vacm| vacm),
             MissingVacmState::Access => {
@@ -780,7 +849,7 @@ mod tests {
     fn assert_no_callbacks(callbacks: &CallbackCounts) {
         assert_eq!(callbacks.get.load(Ordering::Relaxed), 0);
         assert_eq!(callbacks.get_next.load(Ordering::Relaxed), 0);
-        assert_eq!(callbacks.test_set.load(Ordering::Relaxed), 0);
+        assert_eq!(callbacks.set_calls.load(Ordering::Relaxed), 0);
         assert_eq!(callbacks.commit_set.load(Ordering::Relaxed), 0);
     }
 
@@ -1005,7 +1074,7 @@ mod tests {
             .usm_user("bulkuser", Ok)
             .unwrap()
             .max_message_size(max_message_size)
-            .handler(
+            .read_handler(
                 oid!(1, 3, 6, 1, 4, 1, 99999),
                 Arc::new(CallbackCounts::default()),
             )
@@ -1170,7 +1239,7 @@ mod tests {
             .unwrap()
             .value;
         assert_eq!(decoded.pdu().pdu_type(), PduType::Response);
-        assert_eq!(callbacks.test_set.load(Ordering::Relaxed), 1);
+        assert_eq!(callbacks.set_calls.load(Ordering::Relaxed), 1);
         assert_eq!(callbacks.commit_set.load(Ordering::Relaxed), 1);
         assert_eq!(agent.snmp_in_asn_parse_errs(), 0);
     }
@@ -1352,7 +1421,8 @@ mod tests {
             .engine_id(engine_id.clone())
             .usm_user("noauthuser", Ok)
             .unwrap()
-            .handler(oid!(1, 3, 6, 1, 4, 1, 99999), callbacks.clone())
+            .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), callbacks.clone())
+            .set_handler(callbacks.clone())
             .allow_all_access()
             .prepare()
             .await
@@ -1467,7 +1537,8 @@ mod tests {
                     .and_then(|user| user.localize(engine_id.clone()))
             })
             .unwrap()
-            .handler(oid!(1, 3, 6, 1, 4, 1, 99999), callbacks.clone())
+            .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), callbacks.clone())
+            .set_handler(callbacks.clone())
             .allow_all_access()
             .prepare()
             .await
@@ -1508,7 +1579,8 @@ mod tests {
                     .and_then(|user| user.localize(engine_id.clone()))
             })
             .unwrap()
-            .handler(oid!(1, 3, 6, 1, 4, 1, 99999), callbacks.clone())
+            .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), callbacks.clone())
+            .set_handler(callbacks.clone())
             .vacm(|vacm| {
                 vacm.group("keyed-user", SecurityModel::Usm, "operators")
                     .access(
@@ -1591,7 +1663,8 @@ mod tests {
     struct BoundarySetHandler {
         state: Mutex<Option<Arc<crate::agent::AgentState>>>,
         commits: Arc<AtomicU32>,
-        test_calls: AtomicU32,
+        set_calls: AtomicU32,
+        received_bindings: Mutex<Vec<(u32, VarBind)>>,
         fail_commit: bool,
     }
 
@@ -1615,7 +1688,7 @@ mod tests {
                 .collect(),
         );
 
-        for version in [Version::V2c, Version::V3] {
+        for version in [Version::V1, Version::V2c, Version::V3] {
             let reply_size = |reply| {
                 match version {
                     Version::V2c => CommunityMessage::v2c("public", reply).unwrap().encode(),
@@ -1638,21 +1711,23 @@ mod tests {
                         None,
                         source,
                     ),
-                    Version::V1 => unreachable!(),
+                    Version::V1 => CommunityMessage::v1("public", reply).unwrap().encode(),
                 }
                 .unwrap()
                 .len()
             };
             let success_size = reply_size(set.to_response(version).unwrap());
-            let max_size = reply_size(
-                set.to_error_response(version, ErrorStatus::InconsistentName, 128)
-                    .unwrap(),
-            );
+            let widest_status = if version == Version::V1 {
+                ErrorStatus::GenErr
+            } else {
+                ErrorStatus::InconsistentName
+            };
+            let max_size = reply_size(set.to_error_response(version, widest_status, 128).unwrap());
             assert_eq!(max_size, success_size + 1, "{version:?}");
 
             for (limit, status, calls) in [
                 (success_size, ErrorStatus::TooBig, 0),
-                (max_size, ErrorStatus::NoError, 128),
+                (max_size, ErrorStatus::NoError, 1),
             ] {
                 let callbacks = Arc::new(CallbackCounts::default());
                 let (agent, _runner, _) = Agent::builder()
@@ -1662,7 +1737,8 @@ mod tests {
                     .usm_user(username.clone(), Ok)
                     .unwrap()
                     .max_message_size(limit)
-                    .handler(oid!(1, 3, 6, 1, 4, 1, 99999), callbacks.clone())
+                    .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), callbacks.clone())
+                    .set_handler(callbacks.clone())
                     .without_builtin_handlers()
                     .allow_all_access()
                     .prepare()
@@ -1684,7 +1760,10 @@ mod tests {
                         set.clone(),
                         i32::try_from(limit).unwrap(),
                     ),
-                    Version::V1 => unreachable!(),
+                    Version::V1 => CommunityMessage::v1("public", set.clone())
+                        .unwrap()
+                        .encode()
+                        .unwrap(),
                 };
 
                 let reply = agent
@@ -1704,11 +1783,18 @@ mod tests {
                     Some((status.as_i32(), 0)),
                     "{version:?}"
                 );
-                if status == ErrorStatus::TooBig {
-                    assert!(reply.varbinds.is_empty(), "{version:?}");
-                }
+                let expected = if status == ErrorStatus::TooBig && version != Version::V1 {
+                    &[][..]
+                } else {
+                    &set.varbinds
+                };
+                assert_eq!(reply.varbinds, expected, "{version:?}");
+                assert_observed_bindings(
+                    &callbacks.received_bindings,
+                    if calls == 0 { &[] } else { &set.varbinds },
+                );
                 assert_eq!(
-                    callbacks.test_set.load(Ordering::Relaxed),
+                    callbacks.set_calls.load(Ordering::Relaxed),
                     calls,
                     "{version:?}"
                 );
@@ -1825,7 +1911,8 @@ mod tests {
             let handler = Arc::new(BoundarySetHandler {
                 state: Mutex::new(None),
                 commits: Arc::new(AtomicU32::new(0)),
-                test_calls: AtomicU32::new(0),
+                set_calls: AtomicU32::new(0),
+                received_bindings: Mutex::new(Vec::new()),
                 fail_commit: false,
             });
             let (agent, _runner, _) = Agent::builder()
@@ -1839,7 +1926,7 @@ mod tests {
                 })
                 .unwrap()
                 .max_message_size(local_limit)
-                .handler(oid!(1, 3, 6, 1, 4, 1, 99999), handler.clone())
+                .set_handler(handler.clone())
                 .without_builtin_handlers()
                 .allow_all_access()
                 .prepare()
@@ -1871,13 +1958,13 @@ mod tests {
                 .processor()
                 .handle_request(Bytes::from(request), source)
                 .await;
-            let calls = if expected_status == Some(ErrorStatus::NoError) {
-                128
-            } else {
-                0
-            };
-            assert_eq!(handler.test_calls.load(Ordering::Relaxed), calls);
+            let calls = u32::from(expected_status == Some(ErrorStatus::NoError));
+            assert_eq!(handler.set_calls.load(Ordering::Relaxed), calls);
             assert_eq!(handler.commits.load(Ordering::Relaxed), calls);
+            assert_observed_bindings(
+                &handler.received_bindings,
+                if calls == 0 { &[] } else { &set.varbinds },
+            );
 
             let Some(status) = expected_status else {
                 assert!(matches!(
@@ -1935,77 +2022,26 @@ mod tests {
         }
     }
 
-    struct BoundaryPreparedSet {
-        state: Arc<crate::agent::AgentState>,
-        commits: Arc<AtomicU32>,
-        fail_commit: bool,
-    }
-
-    impl PreparedSet for BoundaryPreparedSet {
-        fn commit<'a>(
-            &'a mut self,
-            _ctx: &'a RequestContext,
-            _oid: &'a Oid,
-            _value: &'a Value,
-        ) -> BoxFuture<'a, SetCommitResult> {
-            self.commits.fetch_add(1, Ordering::Relaxed);
+    impl SetHandler for BoundarySetHandler {
+        fn set<'a>(&'a self, request: SetRequest<'a>) -> BoxFuture<'a, SetResult> {
             Box::pin(async move {
-                self.state.set_authoritative_elapsed_for_test(128);
+                self.set_calls.fetch_add(1, Ordering::Relaxed);
+                *self.received_bindings.lock().unwrap() = observed_bindings(&request);
+                self.commits.fetch_add(1, Ordering::Relaxed);
+                self.state
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .expect("test state installed")
+                    .set_authoritative_elapsed_for_test(128);
                 if self.fail_commit {
-                    Err(SetCommitError::Failed)
+                    Err(SetFailure::RolledBack {
+                        index: request.bindings().next().map(crate::SetBinding::index),
+                        cause: Box::new(std::io::Error::other("test assignment failed")),
+                    })
                 } else {
                     Ok(())
                 }
-            })
-        }
-
-        fn undo<'a>(
-            &'a mut self,
-            _ctx: &'a RequestContext,
-            _oid: &'a Oid,
-            _value: &'a Value,
-        ) -> BoxFuture<'a, SetUndoResult> {
-            Box::pin(async { Ok(()) })
-        }
-    }
-
-    impl MibHandler for BoundarySetHandler {
-        fn get<'a>(
-            &'a self,
-            _ctx: &'a RequestContext,
-            _oid: &'a Oid,
-        ) -> BoxFuture<'a, HandlerResult<GetResult>> {
-            Box::pin(async { Ok(GetResult::NoSuchObject) })
-        }
-
-        fn get_next<'a>(
-            &'a self,
-            _ctx: &'a RequestContext,
-            _oid: &'a Oid,
-        ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
-            Box::pin(async { Ok(GetNextResult::EndOfMibView) })
-        }
-
-        fn test_set<'a>(
-            &'a self,
-            _ctx: &'a RequestContext,
-            _oid: &'a Oid,
-            _value: &'a Value,
-        ) -> BoxFuture<'a, SetTestResult> {
-            self.test_calls.fetch_add(1, Ordering::Relaxed);
-            let state = self
-                .state
-                .lock()
-                .unwrap()
-                .as_ref()
-                .expect("test state installed")
-                .clone();
-            Box::pin(async move {
-                Ok(Box::new(BoundaryPreparedSet {
-                    state,
-                    commits: self.commits.clone(),
-                    fail_commit: self.fail_commit,
-                }) as Box<dyn PreparedSet>)
             })
         }
     }
@@ -2062,7 +2098,8 @@ mod tests {
             let handler = Arc::new(BoundarySetHandler {
                 state: Mutex::new(None),
                 commits: Arc::new(AtomicU32::new(0)),
-                test_calls: AtomicU32::new(0),
+                set_calls: AtomicU32::new(0),
+                received_bindings: Mutex::new(Vec::new()),
                 fail_commit,
             });
             let (agent, _runner, _) = Agent::builder()
@@ -2071,7 +2108,7 @@ mod tests {
                 .usm_user(username.clone(), Ok)
                 .unwrap()
                 .max_message_size(limit)
-                .handler(oid!(1, 3, 6, 1, 4, 1, 99999), handler.clone())
+                .set_handler(handler.clone())
                 .without_builtin_handlers()
                 .allow_all_access()
                 .prepare()
@@ -2097,10 +2134,336 @@ mod tests {
                 .unwrap()
                 .unwrap();
 
-            assert_eq!(handler.test_calls.load(Ordering::Relaxed), callbacks);
+            assert_eq!(handler.set_calls.load(Ordering::Relaxed), callbacks);
             assert_eq!(handler.commits.load(Ordering::Relaxed), callbacks);
             assert_eq!(response, expected);
             assert_eq!(agent.snmp_silent_drops(), 0);
+        }
+    }
+
+    struct RolloverWriter {
+        engine: crate::AuthoritativeEngine,
+        value: std::sync::atomic::AtomicI32,
+        cleaned_up: std::sync::atomic::AtomicBool,
+        des_state: Option<(crate::LocalEngine, crate::DesSaltState)>,
+    }
+
+    impl SetHandler for RolloverWriter {
+        fn set<'a>(&'a self, request: SetRequest<'a>) -> BoxFuture<'a, SetResult> {
+            Box::pin(async move {
+                let binding = request.bindings().next().unwrap();
+                let Value::Integer(value) = binding.value() else {
+                    return Err(binding.reject(crate::SetValidationError::WrongType));
+                };
+                self.value.store(*value, Ordering::Relaxed);
+                self.engine
+                    .set_elapsed_for_test(u64::from(MAX_ENGINE_TIME) + 1);
+                if let Some((local, state)) = &self.des_state {
+                    local.set_des_salt_state(Some(state.clone())).unwrap();
+                }
+                self.cleaned_up.store(true, Ordering::Relaxed);
+                Ok(())
+            })
+        }
+    }
+
+    fn socketless_udp_input(bytes: Bytes, peer: SocketAddr) -> crate::ProcessingInput {
+        let info = crate::ReceivedMessageInfo::udp(
+            crate::EndpointId::new(),
+            "127.0.0.1:1161".parse().unwrap(),
+            peer,
+            None,
+            tokio::time::Instant::now(),
+            bytes.len(),
+        );
+        crate::ProcessingInput::new(
+            crate::ReceivedPacket::new(bytes, info),
+            crate::ProcessingLimits::UDP,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn socketless_committed_set_retains_clock_persistence_error() {
+        let _tracing =
+            tracing::subscriber::set_default(tracing::subscriber::NoSubscriber::default());
+        let engine_id = b"set-rollover-engine".as_slice();
+        let engine =
+            crate::AuthoritativeEngine::with_rollover_persistence_failure_for_test(engine_id);
+        engine.set_elapsed_for_test(u64::from(MAX_ENGINE_TIME));
+        let handler = Arc::new(RolloverWriter {
+            engine: engine.clone(),
+            value: 0.into(),
+            cleaned_up: false.into(),
+            des_state: None,
+        });
+        let processor = crate::CommandProcessor::builder()
+            .local_engine(crate::LocalEngine::new(engine).unwrap())
+            .security_context(
+                crate::UsmSecurityContext::new([crate::UsmUserEntry::new(crate::UsmUser::new(
+                    "setuser",
+                ))])
+                .unwrap(),
+            )
+            .set_handler(handler.clone())
+            .allow_all_access()
+            .build()
+            .unwrap();
+        let _capacity = processor
+            .local_engine()
+            .register_receive_capacity(crate::UDP_RECEIVE_LIMITS.advertised());
+        let set = Pdu::set_request(
+            91,
+            vec![VarBind::new(
+                oid!(1, 3, 6, 1, 4, 1, 99999, 1, 0),
+                Value::Integer(7),
+            )],
+        );
+        let request = build_noauth_pdu(
+            engine_id,
+            b"setuser",
+            engine_id,
+            1,
+            MAX_ENGINE_TIME,
+            set,
+            65507,
+        );
+        let error = processor
+            .process(socketless_udp_input(
+                request,
+                "127.0.0.1:9999".parse().unwrap(),
+            ))
+            .await
+            .unwrap_err();
+        let Error::SetReply(reply) = error.as_ref() else {
+            panic!("expected a structured SET reply failure, got {error:?}");
+        };
+        assert!(matches!(reply.outcome(), SetOutcome::Committed));
+        assert_eq!(reply.request_id(), 91);
+        assert_eq!(
+            reply
+                .cause()
+                .authoritative_engine_persistence()
+                .unwrap()
+                .operation(),
+            crate::AuthoritativeEnginePersistenceOperation::EngineTimeRollover
+        );
+        assert!(error.authoritative_engine_persistence().is_some());
+        assert_eq!(handler.value.load(Ordering::Relaxed), 7);
+        assert!(handler.cleaned_up.load(Ordering::Relaxed));
+    }
+
+    #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
+    #[tokio::test]
+    async fn socketless_committed_set_reports_latched_authenticated_reply_clock() {
+        use crate::v3::encode::encode_v3_message;
+        use crate::v3::{AuthProtocol, UsmConfig};
+
+        let engine_id = Bytes::from_static(b"set-clock-latch-engine");
+        let last_authenticated_boots = MAX_ENGINE_TIME - 1;
+        let engine =
+            crate::AuthoritativeEngine::for_test(engine_id.clone(), last_authenticated_boots);
+        engine.set_elapsed_for_test(u64::from(MAX_ENGINE_TIME));
+        let local = crate::LocalEngine::new(engine.clone()).unwrap();
+        let handler = Arc::new(RolloverWriter {
+            engine,
+            value: 0.into(),
+            cleaned_up: false.into(),
+            des_state: None,
+        });
+        let password = b"local-test-auth-password";
+        let security = UsmConfig::new("setuser")
+            .auth(AuthProtocol::Sha256, password)
+            .unwrap();
+        let keys = security.derive_keys(&engine_id).unwrap();
+        let user = crate::UsmUser::new("setuser")
+            .auth(AuthProtocol::Sha256, password)
+            .unwrap()
+            .localize(engine_id.clone())
+            .unwrap();
+        let processor = crate::CommandProcessor::builder()
+            .local_engine(local.clone())
+            .security_context(
+                crate::UsmSecurityContext::new([crate::UsmUserEntry::for_engine(
+                    engine_id.clone(),
+                    user,
+                )
+                .unwrap()])
+                .unwrap(),
+            )
+            .set_handler(handler.clone())
+            .allow_all_access()
+            .build()
+            .unwrap();
+        let capacity = crate::UDP_RECEIVE_LIMITS.advertised();
+        let _capacity = local.register_receive_capacity(capacity);
+        let set = Pdu::set_request(
+            19,
+            vec![VarBind::new(
+                oid!(1, 3, 6, 1, 4, 1, 99999, 1, 0),
+                Value::Integer(7),
+            )],
+        );
+        let bytes = encode_v3_message(
+            &set,
+            20,
+            &engine_id,
+            last_authenticated_boots,
+            MAX_ENGINE_TIME,
+            &security,
+            Some(&keys),
+            None,
+            None,
+            None,
+            true,
+            capacity,
+        )
+        .unwrap();
+        let error = processor
+            .process(socketless_udp_input(
+                Bytes::from(bytes),
+                "127.0.0.1:9999".parse().unwrap(),
+            ))
+            .await
+            .unwrap_err();
+        let Error::SetReply(reply) = error.as_ref() else {
+            panic!("{error:?}")
+        };
+        assert!(matches!(reply.outcome(), SetOutcome::Committed));
+        assert!(matches!(
+            reply.cause(),
+            Error::AuthoritativeEngineBootsLatched
+        ));
+        assert_eq!(reply.message_id(), Some(20));
+        assert_eq!(local.current_boots_time().unwrap().0, MAX_ENGINE_TIME);
+        assert_eq!(handler.value.load(Ordering::Relaxed), 7);
+        assert!(handler.cleaned_up.load(Ordering::Relaxed));
+    }
+
+    #[cfg(feature = "crypto-rustcrypto")]
+    #[tokio::test]
+    async fn socketless_set_des_reply_uses_current_epoch_after_commit() {
+        use crate::v3::encode::{DesResponseSalt, encode_v3_message, encode_v3_response};
+        use crate::v3::{AuthProtocol, DesSaltState, PrivProtocol, PrivacyError, UsmConfig};
+
+        let source = "127.0.0.1:9999".parse().unwrap();
+        let engine_id = Bytes::from_static(b"set-des-rollover-engine");
+        let username = Bytes::from_static(b"setuser");
+        let auth = AuthProtocol::Sha256;
+        let auth_password = b"long-auth-password";
+        let priv_password = b"long-priv-password";
+        let security = UsmConfig::new(username.clone())
+            .auth_priv(auth, auth_password, PrivProtocol::Des, priv_password)
+            .unwrap();
+        let keys = security.derive_keys(&engine_id).unwrap();
+        let set = Pdu::set_request(
+            91,
+            vec![VarBind::new(
+                oid!(1, 3, 6, 1, 4, 1, 99999, 1, 0),
+                Value::Integer(7),
+            )],
+        );
+        let capacity = crate::UDP_RECEIVE_LIMITS.advertised();
+        let request = encode_v3_message(
+            &set,
+            1,
+            &engine_id,
+            1,
+            MAX_ENGINE_TIME,
+            &security,
+            Some(&keys),
+            None,
+            Some(&DesSaltState::with_last_salt_for_test(1, 0)),
+            Some(1),
+            true,
+            capacity,
+        )
+        .unwrap();
+
+        for rotated in [false, true] {
+            let engine = crate::AuthoritativeEngine::install(engine_id.clone(), |_| {
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .unwrap();
+            let local = crate::LocalEngine::new(engine.clone()).unwrap();
+            local
+                .set_des_salt_state(Some(DesSaltState::with_last_salt_for_test(1, 0)))
+                .unwrap();
+            engine.set_elapsed_for_test(u64::from(MAX_ENGINE_TIME));
+            let handler = Arc::new(RolloverWriter {
+                engine,
+                value: 0.into(),
+                cleaned_up: false.into(),
+                des_state: rotated
+                    .then(|| (local.clone(), DesSaltState::with_last_salt_for_test(2, 0))),
+            });
+            let user = crate::UsmUser::new(username.clone())
+                .auth_priv(auth, auth_password, PrivProtocol::Des, priv_password)
+                .unwrap()
+                .localize(engine_id.clone())
+                .unwrap();
+            let processor = crate::CommandProcessor::builder()
+                .local_engine(local.clone())
+                .security_context(
+                    crate::UsmSecurityContext::new([crate::UsmUserEntry::for_engine(
+                        engine_id.clone(),
+                        user,
+                    )
+                    .unwrap()])
+                    .unwrap(),
+                )
+                .set_handler(handler.clone())
+                .allow_all_access()
+                .build()
+                .unwrap();
+            let _capacity = local.register_receive_capacity(capacity);
+            let result = processor
+                .process(socketless_udp_input(
+                    Bytes::copy_from_slice(&request),
+                    source,
+                ))
+                .await;
+            assert_eq!(local.current_boots_time().unwrap(), (2, 0));
+            assert_eq!(handler.value.load(Ordering::Relaxed), 7);
+            assert!(handler.cleaned_up.load(Ordering::Relaxed));
+
+            if rotated {
+                let expected = encode_v3_response(
+                    set.to_response(Version::V3).unwrap(),
+                    1,
+                    capacity,
+                    SecurityLevel::AuthPriv,
+                    UsmSecurityParams::new(engine_id.clone(), 2, 0, username.clone()).unwrap(),
+                    engine_id.clone(),
+                    Bytes::new(),
+                    Some(&keys),
+                    None,
+                    Some(DesResponseSalt::State(
+                        &DesSaltState::with_last_salt_for_test(2, 0),
+                    )),
+                    source,
+                )
+                .unwrap();
+                let response = result.unwrap().unwrap();
+                assert!(matches!(
+                    response.set_outcome(),
+                    Some(SetOutcome::Committed)
+                ));
+                assert_eq!(response.bytes, expected);
+            } else {
+                let error = result.unwrap_err();
+                let Error::SetReply(reply) = error.as_ref() else {
+                    panic!("{error:?}")
+                };
+                assert!(matches!(reply.outcome(), SetOutcome::Committed));
+                assert!(matches!(
+                    reply.cause(),
+                    Error::Privacy(PrivacyError::DesEngineBootsMismatch {
+                        state_engine_boots: 1,
+                        generating_engine_boots: 2,
+                    })
+                ));
+            }
         }
     }
 
