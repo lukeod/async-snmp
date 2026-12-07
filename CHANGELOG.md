@@ -168,6 +168,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   processing completes.
 - GETBULK returns an empty successful response when no binding fits. Oversized
   empty and error responses increment `snmpSilentDrops`.
+- The command responder increments `snmpInASNParseErrs` once for each
+  discarded SNMPv1 GET, GETNEXT, or SET request containing a native Counter64
+  value, as required by RFC 3584 §4.2.2.1.
 - Bulk walks report `WalkAbortReason::NoProgress` with response metadata when a
   positive-repetition request returns zero bindings, including a limit probe.
 - GETNEXT walks report empty responses as shape errors, including during limit

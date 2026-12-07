@@ -160,15 +160,14 @@ impl AgentProcessor {
             return Ok(None);
         };
 
-        // Counter64 is not part of the SNMPv1 data types. Decode it so the
-        // receive path remains bounded and unambiguous, then silently drop the
-        // accepted request before authorization resolution or handler dispatch.
+        // RFC 3584 §4.2.2.1 counts one ASN parse error per discarded request.
         if version == Version::V1
             && pdu
                 .varbinds
                 .iter()
                 .any(|vb| matches!(vb.value, crate::Value::Counter64(_)))
         {
+            state.local_engine.increment_asn_parse_errs();
             tracing::debug!(
                 target: "async_snmp::agent",
                 source = %source,
@@ -975,20 +974,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v1_counter64_is_a_version_semantic_drop_not_an_asn_parse_error() {
+    async fn v1_counter64_requests_count_one_asn_parse_error_per_discarded_pdu() {
         let callbacks = Arc::new(CallbackCounts::default());
         let (agent, _runner, _) = community_test_agent(Arc::clone(&callbacks))
             .await
             .into_parts();
         let source: SocketAddr = "127.0.0.1:9999".parse().unwrap();
 
-        for pdu_type in [
-            PduType::GetRequest,
-            PduType::GetNextRequest,
-            PduType::SetRequest,
-        ]
-        .into_iter()
-        {
+        for (pdu_type, expected_errors) in [
+            (PduType::GetRequest, 1),
+            (PduType::GetNextRequest, 2),
+            (PduType::SetRequest, 3),
+        ] {
             let request = community_request(
                 Version::V1,
                 pdu_type,
@@ -998,12 +995,12 @@ mod tests {
             assert!(
                 agent
                     .processor()
-                    .handle_v1(request, source)
+                    .handle_request(request, source)
                     .await
                     .unwrap()
                     .is_none()
             );
-            assert_eq!(agent.snmp_in_asn_parse_errs(), 0);
+            assert_eq!(agent.snmp_in_asn_parse_errs(), expected_errors);
             assert_no_callbacks(&callbacks);
         }
 
@@ -1016,20 +1013,22 @@ mod tests {
                 0,
                 0,
                 vec![
-                    VarBind::new(oid!(1, 3, 6, 1, 4, 1, 99999, 1, 0), Value::Counter64(1)),
-                    VarBind::new(oid!(1, 3, 6, 1, 4, 1, 99999, 2, 0), Value::Counter64(2)),
+                    VarBind::new(oid!(1, 3, 6, 1, 4, 1, 99999, 1, 0), Value::Integer(7)),
+                    VarBind::new(oid!(1, 3, 6, 1, 4, 1, 99999, 2, 0), Value::Counter64(1)),
+                    VarBind::new(oid!(1, 3, 6, 1, 4, 1, 99999, 3, 0), Value::Counter64(2)),
                 ],
             ),
         );
         assert!(
             agent
                 .processor()
-                .handle_v1(multiple_counter64s, source)
+                .handle_request(multiple_counter64s, source)
                 .await
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(agent.snmp_in_asn_parse_errs(), 0);
+        assert_eq!(agent.snmp_in_asn_parse_errs(), 4);
+        assert_eq!(agent.snmp_silent_drops(), 0);
         assert_no_callbacks(&callbacks);
     }
 
@@ -1138,7 +1137,7 @@ mod tests {
 
         let response = agent
             .processor()
-            .handle_v1(request, source)
+            .handle_request(request, source)
             .await
             .unwrap()
             .expect("ordinary SNMPv1 GET should produce a response");
@@ -1335,7 +1334,7 @@ mod tests {
 
         let response = agent
             .processor()
-            .handle_v2c(request, source)
+            .handle_request(request, source)
             .await
             .unwrap()
             .expect("SNMPv2c Counter64 SET should produce a response");
@@ -1365,7 +1364,7 @@ mod tests {
         assert!(
             agent
                 .processor()
-                .handle_v1(request, source)
+                .handle_request(request, source)
                 .await
                 .unwrap()
                 .is_none()

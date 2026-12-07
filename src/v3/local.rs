@@ -221,10 +221,14 @@ impl LocalEngine {
             Error::Decode(error) if !matches!(error.kind, DecodeErrorKind::UnknownVersion(_)
                 | DecodeErrorKind::InvalidMsgFlags | DecodeErrorKind::UnknownSecurityModel(_))))
         {
-            self.inner
-                .snmp_in_asn_parse_errs
-                .fetch_add(1, Ordering::Relaxed);
+            self.increment_asn_parse_errs();
         }
+    }
+
+    pub(crate) fn increment_asn_parse_errs(&self) {
+        self.inner
+            .snmp_in_asn_parse_errs
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// The persisted authoritative state, absent only for internally generated

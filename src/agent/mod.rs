@@ -2493,9 +2493,9 @@ impl Agent {
     /// Returns the snmpInASNParseErrs counter value.
     ///
     /// This counter tracks ASN.1 or BER syntax errors encountered while
-    /// decoding received SNMP messages. Authentication, authorization,
-    /// message-processing, and version-specific semantic failures are not
-    /// included.
+    /// decoding received SNMP messages. It also counts each SNMPv1 request
+    /// discarded for carrying a `Counter64` value, as required by RFC 3584
+    /// §4.2.2.1.
     ///
     /// OID: 1.3.6.1.2.1.11.6.0
     #[must_use]
@@ -2804,26 +2804,7 @@ impl AgentProcessor {
         let result = self
             .handle_request_inner(data, source, lifecycle, prepared)
             .await;
-        if matches!(
-            &result,
-            Err(error) if matches!(
-                &**error,
-                Error::Decode(error)
-                    if !matches!(
-                        error.kind,
-                        crate::DecodeErrorKind::UnknownVersion(_)
-                            | crate::DecodeErrorKind::InvalidMsgFlags
-                            | crate::DecodeErrorKind::UnknownSecurityModel(_)
-                    )
-            )
-        ) {
-            self.inner
-                .state
-                .local_engine
-                .inner
-                .snmp_in_asn_parse_errs
-                .fetch_add(1, Ordering::Relaxed);
-        }
+        self.inner.state.local_engine.count_asn_parse_error(&result);
         result
     }
 
