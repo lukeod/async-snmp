@@ -282,6 +282,8 @@ pub enum NotificationCredentials {
         trap: Option<NotificationUsm>,
         /// Credentials for Informs, if supported.
         inform: Option<NotificationUsm>,
+        /// Accepted authoritative engine IDs for this Inform receiver.
+        inform_engine_id_policy: crate::RemoteEngineIdPolicy,
     },
 }
 
@@ -304,13 +306,30 @@ impl NotificationCredentials {
 
     /// Configure Trap and Inform credentials for an SNMPv3 target.
     pub fn v3(trap: Option<NotificationUsm>, inform: Option<NotificationUsm>) -> Self {
-        Self::V3 { trap, inform }
+        Self::V3 {
+            trap,
+            inform,
+            inform_engine_id_policy: crate::RemoteEngineIdPolicy::Standard,
+        }
+    }
+
+    /// Configure a v3 Inform operation with a remote engine ID policy, and optional Traps.
+    pub fn v3_with_inform_policy(
+        trap: Option<NotificationUsm>,
+        inform: NotificationUsm,
+        inform_engine_id_policy: crate::RemoteEngineIdPolicy,
+    ) -> Self {
+        Self::V3 {
+            trap,
+            inform: Some(inform),
+            inform_engine_id_policy,
+        }
     }
 
     pub(super) fn uses_privacy(&self, matches: impl Fn(crate::PrivProtocol) -> bool) -> bool {
         match self {
             Self::Community { .. } => false,
-            Self::V3 { trap, inform } => trap
+            Self::V3 { trap, inform, .. } => trap
                 .iter()
                 .chain(inform)
                 .filter_map(|operation| operation.0.priv_protocol())
@@ -323,9 +342,24 @@ impl NotificationCredentials {
     }
 
     pub(super) fn validate(&mut self, local_id: &[u8]) -> Result<()> {
-        let Self::V3 { trap, inform } = self else {
+        let Self::V3 {
+            trap,
+            inform,
+            inform_engine_id_policy,
+        } = self
+        else {
             return Ok(());
         };
+        if let Some(inform) = inform {
+            if let Some(id) = inform.0.localized_engine_id() {
+                inform_engine_id_policy.validate(id)?;
+            }
+        } else if *inform_engine_id_policy != crate::RemoteEngineIdPolicy::Standard {
+            return Err(Error::Config(
+                "remote engine ID policy requires an Inform operation".into(),
+            )
+            .boxed());
+        }
         if trap.is_none() && inform.is_none() {
             return Err(Error::Config(
                 "configure at least one SNMPv3 notification operation".into(),
@@ -470,7 +504,7 @@ impl TrapSink {
     ) -> Self {
         let (version, trap_security_level, inform_security_level) = match &credentials {
             NotificationCredentials::Community { version, .. } => ((*version).into(), None, None),
-            NotificationCredentials::V3 { trap, inform } => (
+            NotificationCredentials::V3 { trap, inform, .. } => (
                 Version::V3,
                 trap.as_ref().map(|op| op.0.security_level()),
                 inform.as_ref().map(|op| op.0.security_level()),
@@ -528,6 +562,13 @@ impl TrapSink {
                         .as_ref()
                         .clone(),
                 ),
+            },
+            remote_engine_id_policy: match &self.credentials {
+                NotificationCredentials::V3 {
+                    inform_engine_id_policy,
+                    ..
+                } => *inform_engine_id_policy,
+                NotificationCredentials::Community { .. } => crate::RemoteEngineIdPolicy::Standard,
             },
             request_timeout: self.inform_timeout,
             retry: self.inform_retry.clone(),
@@ -1027,6 +1068,7 @@ impl super::Agent {
             NotificationCredentials::V3 {
                 trap,
                 inform: inform_security,
+                ..
             } => {
                 let security = if inform { inform_security } else { trap };
                 let security = &security
@@ -1118,7 +1160,7 @@ impl super::Agent {
                 let encoded = crate::v3::encode::encode_v3_message_scoped(
                     pdu.as_raw(),
                     msg_id,
-                    engine.engine_id(),
+                    &crate::RemoteEngineIdPolicy::Standard.admit(engine.inner.engine_id.clone())?,
                     engine_boots,
                     engine_time,
                     security,

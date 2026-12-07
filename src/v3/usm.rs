@@ -46,6 +46,38 @@ pub struct UsmSecurityParams {
     discovery: bool,
 }
 
+/// Structured outgoing USM fields with an already admitted, nonempty authority.
+/// Created by the scoped encoder for commands, Traps and Informs.
+pub(crate) struct OutboundUsm(UsmSecurityParams);
+
+impl OutboundUsm {
+    pub(crate) fn new(
+        authority: &crate::RemoteEngineId,
+        engine_boots: u32,
+        engine_time: u32,
+        username: Bytes,
+        auth_params: Bytes,
+        priv_params: Bytes,
+    ) -> Self {
+        Self(UsmSecurityParams {
+            engine_id: authority.as_bytes().clone(),
+            engine_boots,
+            engine_time,
+            username,
+            auth_params,
+            priv_params,
+            discovery: false,
+        })
+    }
+
+    pub(crate) fn encode(self, level: SecurityLevel) -> Result<Bytes> {
+        self.0.validate_fields_for_level(level)?;
+        let mut buf = EncodeBuf::new();
+        self.0.encode_fields(&mut buf)?;
+        Ok(buf.finish())
+    }
+}
+
 impl UsmSecurityParams {
     /// Create normal (non-discovery) USM security parameters.
     ///
@@ -148,7 +180,7 @@ impl UsmSecurityParams {
         self.with_auth_params(Bytes::from(vec![0u8; mac_len]))
     }
 
-    fn validate_common(&self) -> Result<()> {
+    fn validate_fields(&self) -> Result<()> {
         if self.engine_boots > i32::MAX as u32 || self.engine_time > i32::MAX as u32 {
             return Err(Error::Config("USM engine boots/time exceed i32::MAX".into()).boxed());
         }
@@ -158,6 +190,10 @@ impl UsmSecurityParams {
             )
             .boxed());
         }
+        self.validate_field_relationships()
+    }
+
+    fn validate_identity(&self) -> Result<()> {
         if self.engine_id.is_empty() {
             if !self.discovery
                 || self.engine_boots != 0
@@ -174,7 +210,12 @@ impl UsmSecurityParams {
         } else {
             validate_engine_id(&self.engine_id)?;
         }
-        self.validate_field_relationships()
+        Ok(())
+    }
+
+    fn validate_common(&self) -> Result<()> {
+        self.validate_identity()?;
+        self.validate_fields()
     }
 
     fn validate_field_relationships(&self) -> Result<()> {
@@ -187,16 +228,26 @@ impl UsmSecurityParams {
         Ok(())
     }
 
-    /// Strictly validate authentication/privacy fields against a caller-selected
-    /// message level.
+    /// Validate the authoritative engine ID and the USM fields for the selected security level.
     ///
-    /// This whole-value check is used for constructed messages and client
-    /// responses that must match the selected wire semantics. Agent and
-    /// notification-receiver processing that produces RFC 3414 failure counters
-    /// and Reports instead applies Section 3.2 in order, then permissively
-    /// ignores bounded fields above the requested security level.
+    /// This method requires a nonreserved 5–32 octet engine ID, except for the
+    /// empty ID in discovery parameters. A client validating a response applies
+    /// its per-target [`RemoteEngineIdPolicy`](crate::RemoteEngineIdPolicy) first,
+    /// then checks the USM fields for the received security level. With
+    /// [`AllowShort`](crate::RemoteEngineIdPolicy::AllowShort), that client can
+    /// accept a 1–4 octet ID that this method rejects.
+    ///
+    /// Agents and notification receivers process RFC 3414 §3.2 in order to
+    /// produce failure counters and Reports, and ignore bounded fields above
+    /// the requested security level.
     pub fn validate_for_security_level(&self, level: SecurityLevel) -> Result<()> {
-        self.validate_common()?;
+        self.validate_identity()?;
+        self.validate_fields_for_level(level)
+    }
+
+    /// The caller admits the authoritative identity for its role before checking these fields.
+    pub(crate) fn validate_fields_for_level(&self, level: SecurityLevel) -> Result<()> {
+        self.validate_fields()?;
         let valid = match level {
             SecurityLevel::NoAuthNoPriv => {
                 self.auth_params.is_empty() && self.priv_params.is_empty()
@@ -217,7 +268,6 @@ impl UsmSecurityParams {
 
     /// Encode to BER bytes after revalidating all construction invariants.
     pub fn encode(&self) -> Result<Bytes> {
-        self.validate_common()?;
         let mut buf = EncodeBuf::new();
         self.encode_to_buf(&mut buf)?;
         Ok(buf.finish())
@@ -226,6 +276,10 @@ impl UsmSecurityParams {
     /// Encode to an existing buffer after revalidating all invariants.
     pub fn encode_to_buf(&self, buf: &mut EncodeBuf) -> Result<()> {
         self.validate_common()?;
+        self.encode_fields(buf)
+    }
+
+    fn encode_fields(&self, buf: &mut EncodeBuf) -> Result<()> {
         buf.push_sequence(|buf| {
             buf.push_octet_string(&self.priv_params)?;
             buf.push_octet_string(&self.auth_params)?;

@@ -107,3 +107,88 @@ fn backend_capability_is_absent_without_crypto() {
         CryptoError::BackendNotCompiled(async_snmp::CryptoBackend::RustCrypto)
     );
 }
+
+#[tokio::test]
+async fn no_crypto_get_reuses_a_seeded_short_authority() {
+    use async_snmp::ber::{Decoder, EncodeBuf};
+    use async_snmp::message::{RawMsgData, RawV3Message, ScopedPdu};
+    use async_snmp::{
+        Client, DecodeConfig, DiscoveredEngine, EngineCache, RemoteEngineIdPolicy, Retry, Value,
+        VarBind, oid,
+    };
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer = socket.local_addr().unwrap();
+    let authority = RemoteEngineIdPolicy::AllowShort.admit("abcd").unwrap();
+    let cache = std::sync::Arc::new(EngineCache::new());
+    cache
+        .insert_discovered(
+            peer,
+            DiscoveredEngine::from_engine_id(
+                authority,
+                async_snmp::UDP_RECEIVE_LIMITS.advertised(),
+            ),
+        )
+        .unwrap();
+    let oid = oid!(1, 3, 6, 1, 2, 1, 1, 1, 0);
+    let reply_oid = oid.clone();
+    let responder = tokio::spawn(async move {
+        let mut packet = [0; 1500];
+        let (len, source) = socket.recv_from(&mut packet).await.unwrap();
+        let raw =
+            RawV3Message::decode(Bytes::copy_from_slice(&packet[..len]), DecodeConfig::STRICT)
+                .unwrap()
+                .value;
+        let usm = async_snmp::v3::UsmSecurityParams::decode(
+            raw.security_params().clone(),
+            DecodeConfig::STRICT,
+        )
+        .unwrap()
+        .value;
+        assert_eq!(usm.engine_id().as_ref(), b"abcd");
+        assert_eq!(usm.username().as_ref(), b"readonly");
+        let RawMsgData::Plaintext { data, .. } = raw.msg_data() else {
+            panic!("expected plaintext GET")
+        };
+        let scoped = ScopedPdu::decode(&mut Decoder::new(data.clone())).unwrap();
+        assert_eq!(scoped.context_engine_id.as_ref(), b"abcd");
+        assert_eq!(scoped.pdu.pdu_type(), async_snmp::PduType::GetRequest);
+        let response = ScopedPdu::new(
+            scoped.context_engine_id,
+            scoped.context_name,
+            async_snmp::ResponsePdu::success(
+                async_snmp::Version::V3,
+                scoped.pdu.request_id(),
+                vec![VarBind::new(reply_oid, Value::Integer(42))],
+            )
+            .unwrap(),
+        );
+        let mut wire = EncodeBuf::new();
+        wire.push_sequence(|buf| {
+            response.encode(buf)?;
+            buf.push_octet_string(raw.security_params())?;
+            let header = async_snmp::message::MsgGlobalData::new(
+                raw.global_data().msg_id(),
+                async_snmp::UDP_RECEIVE_LIMITS.advertised(),
+                async_snmp::message::MsgFlags::new(SecurityLevel::NoAuthNoPriv, false),
+            )?;
+            header.encode(buf)?;
+            buf.push_integer(3);
+            Ok(())
+        })
+        .unwrap();
+        socket.send_to(&wire.finish(), source).await.unwrap();
+    });
+    let client = Client::builder(peer, UsmConfig::new("readonly"))
+        .engine_cache(cache.clone())
+        .remote_engine_id_policy(RemoteEngineIdPolicy::AllowShort)
+        .retry(Retry::none())
+        .connect()
+        .await
+        .unwrap();
+    assert_eq!(
+        client.get(&oid).await.unwrap().varbinds[0].value,
+        Value::Integer(42)
+    );
+    assert!(cache.get(&peer).unwrap().authenticated_time().is_none());
+    responder.await.unwrap();
+}

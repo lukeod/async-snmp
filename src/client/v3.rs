@@ -15,7 +15,7 @@ use crate::transport::{Candidate, CorrelationWindow, RequestRegistration, Reques
 use crate::v3::prepared::PreparedV3;
 use crate::v3::{
     DiscoveredEngine, EngineCache, EngineState, ReportStatus, TimelinessPublicationOutcome,
-    TimelinessStage, UsmSecurityParams, auth::verify_message, classify_report, validate_engine_id,
+    TimelinessStage, UsmSecurityParams, auth::verify_message, classify_report,
 };
 use crate::{ScopedContext, Version};
 use bytes::Bytes;
@@ -191,6 +191,14 @@ impl<T: RequestTransport> Client<T> {
         Ok(())
     }
 
+    fn admit_cached_engine(&self, state: &EngineState) -> Result<()> {
+        self.inner
+            .config
+            .remote_engine_id_policy
+            .validate(state.engine_id())?;
+        self.verify_provisioned_engine(state.engine_id())
+    }
+
     /// Ensure engine ID is discovered for V3 operations.
     #[instrument(level = "debug", skip(self), fields(snmp.target = %self.peer_addr()))]
     pub(super) async fn ensure_engine_discovered(&self) -> Result<ResponseMetadata> {
@@ -214,18 +222,17 @@ impl<T: RequestTransport> Client<T> {
 
             if let Some(cache) = &self.inner.engine_cache
                 && let Some(cached_state) = cache.get(&self.peer_addr())
-                && self
-                    .verify_provisioned_engine(cached_state.engine_id())
-                    .is_ok()
+                && self.admit_cached_engine(&cached_state).is_ok()
             {
                 tracing::debug!(target: "async_snmp::client", "using cached engine state");
                 self.install_discovered_state(cached_state, &ResponseMetadata::default())?;
                 return Ok(ResponseMetadata::default());
             }
 
-            // Decode policy and localized keys constrain which Reports the flight can accept.
+            // Share a flight only when its participants admit the same discovery Reports.
             let key = DiscoveryKey {
                 target: self.peer_addr(),
+                remote_engine_id_policy: self.inner.config.remote_engine_id_policy,
                 expected_engine_id: self
                     .inner
                     .config
@@ -352,7 +359,7 @@ impl<T: RequestTransport> Client<T> {
         // could start. A cache hit reuses engine state without response metadata.
         if let Some(cache) = &self.inner.engine_cache
             && let Some(state) = cache.get(&self.peer_addr())
-            && self.verify_provisioned_engine(state.engine_id()).is_ok()
+            && self.admit_cached_engine(&state).is_ok()
         {
             return Ok(DiscoveredState {
                 state,
@@ -368,7 +375,7 @@ impl<T: RequestTransport> Client<T> {
         } else {
             discovery.engine_state
         };
-        self.verify_provisioned_engine(state.engine_id())
+        self.admit_cached_engine(&state)
             .map_err(|error| error.with_prior_response_metadata(&discovery.metadata))?;
         tracing::debug!(target: "async_snmp::client", { snmp.engine_id = %hex::Bytes(state.engine_id()), snmp.msg_max_size = state.msg_max_size().as_usize() }, "discovered engine identity");
         Ok(DiscoveredState {
@@ -405,13 +412,13 @@ impl<T: RequestTransport> Client<T> {
         }
 
         let install_result: Result<ClientEngine> = (|| {
-            self.verify_provisioned_engine(state.engine_id())?;
+            self.admit_cached_engine(&state)?;
             let state = if let Some(cache) = &self.inner.engine_cache {
                 cache.insert_state(self.peer_addr(), state)
             } else {
                 state
             };
-            self.verify_provisioned_engine(state.engine_id())?;
+            self.admit_cached_engine(&state)?;
             let security = self
                 .inner
                 .config
@@ -696,9 +703,14 @@ impl<T: RequestTransport> Client<T> {
         .map_err(|error| ValidationFailure::decode(RejectionStage::UsmParameters, error))?;
         let decode_anomalies = combine_staged_v3_anomalies(decoded.anomalies, usm.anomalies);
         let usm = usm.value;
+        let authority = self
+            .inner
+            .config
+            .remote_engine_id_policy
+            .admit_slice(&usm.engine_id)
+            .map_err(|_| reject(RejectionReason::InvalidEngineId))?;
         let discovered =
-            DiscoveredEngine::new(usm.engine_id.clone(), response.global_data.msg_max_size)
-                .map_err(|_| reject(RejectionReason::InvalidEngineId))?;
+            DiscoveredEngine::from_engine_id(authority, response.global_data.msg_max_size);
         if !usm.username.is_empty() || !usm.auth_params.is_empty() || !usm.priv_params.is_empty() {
             return Err(reject(RejectionReason::InvalidSecurityParameters));
         }
@@ -845,7 +857,7 @@ impl<T: RequestTransport> Client<T> {
         let data = crate::v3::encode::encode_v3_message_scoped(
             pdu,
             msg_id,
-            engine.state.engine_id(),
+            engine.state.discovered().authority(),
             engine_boots,
             engine_time,
             security,
@@ -891,10 +903,13 @@ impl<T: RequestTransport> Client<T> {
             .usm_config()
             .ok_or_else(|| Error::Config("V3 security not configured".into()).boxed())?;
 
-        validate_engine_id(&response_usm.engine_id)
+        self.inner
+            .config
+            .remote_engine_id_policy
+            .validate(&response_usm.engine_id)
             .map_err(|_| reject(RejectionReason::InvalidEngineId))?;
         response_usm
-            .validate_for_security_level(received_level)
+            .validate_fields_for_level(received_level)
             .map_err(|_| reject(RejectionReason::InvalidSecurityParameters))?;
 
         if response_usm.username != security.username() {
@@ -1724,7 +1739,7 @@ impl<T: RequestTransport> Client<T> {
         crate::v3::encode::encode_v3_message_scoped(
             pdu,
             msg_id,
-            local_engine.engine_id(),
+            &crate::RemoteEngineIdPolicy::Standard.admit(local_engine.inner.engine_id.clone())?,
             engine_boots,
             engine_time,
             security,
@@ -2743,7 +2758,7 @@ mod tests {
     ) -> Bytes {
         use crate::message::{MsgFlags, MsgGlobalData, ScopedPdu, V3Message};
         use crate::pdu::Pdu;
-        use crate::v3::UsmSecurityParams;
+        use crate::v3::OutboundUsm;
         use crate::value::Value;
         use crate::varbind::VarBind;
 
@@ -2764,18 +2779,19 @@ mod tests {
             MsgFlags::new(crate::message::SecurityLevel::NoAuthNoPriv, false),
         )
         .unwrap();
-        let usm = UsmSecurityParams::new(Bytes::copy_from_slice(engine_id), 1, 100, Bytes::new())
+        let authority = crate::RemoteEngineIdPolicy::AllowShort
+            .admit_slice(engine_id)
             .unwrap();
-        let scoped = ScopedPdu::new(Bytes::copy_from_slice(engine_id), Bytes::new(), report_pdu);
-
-        V3Message::new(global, usm.encode().unwrap(), scoped)
+        let usm = OutboundUsm::new(&authority, 1, 100, Bytes::new(), Bytes::new(), Bytes::new());
+        let scoped = ScopedPdu::new(authority.as_bytes().clone(), Bytes::new(), report_pdu);
+        V3Message::encode_with_usm(global, usm, V3MessageData::Plaintext(scoped))
             .unwrap()
-            .encode()
-            .unwrap()
+            .into()
     }
 
     #[derive(Clone)]
     struct GatedDiscoveryTransport {
+        engine_id: &'static [u8],
         peer: SocketAddr,
         calls: Arc<AtomicUsize>,
         entered: Arc<tokio::sync::Notify>,
@@ -2805,7 +2821,7 @@ mod tests {
                 .expect("test release remains open")
                 .forget();
             let mut response =
-                build_discovery_response(b"shared-engine", registration.request_id()).to_vec();
+                build_discovery_response(self.engine_id, registration.request_id()).to_vec();
             response.push(0xff);
             let response = Bytes::from(response);
             let info = crate::ReceivedMessageInfo::udp(
@@ -2851,6 +2867,7 @@ mod tests {
             let cache = Arc::new(EngineCache::new());
             let release = Arc::new(tokio::sync::Semaphore::new(0));
             let transport = GatedDiscoveryTransport {
+                engine_id: b"shared-engine",
                 peer: target,
                 calls: Arc::new(AtomicUsize::new(0)),
                 entered: Arc::new(tokio::sync::Notify::new()),
@@ -2896,6 +2913,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn independent_clients_admit_short_engine_ids_under_their_own_policy() {
+        use crate::RemoteEngineIdPolicy::{AllowShort, Standard};
+        let peer = SocketAddr::from(([127, 0, 0, 1], 161));
+        for (leader, waiter) in [(Standard, AllowShort), (AllowShort, Standard)] {
+            let cache = Arc::new(EngineCache::new());
+            let transport = GatedDiscoveryTransport {
+                engine_id: b"abcd",
+                peer,
+                calls: Arc::default(),
+                entered: Arc::default(),
+                release: Arc::new(tokio::sync::Semaphore::new(0)),
+            };
+            let make_client = |policy| {
+                let config = ClientConfig {
+                    auth: crate::Auth::usm("user"),
+                    remote_engine_id_policy: policy,
+                    ..Default::default()
+                };
+                Client::with_engine_cache(transport.clone(), config, cache.clone()).unwrap()
+            };
+            let a = make_client(leader);
+            let b = make_client(waiter);
+            let first = a.ensure_engine_discovered();
+            let second = b.ensure_engine_discovered();
+            tokio::pin!(first, second);
+            assert!(futures::poll!(first.as_mut()).is_pending());
+            assert!(futures::poll!(second.as_mut()).is_pending());
+            assert_eq!(transport.calls.load(Ordering::Relaxed), 2);
+            transport.release.add_permits(2);
+            assert_eq!(first.await.is_ok(), leader == AllowShort);
+            assert_eq!(second.await.is_ok(), waiter == AllowShort);
+            let state = cache.get(&peer).unwrap();
+            assert_eq!(state.engine_id().as_ref(), b"abcd");
+            assert!(state.authenticated_time().is_none());
+            let strict = make_client(Standard);
+            transport.release.add_permits(1);
+            assert!(strict.ensure_engine_discovered().await.is_err());
+            assert!(strict.inner.engine.read().unwrap().is_none());
+            let warm = make_client(AllowShort);
+            warm.ensure_engine_discovered().await.unwrap();
+            assert_eq!(transport.calls.load(Ordering::Relaxed), 3);
+            let request = warm
+                .build_v3_message(&Pdu::get_request(24, &[]), 4, None, RequestScope::Command)
+                .unwrap();
+            let raw = RawV3Message::decode(request.data.clone(), crate::DecodeConfig::STRICT)
+                .unwrap()
+                .value;
+            let params =
+                UsmSecurityParams::decode(raw.security_params, crate::DecodeConfig::STRICT)
+                    .unwrap()
+                    .value;
+            assert_eq!(params.engine_id().as_ref(), b"abcd");
+            assert_eq!((params.engine_boots(), params.engine_time()), (0, 0));
+            assert!(V3Message::decode(request.data, crate::DecodeConfig::DEFAULT).is_err());
+            assert!(params.encode().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_cache_conflict_cannot_install_a_short_engine_in_a_standard_client() {
+        let peer = SocketAddr::from(([127, 0, 0, 1], 161));
+        let cache = Arc::new(EngineCache::new());
+        let transport = GatedDiscoveryTransport {
+            engine_id: b"normal",
+            peer,
+            calls: Arc::default(),
+            entered: Arc::default(),
+            release: Arc::new(tokio::sync::Semaphore::new(0)),
+        };
+        let client = Client::with_engine_cache(
+            transport.clone(),
+            ClientConfig {
+                auth: crate::Auth::usm("user"),
+                ..Default::default()
+            },
+            cache.clone(),
+        )
+        .unwrap();
+        let discovery = client.ensure_engine_discovered();
+        tokio::pin!(discovery);
+        assert!(futures::poll!(discovery.as_mut()).is_pending());
+        let authority = crate::RemoteEngineIdPolicy::AllowShort
+            .admit("abcd")
+            .unwrap();
+        let discovered =
+            DiscoveredEngine::from_engine_id(authority, crate::UDP_RECEIVE_LIMITS.advertised());
+        cache.seed_authenticated(peer, discovered, 4, 88).unwrap();
+        transport.release.add_permits(1);
+        assert!(discovery.await.is_err());
+        assert!(client.inner.engine.read().unwrap().is_none());
+        let state = cache.get(&peer).unwrap();
+        assert_eq!(state.engine_id().as_ref(), b"abcd");
+        assert_eq!(state.authenticated_time().unwrap().boots(), 4);
+    }
+
+    #[tokio::test]
     async fn independently_constructed_clients_share_cache_discovery() {
         let target = SocketAddr::from((Ipv4Addr::LOCALHOST, 161));
         let cache = Arc::new(EngineCache::new());
@@ -2903,6 +3016,7 @@ mod tests {
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Semaphore::new(0));
         let transport = GatedDiscoveryTransport {
+            engine_id: b"shared-engine",
             peer: target,
             calls: Arc::clone(&calls),
             entered: Arc::clone(&entered),
@@ -2971,6 +3085,7 @@ mod tests {
             let cache = Arc::new(EngineCache::new());
             let calls = Arc::new(AtomicUsize::new(0));
             let make_transport = || GatedDiscoveryTransport {
+                engine_id: b"shared-engine",
                 peer,
                 calls: calls.clone(),
                 entered: Arc::new(tokio::sync::Notify::new()),
@@ -3041,6 +3156,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let release = Arc::new(tokio::sync::Semaphore::new(0));
         let transport = GatedDiscoveryTransport {
+            engine_id: b"shared-engine",
             peer: target,
             calls: calls.clone(),
             entered: Arc::new(tokio::sync::Notify::new()),
@@ -3094,6 +3210,7 @@ mod tests {
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Semaphore::new(0));
         let transport = GatedDiscoveryTransport {
+            engine_id: b"shared-engine",
             peer: target,
             calls: Arc::clone(&calls),
             entered: Arc::clone(&entered),
@@ -3149,6 +3266,7 @@ mod tests {
             let (flight, leader) = client.inner.discovery_coordinator.acquire(&DiscoveryKey {
                 target: peer,
                 expected_engine_id: None,
+                remote_engine_id_policy: Default::default(),
                 decode_config: client.decode_config(),
             });
             assert!(leader);
@@ -3218,6 +3336,7 @@ mod tests {
         };
         let first = Client::with_engine_cache(
             GatedDiscoveryTransport {
+                engine_id: b"shared-engine",
                 peer: first_target,
                 calls: Arc::clone(&calls),
                 entered: Arc::clone(&entered),
@@ -3229,6 +3348,7 @@ mod tests {
         .unwrap();
         let second = Client::with_engine_cache(
             GatedDiscoveryTransport {
+                engine_id: b"shared-engine",
                 peer: second_target,
                 calls: Arc::clone(&calls),
                 entered,

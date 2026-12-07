@@ -43,7 +43,7 @@ pub fn encode_v3_message(
     encode_v3_message_scoped(
         pdu,
         msg_id,
-        engine_id,
+        &crate::RemoteEngineIdPolicy::Standard.admit_slice(engine_id)?,
         engine_boots,
         engine_time,
         security,
@@ -66,7 +66,7 @@ pub fn encode_v3_message(
 pub(crate) fn encode_v3_message_scoped(
     pdu: &Pdu,
     msg_id: i32,
-    engine_id: &[u8],
+    engine_id: &crate::RemoteEngineId,
     engine_boots: u32,
     engine_time: u32,
     security: &UsmConfig,
@@ -155,39 +155,18 @@ pub(crate) fn encode_v3_message_scoped(
         None
     };
 
-    // Build USM security parameters
-    let mut usm_params = UsmSecurityParams::new(
-        Bytes::copy_from_slice(engine_id),
+    let auth_params = auth_key.map_or_else(Bytes::new, |key| Bytes::from(vec![0; key.mac_len()]));
+    let usm = super::usm::OutboundUsm::new(
+        engine_id,
         engine_boots,
         engine_time,
         security.username().clone(),
-    )?;
-
-    if let Some(key) = &auth_key {
-        usm_params = usm_params.with_auth_placeholder(key.mac_len())?;
-    }
-
-    if security_level.requires_priv() {
-        usm_params = usm_params.with_priv_params(priv_params)?;
-    }
-
-    let usm_encoded = usm_params.encode()?;
-
-    // Build global data
+        auth_params,
+        priv_params,
+    );
     let msg_flags = MsgFlags::new(security_level, reportable);
     let global_data = MsgGlobalData::new(msg_id, msg_max_size, msg_flags)?;
-
-    // Build complete message
-    let msg = match msg_data {
-        V3MessageData::Plaintext(scoped_pdu) => {
-            V3Message::new(global_data, usm_encoded, scoped_pdu)?
-        }
-        V3MessageData::Encrypted(ciphertext) => {
-            V3Message::new_with_opaque_encrypted_scoped_pdu(global_data, usm_encoded, ciphertext)?
-        }
-    };
-
-    let mut encoded = msg.encode_vec()?;
+    let mut encoded = V3Message::encode_with_usm(global_data, usm, msg_data)?;
 
     // Apply authentication if needed
     if let Some(key) = &auth_key {

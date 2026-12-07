@@ -561,10 +561,7 @@ impl V3Message {
         &self.data
     }
 
-    // Decode validates only the received envelope here. In particular, it must
-    // not impose outbound canonical-PDU rules on input accepted for
-    // interoperability.
-    fn validate_inbound_envelope(&self) -> Result<()> {
+    fn validate_header_and_data(&self) -> Result<()> {
         self.global_data.validate()?;
         let level = self.global_data.msg_flags.security_level;
         if level.requires_priv() != matches!(self.data, V3MessageData::Encrypted(_)) {
@@ -573,6 +570,12 @@ impl V3Message {
             )
             .boxed());
         }
+        Ok(())
+    }
+
+    // Decode validates the envelope independently of outbound canonical-PDU rules.
+    fn validate_inbound_envelope(&self) -> Result<()> {
+        self.validate_header_and_data()?;
         let usm = crate::v3::UsmSecurityParams::decode(
             self.security_params.clone(),
             DecodeConfig::STRICT,
@@ -645,6 +648,26 @@ impl V3Message {
 
     fn encode_buf(&self) -> Result<EncodeBuf> {
         self.validate_outbound()?;
+        self.encode_fields()
+    }
+
+    /// Encode USM fields for an admitted authority at this header's security level.
+    pub(crate) fn encode_with_usm(
+        global_data: MsgGlobalData,
+        usm: crate::v3::OutboundUsm,
+        data: V3MessageData,
+    ) -> Result<Vec<u8>> {
+        let security_params = usm.encode(global_data.msg_flags.security_level)?;
+        let msg = Self {
+            global_data,
+            security_params,
+            data,
+        };
+        msg.validate_header_and_data()?;
+        Ok(msg.encode_fields()?.finish_vec())
+    }
+
+    fn encode_fields(&self) -> Result<EncodeBuf> {
         let mut buf = EncodeBuf::new();
 
         buf.push_sequence(|buf| {

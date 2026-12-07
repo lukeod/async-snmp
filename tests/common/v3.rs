@@ -83,16 +83,45 @@ impl CapturedV3Request {
         transport_request_id: Option<i32>,
         engine: &TestV3Engine,
     ) -> Result<Self, String> {
-        let message = V3Message::decode(raw.clone(), async_snmp::DecodeConfig::default())
+        let (global_data, security_params, wire_data) =
+            if engine.engine_id.len() < async_snmp::v3::MIN_ENGINE_ID_LEN {
+                // The structured public decoder enforces the standard ID length.
+                let message = async_snmp::message::RawV3Message::decode(
+                    raw.clone(),
+                    async_snmp::DecodeConfig::STRICT,
+                )
+                .map_err(|error| error.to_string())?
+                .value;
+                let wire_data = match message.msg_data() {
+                    async_snmp::message::RawMsgData::Plaintext { data, .. } => {
+                        let mut decoder = Decoder::new(data.clone());
+                        V3MessageData::Plaintext(
+                            ScopedPdu::decode(&mut decoder).map_err(|error| error.to_string())?,
+                        )
+                    }
+                    async_snmp::message::RawMsgData::Encrypted(data) => {
+                        V3MessageData::Encrypted(data.clone())
+                    }
+                };
+                (
+                    message.global_data().clone(),
+                    message.security_params().clone(),
+                    wire_data,
+                )
+            } else {
+                let message = V3Message::decode(raw.clone(), async_snmp::DecodeConfig::default())
+                    .map_err(|error| error.to_string())?
+                    .value;
+                (
+                    message.global_data().clone(),
+                    message.security_params().clone(),
+                    message.data().clone(),
+                )
+            };
+        let usm = UsmSecurityParams::decode(security_params, async_snmp::DecodeConfig::default())
             .map_err(|error| error.to_string())?
             .value;
-        let usm = UsmSecurityParams::decode(
-            message.security_params().clone(),
-            async_snmp::DecodeConfig::default(),
-        )
-        .map_err(|error| error.to_string())?
-        .value;
-        let level = message.global_data().msg_flags().security_level;
+        let level = global_data.msg_flags().security_level;
 
         let keys = engine
             .user_for(usm.username())
@@ -116,7 +145,7 @@ impl CapturedV3Request {
             None
         };
 
-        let scoped_pdu = match message.data() {
+        let scoped_pdu = match &wire_data {
             V3MessageData::Plaintext(scoped) => Some(scoped.clone()),
             V3MessageData::Encrypted(ciphertext) => {
                 let priv_key = keys
@@ -140,9 +169,9 @@ impl CapturedV3Request {
             raw,
             source,
             transport_request_id,
-            global_data: message.global_data().clone(),
+            global_data,
             usm,
-            wire_data: message.data().clone(),
+            wire_data,
             scoped_pdu,
             authentication_valid,
         })

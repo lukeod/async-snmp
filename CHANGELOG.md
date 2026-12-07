@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- SNMPv3 commands and Inform senders can opt into nonreserved 1–4 octet
+  authoritative engine IDs for individual peers with
+  `.remote_engine_id_policy(RemoteEngineIdPolicy::AllowShort)`. The three
+  command-line tools expose `--allow-short-engine-id`. Explicit proxy contexts,
+  local engines and inbound USM configuration use the RFC 3411 bounds.
+- For a managed Inform receiver with a short ID, use
+  `NotificationCredentials::v3_with_inform_policy`. Direct construction or
+  destructuring of `NotificationCredentials::V3` now includes
+  `inform_engine_id_policy`. The `v3(trap, inform)` constructor selects
+  `Standard`. Use `RemoteEngineIdPolicy::admit` with
+  `UsmConfig::provision_remote_keys`, `LocalizedUsmKeys::from_remote_bytes` or
+  `DiscoveredEngine::from_engine_id` when provisioning a short authority.
 - **Breaking:** Move `UsmConfig::context_name(name)` to the client builder.
   For polling, use `.command_context(CommandContext::authoritative(name))`.
   For standalone Traps and locally scoped Informs, use
@@ -67,9 +79,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   initiator and every waiter that receives the published outcome. The shared
   source retains original I/O details, response metadata and rejection
   evidence. Waiter deadlines and per-client key installation errors remain local.
-  Simultaneous discovery shares an exchange only between clients that use the
-  same decode configuration and provisioned engine binding, if any. The
-  engine cache shares learned state across decode configurations.
+  Clients discovering the same target share an exchange when their decode
+  configuration, remote engine ID policy and optional provisioned engine
+  binding match. Each client checks cached identities against its own policy
+  and binding before using them.
 - `ResponseIdentity::Reject(reason)` and
   `NotificationProcessResult::Rejected(reason)` now carry typed reasons.
   Transport observers distinguish a candidate rejection that keeps the

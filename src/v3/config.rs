@@ -39,7 +39,7 @@ enum UsmCredentials {
 /// passwords or master keys only in the provisioning environment.
 #[derive(Clone, Debug)]
 pub struct LocalizedUsmKeys {
-    engine_id: Bytes,
+    engine_id: super::RemoteEngineId,
     auth: LocalizedKey,
     privacy: Option<PrivKey>,
 }
@@ -53,8 +53,21 @@ impl LocalizedUsmKeys {
         privacy: Option<(PrivProtocol, Vec<u8>)>,
         backend: CryptoBackend,
     ) -> crate::Result<Self> {
-        let engine_id = engine_id.into();
-        super::validate_engine_id(&engine_id).map_err(credential_error)?;
+        Self::from_remote_bytes(
+            super::RemoteEngineIdPolicy::Standard.admit(engine_id)?,
+            auth,
+            privacy,
+            backend,
+        )
+    }
+
+    /// Import final keys bound to an explicitly admitted remote authority.
+    pub fn from_remote_bytes(
+        engine_id: super::RemoteEngineId,
+        auth: (AuthProtocol, Vec<u8>),
+        privacy: Option<(PrivProtocol, Vec<u8>)>,
+        backend: CryptoBackend,
+    ) -> crate::Result<Self> {
         Ok(Self {
             engine_id,
             auth: LocalizedKey::from_bytes_with_backend(auth.0, auth.1, backend)
@@ -85,7 +98,7 @@ impl LocalizedUsmKeys {
 
     /// Authoritative engine ID declared by the provisioner.
     pub fn engine_id(&self) -> &[u8] {
-        &self.engine_id
+        self.engine_id.as_bytes()
     }
 
     /// Authentication algorithm and final key bytes.
@@ -430,9 +443,18 @@ impl UsmConfig {
         &self,
         engine_id: impl Into<Bytes>,
     ) -> CryptoResult<LocalizedUsmKeys> {
-        let engine_id = engine_id.into();
-        super::validate_engine_id(&engine_id).map_err(|_| CryptoError::InvalidLocalizedEngineId)?;
-        let DerivedKeys { auth_key, priv_key } = self.derive_keys_inner(&engine_id)?;
+        let id = super::RemoteEngineIdPolicy::Standard
+            .admit(engine_id)
+            .map_err(|_| CryptoError::InvalidLocalizedEngineId)?;
+        self.provision_remote_keys(id)
+    }
+
+    /// Provision final keys for an explicitly admitted remote authority.
+    pub fn provision_remote_keys(
+        &self,
+        engine_id: super::RemoteEngineId,
+    ) -> CryptoResult<LocalizedUsmKeys> {
+        let DerivedKeys { auth_key, priv_key } = self.derive_keys_inner(engine_id.as_bytes())?;
         let auth = auth_key.ok_or(CryptoError::MissingAuthenticationKey)?;
         Ok(LocalizedUsmKeys {
             engine_id,

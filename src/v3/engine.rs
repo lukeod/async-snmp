@@ -34,7 +34,9 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 
 use crate::error::{Error, Result};
-use crate::message_size::{MessageSize, UDP_RECEIVE_LIMITS};
+use crate::message_size::MessageSize;
+#[cfg(test)]
+use crate::message_size::UDP_RECEIVE_LIMITS;
 
 /// Time window in seconds (RFC 3414 Section 2.2.3).
 pub const TIME_WINDOW: u32 = 150;
@@ -108,29 +110,76 @@ fn generate_engine_id_with(
     Ok(Bytes::copy_from_slice(&id))
 }
 
-/// Validate a user-configured SnmpEngineID (RFC 3411 Section 5).
-///
-/// Rejects IDs whose length is outside the 5..32 octet range, IDs that are
-/// all zero, and IDs that are all 0xff. All three are invalid or reserved
-/// per RFC 3411 and would break USM key localization or engine discovery.
-pub fn validate_engine_id(engine_id: &[u8]) -> Result<()> {
-    let len = engine_id.len();
-    if !(MIN_ENGINE_ID_LEN..=MAX_ENGINE_ID_LEN).contains(&len) {
-        return Err(Error::Config(
+/// Accepted authoritative engine IDs for one SNMPv3 command or Inform target.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RemoteEngineIdPolicy {
+    /// Require the RFC 3411 range of 5–32 octets.
+    #[default]
+    Standard,
+    /// Also accept 1–4 octets. All-zero and all-ones values remain reserved.
+    AllowShort,
+}
+
+impl RemoteEngineIdPolicy {
+    /// Admit the exact bytes of a remote authoritative engine ID.
+    pub fn admit(self, id: impl Into<Bytes>) -> Result<RemoteEngineId> {
+        let id = id.into();
+        self.validate(&id)?;
+        Ok(RemoteEngineId(id))
+    }
+
+    /// Copy a wire ID without retaining the surrounding packet.
+    pub(crate) fn admit_slice(self, id: &[u8]) -> Result<RemoteEngineId> {
+        self.validate(id)?;
+        Ok(RemoteEngineId(Bytes::copy_from_slice(id)))
+    }
+
+    pub(crate) fn validate(self, engine_id: &[u8]) -> Result<()> {
+        let min = match self {
+            Self::Standard => MIN_ENGINE_ID_LEN,
+            Self::AllowShort => 1,
+        };
+        let len = engine_id.len();
+        if !(min..=MAX_ENGINE_ID_LEN).contains(&len) {
+            return Err(Error::Config(
             format!(
-                "engine ID length {len} out of range (must be {MIN_ENGINE_ID_LEN}..={MAX_ENGINE_ID_LEN} octets)"
+                "engine ID length {len} out of range (must be {min}..={MAX_ENGINE_ID_LEN} octets)"
             )
             .into(),
         )
         .boxed());
+        }
+        if engine_id.iter().all(|&b| b == 0x00) {
+            return Err(Error::Config("engine ID must not be all zero".into()).boxed());
+        }
+        if engine_id.iter().all(|&b| b == 0xff) {
+            return Err(Error::Config("engine ID must not be all 0xff".into()).boxed());
+        }
+        Ok(())
     }
-    if engine_id.iter().all(|&b| b == 0x00) {
-        return Err(Error::Config("engine ID must not be all zero".into()).boxed());
+}
+
+/// An authoritative engine ID admitted under a [remote policy](RemoteEngineIdPolicy).
+/// A client applies its own policy when reusing this identity.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RemoteEngineId(Bytes);
+
+impl RemoteEngineId {
+    /// Keep only the ID when storing a slice of a received message.
+    pub(crate) fn compact(&self) -> Self {
+        Self(Bytes::copy_from_slice(&self.0))
     }
-    if engine_id.iter().all(|&b| b == 0xff) {
-        return Err(Error::Config("engine ID must not be all 0xff".into()).boxed());
+
+    /// Exact bytes used on the wire and in USM key localization.
+    #[must_use]
+    pub fn as_bytes(&self) -> &Bytes {
+        &self.0
     }
-    Ok(())
+}
+
+/// Validate an RFC 3411 SnmpEngineID, including length and reserved values.
+pub fn validate_engine_id(engine_id: &[u8]) -> Result<()> {
+    RemoteEngineIdPolicy::Standard.validate(engine_id)
 }
 
 /// Statistics OIDs used in Report PDUs.
@@ -195,7 +244,7 @@ pub mod report_oids {
 /// authoritative engine ID before it can enter an [`EngineCache`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredEngine {
-    engine_id: Bytes,
+    engine_id: RemoteEngineId,
     msg_max_size: MessageSize,
 }
 
@@ -206,18 +255,29 @@ impl DiscoveredEngine {
     /// For a manually encoded request, enforce the smaller of that value and
     /// the local transport's [`send_capacity`](crate::RequestTransport::send_capacity).
     pub fn new(engine_id: impl Into<Bytes>, msg_max_size: MessageSize) -> Result<Self> {
-        let engine_id = engine_id.into();
-        validate_engine_id(&engine_id)?;
-        Ok(Self {
+        Ok(Self::from_engine_id(
+            RemoteEngineIdPolicy::Standard.admit(engine_id)?,
+            msg_max_size,
+        ))
+    }
+
+    /// Pair a policy-admitted authority with its advertised receive capacity.
+    #[must_use]
+    pub fn from_engine_id(engine_id: RemoteEngineId, msg_max_size: MessageSize) -> Self {
+        Self {
             engine_id,
             msg_max_size,
-        })
+        }
+    }
+
+    pub(crate) fn authority(&self) -> &RemoteEngineId {
+        &self.engine_id
     }
 
     /// Return the authoritative engine ID.
     #[must_use]
     pub fn engine_id(&self) -> &Bytes {
-        &self.engine_id
+        self.engine_id.as_bytes()
     }
 
     /// Return the remote engine's advertised receive capacity.
@@ -325,6 +385,7 @@ pub struct EngineState {
 impl EngineState {
     /// Create engine state whose boots/time have already been authenticated by
     /// the caller's internal protocol path.
+    #[cfg(test)]
     pub(crate) fn new(engine_id: Bytes, engine_boots: u32, engine_time: u32) -> Self {
         Self::with_msg_max_size(
             engine_id,
@@ -344,17 +405,28 @@ impl EngineState {
     }
 
     /// Create authenticated state with explicit msgMaxSize.
+    #[cfg(test)]
     pub(crate) fn with_msg_max_size(
         engine_id: Bytes,
         engine_boots: u32,
         engine_time: u32,
         msg_max_size: MessageSize,
     ) -> Self {
+        let id = RemoteEngineIdPolicy::AllowShort.admit(engine_id).unwrap();
+        Self::authenticated(
+            DiscoveredEngine::from_engine_id(id, msg_max_size),
+            engine_boots,
+            engine_time,
+        )
+    }
+
+    pub(crate) fn authenticated(
+        discovered: DiscoveredEngine,
+        engine_boots: u32,
+        engine_time: u32,
+    ) -> Self {
         Self {
-            discovered: DiscoveredEngine {
-                engine_id,
-                msg_max_size,
-            },
+            discovered,
             authenticated_time: Some(AuthenticatedEngineTime::new_at(
                 engine_boots,
                 engine_time,
@@ -556,8 +628,7 @@ const DEFAULT_ENGINE_CACHE_TTL: Duration = Duration::from_secs(300);
 
 #[derive(Debug)]
 struct CachedTarget {
-    engine_id: Bytes,
-    msg_max_size: MessageSize,
+    discovered: DiscoveredEngine,
     refreshed_at: Instant,
 }
 
@@ -597,10 +668,12 @@ pub(crate) enum TimelinessPublicationOutcome {
 /// a newer trusted tuple with a stale clone.
 ///
 /// Independently constructed clients that share a cache coalesce ordinary
-/// discovery for the same resolved [`SocketAddr`] and [`DecodeConfig`](crate::DecodeConfig).
+/// discovery for the same resolved [`SocketAddr`], [`DecodeConfig`](crate::DecodeConfig),
+/// [`RemoteEngineIdPolicy`] and provisioned engine binding.
 /// One client performs the exchange and publishes its outcome. On success, each
 /// participant gets the response metadata and derives and installs its own keys.
-/// Clients can reuse an available cached identity across decode configurations
+/// Each client applies its own engine ID policy and key binding to a cached
+/// identity. Clients can reuse an available identity across decode configurations
 /// without reusing the original response metadata. In-flight discoveries do
 /// not count toward [`len`](Self::len), capacity, or identity TTL.
 ///
@@ -642,10 +715,10 @@ pub(crate) enum TimelinessPublicationOutcome {
 /// public API:
 ///
 /// ```compile_fail,E0624
-/// use async_snmp::v3::EngineState;
-/// use bytes::Bytes;
+/// use async_snmp::{DiscoveredEngine, UDP_RECEIVE_LIMITS, v3::EngineState};
 ///
-/// let mut state = EngineState::new(Bytes::from_static(b"remote-engine"), 1, 10);
+/// let identity = DiscoveredEngine::new("remote-engine", UDP_RECEIVE_LIMITS.advertised()).unwrap();
+/// let mut state = EngineState::authenticated(identity, 1, 10);
 /// state.update_time(1, 20);
 /// ```
 ///
@@ -822,7 +895,7 @@ impl EngineCache {
     /// If a max capacity is set and the cache is full, the least recently
     /// refreshed target identity is evicted.
     pub fn insert_discovered(&self, target: SocketAddr, engine: DiscoveredEngine) -> Result<()> {
-        let expected_engine_id = engine.engine_id.clone();
+        let expected_engine_id = engine.engine_id().clone();
         let state = EngineState::from_discovery(engine);
         let outcome = self.store_at(target, state, Instant::now(), false);
         match outcome {
@@ -863,13 +936,8 @@ impl EngineCache {
         engine_time: u32,
     ) -> Result<()> {
         validate_authenticated_time(engine_boots, engine_time)?;
-        let expected_engine_id = engine.engine_id.clone();
-        let state = EngineState::with_msg_max_size(
-            engine.engine_id,
-            engine_boots,
-            engine_time,
-            engine.msg_max_size,
-        );
+        let expected_engine_id = engine.engine_id().clone();
+        let state = EngineState::authenticated(engine, engine_boots, engine_time);
         let outcome = self.store_at(target, state, Instant::now(), false);
         match outcome {
             StoreOutcome::Stored(stored) if stored.engine_id() == &expected_engine_id => Ok(()),
@@ -909,7 +977,7 @@ impl EngineCache {
 
             if !replace_identity
                 && let Some(existing) = inner.targets.get(&target)
-                && existing.engine_id != *state.engine_id()
+                && existing.discovered.engine_id() != state.engine_id()
             {
                 return StoreOutcome::IdentityConflict(
                     compose_cached_state(inner, &target)
@@ -925,7 +993,7 @@ impl EngineCache {
                     .targets
                     .iter()
                     .min_by_key(|(_, cached)| cached.refreshed_at)
-                    .map(|(target, cached)| (*target, cached.engine_id.clone()))
+                    .map(|(target, cached)| (*target, cached.discovered.engine_id().clone()))
             } else {
                 None
             };
@@ -933,8 +1001,8 @@ impl EngineCache {
             let replaced_engine = inner
                 .targets
                 .get(&target)
-                .filter(|cached| cached.engine_id != *state.engine_id())
-                .map(|cached| cached.engine_id.clone());
+                .filter(|cached| cached.discovered.engine_id() != state.engine_id())
+                .map(|cached| cached.discovered.engine_id().clone());
             if let Some(authenticated) = &state.authenticated_time {
                 merge_authenticated_time(
                     &mut inner.authenticated_times,
@@ -944,13 +1012,10 @@ impl EngineCache {
                 #[cfg(test)]
                 self.mutation_checkpoint(CacheMutationStage::AuthenticatedTimeStored);
             }
-            let engine_id = state.discovered.engine_id;
-            let msg_max_size = state.discovered.msg_max_size;
             inner.targets.insert(
                 target,
                 CachedTarget {
-                    engine_id,
-                    msg_max_size,
+                    discovered: state.discovered,
                     refreshed_at: now,
                 },
             );
@@ -995,7 +1060,7 @@ impl EngineCache {
             let Some(engine_id) = inner
                 .targets
                 .get(target)
-                .map(|cached| cached.engine_id.clone())
+                .map(|cached| cached.discovered.engine_id().clone())
             else {
                 return false;
             };
@@ -1065,7 +1130,7 @@ impl EngineCache {
 
             let mapping = inner.targets.get(target);
             let identity_conflict =
-                mapping.is_some_and(|cached| cached.engine_id.as_ref() != engine_id);
+                mapping.is_some_and(|cached| cached.discovered.engine_id().as_ref() != engine_id);
             if identity_conflict && stage == TimelinessStage::AcceptedResponse {
                 return TimelinessPublicationOutcome::IdentityConflict { clock: None };
             }
@@ -1097,15 +1162,16 @@ impl EngineCache {
                             .targets
                             .iter()
                             .min_by_key(|(_, cached)| cached.refreshed_at)
-                            .map(|(target, cached)| (*target, cached.engine_id.clone()))
+                            .map(|(target, cached)| {
+                                (*target, cached.discovered.engine_id().clone())
+                            })
                     } else {
                         None
                     };
                     inner.targets.insert(
                         *target,
                         CachedTarget {
-                            engine_id: engine_id.clone(),
-                            msg_max_size: local_state.msg_max_size(),
+                            discovered: local_state.discovered.clone(),
                             refreshed_at: now,
                         },
                     );
@@ -1164,7 +1230,7 @@ impl EngineCache {
             let cached = inner.targets.remove(target)?;
             #[cfg(test)]
             self.mutation_checkpoint(CacheMutationStage::TargetRemoved);
-            remove_orphaned_time(inner, &cached.engine_id);
+            remove_orphaned_time(inner, cached.discovered.engine_id());
             #[cfg(test)]
             self.mutation_checkpoint(CacheMutationStage::AuthenticatedTimeRemoved);
             Some(state)
@@ -1215,7 +1281,7 @@ impl EngineCache {
             (now.checked_duration_since(cached.refreshed_at)
                 .unwrap_or_default()
                 > self.ttl)
-                .then(|| cached.engine_id.clone())
+                .then(|| cached.discovered.engine_id().clone())
         });
         if let Some(engine_id) = expired_engine {
             inner.targets.remove(target);
@@ -1242,11 +1308,11 @@ enum CacheMutationStage {
 fn compose_cached_state(inner: &EngineCacheInner, target: &SocketAddr) -> Option<EngineState> {
     let cached = inner.targets.get(target)?;
     Some(EngineState {
-        discovered: DiscoveredEngine {
-            engine_id: cached.engine_id.clone(),
-            msg_max_size: cached.msg_max_size,
-        },
-        authenticated_time: inner.authenticated_times.get(&cached.engine_id).cloned(),
+        discovered: cached.discovered.clone(),
+        authenticated_time: inner
+            .authenticated_times
+            .get(cached.discovered.engine_id())
+            .cloned(),
     })
 }
 
@@ -1273,7 +1339,7 @@ fn remove_orphaned_time(inner: &mut EngineCacheInner, engine_id: &Bytes) {
     if !inner
         .targets
         .values()
-        .any(|cached| cached.engine_id == engine_id)
+        .any(|cached| cached.discovered.engine_id() == engine_id)
     {
         inner.authenticated_times.remove(engine_id);
     }
@@ -1338,6 +1404,40 @@ mod tests {
         assert!(validate_engine_id(&[0x00; 8]).is_err());
         // All 0xff.
         assert!(validate_engine_id(&[0xff; 8]).is_err());
+    }
+
+    #[test]
+    fn remote_engine_id_policy_checks_bounds_and_reserved_values() {
+        for len in [0, 1, 2, 3, 4, 5, 32, 33] {
+            for policy in [
+                RemoteEngineIdPolicy::Standard,
+                RemoteEngineIdPolicy::AllowShort,
+            ] {
+                let min = if policy == RemoteEngineIdPolicy::AllowShort {
+                    1
+                } else {
+                    5
+                };
+                let mut id = vec![0; len];
+                if let Some(last) = id.last_mut() {
+                    *last = 0x42;
+                }
+                let result = policy.admit(id.clone());
+                assert_eq!(result.is_ok(), (min..=32).contains(&len));
+                if let Ok(admitted) = result {
+                    assert_eq!(admitted.as_bytes().as_ref(), id);
+                }
+                for reserved in [0, 0xff] {
+                    assert!(policy.admit(vec![reserved; len]).is_err());
+                }
+            }
+        }
+        assert!(crate::ScopedContext::new("abcd", "").is_err());
+        assert!(
+            crate::AuthoritativeEngine::install("abcd", |_| Ok::<_, std::convert::Infallible>(()))
+                .is_err()
+        );
+        assert!(crate::v3::UsmSecurityParams::new("abcd", 0, 0, "user").is_err());
     }
 
     #[test]

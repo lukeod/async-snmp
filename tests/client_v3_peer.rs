@@ -10,8 +10,8 @@ use async_snmp::v3::{AuthProtocol, DiscoveredEngine, PrivProtocol, ReportStatus,
 use async_snmp::{
     Auth, Client, ClientConfig, CommandContext, CommunityVersion, DecodeConfig, DecodeErrorKind,
     DecodeErrorOrigin, EngineCache, Error, ErrorKind, ErrorStatus, MasterKeys, ReceiveLimits,
-    RejectionReason, RejectionStage, Retry, ScopedContext, SnmpErrorLocation, TransportKind,
-    UsmConfig, Value, VarBind, oid,
+    RejectionReason, RejectionStage, RemoteEngineIdPolicy, Retry, ScopedContext, SnmpErrorLocation,
+    TransportKind, UsmConfig, Value, VarBind, oid,
 };
 use bytes::Bytes;
 use common::v3::{
@@ -1375,6 +1375,263 @@ async fn v3_discovery_advertises_active_transport_receive_limit() {
 }
 
 #[tokio::test]
+async fn short_authority_supports_authenticated_commands_proxy_contexts_and_informs() {
+    let level = SecurityLevel::AuthPriv;
+    let id = Bytes::from_static(&[0, 0x80, 0, 1]);
+    let engine = TestV3Engine::new(id.clone())
+        .boots_time(7, 100)
+        .user(user_for(level));
+    let time_engine = engine.clone();
+    let reply_engine = engine.clone();
+    let inform_engine = engine.clone();
+    let peer = ScriptedV3Peer::udp(
+        engine.clone(),
+        vec![
+            discovery_step(engine.clone()),
+            ScriptStep::reply(move |request| {
+                V3ReplyBuilder::report_to(
+                    request,
+                    &time_engine,
+                    report_oids::not_in_time_windows(),
+                    1,
+                )
+                .security_level(SecurityLevel::AuthNoPriv)
+                .build()
+            }),
+            ScriptStep::replies(move |request| {
+                let response = || V3ReplyBuilder::response_to(request, &reply_engine);
+                let oid = request.scoped_pdu.as_ref().unwrap().pdu.varbinds()[0]
+                    .oid
+                    .clone();
+                let wrong_id = response()
+                    .engine_id("wxyz")
+                    .key_engine_id(reply_engine.engine_id.clone())
+                    .varbinds(vec![VarBind::new(oid.clone(), Value::Integer(10))])
+                    .build()?;
+                let mut wrong_mac = response()
+                    .varbinds(vec![VarBind::new(oid.clone(), Value::Integer(20))])
+                    .build()?
+                    .to_vec();
+                let (offset, _) =
+                    async_snmp::v3::UsmSecurityParams::find_auth_params_offset(&wrong_mac).unwrap();
+                wrong_mac[offset] ^= 1;
+                let valid = response()
+                    .varbinds(vec![VarBind::new(oid, Value::Integer(30))])
+                    .build()?;
+                Ok(vec![wrong_id, Bytes::from(wrong_mac), valid])
+            }),
+            response_step(engine, "downstream"),
+            ScriptStep::reply(move |request| {
+                V3ReplyBuilder::response_to(request, &inform_engine).build()
+            }),
+        ],
+    )
+    .await;
+
+    let endpoint = async_snmp::UdpEndpoint::builder().spawn().await.unwrap();
+    let cache = Arc::new(EngineCache::new());
+    let builder = Client::builder(peer.addr(), user_for(level))
+        .remote_engine_id_policy(RemoteEngineIdPolicy::AllowShort)
+        .engine_cache(cache.clone())
+        .request_timeout(LOOPBACK_TIMEOUT)
+        .retry(Retry::none());
+    let client = builder.clone().build_with(&endpoint).await.unwrap();
+    let oid = oid!(1, 3, 6, 1, 2, 1, 1, 1, 0);
+    let answer = client.get(&oid).await.unwrap();
+    assert_eq!(answer.varbinds[0].value, Value::Integer(30));
+    assert_eq!(
+        cache
+            .get(&peer.addr())
+            .unwrap()
+            .authenticated_time()
+            .unwrap()
+            .boots(),
+        7
+    );
+    let downstream = ScopedContext::new("downstream", "virtual").unwrap();
+    let proxy = builder
+        .command_context(CommandContext::Explicit(downstream.clone()))
+        .decode_config(DecodeConfig::STRICT)
+        .build_with(&endpoint)
+        .await
+        .unwrap();
+    assert_eq!(
+        proxy.get(&oid).await.unwrap().varbinds[0].value.as_str(),
+        Some("downstream")
+    );
+    let origin = ScopedContext::new("origin", "notify").unwrap();
+    client
+        .send_inform_with_scope(&origin, &oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1), 0, vec![])
+        .await
+        .unwrap();
+
+    let requests = peer.log().snapshot();
+    let [probe, initial, corrected, proxied, inform] = requests.as_slice() else {
+        panic!("expected discovery and four transmissions")
+    };
+    assert!(probe.usm.engine_id().is_empty());
+    for (request, scope) in [
+        (initial, &id),
+        (corrected, &id),
+        (proxied, downstream.engine_id()),
+        (inform, origin.engine_id()),
+    ] {
+        assert_eq!(request.usm.engine_id(), &id);
+        assert_eq!(request.authentication_valid, Some(true));
+        assert_eq!(
+            &request.scoped_pdu.as_ref().unwrap().context_engine_id,
+            scope
+        );
+    }
+    assert_eq!(initial.usm.engine_boots(), 0);
+    assert_eq!(corrected.usm.engine_boots(), 7);
+    peer.finish().await.unwrap();
+    endpoint.control().shutdown().await;
+}
+
+#[cfg(feature = "agent")]
+#[tokio::test]
+async fn managed_inform_binds_final_keys_to_one_short_authority_on_a_shared_listener() {
+    use async_snmp::{
+        Agent, AuthoritativeEngine, LocalizedUsmKeys, NotificationCredentials, NotificationRequest,
+        NotificationSinkId, NotificationTarget, NotificationUsm, UsmSecurityContext, UsmUserEntry,
+    };
+    let level = SecurityLevel::AuthPriv;
+    let authority = RemoteEngineIdPolicy::AllowShort.admit("abcd").unwrap();
+    let user = user_for(level);
+    let keys = user.provision_remote_keys(authority.clone()).unwrap();
+    let (auth, auth_key) = keys.authentication();
+    let (privacy, privacy_key) = keys.privacy().unwrap();
+    let imported = LocalizedUsmKeys::from_remote_bytes(
+        authority.clone(),
+        (auth, auth_key.to_vec()),
+        Some((privacy, privacy_key.to_vec())),
+        user.crypto_backend().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(imported.authentication(), keys.authentication());
+    assert_eq!(imported.privacy(), keys.privacy());
+    assert!(
+        UsmSecurityContext::new([UsmUserEntry::localized(USERNAME, imported.clone())]).is_err()
+    );
+
+    let engine = TestV3Engine::new(authority.as_bytes().clone()).user(user);
+    let discovery = engine.clone();
+    let receiver = ScriptedV3Peer::udp(
+        engine.clone(),
+        vec![
+            ScriptStep::replies(move |request| {
+                let report = || {
+                    V3ReplyBuilder::report_to(
+                        request,
+                        &discovery,
+                        report_oids::unknown_engine_ids(),
+                        1,
+                    )
+                };
+                Ok(vec![report().engine_id("wxyz").build()?, report().build()?])
+            }),
+            ScriptStep::reply(move |request| V3ReplyBuilder::response_to(request, &engine).build()),
+        ],
+    )
+    .await;
+    let local =
+        AuthoritativeEngine::install("originator", |_| Ok::<_, std::convert::Infallible>(()))
+            .unwrap();
+    let inform_user = NotificationUsm::localized(USERNAME, imported);
+    let agent = Agent::builder()
+        .bind("127.0.0.1:0")
+        .authoritative_engine(local)
+        .allow_all_access()
+        .notification_sink(
+            NotificationSinkId::new("short-id").unwrap(),
+            NotificationTarget::shared_udp(0, receiver.addr().to_string()),
+            NotificationCredentials::v3_with_inform_policy(
+                None,
+                inform_user.clone(),
+                RemoteEngineIdPolicy::AllowShort,
+            ),
+        )
+        .inform_timeout(LOOPBACK_TIMEOUT)
+        .inform_retry(Retry::none())
+        .spawn()
+        .await
+        .unwrap();
+    let listener = &agent.bound_addresses()[0];
+    let udp_peer = agent
+        .udp_endpoint(listener.endpoint_id)
+        .unwrap()
+        .handle(receiver.addr())
+        .unwrap();
+    assert!(
+        agent
+            .notification_peer(
+                NotificationSinkId::new("strict").unwrap(),
+                udp_peer,
+                NotificationCredentials::v3(None, Some(inform_user))
+            )
+            .is_err()
+    );
+
+    let outcome = agent
+        .send_inform(NotificationRequest::new(
+            oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1),
+            8,
+            vec![],
+        ))
+        .await;
+    assert!(outcome.all_succeeded(), "{outcome:?}");
+    let requests = receiver.log().snapshot();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].usm.engine_id(), authority.as_bytes());
+    assert_eq!(requests[1].authentication_valid, Some(true));
+    assert_eq!(
+        requests[1]
+            .scoped_pdu
+            .as_ref()
+            .unwrap()
+            .context_engine_id
+            .as_ref(),
+        b"originator"
+    );
+    receiver.finish().await.unwrap();
+    agent.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn default_discovery_skips_a_short_id_and_accepts_five_octets_in_the_same_attempt() {
+    let level = SecurityLevel::AuthNoPriv;
+    let engine = TestV3Engine::new("abcde").user(user_for(level));
+    let discovery = engine.clone();
+    let transport = ScriptedTransport::new(
+        engine.clone(),
+        vec![
+            ScriptStep::replies(move |request| {
+                let report = || {
+                    V3ReplyBuilder::report_to(
+                        request,
+                        &discovery,
+                        report_oids::unknown_engine_ids(),
+                        1,
+                    )
+                };
+                Ok(vec![report().engine_id("abcd").build()?, report().build()?])
+            }),
+            response_step(engine, "five octets"),
+        ],
+        100,
+        false,
+    );
+    let client = custom_client(transport.clone(), level, None);
+    let answer = client.get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)).await.unwrap();
+    assert_eq!(answer.varbinds[0].value.as_str(), Some("five octets"));
+    let requests = transport.log().snapshot();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].usm.engine_id().as_ref(), b"abcde");
+    assert_eq!(requests[1].authentication_valid, Some(true));
+}
+
+#[tokio::test]
 async fn v3_discovery_uses_usm_engine_id_regardless_of_scoped_engine_id() {
     let level = SecurityLevel::AuthPriv;
     for context_engine_id in [
@@ -1810,6 +2067,72 @@ async fn v3_explicit_rediscovery_replaces_identity_and_cache_mapping() {
     assert_eq!(requests[1].usm.engine_id().as_ref(), ENGINE_ID);
     assert!(requests[2].usm.engine_id().is_empty());
     assert_eq!(requests[3].usm.engine_id(), &replacement_id);
+}
+
+#[tokio::test]
+async fn short_authority_rediscovery_preserves_or_replaces_authenticated_state() {
+    let level = SecurityLevel::AuthNoPriv;
+    let a = TestV3Engine::new("abcd")
+        .boots_time(7, 100)
+        .user(user_for(level));
+    let b = TestV3Engine::new("wxyz")
+        .boots_time(1, 10)
+        .user(user_for(level));
+    let invalid_report = b.clone();
+    let transport = ScriptedTransport::new(
+        a.clone(),
+        vec![
+            discovery_step(a.clone()),
+            response_step(a.clone(), "before"),
+            ScriptStep::reply(move |request| {
+                V3ReplyBuilder::report_to(
+                    request,
+                    &invalid_report,
+                    report_oids::unknown_engine_ids(),
+                    1,
+                )
+                .engine_id(Bytes::from_static(&[0; 4]))
+                .build()
+            }),
+            response_step(a, "still A"),
+            discovery_step(b.clone()),
+            response_step(b, "now B"),
+        ],
+        100,
+        false,
+    );
+    let cache = Arc::new(EngineCache::new());
+    let mut config = client_config(Auth::Usm(user_for(level)), Retry::none(), false);
+    config.remote_engine_id_policy = RemoteEngineIdPolicy::AllowShort;
+    let client = Client::with_engine_cache(transport.clone(), config, cache.clone()).unwrap();
+    let oid = oid!(1, 3, 6, 1, 2, 1, 1, 1, 0);
+    assert_eq!(
+        client.get(&oid).await.unwrap().varbinds[0].value.as_str(),
+        Some("before")
+    );
+    assert!(client.rediscover_engine().await.is_err());
+    let state = cache.get(&client.peer_addr()).unwrap();
+    assert_eq!(state.engine_id().as_ref(), b"abcd");
+    assert_eq!(state.authenticated_time().unwrap().boots(), 7);
+    assert_eq!(
+        client.get(&oid).await.unwrap().varbinds[0].value.as_str(),
+        Some("still A")
+    );
+    client.rediscover_engine().await.unwrap();
+    let state = cache.get(&client.peer_addr()).unwrap();
+    assert_eq!(state.engine_id().as_ref(), b"wxyz");
+    assert!(state.authenticated_time().is_none());
+    assert_eq!(
+        client.get(&oid).await.unwrap().varbinds[0].value.as_str(),
+        Some("now B")
+    );
+    let requests = transport.log().snapshot();
+    assert_eq!(requests.len(), 6);
+    for (i, id, boots) in [(1, b"abcd", 0), (3, b"abcd", 7), (5, b"wxyz", 0)] {
+        assert_eq!(requests[i].usm.engine_id().as_ref(), id);
+        assert_eq!(requests[i].usm.engine_boots(), boots);
+        assert_eq!(requests[i].authentication_valid, Some(true));
+    }
 }
 
 #[tokio::test]

@@ -87,6 +87,7 @@ pub(crate) use security::DEFAULT_REMOTE_ENGINE_LIMIT;
 pub use security::{UsmSecurityContext, UsmUserEntry};
 mod report;
 mod usm;
+pub(crate) use usm::OutboundUsm;
 
 #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
 pub use auth::{LocalizedKey, MasterKey, MasterKeys};
@@ -105,8 +106,9 @@ pub use crypto::{CryptoBackend, CryptoError, CryptoResult};
 pub use engine::report_oids;
 pub use engine::{
     AuthenticatedEngineTime, DiscoveredEngine, EngineCache, EngineState, MAX_ENGINE_ID_LEN,
-    MAX_ENGINE_TIME, MIN_ENGINE_ID_LEN, TIME_WINDOW, compute_engine_boots_time, generate_engine_id,
-    in_authoritative_time_window, validate_engine_id,
+    MAX_ENGINE_TIME, MIN_ENGINE_ID_LEN, RemoteEngineId, RemoteEngineIdPolicy, TIME_WINDOW,
+    compute_engine_boots_time, generate_engine_id, in_authoritative_time_window,
+    validate_engine_id,
 };
 pub(crate) use engine::{TimelinessPublicationOutcome, TimelinessStage};
 pub(crate) use privacy::PrivacyEncryptContext;

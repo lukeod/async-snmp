@@ -278,7 +278,8 @@
 //! that share credentials. [`EngineCache`] shares discovered engine identities,
 //! remote message-size limits, and trusted engine time between clients. It also
 //! coalesces simultaneous ordinary discovery by independently constructed
-//! clients with the same resolved address and decode configuration.
+//! clients with the same resolved address, decode configuration, remote engine ID
+//! policy and provisioned key binding.
 //!
 //! ```rust,no_run
 //! # #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
@@ -510,6 +511,7 @@
 //! | [`ResponseShapePolicy`] | `Compatible` | Fixed-cardinality operations preserve all received varbinds and return bounded anomalies for count, OID, successor, or SET-echo problems. `Strict` returns [`Error::ResponseShape`] with the same data and diagnostics. |
 //! | [`NotificationVarbindValidation`] | `NamedIdentity` | V2c/v3 Traps and Informs use the RFC prefix when present. The default can recover a unique named identity with optional uptime. `Strict` requires the RFC prefix. A prefix rejection precedes admission and Inform acknowledgement. |
 //! | [`WalkOptions`] | `Auto`, `Strict`, no result limit, 25 max-repetitions | `GetNext` avoids broken GETBULK. `AllowNonIncreasing` tracks all seen OIDs to detect cycles and therefore requires a result limit to bound O(n) memory; abort reasons and tracing identify ordering failures. Smaller max-repetitions reduce datagram size at the cost of more round trips. |
+//! | [`RemoteEngineIdPolicy`] | `Standard` | Use `AllowShort` for a command target or Inform receiver with a nonreserved 1–4 octet authoritative engine ID. USM key localization and reply matching use its exact bytes. |
 //! | UDP source correlation | off-target replies accepted with a warning | [`TargetClientBuilder::strict_source`] drops off-target datagrams while leaving the request pending; drops increment [`UdpStats::discarded_datagrams`]. Permissive source handling supports multihomed agents but weakens peer identity. TCP remains bound to its connected peer. |
 //! | [`CommunityResponsePolicy`] | `Exact` | V1/v2c response communities match byte-for-byte. Rewrite policies emit warnings when used; accepting rewrites from any source weakens spoof resistance, especially with permissive UDP source handling. |
 //! | [`ClientBuilder::allow_unauthenticated_v3_time_correction`] | off | Allows one correlated, packet-local correction from an unauthenticated time-window Report. The tuple is never trusted globally, but an injector can choose one packet's time fields. Use strict UDP source correlation where possible; tracing records protocol correction. |
@@ -724,8 +726,9 @@ pub use v3::{
     CryptoResult, DesSaltPersistenceError, DesSaltPersistenceOperation, DesSaltState,
     DesSaltStateError, DiscoveredEngine, EngineCache, LocalEngine, LocalEngineHealth,
     LocalizedUsmKeys, ParseProtocolError, PersistedAuthoritativeEngine, PersistedDesSaltState,
-    PrivProtocol, ReceiveCapacityRegistration, ScopedContext, UsmConfig, UsmFailure,
-    UsmSecurityContext, UsmStatsSnapshot, UsmUser, UsmUserEntry, generate_engine_id,
+    PrivProtocol, ReceiveCapacityRegistration, RemoteEngineId, RemoteEngineIdPolicy, ScopedContext,
+    UsmConfig, UsmFailure, UsmSecurityContext, UsmStatsSnapshot, UsmUser, UsmUserEntry,
+    generate_engine_id,
 };
 #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
 pub use v3::{LocalizedKey, MasterKey, MasterKeys};

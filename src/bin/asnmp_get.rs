@@ -171,6 +171,7 @@ async fn run_get(
 
     let client = Client::builder(target, auth)
         .command_context(args.v3.command_context()?)
+        .remote_engine_id_policy(args.v3.remote_engine_id_policy())
         .request_timeout(timeout)
         .retry(retry)
         .connect()

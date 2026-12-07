@@ -377,6 +377,16 @@ impl ClientBuilder {
         self
     }
 
+    /// Select the authoritative engine IDs accepted for this SNMPv3 target.
+    /// The default requires 5–32 octets. Use [`AllowShort`](crate::RemoteEngineIdPolicy::AllowShort)
+    /// for a peer with a nonreserved 1–4 octet ID. The client applies this policy to
+    /// discovery, cached state and replies, independently of its BER decode profile.
+    #[must_use]
+    pub fn remote_engine_id_policy(mut self, policy: crate::RemoteEngineIdPolicy) -> Self {
+        self.config.remote_engine_id_policy = policy;
+        self
+    }
+
     /// Select the scoped management context for SNMPv3 commands.
     #[must_use]
     pub fn command_context(mut self, context: crate::CommandContext) -> Self {
@@ -443,7 +453,8 @@ impl ClientBuilder {
     /// per-authoritative-engine trusted time, reducing discovery requests and
     /// keeping clients that reach the same engine coherent. Concurrent ordinary
     /// discovery coalesces through this cache when clients use the same resolved
-    /// address and [`DecodeConfig`](crate::DecodeConfig). Cached identities can
+    /// address, [`DecodeConfig`](crate::DecodeConfig),
+    /// remote engine ID policy and provisioned key binding. Cached identities can
     /// be reused across decode configurations without carrying the original
     /// response metadata. Cache expiry affects lookup by newly constructed
     /// clients. For a live client with an established identity, use
@@ -681,6 +692,13 @@ impl TargetClientBuilder {
         self
     }
 
+    /// Select the authoritative engine IDs accepted for this SNMPv3 target.
+    #[must_use]
+    pub fn remote_engine_id_policy(mut self, policy: crate::RemoteEngineIdPolicy) -> Self {
+        self.client = self.client.remote_engine_id_policy(policy);
+        self
+    }
+
     /// Select the scoped management context for SNMPv3 commands.
     #[must_use]
     pub fn command_context(mut self, context: crate::CommandContext) -> Self {
@@ -712,7 +730,8 @@ impl TargetClientBuilder {
     }
 
     /// Use a shared SNMPv3 engine cache. Concurrent discovery coalesces for
-    /// clients with the same resolved address and [`DecodeConfig`](crate::DecodeConfig).
+    /// clients with the same resolved address, [`DecodeConfig`](crate::DecodeConfig),
+    /// remote engine ID policy and provisioned key binding.
     /// Cached identities can be reused across decode configurations.
     #[must_use]
     pub fn engine_cache(mut self, cache: Arc<EngineCache>) -> Self {

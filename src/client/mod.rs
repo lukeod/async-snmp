@@ -218,6 +218,7 @@ struct ClientEngine {
 struct DiscoveryKey {
     target: SocketAddr,
     expected_engine_id: Option<Bytes>,
+    remote_engine_id_policy: crate::RemoteEngineIdPolicy,
     decode_config: crate::DecodeConfig,
 }
 
@@ -398,6 +399,8 @@ pub struct ClientConfig {
     pub auth: Auth,
     /// Management context for SNMPv3 commands (default: authoritative engine, empty name).
     pub command_context: crate::CommandContext,
+    /// Accepted authoritative engine IDs for this command or Inform target.
+    pub remote_engine_id_policy: crate::RemoteEngineIdPolicy,
     /// Name paired with the local engine for standalone SNMPv3 Traps and implicit Informs.
     /// Defaults to the empty name. An explicit Inform scope supplies its own name.
     pub notification_context_name: Bytes,
@@ -459,6 +462,7 @@ impl std::fmt::Debug for ClientConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ClientConfig")
             .field("auth", &self.auth)
+            .field("remote_engine_id_policy", &self.remote_engine_id_policy)
             .field("command_context", &self.command_context)
             .field("notification_context_name", &self.notification_context_name)
             .field("decode_config", &self.decode_config)
@@ -488,6 +492,7 @@ impl Default for ClientConfig {
         Self {
             auth: Auth::default(),
             command_context: Default::default(),
+            remote_engine_id_policy: crate::RemoteEngineIdPolicy::Standard,
             notification_context_name: Bytes::new(),
             decode_config: crate::DecodeConfig::default(),
             community_response_policy: crate::transport::CommunityResponsePolicy::Exact,
@@ -528,6 +533,13 @@ impl ClientConfig {
     }
 
     pub(super) fn validate(&self) -> Result<()> {
+        if let Some(usm) = self.usm_config() {
+            if let Some(id) = usm.localized_engine_id() {
+                self.remote_engine_id_policy.validate(id)?;
+            }
+        } else if self.remote_engine_id_policy != crate::RemoteEngineIdPolicy::Standard {
+            return Err(Error::Config("remote engine ID policy requires SNMPv3".into()).boxed());
+        }
         if self.version() != Version::V3
             && (self.command_context != crate::CommandContext::default()
                 || !self.notification_context_name.is_empty())

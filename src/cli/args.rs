@@ -199,6 +199,10 @@ pub struct V3Args {
     #[arg(short = 'u', long = "username")]
     pub username: Option<String>,
 
+    /// Accept a nonreserved 1–4 octet authoritative engine ID for this SNMPv3 target.
+    #[arg(long)]
+    pub allow_short_engine_id: bool,
+
     /// Context engine ID as hex octets, optionally separated by spaces, colons or dashes.
     /// Defaults to the authoritative engine.
     #[arg(short = 'E', long = "context-engine-id", value_name = "HEX")]
@@ -234,6 +238,15 @@ impl V3Args {
     /// Check if V3 mode is enabled (username provided).
     pub fn is_v3(&self) -> bool {
         self.username.is_some()
+    }
+
+    /// Select authoritative engine ID validation for this target.
+    pub fn remote_engine_id_policy(&self) -> crate::RemoteEngineIdPolicy {
+        if self.allow_short_engine_id {
+            crate::RemoteEngineIdPolicy::AllowShort
+        } else {
+            crate::RemoteEngineIdPolicy::Standard
+        }
     }
 
     /// Build the management context used by the command client.
@@ -355,6 +368,9 @@ impl V3Args {
 
     /// Validate V3 arguments and return an error message if invalid.
     pub fn validate(&self) -> Result<(), String> {
+        if self.allow_short_engine_id && self.username.is_none() {
+            return Err("username (-u) required when using --allow-short-engine-id".into());
+        }
         if self.username.is_none()
             && (self.context_engine_id.is_some() || self.context_name.is_some())
         {
@@ -802,6 +818,26 @@ mod tests {
             parsed.v3.auth(&parsed.common).unwrap_err(),
             "username (-u) required when using SNMPv3 (-v 3)"
         );
+    }
+
+    #[test]
+    fn cli_short_engine_id_requires_v3_credentials() {
+        let opted_in = TestCliArgs::try_parse_from([
+            "test",
+            "-u",
+            "user",
+            "--allow-short-engine-id",
+            "localhost",
+        ])
+        .unwrap();
+        assert!(opted_in.v3.auth(&opted_in.common).is_ok());
+        assert_eq!(
+            opted_in.v3.remote_engine_id_policy(),
+            crate::RemoteEngineIdPolicy::AllowShort
+        );
+        let invalid =
+            TestCliArgs::try_parse_from(["test", "--allow-short-engine-id", "localhost"]).unwrap();
+        assert!(invalid.v3.auth(&invalid.common).is_err());
     }
 
     #[test]

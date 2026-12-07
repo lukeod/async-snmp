@@ -132,7 +132,7 @@ type Clock = Arc<Mutex<Option<EngineState>>>;
 // A classified input keeps its engine clock alongside its credential snapshot.
 // Pending selections cannot populate the authenticated discovery cache.
 pub(crate) struct InputClock {
-    id: Bytes,
+    id: crate::RemoteEngineId,
     clock: Clock,
     table: Arc<Mutex<RemoteEngineTable>>,
 }
@@ -195,11 +195,20 @@ impl InputClock {
     pub(crate) fn check(&self, boots: u32, time: u32) -> (bool, Option<(u32, u32)>) {
         let mut table = self.table.lock().unwrap();
         let mut clock = self.clock.lock().unwrap();
-        let state = clock.get_or_insert_with(|| EngineState::new(self.id.clone(), boots, time));
+        let state = clock.get_or_insert_with(|| {
+            EngineState::authenticated(
+                super::DiscoveredEngine::from_engine_id(
+                    self.id.clone(),
+                    crate::UDP_RECEIVE_LIMITS.advertised(),
+                ),
+                boots,
+                time,
+            )
+        });
         let timely = state.check_and_update_timeliness(boots, time);
         if table
             .pending
-            .get(&self.id)
+            .get(self.id.as_bytes())
             .is_some_and(|p| !p.enrolled && std::ptr::eq(p.input.as_ptr(), self))
         {
             let updated = state
@@ -207,12 +216,14 @@ impl InputClock {
                 .expect("remote engine retains authenticated time");
             if table
                 .discovered
-                .update(&self.id, |_| ((), updated))
+                .update(self.id.as_bytes(), |_| ((), updated))
                 .is_none()
             {
-                table
-                    .discovered
-                    .insert_if_recent(self.id.clone(), self.clock.clone(), updated);
+                table.discovered.insert_if_recent(
+                    self.id.as_bytes().clone(),
+                    self.clock.clone(),
+                    updated,
+                );
             }
         }
         (timely, (!timely).then(|| state.estimated_boots_time()))
@@ -227,10 +238,10 @@ impl Drop for InputClock {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if table
             .pending
-            .get(&self.id)
+            .get(self.id.as_bytes())
             .is_some_and(|p| std::ptr::eq(p.input.as_ptr(), self))
         {
-            table.pending.remove(&self.id);
+            table.pending.remove(self.id.as_bytes());
         }
     }
 }
@@ -421,11 +432,15 @@ impl UsmSecurityContext {
     ) -> (Arc<UsmUsers>, Option<Arc<InputClock>>) {
         let state = self.inner.state.read().unwrap();
         let users = state.users.clone();
-        if !needs_remote_clock(&users)
-            || validate_engine_id(id).is_err()
-            || users
-                .lookup(id, username)
-                .is_none_or(|user| user.auth_protocol().is_none())
+        if !needs_remote_clock(&users) {
+            return (users, None);
+        }
+        let Ok(authority) = crate::RemoteEngineIdPolicy::Standard.admit(id.clone()) else {
+            return (users, None);
+        };
+        if users
+            .lookup(id, username)
+            .is_none_or(|user| user.auth_protocol().is_none())
         {
             return (users, None);
         }
@@ -433,14 +448,15 @@ impl UsmSecurityContext {
         if let Some(input) = table.pending.get(id).and_then(|p| p.input.upgrade()) {
             return (users, Some(input));
         }
-        let id = Bytes::copy_from_slice(id);
+        let authority = authority.compact();
+        let id = authority.as_bytes().clone();
         let enrolled = users.enrolled_engines.get(&id);
         let clock = enrolled
             .or_else(|| table.discovered.get(&id))
             .cloned()
             .unwrap_or_default();
         let input = Arc::new(InputClock {
-            id: id.clone(),
+            id: authority,
             clock: clock.clone(),
             table: self.inner.remote_engines.clone(),
         });
@@ -510,6 +526,9 @@ impl UsmUsers {
         // Deterministic validation and duplicate detection before publication.
         let mut ordered = BTreeMap::new();
         for entry in users {
+            if let Some(id) = &entry.engine_id {
+                validate_engine_id(id)?;
+            }
             let key = (entry.engine_id, entry.user.username().clone());
             if ordered.insert(key, entry.user).is_some() {
                 return Err(Error::Config("duplicate USM engine/user binding".into()).boxed());
