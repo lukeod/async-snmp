@@ -10,7 +10,7 @@
 //!
 //! ```text
 //! docker build -t async-snmp-test:latest tests/containers/snmpd/
-//! docker run -d -p 11161:161/udp async-snmp-test:latest
+//! docker run -d -p 127.0.0.1:11161:161/udp async-snmp-test:latest
 //! ```
 
 use async_snmp::{
@@ -83,16 +83,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("UDP authNoPriv client configured; the GET below tests reachability");
 
-    match client_auth.get(&oid!(1, 3, 6, 1, 2, 1, 1, 5, 0)).await {
-        Ok(result) => println!(
-            "sysName: {:?}\n",
-            result
-                .single()
-                .expect("strict response policy returns a singleton")
-                .value
-        ),
-        Err(e) => println!("Error: {e}\n"),
-    }
+    let result = client_auth.get(&oid!(1, 3, 6, 1, 2, 1, 1, 5, 0)).await?;
+    println!(
+        "sysName: {:?}\n",
+        result
+            .single()
+            .expect("strict response policy returns a singleton")
+            .value
+    );
 
     // =========================================================================
     // Example 3: noAuthNoPriv without authentication or privacy
@@ -110,16 +108,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("UDP noAuthNoPriv client configured; the GET below tests reachability");
 
-    match client_noauth.get(&oid!(1, 3, 6, 1, 2, 1, 1, 3, 0)).await {
-        Ok(result) => println!(
-            "sysUpTime: {:?}\n",
-            result
-                .single()
-                .expect("strict response policy returns a singleton")
-                .value
-        ),
-        Err(e) => println!("Error: {e}\n"),
-    }
+    let result = client_noauth.get(&oid!(1, 3, 6, 1, 2, 1, 1, 3, 0)).await?;
+    println!(
+        "sysUpTime: {:?}\n",
+        result
+            .single()
+            .expect("strict response policy returns a singleton")
+            .value
+    );
 
     // =========================================================================
     // Example 4: Master key caching for polling many engines
@@ -148,29 +144,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             async_snmp::UsmConfig::new("privaes192_user").with_master_keys(master_keys.clone())?;
 
         // Each client reuses the master keys and performs only localization.
-        match Client::builder(*target_addr, auth)
+        let client = Client::builder(*target_addr, auth)
             .request_timeout(Duration::from_secs(2))
             .retry(Retry::fixed(1, Duration::ZERO).expect("valid retry count"))
             .connect()
-            .await
-        {
-            Ok(client) => {
-                println!(
-                    "Configured UDP client for {} (using cached master keys)",
-                    client.peer_addr()
-                );
-                // A polling application can issue requests through this client.
-                drop(client);
-            }
-            Err(e) => {
-                // This reports local resolution/bind/configuration failures, not
-                // an agent reachability probe.
-                println!(
-                    "Could not configure client for {}:{}: {}",
-                    target_addr.0, target_addr.1, e
-                );
-            }
-        }
+            .await?;
+        println!(
+            "Configured UDP client for {} (using cached master keys)",
+            client.peer_addr()
+        );
     }
 
     // =========================================================================

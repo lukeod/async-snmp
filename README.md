@@ -76,24 +76,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 report response-shape issues in `anomalies`. Use `single()` when one
 unambiguous binding is required.
 
-The repository contains these examples:
+## Run the examples
+
+For the polling examples that target `127.0.0.1:11161`, start the bundled
+Net-SNMP agent from the repository root. The fixture includes a writable
+`sysContact.0` for the SET example and the users for the SNMPv3 examples.
+
+```bash
+docker build -t async-snmp-test:latest tests/containers/snmpd/
+docker run --rm -p 127.0.0.1:11161:161/udp -p 127.0.0.1:11161:161/tcp async-snmp-test:latest
+```
+
+Leave the container running and use another terminal to run
+`cargo run --example basic_client`. Each example lists its own command
+and required features.
 
 - [basic client operations](examples/basic_client.rs)
-- [walking a subtree](examples/walk_subtree.rs)
+- [walking a subtree and reporting partial progress](examples/walk_subtree.rs)
 - [SNMPv3](examples/snmpv3_client.rs)
 - [shared UDP transport](examples/shared_transport.rs)
 - [TCP](examples/tcp_client.rs)
 - [runtime transport selection](examples/runtime_transport.rs)
+- [transport observation](examples/transport_observation.rs)
+- [shared UDP](examples/shared_udp_roles.rs) and [shared TCP](examples/shared_tcp_roles.rs)
+  for polling and receiving notifications on the same endpoint
 - [a lightweight single-threaded runtime](examples/lightweight_runtime.rs)
 - [value extraction](examples/value_extraction.rs)
 - [trap and inform sending](examples/notification_sender.rs) and
   [receiving](examples/notification_receiver.rs)
-- [an agent with writable objects](examples/agent_with_set.rs)
+- [a writable agent with VACM read and write views](examples/agent_with_set.rs)
 - [caller-owned notification I/O and USM context selection](examples/notification_socketless.rs)
 - [persisting notifications before Inform acknowledgement](examples/notification_durable.rs)
 - [caller-owned command I/O and bounded shutdown](examples/command_socketless.rs)
 - [calling the library from synchronous code](examples/sync_wrapper.rs)
-- [MIB-backed queries](examples/mib_get.rs),
+- [streaming batched GETs with MIB names](examples/mib_get.rs),
   [walks](examples/mib_walk.rs), and
   [table index decoding](examples/mib_table.rs)
 

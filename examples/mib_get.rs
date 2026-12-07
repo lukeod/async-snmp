@@ -1,11 +1,12 @@
 //! GET named OIDs with MIB-aware output.
 //!
-//! This example resolves names such as `sysDescr.0` and `sysUpTime.0`, retrieves
-//! their values, and formats the results with enumeration labels and display
-//! hints.
+//! Resolve system objects by name and print each successful GET batch as it
+//! arrives. If a later batch fails, report which names were in that request.
 //!
-//! Run `cargo run --example mib_get --features mib -- 192.168.1.1`. The target
-//! must run an SNMP agent.
+//! Install SNMPv2-MIB and its imports in a system MIB directory, or set
+//! `MIBDIRS` to the directory containing the modules. With an SNMPv2c agent
+//! accepting the `public` community on localhost, run
+//! `cargo run --example mib_get --features mib -- 127.0.0.1:11161`.
 
 use async_snmp::mib_support::{self, Loader};
 use async_snmp::{Auth, Client};
@@ -17,34 +18,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|| "127.0.0.1".to_string());
 
     // Load MIB modules from the system search paths.
-    let mib = tokio::task::spawn_blocking(|| Loader::new().system_paths().load()).await??;
+    let mib =
+        tokio::task::spawn_blocking(|| Loader::new().system_paths().modules(["SNMPv2-MIB"]).load())
+            .await??;
 
     // Resolve the object names and instance suffixes.
     let names = ["sysDescr.0", "sysUpTime.0", "sysContact.0", "sysName.0"];
-    let oids: Vec<_> = names
-        .iter()
-        .map(|name| {
-            let oid = mib_support::resolve_oid(&mib, name)
-                .unwrap_or_else(|e| panic!("failed to resolve {name}: {e}"));
-            println!("Resolved {name} -> {oid}");
-            oid
-        })
-        .collect();
+    let mut oids = Vec::new();
+    for name in names {
+        let oid = mib_support::resolve_oid(&mib, name)?;
+        println!("Resolved {name} -> {oid}");
+        oids.push(oid);
+    }
 
-    // Connect to the agent and retrieve the values.
+    // Limit each request to two OIDs so the four names span multiple requests.
     let client = Client::builder(target, Auth::v2c("public"))
+        .max_oids_per_request(2)
         .connect()
         .await?;
 
-    let results = client.get_many(&oids).await?;
-    for anomaly in &results.anomalies {
-        eprintln!("Response shape anomaly: {anomaly:?}");
-    }
-
-    // Format each result with its MIB metadata.
-    println!();
-    for vb in &results.varbinds {
-        println!("{}", mib_support::format_varbind(&mib, vb));
+    let mut chunks = client.get_many_chunks(&oids)?;
+    while let Some(result) = chunks.next().await {
+        let chunk = result.inspect_err(|error| {
+            eprintln!(
+                "Failed to retrieve {:?} after completing {} OIDs",
+                &names[error.failed_request_range.clone()],
+                error.completed_request_count
+            );
+        })?;
+        for anomaly in &chunk.response.anomalies {
+            eprintln!("Response shape anomaly: {anomaly:?}");
+        }
+        for vb in &chunk.response.varbinds {
+            println!("{}", mib_support::format_varbind(&mib, vb));
+        }
     }
 
     Ok(())

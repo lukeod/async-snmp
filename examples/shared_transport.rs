@@ -1,253 +1,121 @@
-//! Share a transport for high-throughput polling
+//! Poll several targets through one UDP endpoint.
 //!
-//! One `UdpEndpoint` polls many targets. All clients share one UDP socket and
-//! use protocol-aware response correlation, which reduces file descriptor use.
+//! The first two polls use one SNMPv2c client concurrently. Two independent
+//! SNMPv3 clients then share discovery and authenticated engine time. The
+//! fleet poll limits the number of clients being built or queried at once.
 //!
-//! The example covers these concepts:
-//!
-//! - `UdpEndpoint` shares one UDP socket across clients.
-//! - `TargetClientBuilder::build_with` resolves each target and creates its
-//!   `UdpHandle` from the existing socket.
-//! - SNMPv1 and SNMPv2c responses correlate by request ID, version, and
-//!   community. SNMPv3 responses correlate by the outer message ID; the PDU
-//!   request ID is separate.
-//! - `TargetClientBuilder::strict_source` and `UdpHandle::strict_source` enable
-//!   strict source matching.
-//! - `EngineCache` shares SNMPv3 target identities and trusted engine time.
-//! - The transport and clients expose endpoint counters.
-//!
-//! Run `cargo run --example shared_transport`.
-//!
-//! To start the async-snmp test container, run:
+//! Run `cargo run --example shared_transport` with the project's Net-SNMP fixture:
 //!
 //! ```text
 //! docker build -t async-snmp-test:latest tests/containers/snmpd/
-//! docker run -d -p 11161:161/udp async-snmp-test:latest
+//! docker run --rm -p 127.0.0.1:11161:161/udp async-snmp-test:latest
 //! ```
 
-use async_snmp::transport::UdpEndpoint;
 use async_snmp::{
-    Auth, AuthProtocol, Client, EngineCache, MasterKeys, PrivProtocol, ResponseShapePolicy, Retry,
-    oid,
+    Auth, AuthProtocol, Client, EngineCache, ErrorKind, FixedCardinalityResponse, MasterKeys, Oid,
+    PrivProtocol, ResponseShapePolicy, Retry, UdpEndpoint, UsmConfig, oid,
 };
-use futures::stream::{FuturesUnordered, StreamExt};
+use futures::{StreamExt, stream};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::net::UdpSocket;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Initialize tracing.
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::from_default_env()
-                .add_directive("async_snmp=info".parse()?),
-        )
-        .init();
+    let target = SocketAddr::from((Ipv4Addr::LOCALHOST, 11161));
+    let endpoint = UdpEndpoint::spawn("127.0.0.1:0").await?;
+    let sys_descr = oid!(1, 3, 6, 1, 2, 1, 1, 1, 0);
+    let sys_uptime = oid!(1, 3, 6, 1, 2, 1, 1, 3, 0);
 
-    let container_target = ("127.0.0.1", 11161);
-
-    // =========================================================================
-    // Example 1: Basic shared transport setup
-    // =========================================================================
-    println!("--- Basic shared transport ---\n");
-
-    // Create a shared transport bound to an ephemeral port.
-    let shared = UdpEndpoint::spawn("0.0.0.0:0").await?;
-
-    println!("Shared transport bound to {}", shared.local_addr());
-
-    // Create clients for different targets on the same socket.
-    // This local agent has a stable response address, so require source matching;
-    // exact community matching remains the default.
-    let client1 = Client::builder(container_target, Auth::v2c("public"))
+    println!("Polling {target} from {}", endpoint.local_addr());
+    let client = Client::builder(target, Auth::v2c("public"))
         .strict_source(true)
-        .build_with(&shared)
-        .await?;
-    let client2 = Client::builder(("192.0.2.1", 161), Auth::v2c("public")) // TEST-NET-1 (unreachable)
-        .build_with(&shared)
-        .await?;
-
-    println!(
-        "Created clients for {} and {}",
-        client1.peer_addr(),
-        client2.peer_addr()
-    );
-    println!("Both clients share local addr: {}\n", shared.local_addr());
-
-    // =========================================================================
-    // Example 2: Concurrent polling with shared transport
-    // =========================================================================
-    println!("--- Concurrent polling ---\n");
-
-    // Poll multiple OIDs concurrently through the shared transport.
-    let shared = UdpEndpoint::spawn("0.0.0.0:0").await?;
-
-    let oids = [
-        oid!(1, 3, 6, 1, 2, 1, 1, 1, 0), // sysDescr
-        oid!(1, 3, 6, 1, 2, 1, 1, 3, 0), // sysUpTime
-        oid!(1, 3, 6, 1, 2, 1, 1, 5, 0), // sysName
-        oid!(1, 3, 6, 1, 2, 1, 1, 6, 0), // sysLocation
-    ];
-
-    // Queue concurrent GET requests. Reuse one client so request IDs and target
-    // state are shared as well as the underlying socket.
-    let mut futures = FuturesUnordered::new();
-
-    let client = Client::builder(container_target, Auth::v2c("public"))
         .response_shape_policy(ResponseShapePolicy::Strict)
-        .request_timeout(Duration::from_secs(5))
-        .retry(Retry::fixed(2, Duration::ZERO).expect("valid retry count"))
-        .build_with(&shared)
+        .build_with(&endpoint)
         .await?;
-
-    for oid in &oids {
-        let client = client.clone();
-        let oid = oid.clone();
-
-        futures.push(async move {
-            let result = client.get(&oid).await;
-            (oid, result)
-        });
+    let (descr, uptime) = tokio::try_join!(client.get(&sys_descr), client.get(&sys_uptime))?;
+    for response in [descr, uptime] {
+        println!(
+            "SNMPv2c: {}",
+            response.single().expect("strict singleton GET")
+        );
     }
 
-    println!("Polling {} OIDs concurrently...", oids.len());
-
-    while let Some((oid, result)) = futures.next().await {
-        match result {
-            Ok(response) => println!(
-                "  {oid}: {:?}",
-                response
-                    .single()
-                    .expect("strict response policy returns a singleton")
-                    .value
-            ),
-            Err(e) => println!("  {oid}: {e}"),
-        }
-    }
-
-    // =========================================================================
-    // Example 3: SNMPv3 with shared engine cache and master keys
-    // =========================================================================
-    println!("\n--- SNMPv3 with a shared engine cache ---\n");
-
-    // Cache SNMPv3 target-to-engine identity mappings to avoid
-    // repeated discovery, while trusted time is shared by authoritative engine
-    // ID. TTL expiry affects future cache lookups; a live client retains its
-    // established identity until rediscover_engine() is called explicitly.
-    let engine_cache = Arc::new(EngineCache::new());
-
-    // Precompute master keys once. Password-to-key derivation is substantially
-    // more expensive than per-engine localization, and these keys can be reused
-    // across clients with the same credentials.
+    // Derive the master keys once for the fixture's SNMPv3 user. The shared
+    // cache lets both clients use one discovery exchange for the same peer.
     let master_keys = MasterKeys::new(AuthProtocol::Sha256, b"authpass123")?
         .with_privacy(PrivProtocol::Aes192Blumenthal, b"privpass123")?;
-
-    println!("Master keys derived (one-time cost)");
-    println!("Engine cache created for sharing\n");
-
-    let shared_v3 = UdpEndpoint::spawn("0.0.0.0:0").await?;
-
-    // Poll multiple OIDs over SNMPv3 with shared resources.
-    let v3_oids = [
-        oid!(1, 3, 6, 1, 2, 1, 1, 1, 0), // sysDescr
-        oid!(1, 3, 6, 1, 2, 1, 1, 3, 0), // sysUpTime
-    ];
-
-    // Uses container user: privaes192_user (SHA-256 + AES-192). Other clients
-    // with these credentials can cheaply clone the master keys and engine cache.
-    let auth =
-        async_snmp::UsmConfig::new("privaes192_user").with_master_keys(master_keys.clone())?;
-    let client = Client::builder(container_target, auth)
-        .response_shape_policy(ResponseShapePolicy::Strict)
-        .request_timeout(Duration::from_secs(5))
-        .retry(Retry::fixed(2, Duration::ZERO).expect("valid retry count"))
-        .engine_cache(engine_cache.clone())
-        .build_with(&shared_v3)
-        .await?;
-
-    for oid in &v3_oids {
-        match client.get(oid).await {
-            Ok(response) => println!(
-                "  {oid}: {:?}",
-                response
-                    .single()
-                    .expect("strict response policy returns a singleton")
-                    .value
-            ),
-            Err(e) => println!("  {oid}: {e}"),
-        }
+    let credentials = UsmConfig::new("privaes192_user").with_master_keys(master_keys)?;
+    let builder = Client::builder(target, credentials)
+        .engine_cache(Arc::new(EngineCache::new()))
+        .strict_source(true)
+        .response_shape_policy(ResponseShapePolicy::Strict);
+    let first = builder.clone().build_with(&endpoint).await?;
+    let second = builder.build_with(&endpoint).await?;
+    let (descr, uptime) = tokio::try_join!(first.get(&sys_descr), second.get(&sys_uptime))?;
+    for response in [descr, uptime] {
+        println!(
+            "SNMPv3: {}",
+            response.single().expect("strict singleton GET")
+        );
     }
 
-    // =========================================================================
-    // Example 4: Mixed reachable and unreachable targets
-    // =========================================================================
-    println!("\n--- Mixed target polling ---\n");
+    // Reserve two local UDP ports without running responders, so the demo has
+    // two predictable timeouts. A poller takes its target list from inventory.
+    let silent_a = UdpSocket::bind("127.0.0.1:0").await?;
+    let silent_b = UdpSocket::bind("127.0.0.1:0").await?;
+    let targets = [target, silent_a.local_addr()?, silent_b.local_addr()?];
+    poll_fleet(&targets, &endpoint, &sys_descr).await;
+    println!("Endpoint counters: {:?}", endpoint.stats());
+    endpoint.shutdown().await?;
+    Ok(())
+}
 
-    // Include unreachable targets to demonstrate timeout behavior.
-    // Uses TEST-NET-1 (192.0.2.0/24) for unreachable addresses.
-    let targets: Vec<(&str, u16)> = vec![
-        container_target,   // Reachable
-        ("192.0.2.1", 161), // TEST-NET-1 (unreachable)
-        ("192.0.2.2", 161), // TEST-NET-1 (unreachable)
-    ];
+async fn poll_fleet(targets: &[SocketAddr], endpoint: &UdpEndpoint, oid: &Oid) {
+    let mut polls = stream::iter(targets.iter().copied())
+        .map(|target| {
+            let poll = poll_target(target, endpoint, oid);
+            async move { (target, poll.await) }
+        })
+        .buffer_unordered(2);
 
-    let shared = UdpEndpoint::spawn("0.0.0.0:0").await?;
-
-    let mut futures = FuturesUnordered::new();
-
-    for target in &targets {
-        let client = Client::builder(*target, Auth::v2c("public"))
-            .response_shape_policy(ResponseShapePolicy::Strict)
-            .request_timeout(Duration::from_millis(500))
-            .retry(Retry::none())
-            .build_with(&shared)
-            .await?;
-
-        futures.push(async move {
-            let result = client.get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)).await;
-            (client.peer_addr(), result)
-        });
-    }
-
-    let mut success = 0;
-    let mut timeout = 0;
-
-    while let Some((addr, result)) = futures.next().await {
+    let mut succeeded = 0;
+    let mut timed_out = 0;
+    let mut failed = 0;
+    while let Some((target, result)) = polls.next().await {
         match result {
             Ok(response) => {
-                success += 1;
+                succeeded += 1;
                 println!(
-                    "  {}: {:?}",
-                    addr,
-                    response
-                        .single()
-                        .expect("strict response policy returns a singleton")
-                        .value
+                    "{target}: {}",
+                    response.single().expect("strict singleton GET")
                 );
             }
-            Err(e) => match e.exchange_source() {
-                async_snmp::Error::Timeout(_) => {
-                    timeout += 1;
-                    println!("  {addr}: timeout");
-                }
-                _ => println!("  {addr}: {e}"),
-            },
+            Err(error) if error.kind() == ErrorKind::Timeout => {
+                timed_out += 1;
+                eprintln!("{target}: {error}");
+            }
+            Err(error) => {
+                failed += 1;
+                eprintln!("{target}: {error}");
+            }
         }
     }
+    println!("Results: {succeeded} succeeded, {timed_out} timed out, {failed} other failures");
+}
 
-    println!("\nResults: {success} success, {timeout} timeout");
-
-    // Endpoint-level counters: correlated datagrams, expired request
-    // registrations, discarded datagrams, and malformed datagrams.
-    let stats = shared.stats();
-    println!(
-        "UDP stats: correlated={} expired={} discarded={} malformed={}",
-        stats.correlated_datagrams,
-        stats.expired_registrations,
-        stats.discarded_datagrams,
-        stats.malformed_datagrams
-    );
-
-    println!("\nExample complete!");
-    Ok(())
+async fn poll_target(
+    target: SocketAddr,
+    endpoint: &UdpEndpoint,
+    oid: &Oid,
+) -> async_snmp::Result<FixedCardinalityResponse> {
+    let client = Client::builder(target, Auth::v2c("public"))
+        .strict_source(true)
+        .response_shape_policy(ResponseShapePolicy::Strict)
+        .request_timeout(Duration::from_millis(500))
+        .retry(Retry::none())
+        .build_with(endpoint)
+        .await?;
+    client.get(oid).await
 }

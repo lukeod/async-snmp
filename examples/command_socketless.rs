@@ -75,9 +75,8 @@ async fn serve(processor: CommandProcessor) -> Result<(), Box<dyn std::error::Er
     }
     .await;
 
-    // Close admission first. A cancelled caller/deadline can return before SET
-    // undo/free finishes. Mutation drain includes unclassified work; full request
-    // drain also waits for retrievals. Timeout does not abort retained cleanup.
+    // Close admission and wait for in-flight reads and writes. A SET writer can
+    // still be finishing its transaction after the caller times out.
     control.request_shutdown();
     let drained = control.drain_requests(Duration::from_secs(5)).await;
     drop(socket);

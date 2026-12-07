@@ -15,7 +15,7 @@ use async_snmp::handler::{
 };
 use async_snmp::value::Value;
 use async_snmp::varbind::VarBind;
-use async_snmp::{ListenerSource, Oid, oid};
+use async_snmp::{ListenerSource, Oid, SecurityLevel, SecurityModel, oid};
 use bytes::Bytes;
 use std::sync::{Arc, RwLock};
 
@@ -169,12 +169,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let handler = Arc::new(ConfigHandler::new());
 
     let agent = Agent::builder()
-        .listener(ListenerSource::udp("0.0.0.0:10161"))
-        .listener(ListenerSource::tcp("0.0.0.0:10161"))
+        .listener(ListenerSource::udp("127.0.0.1:10161"))
+        .listener(ListenerSource::tcp("127.0.0.1:10161"))
         .community(b"private")
         .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), handler.clone())
         .set_handler(handler)
-        .allow_all_access()
+        .vacm(|vacm| {
+            vacm.group("private", SecurityModel::V2c, "operators")
+                .access(
+                    "operators",
+                    SecurityModel::V2c,
+                    SecurityLevel::NoAuthNoPriv,
+                    |access| access.read_view("read").write_view("config"),
+                )
+                .view("read", |view| view.include(oid!(1, 3, 6, 1)))
+                .view("config", |view| {
+                    view.include(ConfigHandler::oid_config_name())
+                        .include(ConfigHandler::oid_config_interval())
+                })
+        })
         .spawn()
         .await?;
 
@@ -186,12 +199,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!();
     println!("Try these commands:");
-    println!("  snmpget -v2c -c private localhost:10161 1.3.6.1.4.1.99999.1.0");
-    println!("  snmpset -v2c -c private localhost:10161 1.3.6.1.4.1.99999.1.0 s 'new name'");
-    println!("  snmpset -v2c -c private localhost:10161 1.3.6.1.4.1.99999.2.0 i 120");
-    println!("  snmpget -v2c -c private localhost:10161 1.3.6.1.4.1.99999.3.0");
-    println!("  snmpget -v2c -c private tcp:localhost:10161 1.3.6.1.4.1.99999.1.0");
-    println!("  snmpwalk -v2c -c private localhost:10161 1.3.6.1.4.1.99999");
+    println!("  snmpget -v2c -c private 127.0.0.1:10161 1.3.6.1.4.1.99999.1.0");
+    println!(
+        "  snmpset -v2c -c private 127.0.0.1:10161 1.3.6.1.4.1.99999.1.0 s 'new name' 1.3.6.1.4.1.99999.2.0 i 120"
+    );
+    println!("  snmpget -v2c -c private 127.0.0.1:10161 1.3.6.1.4.1.99999.3.0");
+    println!("  snmpget -v2c -c private tcp:127.0.0.1:10161 1.3.6.1.4.1.99999.1.0");
+    println!("  snmpwalk -v2c -c private 127.0.0.1:10161 1.3.6.1.4.1.99999");
 
     agent.join().await?;
     Ok(())

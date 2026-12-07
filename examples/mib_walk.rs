@@ -4,8 +4,10 @@
 //! `ifTable`, walks the table, and formats each result with a symbolic OID,
 //! enumeration labels, and display hints.
 //!
-//! Run `cargo run --example mib_walk --features mib -- 192.168.1.1`. The target
-//! must run an SNMP agent.
+//! Install IF-MIB and its imports in a system MIB directory, or set
+//! `MIBDIRS` to the directory containing the modules. With an SNMPv2c agent
+//! accepting the `public` community on localhost, run
+//! `cargo run --example mib_walk --features mib -- 127.0.0.1:11161`.
 
 use async_snmp::mib_support::{self, Loader};
 use async_snmp::{Auth, Client};
@@ -17,7 +19,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|| "127.0.0.1".to_string());
 
     // Load MIB modules from the system search paths.
-    let mib = tokio::task::spawn_blocking(|| Loader::new().system_paths().load()).await??;
+    let mib =
+        tokio::task::spawn_blocking(|| Loader::new().system_paths().modules(["IF-MIB"]).load())
+            .await??;
 
     // Resolve ifTable by name.
     let if_table = mib_support::resolve_oid(&mib, "ifTable")?;
@@ -32,13 +36,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .connect()
         .await?;
 
-    let results: Vec<_> = client.walk(if_table)?.collect().await?;
-
-    // Format each result with its MIB metadata.
-    for vb in &results {
-        println!("{}", mib_support::format_varbind(&mib, vb));
+    let mut walk = client.walk(if_table)?;
+    let mut count = 0;
+    while let Some(binding) = walk.next().await {
+        println!("{}", mib_support::format_varbind(&mib, &binding?));
+        count += 1;
     }
-
-    println!("\n{} variable bindings returned", results.len());
+    println!("\n{count} variable bindings returned");
     Ok(())
 }
