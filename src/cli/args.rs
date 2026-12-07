@@ -193,11 +193,20 @@ pub enum CryptoBackendArg {
 }
 
 /// SNMPv3 security arguments.
-#[derive(Debug, Parser)]
+#[derive(Debug, Default, Parser)]
 pub struct V3Args {
     /// Security name/username (implies -v 3).
     #[arg(short = 'u', long = "username")]
     pub username: Option<String>,
+
+    /// Context engine ID as hex octets, optionally separated by spaces, colons or dashes.
+    /// Defaults to the authoritative engine.
+    #[arg(short = 'E', long = "context-engine-id", value_name = "HEX")]
+    pub context_engine_id: Option<String>,
+
+    /// Name within the selected context engine. Unix arguments preserve the original bytes.
+    #[arg(short = 'n', long = "context-name")]
+    pub context_name: Option<std::ffi::OsString>,
 
     /// Authentication protocol: MD5, SHA, SHA-224, SHA-256, SHA-384, SHA-512.
     #[arg(short = 'a', long = "auth-protocol")]
@@ -225,6 +234,33 @@ impl V3Args {
     /// Check if V3 mode is enabled (username provided).
     pub fn is_v3(&self) -> bool {
         self.username.is_some()
+    }
+
+    /// Build the management context used by the command client.
+    pub fn command_context(&self) -> crate::Result<crate::CommandContext> {
+        let name = self.context_name.clone().unwrap_or_default();
+        #[cfg(unix)]
+        let name = std::os::unix::ffi::OsStringExt::into_vec(name);
+        #[cfg(not(unix))]
+        let name = name
+            .into_string()
+            .map_err(|_| crate::Error::Config("context name must be valid Unicode".into()))?;
+        let Some(hex_id) = self.context_engine_id.as_deref() else {
+            return Ok(crate::CommandContext::authoritative(name));
+        };
+        let hex_id = hex_id
+            .strip_prefix("0x")
+            .or_else(|| hex_id.strip_prefix("0X"))
+            .unwrap_or(hex_id);
+        let mut bytes = Vec::new();
+        for group in hex_id.split([' ', ':', '-']) {
+            bytes.extend(hex::decode(group).map_err(|_| {
+                crate::Error::Config("context engine ID must contain pairs of hex digits".into())
+            })?);
+        }
+        Ok(crate::CommandContext::Explicit(crate::ScopedContext::new(
+            bytes, name,
+        )?))
     }
 
     /// Build an Auth configuration from the V3 args and common args.
@@ -319,6 +355,11 @@ impl V3Args {
 
     /// Validate V3 arguments and return an error message if invalid.
     pub fn validate(&self) -> Result<(), String> {
+        if self.username.is_none()
+            && (self.context_engine_id.is_some() || self.context_name.is_some())
+        {
+            return Err("username (-u) required when using SNMPv3 context options".into());
+        }
         if self.username.is_none()
             && (self.auth_protocol.is_some()
                 || self.auth_password.is_some()
@@ -764,37 +805,96 @@ mod tests {
     }
 
     #[test]
+    fn cli_command_context_selects_scoped_engine_and_name() {
+        let parse = |args: &[&str]| TestCliArgs::try_parse_from(args).unwrap().v3;
+        let named = parse(&["test", "-u", "user", "-n", "site", "localhost"]);
+        assert_eq!(
+            named.command_context().unwrap(),
+            crate::CommandContext::authoritative("site")
+        );
+        for id in [
+            "0x8000000105",
+            "80 00 00 01 05",
+            "80:00:00:01:05",
+            "80-00-00-01-05",
+        ] {
+            let proxy = parse(&["test", "-u", "user", "-E", id, "-n", "site", "localhost"]);
+            assert_eq!(
+                proxy.command_context().unwrap(),
+                crate::CommandContext::Explicit(
+                    crate::ScopedContext::new(vec![0x80, 0, 0, 1, 5], "site").unwrap()
+                )
+            );
+        }
+        for id in [
+            "00",
+            "GG",
+            "0000000000",
+            "ffffffffff",
+            "123",
+            "80 00 00 00 0 5 02 03 04 05",
+            "80:00:00:01:0:5",
+            "80-00-00-01-0-5",
+        ] {
+            assert!(
+                parse(&["test", "-u", "user", "-E", id, "localhost"])
+                    .command_context()
+                    .is_err(),
+                "{id}"
+            );
+        }
+        assert!(
+            parse(&["test", "--context-name", "", "localhost"])
+                .validate()
+                .is_err()
+        );
+        assert!(
+            parse(&["test", "--context-engine-id", "8000000105", "localhost"])
+                .validate()
+                .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_command_context_preserves_non_utf8_name() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let name = b"site\xff";
+        let args = TestCliArgs::try_parse_from([
+            OsStr::new("test"),
+            OsStr::new("-u"),
+            OsStr::new("user"),
+            OsStr::new("-n"),
+            OsStr::from_bytes(name),
+            OsStr::new("localhost"),
+        ])
+        .unwrap();
+        assert_eq!(
+            args.v3.command_context().unwrap(),
+            crate::CommandContext::authoritative(name.as_slice())
+        );
+    }
+
+    #[test]
     fn test_v3_args_validation() {
         // No username - valid (not v3)
-        let args = V3Args {
-            username: None,
-            auth_protocol: None,
-            auth_password: None,
-            priv_protocol: None,
-            priv_password: None,
-            crypto_backend: None,
-        };
+        let args = V3Args::default();
         assert!(args.validate().is_ok());
 
         // Username only - valid (noAuthNoPriv)
         let args = V3Args {
             username: Some("admin".to_string()),
-            auth_protocol: None,
-            auth_password: None,
-            priv_protocol: None,
-            priv_password: None,
-            crypto_backend: None,
+            ..Default::default()
         };
         assert!(args.validate().is_ok());
 
         // Auth password without protocol - invalid
         let args = V3Args {
             username: Some("admin".to_string()),
-            auth_protocol: None,
             auth_password: Some("pass".to_string()),
-            priv_protocol: None,
-            priv_password: None,
-            crypto_backend: None,
+            ..Default::default()
         };
         assert!(args.validate().is_err());
         assert!(args.auth(&common_args()).is_err());
@@ -803,10 +903,7 @@ mod tests {
         let args = V3Args {
             username: Some("admin".to_string()),
             auth_protocol: Some(AuthProtocol::Sha256),
-            auth_password: None,
-            priv_protocol: None,
-            priv_password: None,
-            crypto_backend: None,
+            ..Default::default()
         };
         assert!(args.validate().is_err());
         assert!(args.auth(&common_args()).is_err());
@@ -816,9 +913,8 @@ mod tests {
             username: Some("admin".to_string()),
             auth_protocol: Some(AuthProtocol::Sha256),
             auth_password: Some("authpass".to_string()),
-            priv_protocol: None,
             priv_password: Some("privpass".to_string()),
-            crypto_backend: None,
+            ..Default::default()
         };
         assert!(args.validate().is_err());
         assert!(args.auth(&common_args()).is_err());
@@ -829,8 +925,7 @@ mod tests {
             auth_protocol: Some(AuthProtocol::Sha256),
             auth_password: Some("authpass".to_string()),
             priv_protocol: Some(PrivProtocol::Aes128),
-            priv_password: None,
-            crypto_backend: None,
+            ..Default::default()
         };
         assert!(args.validate().is_err());
         assert!(args.auth(&common_args()).is_err());
@@ -838,11 +933,9 @@ mod tests {
         // Privacy without auth - invalid
         let args = V3Args {
             username: Some("admin".to_string()),
-            auth_protocol: None,
-            auth_password: None,
             priv_protocol: Some(PrivProtocol::Aes128),
             priv_password: Some("pass".to_string()),
-            crypto_backend: None,
+            ..Default::default()
         };
         assert!(args.validate().is_err());
         assert!(args.auth(&common_args()).is_err());
@@ -854,21 +947,14 @@ mod tests {
             auth_password: Some("pass".to_string()),
             priv_protocol: Some(PrivProtocol::Aes256Blumenthal),
             priv_password: Some("pass".to_string()),
-            crypto_backend: None,
+            ..Default::default()
         };
         assert!(args.validate().is_ok());
     }
 
     #[test]
     fn explicit_v3_without_username_is_rejected() {
-        let args = V3Args {
-            username: None,
-            auth_protocol: None,
-            auth_password: None,
-            priv_protocol: None,
-            priv_password: None,
-            crypto_backend: None,
-        };
+        let args = V3Args::default();
 
         assert_eq!(
             args.auth(&common_args()).unwrap_err(),
@@ -879,12 +965,9 @@ mod tests {
     #[test]
     fn security_options_without_username_are_rejected() {
         let args = V3Args {
-            username: None,
             auth_protocol: Some(AuthProtocol::Sha256),
             auth_password: Some("authpassword".to_string()),
-            priv_protocol: None,
-            priv_password: None,
-            crypto_backend: None,
+            ..Default::default()
         };
 
         assert_eq!(
@@ -900,9 +983,8 @@ mod tests {
             username: Some("user".to_string()),
             auth_protocol: Some(AuthProtocol::Sha256),
             auth_password: Some("authpassword".to_string()),
-            priv_protocol: None,
-            priv_password: None,
             crypto_backend: Some(CryptoBackendArg::RustCrypto),
+            ..Default::default()
         };
         let Auth::Usm(config) = args.auth(&common_args()).unwrap() else {
             panic!("expected USM config");
@@ -917,9 +999,8 @@ mod tests {
             username: Some("user".to_string()),
             auth_protocol: Some(AuthProtocol::Sha256),
             auth_password: Some("authpassword".to_string()),
-            priv_protocol: None,
-            priv_password: None,
             crypto_backend: Some(CryptoBackendArg::AwsLcFips),
+            ..Default::default()
         };
         let Auth::Usm(config) = args.auth(&common_args()).unwrap() else {
             panic!("expected USM config");
@@ -932,11 +1013,8 @@ mod tests {
     fn unavailable_rustcrypto_backend_is_rejected() {
         let args = V3Args {
             username: Some("user".to_string()),
-            auth_protocol: None,
-            auth_password: None,
-            priv_protocol: None,
-            priv_password: None,
             crypto_backend: Some(CryptoBackendArg::RustCrypto),
+            ..Default::default()
         };
         assert!(args.validate().unwrap_err().contains("crypto-rustcrypto"));
     }
@@ -946,11 +1024,8 @@ mod tests {
     fn unavailable_fips_backend_is_rejected() {
         let args = V3Args {
             username: Some("user".to_string()),
-            auth_protocol: None,
-            auth_password: None,
-            priv_protocol: None,
-            priv_password: None,
             crypto_backend: Some(CryptoBackendArg::AwsLcFips),
+            ..Default::default()
         };
         assert!(args.validate().unwrap_err().contains("crypto-fips"));
     }
@@ -960,11 +1035,7 @@ mod tests {
     fn test_v3_args_auth_constructs_valid_security_levels() {
         let no_auth = V3Args {
             username: Some("user".to_string()),
-            auth_protocol: None,
-            auth_password: None,
-            priv_protocol: None,
-            priv_password: None,
-            crypto_backend: None,
+            ..Default::default()
         }
         .auth(&common_args())
         .unwrap();
@@ -978,9 +1049,7 @@ mod tests {
             username: Some("user".to_string()),
             auth_protocol: Some(AuthProtocol::Sha256),
             auth_password: Some("authpass".to_string()),
-            priv_protocol: None,
-            priv_password: None,
-            crypto_backend: None,
+            ..Default::default()
         }
         .auth(&common_args())
         .unwrap();
@@ -996,7 +1065,7 @@ mod tests {
             auth_password: Some("authpass".to_string()),
             priv_protocol: Some(PrivProtocol::Aes128),
             priv_password: Some("privpass".to_string()),
-            crypto_backend: None,
+            ..Default::default()
         }
         .auth(&common_args())
         .unwrap();
@@ -1014,9 +1083,7 @@ mod tests {
             username: Some("user".to_string()),
             auth_protocol: Some(AuthProtocol::Sha256),
             auth_password: Some("authpass".to_string()),
-            priv_protocol: None,
-            priv_password: None,
-            crypto_backend: None,
+            ..Default::default()
         }
         .auth(&common_args())
         .unwrap_err();

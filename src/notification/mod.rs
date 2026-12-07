@@ -397,47 +397,6 @@ pub use varbind::{
     NotificationVarbindValidation, validate_notification_varbinds,
 };
 
-/// SNMPv3 scoped identity of the data conveyed in a notification.
-///
-/// For an Inform, this identity describes the originating context while USM
-/// authenticates using the receiver's authoritative engine.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NotificationScope {
-    engine_id: Bytes,
-    context_name: Bytes,
-}
-
-impl NotificationScope {
-    /// Select a valid scoped engine ID and the context name within it.
-    ///
-    /// Use an empty name for the engine's default context.
-    pub fn new(engine_id: impl Into<Bytes>, context_name: impl Into<Bytes>) -> Result<Self> {
-        let engine_id = engine_id.into();
-        crate::v3::validate_engine_id(&engine_id)?;
-        Ok(Self {
-            engine_id,
-            context_name: context_name.into(),
-        })
-    }
-
-    pub(crate) fn local(engine: &crate::LocalEngine, context_name: Bytes) -> Self {
-        Self {
-            engine_id: engine.inner.engine_id.clone(),
-            context_name,
-        }
-    }
-
-    /// Scoped engine ID of the notification data.
-    pub fn engine_id(&self) -> &Bytes {
-        &self.engine_id
-    }
-
-    /// Scoped context name of the notification data.
-    pub fn context_name(&self) -> &Bytes {
-        &self.context_name
-    }
-}
-
 /// Maximum number of distinct remote authoritative engines whose timeliness
 /// state is retained for trap senders. A peer holding one USM credential can
 /// authenticate under arbitrarily many fabricated engine IDs (keys are

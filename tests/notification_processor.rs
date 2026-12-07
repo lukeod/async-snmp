@@ -585,7 +585,7 @@ async fn managed_notification_listener_sends_missing_handler_reports() {
     use std::time::Duration;
 
     let local = engine();
-    let config = UsmConfig::new("user").context_name("client-scope");
+    let config = UsmConfig::new("user");
     #[cfg(not(any(feature = "crypto-rustcrypto", feature = "crypto-fips")))]
     let (entry, configs) = (UsmUserEntry::new(UsmUser::new("user")), [config]);
     #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
@@ -634,6 +634,7 @@ async fn managed_notification_listener_sends_missing_handler_reports() {
                     .await
                     .unwrap();
                 let client = ClientBuilder::new(config.clone())
+                    .command_context(async_snmp::CommandContext::authoritative("client-scope"))
                     .request_timeout(Duration::from_secs(2))
                     .retry(Retry::none())
                     .build_with_transport(transport.transport())
@@ -641,6 +642,7 @@ async fn managed_notification_listener_sends_missing_handler_reports() {
                 client.get(&target).await.unwrap_err()
             } else {
                 let client = Client::builder(listener.local_addr, config.clone())
+                    .command_context(async_snmp::CommandContext::authoritative("client-scope"))
                     .request_timeout(Duration::from_secs(2))
                     .retry(Retry::none())
                     .connect()
@@ -738,8 +740,8 @@ async fn caller_owned_udp_defers_two_auth_priv_informs_until_persistence() {
         .unwrap();
 
     let trap_oid = oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1);
-    let scope_a = async_snmp::NotificationScope::new("tenant-a-originator", "tenant-a").unwrap();
-    let scope_b = async_snmp::NotificationScope::new("tenant-b-originator", "tenant-b").unwrap();
+    let scope_a = async_snmp::ScopedContext::new("tenant-a-originator", "tenant-a").unwrap();
+    let scope_b = async_snmp::ScopedContext::new("tenant-b-originator", "tenant-b").unwrap();
     let send_a = client_a.send_inform_with_scope(&scope_a, &trap_oid, 1, vec![]);
     let send_b = client_b.send_inform_with_scope(&scope_b, &trap_oid, 2, vec![]);
     tokio::pin!(send_a, send_b);

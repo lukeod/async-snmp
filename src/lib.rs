@@ -698,8 +698,8 @@ pub use notification::{
     NotificationPrefixDeviation, NotificationPrefixRejection, NotificationProcessResult,
     NotificationProcessor, NotificationProcessorBuilder, NotificationReceiver,
     NotificationReceiverBuilder, NotificationRejection, NotificationReply, NotificationRunner,
-    NotificationScope, NotificationStatus, NotificationVarbindValidation, NotificationWireIdentity,
-    PendingInformAck, PreparedNotificationReceiver, ProcessedNotification, ReceivedNotification,
+    NotificationStatus, NotificationVarbindValidation, NotificationWireIdentity, PendingInformAck,
+    PreparedNotificationReceiver, ProcessedNotification, ReceivedNotification,
     RunningNotificationReceiver, V3NotificationWireIdentity, validate_notification_varbinds,
 };
 pub use oid::Oid;
@@ -720,12 +720,12 @@ pub use transport::{
 };
 pub use v3::{
     AuthProtocol, AuthoritativeEngine, AuthoritativeEnginePersistenceError,
-    AuthoritativeEnginePersistenceOperation, CryptoBackend, CryptoError, CryptoResult,
-    DesSaltPersistenceError, DesSaltPersistenceOperation, DesSaltState, DesSaltStateError,
-    DiscoveredEngine, EngineCache, LocalEngine, LocalEngineHealth, LocalizedUsmKeys,
-    ParseProtocolError, PersistedAuthoritativeEngine, PersistedDesSaltState, PrivProtocol,
-    ReceiveCapacityRegistration, UsmConfig, UsmFailure, UsmSecurityContext, UsmStatsSnapshot,
-    UsmUser, UsmUserEntry, generate_engine_id,
+    AuthoritativeEnginePersistenceOperation, CommandContext, CryptoBackend, CryptoError,
+    CryptoResult, DesSaltPersistenceError, DesSaltPersistenceOperation, DesSaltState,
+    DesSaltStateError, DiscoveredEngine, EngineCache, LocalEngine, LocalEngineHealth,
+    LocalizedUsmKeys, ParseProtocolError, PersistedAuthoritativeEngine, PersistedDesSaltState,
+    PrivProtocol, ReceiveCapacityRegistration, ScopedContext, UsmConfig, UsmFailure,
+    UsmSecurityContext, UsmStatsSnapshot, UsmUser, UsmUserEntry, generate_engine_id,
 };
 #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
 pub use v3::{LocalizedKey, MasterKey, MasterKeys};

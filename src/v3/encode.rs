@@ -22,30 +22,8 @@ use crate::v3::{
 use crate::value::Value;
 use crate::varbind::VarBind;
 
-/// Build and encode a V3 message with authentication and/or encryption.
-///
-/// This is the shared encoding path used by both `Client` (for requests and
-/// traps) and `Agent` (for trap sink sending). All inputs are explicit so
-/// callers can supply engine state, keys, and sender state from whatever
-/// context they own.
-///
-/// # Parameters
-///
-/// - `pdu` - The PDU to encode
-/// - `msg_id` - Message ID (separate from `pdu.request_id` per RFC 3412 Section 6.2)
-/// - `engine_id` - Authoritative engine ID (sender's for traps, receiver's for requests)
-/// - `engine_boots` - Current engine boots value
-/// - `engine_time` - Current engine time value
-/// - `security` - USM security configuration (username, context, security level)
-/// - `derived_keys` - Keys derived against `engine_id`
-/// - `salt_counter` - AES-only salt counter; required for AES `authPriv`
-/// - `des_salt_state` - Durable DES/3DES sender state; required for DES-family
-///   `authPriv`
-/// - `des_generating_engine_boots` - Current local generating-engine boots for
-///   DES/3DES. This is intentionally separate from the authoritative
-///   `engine_boots` used by USM and AES.
-/// - `reportable` - Whether the receiver should send Report PDUs on error
-/// - `msg_max_size` - Maximum message size to advertise
+/// Encode fixtures in the authoritative engine's default context.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn encode_v3_message(
     pdu: &Pdu,
@@ -61,7 +39,7 @@ pub fn encode_v3_message(
     reportable: bool,
     msg_max_size: MessageSize,
 ) -> Result<Vec<u8>> {
-    let context_engine_id = Bytes::copy_from_slice(engine_id);
+    let scope = crate::ScopedContext::new(Bytes::copy_from_slice(engine_id), "")?;
     encode_v3_message_scoped(
         pdu,
         msg_id,
@@ -69,7 +47,7 @@ pub fn encode_v3_message(
         engine_boots,
         engine_time,
         security,
-        (&context_engine_id, security.configured_context_name()),
+        &scope,
         derived_keys,
         salt_counter,
         des_salt_state,
@@ -80,6 +58,10 @@ pub fn encode_v3_message(
 }
 
 /// Encode a request or Trap with an independent scoped identity.
+///
+/// USM uses `engine_id`, its clock and the keys localized to that engine.
+/// `des_generating_engine_boots` is the local sender's boots value for
+/// DES-family privacy. `msg_max_size` advertises the sender's receive limit.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_v3_message_scoped(
     pdu: &Pdu,
@@ -88,7 +70,7 @@ pub(crate) fn encode_v3_message_scoped(
     engine_boots: u32,
     engine_time: u32,
     security: &UsmConfig,
-    scope: (&Bytes, &Bytes),
+    scope: &crate::ScopedContext,
     derived_keys: Option<&DerivedKeys>,
     salt_counter: Option<&SaltCounter>,
     des_salt_state: Option<&DesSaltState>,
@@ -138,7 +120,11 @@ pub(crate) fn encode_v3_message_scoped(
     };
 
     // Build scoped PDU after DES allocation so any later failure burns it.
-    let scoped_pdu = ScopedPdu::new(scope.0.clone(), scope.1.clone(), pdu.clone());
+    let scoped_pdu = ScopedPdu::new(
+        scope.engine_id().clone(),
+        scope.context_name().clone(),
+        pdu.clone(),
+    );
 
     // Handle encryption if needed
     let (msg_data, priv_params) = if security_level.requires_priv() {

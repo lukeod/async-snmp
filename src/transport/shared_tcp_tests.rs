@@ -799,8 +799,8 @@ async fn v3_bidirectional_commands_traps_and_informs_use_one_accepted_connected_
     let sa = accepted(&a).await;
     let sb = b.tcp_sessions()[0].clone();
     let trap_engine = crate::LocalEngine::new(engine(b"tcp-remote-trap-sender")).unwrap();
-    let scope_a = crate::NotificationScope::new(a.engine_id().to_vec(), "a").unwrap();
-    let scope_b = crate::NotificationScope::new(b.engine_id().to_vec(), "b").unwrap();
+    let scope_a = crate::ScopedContext::new(a.engine_id().to_vec(), "a").unwrap();
+    let scope_b = crate::ScopedContext::new(b.engine_id().to_vec(), "b").unwrap();
     for name in ["noauth", "auth", "priv"] {
         let ab = client(sa.clone(), security(name).into());
         let ba = client(sb.clone(), security(name).into());

@@ -511,6 +511,10 @@ async fn v3_trap_send_receive() {
             .auth(AuthProtocol::Sha256, "authpass12345678")
             .unwrap(),
     )
+    .notification_context_name("trap-context")
+    .command_context(async_snmp::CommandContext::Explicit(
+        async_snmp::ScopedContext::new("downstream", "polling").unwrap(),
+    ))
     .local_engine(async_snmp::LocalEngine::new(shared_engine).unwrap())
     .connect()
     .await
@@ -528,8 +532,14 @@ async fn v3_trap_send_receive() {
 
     match notification {
         Notification::TrapV3 {
-            username, bindings, ..
+            username,
+            bindings,
+            context_engine_id,
+            context_name,
+            ..
         } => {
+            assert_eq!(context_engine_id.as_ref(), b"test-trap-sender-engine");
+            assert_eq!(context_name.as_ref(), b"trap-context");
             assert_eq!(username.as_ref(), b"trapuser");
             assert_eq!(bindings.uptime, Some(99));
             assert_eq!(bindings.trap_oid, trap_oid);
@@ -575,9 +585,12 @@ async fn v3_inform_send_receive() {
             PrivProtocol::Aes128,
             "privpass12345678",
         )
-        .unwrap()
-        .context_name("fallback-context");
+        .unwrap();
     let explicit_client = Client::builder(recv_addr, config.clone())
+        .notification_context_name("fallback-context")
+        .command_context(async_snmp::CommandContext::Explicit(
+            async_snmp::ScopedContext::new("downstream", "polling").unwrap(),
+        ))
         .connect()
         .await
         .unwrap();
@@ -585,13 +598,17 @@ async fn v3_inform_send_receive() {
         async_snmp::LocalEngine::new(test_authoritative_engine(b"local-inform-sender".to_vec()))
             .unwrap();
     let local_client = Client::builder(recv_addr, config)
+        .notification_context_name("fallback-context")
+        .command_context(async_snmp::CommandContext::Explicit(
+            async_snmp::ScopedContext::new("downstream", "polling").unwrap(),
+        ))
         .local_engine(sender.clone())
         .connect()
         .await
         .unwrap();
     let trap_oid = oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 4);
     let explicit_scope =
-        async_snmp::NotificationScope::new("explicit-inform-originator", "sensor-data").unwrap();
+        async_snmp::ScopedContext::new("explicit-inform-originator", "sensor-data").unwrap();
 
     for (client, scope, expected_id, expected_name) in [
         (

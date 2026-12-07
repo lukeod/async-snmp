@@ -457,8 +457,7 @@ async fn client_inform<T: RequestTransport + 'static>(
     context: &async_snmp::UsmSecurityContext,
 ) {
     let mut send = tokio::spawn(async move {
-        let scope =
-            async_snmp::NotificationScope::new("manual-inform-originator", "captured").unwrap();
+        let scope = async_snmp::ScopedContext::new("manual-inform-originator", "captured").unwrap();
         client
             .send_inform_with_scope(&scope, &oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1), 0, vec![])
             .await

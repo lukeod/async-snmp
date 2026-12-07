@@ -70,8 +70,14 @@ impl RunningAgent {
     }
 }
 
-async fn capture_get(agent: &RunningAgent, transport: &UdpEndpoint, auth: Auth) -> RequestContext {
+async fn capture_get(
+    agent: &RunningAgent,
+    transport: &UdpEndpoint,
+    auth: Auth,
+    name: &'static [u8],
+) -> RequestContext {
     let client = Client::builder(agent.address, auth)
+        .command_context(async_snmp::CommandContext::authoritative(name))
         .build_with(transport)
         .await
         .unwrap();
@@ -169,7 +175,7 @@ async fn agent_captures_complete_v1_and_v2c_contexts() {
     let transport = UdpEndpoint::spawn("127.0.0.1:0").await.unwrap();
     let source = transport.local_addr();
 
-    let v1 = capture_get(&agent, &transport, Auth::v1(V1_COMMUNITY)).await;
+    let v1 = capture_get(&agent, &transport, Auth::v1(V1_COMMUNITY), b"").await;
     assert_context(
         &v1,
         ExpectedContext {
@@ -184,7 +190,7 @@ async fn agent_captures_complete_v1_and_v2c_contexts() {
         },
     );
 
-    let v2c = capture_get(&agent, &transport, Auth::v2c(V2C_COMMUNITY)).await;
+    let v2c = capture_get(&agent, &transport, Auth::v2c(V2C_COMMUNITY), b"").await;
     assert_context(
         &v2c,
         ExpectedContext {
@@ -282,12 +288,10 @@ async fn agent_captures_complete_v3_contexts_at_every_security_level() {
     let source = transport.local_addr();
 
     let auth = |level| match level {
-        SecurityLevel::NoAuthNoPriv => Ok(Auth::from(
-            async_snmp::UsmConfig::new(USERNAME).context_name(CONTEXT_NAME),
-        )),
+        SecurityLevel::NoAuthNoPriv => Ok(Auth::from(async_snmp::UsmConfig::new(USERNAME))),
         SecurityLevel::AuthNoPriv => async_snmp::UsmConfig::new(USERNAME)
             .auth(AuthProtocol::Sha256, AUTH_PASSWORD)
-            .map(|config| Auth::from(config.context_name(CONTEXT_NAME))),
+            .map(Auth::from),
         SecurityLevel::AuthPriv => async_snmp::UsmConfig::new(USERNAME)
             .auth_priv(
                 AuthProtocol::Sha256,
@@ -295,7 +299,7 @@ async fn agent_captures_complete_v3_contexts_at_every_security_level() {
                 PrivProtocol::Aes128,
                 PRIV_PASSWORD,
             )
-            .map(|config| Auth::from(config.context_name(CONTEXT_NAME))),
+            .map(Auth::from),
     };
 
     for level in [
@@ -303,7 +307,7 @@ async fn agent_captures_complete_v3_contexts_at_every_security_level() {
         SecurityLevel::AuthNoPriv,
         SecurityLevel::AuthPriv,
     ] {
-        let context = capture_get(&agent, &transport, auth(level).unwrap()).await;
+        let context = capture_get(&agent, &transport, auth(level).unwrap(), CONTEXT_NAME).await;
         assert_context(
             &context,
             ExpectedContext {
@@ -332,7 +336,10 @@ async fn agent_captures_complete_v3_contexts_at_every_security_level() {
             )
             .unwrap(),
     ] {
-        let client = Client::builder(agent.address, config.context_name("tenant-undeclared"))
+        let client = Client::builder(agent.address, config)
+            .command_context(async_snmp::CommandContext::authoritative(
+                "tenant-undeclared",
+            ))
             .build_with(&transport)
             .await
             .unwrap();

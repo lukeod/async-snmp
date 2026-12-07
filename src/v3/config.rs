@@ -1,6 +1,6 @@
 //! USM configuration types for `SNMPv3` authentication.
 //!
-//! [`UsmConfig`] selects the exact credentials and context used for outbound
+//! [`UsmConfig`] selects the credentials used for outbound
 //! messages. [`UsmUser`] describes the mechanisms an inbound user supports.
 
 use bytes::Bytes;
@@ -121,11 +121,10 @@ fn credential_error(error: impl std::fmt::Display) -> Box<crate::Error> {
 #[derive(Clone)]
 pub struct UsmConfig {
     // Clones identify the same immutable credentials until a credential or
-    // backend configurator replaces them. Context names do not affect keys.
+    // backend configurator replaces them.
     identity: std::sync::Arc<()>,
     username: Bytes,
     credentials: UsmCredentials,
-    context_name: Bytes,
     crypto_backend: CryptoBackend,
     crypto_backend_explicit: bool,
 }
@@ -137,9 +136,6 @@ pub struct UsmConfig {
 /// supports `authNoPriv` and `noAuthNoPriv`; the Agent or notification receiver
 /// applies its own authorization or admission policy to the packet's actual
 /// security level.
-///
-/// Unlike [`UsmConfig`], this type has no scoped-PDU context because inbound
-/// contexts come from the received message.
 #[derive(Clone)]
 pub struct UsmUser {
     config: UsmConfig,
@@ -323,7 +319,6 @@ impl UsmConfig {
             identity: std::sync::Arc::new(()),
             username: username.into(),
             credentials: UsmCredentials::NoAuthNoPriv,
-            context_name: Bytes::new(),
             crypto_backend: CryptoBackend::default_backend().unwrap_or(CryptoBackend::RustCrypto),
             crypto_backend_explicit: false,
         }
@@ -398,13 +393,6 @@ impl UsmConfig {
             .then_some(self.crypto_backend)
     }
 
-    /// Set the `SNMPv3` context name for scoped PDUs.
-    #[must_use]
-    pub fn context_name(mut self, context_name: impl Into<Bytes>) -> Self {
-        self.context_name = context_name.into();
-        self
-    }
-
     /// Use pre-computed master keys.
     ///
     /// # Reusing master keys
@@ -434,12 +422,6 @@ impl UsmConfig {
     #[must_use]
     pub fn username(&self) -> &Bytes {
         &self.username
-    }
-
-    /// Return the configured scoped-PDU context name.
-    #[must_use]
-    pub fn configured_context_name(&self) -> &Bytes {
-        &self.context_name
     }
 
     /// Provision final keys for one authoritative engine from this configuration.
@@ -695,7 +677,6 @@ impl std::fmt::Debug for UsmConfig {
             .field("auth_password", &auth_password)
             .field("priv_protocol", &privacy)
             .field("priv_password", &priv_password)
-            .field("context_name", &self.context_name)
             .field("crypto_backend", &self.crypto_backend)
             .field("master_keys", &master_keys)
             .finish()
@@ -742,7 +723,6 @@ mod tests {
         assert_eq!(config.security_level(), SecurityLevel::AuthNoPriv);
         assert_eq!(config.auth_protocol(), Some(AuthProtocol::Sha1));
         assert_eq!(config.priv_protocol(), None);
-        assert!(config.configured_context_name().is_empty());
     }
 
     #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
@@ -846,12 +826,6 @@ mod tests {
         assert!(rendered.contains("master_keys: Some"), "{rendered}");
         assert!(!rendered.contains("masterauthpass"), "{rendered}");
         assert!(!rendered.contains("masterprivpass"), "{rendered}");
-    }
-
-    #[test]
-    fn test_usm_user_config_context_name() {
-        let config = UsmConfig::new(Bytes::from_static(b"testuser")).context_name("ctx");
-        assert_eq!(config.configured_context_name().as_ref(), b"ctx");
     }
 
     #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]

@@ -10,7 +10,6 @@ use bytes::Bytes;
 fn no_crypto_usm_public_signatures_use_nameable_types() {
     let config = UsmConfig::new("readonly");
     let username: &Bytes = config.username();
-    let context_name: &Bytes = config.configured_context_name();
     let auth_protocol: Option<AuthProtocol> = config.auth_protocol();
     let priv_protocol: Option<PrivProtocol> = config.priv_protocol();
     let security_level: SecurityLevel = config.security_level();
@@ -20,7 +19,6 @@ fn no_crypto_usm_public_signatures_use_nameable_types() {
         .with_crypto_backend(CryptoBackend::RustCrypto);
 
     assert_eq!(username.as_ref(), b"readonly");
-    assert!(context_name.is_empty());
     assert_eq!(auth_protocol, None);
     assert_eq!(priv_protocol, None);
     assert_eq!(security_level, SecurityLevel::NoAuthNoPriv);
@@ -54,9 +52,12 @@ fn no_auth_usm_configuration_is_available_without_crypto() {
     assert_eq!(config.security_level(), SecurityLevel::NoAuthNoPriv);
     assert_eq!(config.username().as_ref(), b"readonly");
 
-    let config = UsmConfig::new("readonly").context_name("tenant/blue");
-    assert_eq!(config.security_level(), SecurityLevel::NoAuthNoPriv);
-    assert_eq!(config.configured_context_name().as_ref(), b"tenant/blue");
+    let builder = async_snmp::ClientBuilder::new(config).command_context(
+        async_snmp::CommandContext::Explicit(
+            async_snmp::ScopedContext::new("engine-b", "tenant/blue").unwrap(),
+        ),
+    );
+    let _target = builder.target("127.0.0.1:161");
 }
 
 #[test]

@@ -233,6 +233,7 @@ async fn run_set(
         .map_err(|error| async_snmp::Error::Config(error.to_string().into()))?;
 
     let client = Client::builder(target, auth)
+        .command_context(args.v3.command_context()?)
         .request_timeout(timeout)
         .retry(retry)
         .connect()

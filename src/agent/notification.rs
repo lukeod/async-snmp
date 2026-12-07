@@ -28,7 +28,7 @@ use crate::transport::BuiltinTransport;
 use crate::v3::{LocalizedUsmKeys, UsmConfig};
 use crate::varbind::VarBind;
 use crate::version::{CommunityVersion, Version};
-use crate::{Community, NotificationScope};
+use crate::{Community, ScopedContext};
 
 /// Transport route for an [agent notification sink](super::AgentBuilder::notification_sink).
 ///
@@ -1122,7 +1122,7 @@ impl super::Agent {
                     engine_boots,
                     engine_time,
                     security,
-                    (&engine.inner.engine_id, &request.context_name),
+                    &ScopedContext::local(engine, request.context_name.clone()),
                     Some(&derived),
                     engine.salt_counter().as_deref(),
                     engine.des_salt_state().as_ref(),
@@ -1156,7 +1156,7 @@ impl super::Agent {
         let send = async {
             let varbinds = request.varbinds.clone();
             if sink.summary.version == Version::V3 {
-                let scope = NotificationScope::local(local_engine, request.context_name.clone());
+                let scope = ScopedContext::local(local_engine, request.context_name.clone());
                 client
                     .send_inform_with_scope(&scope, &request.trap_oid, request.uptime, varbinds)
                     .await

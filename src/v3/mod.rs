@@ -52,6 +52,8 @@ pub(crate) mod auth;
 pub mod auth;
 mod authoritative;
 mod config;
+mod context;
+pub use context::{CommandContext, ScopedContext};
 #[cfg_attr(
     not(any(feature = "crypto-rustcrypto", feature = "crypto-fips")),
     allow(

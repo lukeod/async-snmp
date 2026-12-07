@@ -8,9 +8,10 @@ use async_snmp::message::{ScopedPdu, SecurityLevel, V3Message, V3MessageData};
 use async_snmp::transport::RequestTransport;
 use async_snmp::v3::{AuthProtocol, DiscoveredEngine, PrivProtocol, ReportStatus, report_oids};
 use async_snmp::{
-    Auth, Client, ClientConfig, CommunityVersion, DecodeConfig, DecodeErrorKind, DecodeErrorOrigin,
-    EngineCache, Error, ErrorKind, ErrorStatus, MasterKeys, ReceiveLimits, RejectionReason,
-    RejectionStage, Retry, SnmpErrorLocation, TransportKind, UsmConfig, Value, VarBind, oid,
+    Auth, Client, ClientConfig, CommandContext, CommunityVersion, DecodeConfig, DecodeErrorKind,
+    DecodeErrorOrigin, EngineCache, Error, ErrorKind, ErrorStatus, MasterKeys, ReceiveLimits,
+    RejectionReason, RejectionStage, Retry, ScopedContext, SnmpErrorLocation, TransportKind,
+    UsmConfig, Value, VarBind, oid,
 };
 use bytes::Bytes;
 use common::v3::{
@@ -132,19 +133,13 @@ fn custom_client_with_compatibility(
     context_name: Option<&'static str>,
     allow_unauthenticated_v3_time_correction: bool,
 ) -> Client<ScriptedTransport> {
-    let mut security = user_for(level);
-    if let Some(context_name) = context_name {
-        security = security.context_name(context_name);
-    }
-    Client::new(
-        transport,
-        client_config(
-            Auth::Usm(security),
-            Retry::none(),
-            allow_unauthenticated_v3_time_correction,
-        ),
-    )
-    .expect("valid client config")
+    let mut config = client_config(
+        Auth::Usm(user_for(level)),
+        Retry::none(),
+        allow_unauthenticated_v3_time_correction,
+    );
+    config.command_context = CommandContext::authoritative(context_name.unwrap_or_default());
+    Client::new(transport, config).expect("valid client config")
 }
 
 async fn udp_success_at_level(level: SecurityLevel) {
@@ -1134,7 +1129,7 @@ async fn v3_inform_error_identifies_generated_trap_oid_binding() {
     );
     let client = custom_client(transport, level, None);
     let scope =
-        async_snmp::NotificationScope::new("inform-originating-engine", "notify-context").unwrap();
+        async_snmp::ScopedContext::new("inform-originating-engine", "notify-context").unwrap();
     let error = client
         .send_inform_with_scope(&scope, &oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1), 0, vec![])
         .await
@@ -1193,14 +1188,15 @@ async fn v3_inform_keeps_independent_scope_on_timeout_and_clock_correction() {
         ],
     )
     .await;
-    let client = Client::builder(peer.addr(), user_for(level).context_name("polling-context"))
+    let client = Client::builder(peer.addr(), user_for(level))
+        .command_context(CommandContext::authoritative("polling-context"))
         .request_timeout(LOOPBACK_TIMEOUT)
         .retry(Retry::fixed(1, Duration::ZERO).unwrap())
         .connect()
         .await
         .unwrap();
     let scope =
-        async_snmp::NotificationScope::new("inform-originating-engine", "notify-context").unwrap();
+        async_snmp::ScopedContext::new("inform-originating-engine", "notify-context").unwrap();
     client
         .send_inform_with_scope(&scope, &oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1), 0, vec![])
         .await
@@ -1225,6 +1221,119 @@ async fn v3_inform_keeps_independent_scope_on_timeout_and_clock_correction() {
     assert_eq!(request_id(first), request_id(retry));
     assert_ne!(request_id(retry), request_id(correction));
     peer.finish().await.unwrap();
+}
+
+#[tokio::test]
+async fn proxy_command_scope_survives_retries_and_shares_gateway_state() {
+    let level = SecurityLevel::AuthPriv;
+    let gateway = engine_for(level);
+    let correction_engine = gateway.clone();
+    let reply_engine = gateway.clone();
+    let downstream = ScopedContext::new("downstream-b", Bytes::from_static(b"site\xff")).unwrap();
+    let other = ScopedContext::new("downstream-c", "").unwrap();
+    let oid = oid!(1, 3, 6, 1, 2, 1, 1, 1, 0);
+    let reply_oid = oid.clone();
+    let peer = ScriptedV3Peer::udp(
+        gateway.clone(),
+        vec![
+            discovery_step(gateway.clone()),
+            ScriptStep::silence(),
+            ScriptStep::reply(move |request| {
+                V3ReplyBuilder::report_to(
+                    request,
+                    &correction_engine,
+                    report_oids::not_in_time_windows(),
+                    1,
+                )
+                .context_engine_id(Bytes::from_static(ENGINE_ID))
+                .context_name("")
+                .security_level(SecurityLevel::AuthNoPriv)
+                .build()
+            }),
+            ScriptStep::replies(move |request| {
+                let response = || V3ReplyBuilder::response_to(request, &reply_engine);
+                let wrong_authority = response()
+                    .engine_id("downstream-b")
+                    .key_engine_id(Bytes::from_static(ENGINE_ID))
+                    .error_status(ErrorStatus::GenErr.as_i32())
+                    .error_index(1)
+                    .build()?;
+                let wrong_engine = response()
+                    .context_engine_id(Bytes::from_static(ENGINE_ID))
+                    .error_status(ErrorStatus::GenErr.as_i32())
+                    .error_index(1)
+                    .build()?;
+                let wrong_name = response()
+                    .context_name("other")
+                    .error_status(ErrorStatus::GenErr.as_i32())
+                    .error_index(1)
+                    .build()?;
+                let accepted = response()
+                    .varbinds(vec![VarBind::new(reply_oid.clone(), Value::Integer(42))])
+                    .build()?;
+                Ok(vec![wrong_authority, wrong_engine, wrong_name, accepted])
+            }),
+            response_step(gateway, "other engine"),
+        ],
+    )
+    .await;
+
+    let cache = Arc::new(EngineCache::new());
+    let endpoint = async_snmp::UdpEndpoint::builder().spawn().await.unwrap();
+    let builder = Client::builder(peer.addr(), user_for(level))
+        .engine_cache(cache.clone())
+        .request_timeout(LOOPBACK_TIMEOUT)
+        .retry(Retry::fixed(1, Duration::ZERO).unwrap());
+    let first = builder
+        .clone()
+        .command_context(CommandContext::Explicit(downstream.clone()))
+        .build_with(&endpoint)
+        .await
+        .unwrap();
+    let second = builder
+        .command_context(CommandContext::Explicit(other.clone()))
+        .build_with(&endpoint)
+        .await
+        .unwrap();
+
+    let response = first.get(&oid).await.unwrap();
+    assert_eq!(response.varbinds[0].value, Value::Integer(42));
+    assert_eq!(
+        cache.get(&peer.addr()).unwrap().engine_id().as_ref(),
+        ENGINE_ID
+    );
+    let response = second.get(&oid).await.unwrap();
+    assert_eq!(response.varbinds[0].value.as_str(), Some("other engine"));
+
+    let requests = peer.log().snapshot();
+    let [probe, initial, retry, corrected, cached] = requests.as_slice() else {
+        panic!("expected one USM discovery, three transmissions for B and one for C");
+    };
+    assert!(probe.usm.engine_id().is_empty());
+    let probe_scope = probe.scoped_pdu.as_ref().unwrap();
+    assert!(probe_scope.context_engine_id.is_empty());
+    assert!(probe_scope.context_name.is_empty());
+    for (request, scope) in [
+        (initial, &downstream),
+        (retry, &downstream),
+        (corrected, &downstream),
+        (cached, &other),
+    ] {
+        assert_eq!(request.usm.engine_id().as_ref(), ENGINE_ID);
+        assert_eq!(request.authentication_valid, Some(true));
+        assert_eq!(
+            request.global_data.msg_flags().security_level,
+            SecurityLevel::AuthPriv
+        );
+        let scoped = request.scoped_pdu.as_ref().unwrap();
+        assert_eq!(scoped.pdu.pdu_type(), async_snmp::PduType::GetRequest);
+        assert_eq!(&scoped.context_engine_id, scope.engine_id());
+        assert_eq!(&scoped.context_name, scope.context_name());
+    }
+    assert_eq!(corrected.usm.engine_boots(), 7);
+    assert_eq!(cached.usm.engine_boots(), 7);
+    peer.finish().await.unwrap();
+    endpoint.control().shutdown().await;
 }
 
 #[tokio::test]
@@ -4279,13 +4388,9 @@ async fn v3_wrong_report_msg_id_does_not_trigger_correction() {
         false,
     );
     let log = transport.log();
-    let mut security = user_for(level);
-    security = security.context_name("requested-context");
-    let client = Client::new(
-        transport,
-        client_config(Auth::Usm(security), Retry::none(), false),
-    )
-    .expect("valid client config");
+    let mut config = client_config(Auth::Usm(user_for(level)), Retry::none(), false);
+    config.command_context = CommandContext::authoritative("requested-context");
+    let client = Client::new(transport, config).expect("valid client config");
 
     let err = client
         .get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0))

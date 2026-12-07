@@ -377,6 +377,20 @@ impl ClientBuilder {
         self
     }
 
+    /// Select the scoped management context for SNMPv3 commands.
+    #[must_use]
+    pub fn command_context(mut self, context: crate::CommandContext) -> Self {
+        self.config.command_context = context;
+        self
+    }
+
+    /// Select the local context name for standalone SNMPv3 Traps and implicit Informs.
+    #[must_use]
+    pub fn notification_context_name(mut self, name: impl Into<bytes::Bytes>) -> Self {
+        self.config.notification_context_name = name.into();
+        self
+    }
+
     /// Share local authoritative time, health and privacy-sender state with
     /// other clients, agents or notification receivers.
     ///
@@ -664,6 +678,20 @@ impl TargetClientBuilder {
     #[must_use]
     pub fn walk_options(mut self, options: WalkOptions) -> Self {
         self.client = self.client.walk_options(options);
+        self
+    }
+
+    /// Select the scoped management context for SNMPv3 commands.
+    #[must_use]
+    pub fn command_context(mut self, context: crate::CommandContext) -> Self {
+        self.client = self.client.command_context(context);
+        self
+    }
+
+    /// Select the local context name for standalone SNMPv3 Traps and implicit Informs.
+    #[must_use]
+    pub fn notification_context_name(mut self, name: impl Into<bytes::Bytes>) -> Self {
+        self.client = self.client.notification_context_name(name);
         self
     }
 
@@ -1799,23 +1827,34 @@ mod tests {
         assert!(builder.validate().is_ok());
     }
 
-    #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
     #[test]
-    fn test_build_config_preserves_v3_context_name() {
-        let builder = Client::builder(
-            "192.168.1.1:161",
-            crate::UsmConfig::new("admin")
-                .auth(AuthProtocol::Sha256, "authpass")
-                .unwrap()
-                .context_name("vlan100"),
-        );
-
+    fn builders_preserve_v3_contexts() {
+        let context = crate::CommandContext::authoritative("vlan100");
+        let builder = Client::builder("192.168.1.1:161", crate::UsmConfig::new("admin"))
+            .command_context(context.clone())
+            .notification_context_name("site");
         let config = builder.build_config();
-        let Auth::Usm(security) = config.auth else {
-            panic!("expected v3 security config to be built");
-        };
+        assert_eq!(config.command_context, context);
+        assert_eq!(config.notification_context_name.as_ref(), b"site");
+        config.validate().unwrap();
+    }
 
-        assert_eq!(security.configured_context_name().as_ref(), b"vlan100");
+    #[test]
+    fn community_clients_reject_v3_context_settings() {
+        for auth in [Auth::v1("public"), Auth::v2c("public")] {
+            let explicit = crate::ScopedContext::new("proxy-context", "").unwrap();
+            for context in [
+                crate::CommandContext::authoritative("vlan"),
+                crate::CommandContext::Explicit(explicit),
+            ] {
+                let builder = ClientBuilder::new(auth.clone()).command_context(context);
+                assert!(matches!(*builder.validate().unwrap_err(), Error::Config(_)));
+            }
+            let mut config = ClientBuilder::new(auth).build_config();
+            config.validate().unwrap();
+            config.notification_context_name = "site".into();
+            assert!(matches!(*config.validate().unwrap_err(), Error::Config(_)));
+        }
     }
 
     #[test]

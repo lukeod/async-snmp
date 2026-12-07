@@ -113,7 +113,7 @@ impl Auth {
     /// Usernames are protocol octets and do not need to be valid UTF-8. This
     /// constructor returns [`Auth`] directly, like [`Self::v1`] and
     /// [`Self::v2c`]. Construct a [`UsmConfig`] for authentication, privacy,
-    /// context names, precomputed keys, or an explicit cryptographic backend.
+    /// precomputed keys or an explicit cryptographic backend.
     ///
     /// # Example
     ///
@@ -271,7 +271,6 @@ mod tests {
             Auth::Usm(usm) => {
                 assert_eq!(usm.username().as_ref(), b"readonly");
                 assert_eq!(usm.security_level(), SecurityLevel::NoAuthNoPriv);
-                assert!(usm.configured_context_name().is_empty());
             }
             Auth::Community { .. } => panic!("expected Usm variant"),
         }
@@ -318,24 +317,6 @@ mod tests {
 
     #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
     #[test]
-    fn test_usm_with_context_name() {
-        let auth = Auth::from(
-            UsmConfig::new("admin")
-                .auth(AuthProtocol::Sha256, "authpass")
-                .unwrap()
-                .context_name("vlan100"),
-        );
-        match auth {
-            Auth::Usm(usm) => {
-                assert_eq!(usm.username().as_ref(), b"admin");
-                assert_eq!(usm.configured_context_name().as_ref(), b"vlan100");
-            }
-            Auth::Community { .. } => panic!("expected Usm variant"),
-        }
-    }
-
-    #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
-    #[test]
     fn test_usm_config_chaining() {
         // Verify all methods can be chained
         let auth = Auth::from(
@@ -346,15 +327,13 @@ mod tests {
                     PrivProtocol::Aes256Blumenthal,
                     "privpass",
                 )
-                .unwrap()
-                .context_name("ctx"),
+                .unwrap(),
         );
 
         match auth {
             Auth::Usm(usm) => {
                 assert_eq!(usm.username().as_ref(), b"user");
                 assert_eq!(usm.security_level(), SecurityLevel::AuthPriv);
-                assert_eq!(usm.configured_context_name().as_ref(), b"ctx");
             }
             Auth::Community { .. } => panic!("expected Usm variant"),
         }
@@ -378,8 +357,7 @@ mod tests {
                     PrivProtocol::Aes128,
                     "privpassword456",
                 )
-                .unwrap()
-                .context_name("vlan100"),
+                .unwrap(),
         );
         let config_rendered = format!("{auth:?}");
         assert!(
@@ -392,7 +370,6 @@ mod tests {
         );
         // Non-secret fields remain visible.
         assert!(config_rendered.contains("admin"), "{config_rendered}");
-        assert!(config_rendered.contains("vlan100"), "{config_rendered}");
 
         let usm_rendered = format!("{auth:?}");
         assert!(!usm_rendered.contains("authpassword123"), "{usm_rendered}");

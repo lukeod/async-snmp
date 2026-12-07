@@ -712,8 +712,8 @@ async fn shared_v3_discovery_get_and_inform_at_every_security_level() {
     let mut b = secured_agent(b"secured-endpoint-b").spawn().await.unwrap();
     let mut na = a.take_notifications().unwrap();
     let mut nb = b.take_notifications().unwrap();
-    let scope_a = crate::NotificationScope::new(a.engine_id().to_vec(), "a").unwrap();
-    let scope_b = crate::NotificationScope::new(b.engine_id().to_vec(), "b").unwrap();
+    let scope_a = crate::ScopedContext::new(a.engine_id().to_vec(), "a").unwrap();
+    let scope_b = crate::ScopedContext::new(b.engine_id().to_vec(), "b").unwrap();
     for name in ["noauth", "auth", "priv"] {
         let ab = client(
             &endpoint(&a),
@@ -1081,7 +1081,7 @@ async fn closing_commands_keeps_fresh_inform_discovery_and_notification_security
     .connect()
     .await
     .unwrap();
-    let scope = crate::NotificationScope::new("closed-commands-sender", "").unwrap();
+    let scope = crate::ScopedContext::new("closed-commands-sender", "").unwrap();
     client
         .send_inform_with_scope(&scope, &crate::notification::oids::cold_start(), 1, vec![])
         .await

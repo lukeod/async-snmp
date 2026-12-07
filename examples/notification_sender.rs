@@ -172,7 +172,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .connect()
     .await?;
     let auth_failure = oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 5);
-    let scope = async_snmp::NotificationScope::new("example-notification-originator", "security")?;
+    let scope = async_snmp::ScopedContext::new("example-notification-originator", "security")?;
     v3_priv_client
         .send_inform_with_scope(&scope, &auth_failure, 200_000, vec![])
         .await?;

@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** Move `UsmConfig::context_name(name)` to the client builder.
+  For polling, use `.command_context(CommandContext::authoritative(name))`.
+  For standalone Traps and locally scoped Informs, use
+  `.notification_context_name(name)`. Set both for clients serving both roles.
+  Read the configured contexts from `ClientConfig` in place of
+  `UsmConfig::configured_context_name()`.
+- `CommandContext::Explicit(ScopedContext::new(engine_id, name)?)` selects
+  downstream data through an SNMPv3 proxy. USM discovery, authentication
+  and time synchronization use the gateway. The command-line tools accept
+  `-E/--context-engine-id` (hex) and `-n/--context-name`.
+  Rename `NotificationScope` to `ScopedContext` for explicit Informs.
+
 - **Breaking:** V2c/v3 Trap and Inform receivers now default to
   `NotificationVarbindValidation::NamedIdentity`. Both policies consume a valid
   RFC prefix and preserve subsequent bindings verbatim in the application list.
@@ -119,7 +131,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - SNMPv3 Informs identify the originating engine in the scoped PDU and continue
   using the receiver's authoritative engine for USM. Standalone clients must
-  supply `NotificationScope` to `send_inform_with_scope` or configure a local
+  supply `ScopedContext` to `send_inform_with_scope` or configure a local
   engine. SNMPv2c clients reject explicit wire scope. Pass
   `NotificationRequest::new(oid, uptime, varbinds)` to Agent and NotificationPeer
   send methods. Select a named context with `with_context_name` in place of the

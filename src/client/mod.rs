@@ -396,6 +396,11 @@ struct ClientInner<T: RequestTransport> {
 pub struct ClientConfig {
     /// Authentication and corresponding SNMP version (default: V2c "public").
     pub auth: Auth,
+    /// Management context for SNMPv3 commands (default: authoritative engine, empty name).
+    pub command_context: crate::CommandContext,
+    /// Name paired with the local engine for standalone SNMPv3 Traps and implicit Informs.
+    /// Defaults to the empty name. An explicit Inform scope supplies its own name.
+    pub notification_context_name: Bytes,
     /// Bounded response-decoding compatibility (default: permissive).
     ///
     /// One snapshot governs transport correlation, complete community
@@ -454,6 +459,8 @@ impl std::fmt::Debug for ClientConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ClientConfig")
             .field("auth", &self.auth)
+            .field("command_context", &self.command_context)
+            .field("notification_context_name", &self.notification_context_name)
             .field("decode_config", &self.decode_config)
             .field("community_response_policy", &self.community_response_policy)
             .field("request_timeout", &self.request_timeout)
@@ -480,6 +487,8 @@ impl Default for ClientConfig {
     fn default() -> Self {
         Self {
             auth: Auth::default(),
+            command_context: Default::default(),
+            notification_context_name: Bytes::new(),
             decode_config: crate::DecodeConfig::default(),
             community_response_policy: crate::transport::CommunityResponsePolicy::Exact,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
@@ -519,6 +528,14 @@ impl ClientConfig {
     }
 
     pub(super) fn validate(&self) -> Result<()> {
+        if self.version() != Version::V3
+            && (self.command_context != crate::CommandContext::default()
+                || !self.notification_context_name.is_empty())
+        {
+            return Err(
+                Error::Config("command and notification contexts require SNMPv3".into()).boxed(),
+            );
+        }
         if self.local_engine.is_some() && self.des_salt_state.is_some() {
             return Err(Error::Config("local_engine conflicts with des_salt_state".into()).boxed());
         }
@@ -969,7 +986,7 @@ impl<T: RequestTransport> Client<T> {
     async fn send_request(&self, pdu: Pdu) -> Result<DecodedResponse> {
         // Dispatch to V3 handler if configured
         if self.is_v3() {
-            return self.send_v3_and_recv(pdu, None).await;
+            return self.send_v3_and_recv(pdu, v3::RequestScope::Command).await;
         }
 
         tracing::debug!(target: "async_snmp::client", { snmp.pdu_type = ?pdu.pdu_type(), snmp.varbind_count = pdu.varbinds.len() }, "sending {} request", pdu.pdu_type());
@@ -1365,8 +1382,9 @@ impl<T: RequestTransport> Client<T> {
     /// different binding count, name or value returns [`Error::InformEchoMismatch`]
     /// under either response-shape policy.
     ///
-    /// SNMPv3 uses the configured local engine ID and the USM configuration's
-    /// context name as the notification scope. Use [`Self::send_inform_with_scope`]
+    /// SNMPv3 uses the configured local engine ID and
+    /// [`ClientConfig::notification_context_name`] as the notification scope.
+    /// Use [`Self::send_inform_with_scope`]
     /// to supply an independent scope. Without a local engine or explicit scope,
     /// the operation returns a configuration error before receiver discovery.
     /// The receiver remains authoritative for USM. SNMPv1 does not support Informs.
@@ -1394,7 +1412,7 @@ impl<T: RequestTransport> Client<T> {
     /// [`Self::send_inform`].
     pub async fn send_inform_with_scope(
         &self,
-        scope: &crate::NotificationScope,
+        scope: &crate::ScopedContext,
         trap_oid: &Oid,
         uptime: u32,
         varbinds: Vec<VarBind>,
@@ -1406,7 +1424,7 @@ impl<T: RequestTransport> Client<T> {
     #[instrument(name = "send_inform", level = "debug", skip(self, scope, varbinds), fields(snmp.target = %self.peer_addr(), snmp.trap_oid = %trap_oid))]
     async fn send_inform_using_scope(
         &self,
-        scope: Option<&crate::NotificationScope>,
+        scope: Option<&crate::ScopedContext>,
         trap_oid: &Oid,
         uptime: u32,
         varbinds: Vec<VarBind>,
@@ -1423,7 +1441,25 @@ impl<T: RequestTransport> Client<T> {
             let request_id = self.next_request_id();
             let pdu = NotificationPdu::inform(version, request_id, uptime, trap_oid, varbinds)?;
             let response = if version == Version::V3 {
-                self.send_v3_and_recv(pdu.into_raw(), scope).await?
+                let local_scope;
+                let originator = match scope {
+                    Some(scope) => scope,
+                    None => {
+                        let config = &self.inner.config;
+                        let engine = config.local_engine.as_ref().ok_or_else(|| {
+                            Error::Config(
+                                "SNMPv3 Inform requires a notification scope or a local engine".into(),
+                            ).boxed()
+                        })?;
+                        local_scope = crate::ScopedContext::local(
+                            engine,
+                            config.notification_context_name.clone(),
+                        );
+                        &local_scope
+                    }
+                };
+                self.send_v3_and_recv(pdu.into_raw(), v3::RequestScope::Inform(originator))
+                    .await?
             } else {
                 self.send_request(pdu.into_raw()).await?
             };
@@ -1894,8 +1930,7 @@ mod tests {
             },
         )
         .unwrap();
-        let scope =
-            crate::NotificationScope::new("scope-engine-secret", "scope-name-secret").unwrap();
+        let scope = crate::ScopedContext::new("scope-engine-secret", "scope-name-secret").unwrap();
         let trap_oid = crate::notification::oids::cold_start();
         let bindings = vec![VarBind::new(
             oid!(1, 3, 6, 1, 4, 1, 1, 0),

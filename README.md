@@ -118,10 +118,19 @@ establish identity. Custom UDP/TCP endpoints also retain a
 The engine MIB reports the minimum registered capacity; per-message limits remain
 specific to the receiving endpoint.
 
+SNMPv3 commands use the target's authoritative engine and an empty context name
+by default. Use `.command_context(CommandContext::authoritative("vlan100"))`
+for a named context. To poll through a proxy, select
+`CommandContext::Explicit(ScopedContext::new(downstream_engine_id, name)?)`.
+The client authenticates with the gateway and matches the response against the
+downstream context. CLI equivalents are `-E/--context-engine-id` (hex octets)
+and `-n/--context-name`.
+
 For standalone SNMPv3 Informs, configure a local engine for `send_inform` or
-pass a `NotificationScope` to `send_inform_with_scope`. The scope identifies the
+pass a `ScopedContext` to `send_inform_with_scope`. The scope identifies the
 source of the notification data. USM uses the receiver's authoritative engine.
-DES and 3DES privacy still require durable sender salt state.
+Use `notification_context_name` to select a local name for Traps and implicit
+Informs. DES and 3DES privacy still require durable sender salt state.
 SNMPv2c clients use `send_inform` without an explicit wire scope.
 Pass `NotificationRequest::new(oid, uptime, varbinds)` to the Agent and
 NotificationPeer send methods. The Agent uses its local engine and the default

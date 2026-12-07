@@ -213,19 +213,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("\n--- Context name (VACM) ---\n");
 
     // Some agents use context names for view-based access control (VACM).
-    let auth_with_context = async_snmp::UsmConfig::new("snmpuser")
-        .auth_priv(
-            AuthProtocol::Sha256,
-            "authpass123",
-            PrivProtocol::Aes128,
-            "privpass123",
-        )?
-        .context_name("vlan100");
+    let credentials = async_snmp::UsmConfig::new("snmpuser").auth_priv(
+        AuthProtocol::Sha256,
+        "authpass123",
+        PrivProtocol::Aes128,
+        "privpass123",
+    )?;
+    let _direct = Client::builder(target, credentials.clone())
+        .command_context(async_snmp::CommandContext::authoritative("vlan100"));
 
-    println!("Created auth config with context name 'vlan100'");
-
-    let _builder =
-        Client::builder(target, auth_with_context).request_timeout(Duration::from_secs(10));
+    // A gateway authenticates the command while the scoped PDU identifies
+    // the downstream engine and its management context.
+    let downstream =
+        async_snmp::ScopedContext::new(vec![0x80, 0x00, 0x7e, 0xd9, 0x05, 0x01], "vlan100")?;
+    let _proxy = Client::builder(target, credentials)
+        .command_context(async_snmp::CommandContext::Explicit(downstream));
 
     println!("\nExample complete!");
     Ok(())
