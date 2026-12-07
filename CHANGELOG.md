@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** V2c/v3 Trap and Inform receivers now default to
+  `NotificationVarbindValidation::NamedIdentity`. Both policies consume a valid
+  RFC prefix and preserve subsequent bindings verbatim in the application list.
+  With a malformed prefix, the default requires a unique named `snmpTrapOID.0`
+  and recovers uptime only from a unique TimeTicks-valued `sysUpTime.0`.
+  The former positional `Tolerant` mode is removed. A renamed or unencodable
+  identity is rejected. Use `Strict` to require the RFC prefix.
+  Socketless prefix failures return `Rejected(NotificationRejection::InvalidPrefix(reason))`.
+  Admission and delivery expose `prefix_deviations()` and optional uptime.
+  An ordinary Inform acknowledgement echoes the original bindings in order.
+- The four v2c/v3 `Notification` variants group `trap_oid`, `uptime`,
+  `varbinds` and prefix deviations in a `bindings: NotificationBindings`
+  field. Update direct field patterns and handle optional uptime. SNMPv1
+  still supplies its timestamp as `Some(ticks)`.
 - Inform receivers validate the ordinary Response bindings before delivering an
   event or issuing a pending acknowledgement. An unencodable echo fails during
   processing. An oversized Inform can still receive an empty `tooBig` reply.

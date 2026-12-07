@@ -211,7 +211,10 @@ fn handle_notification(notification: &Notification, source: SocketAddr) {
     };
 
     println!("  Trap OID: {trap_oid}");
-    println!("  Uptime: {} centiseconds", notification.uptime());
+    match notification.uptime() {
+        Some(ticks) => println!("  Uptime: {ticks} centiseconds"),
+        None => println!("  Uptime: unavailable"),
+    }
 
     // Identify selected standard notification types.
     let trap_name = if trap_oid == oids::cold_start() {

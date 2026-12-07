@@ -139,13 +139,14 @@ fn encode_raw_v2c_notification(
     buf.finish()
 }
 
-fn nonstandard_name_varbinds(uptime: u32) -> Vec<VarBind> {
+fn reversed_prefix(uptime: u32) -> Vec<VarBind> {
+    use async_snmp::notification::oids;
     vec![
-        VarBind::new(oid!(1, 2, 3, 4), Value::TimeTicks(uptime)),
         VarBind::new(
-            oid!(1, 2, 3, 5),
-            Value::ObjectIdentifier(oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 3)),
+            oids::snmp_trap_oid(),
+            Value::ObjectIdentifier(oids::link_down()),
         ),
+        VarBind::new(oids::sys_uptime(), Value::TimeTicks(uptime)),
     ]
 }
 
@@ -168,10 +169,10 @@ fn valid_sentinel_trap(request_id: i32) -> Bytes {
 
 async fn assert_sentinel_received(handle: tokio::task::JoinHandle<ReceivedNotification>) {
     let notification = handle.await.unwrap().notification;
+    assert_eq!(notification.uptime(), Some(777));
     assert!(matches!(
         notification,
         Notification::TrapV2c {
-            uptime: 777,
             request_id: 999,
             ..
         }
@@ -179,28 +180,54 @@ async fn assert_sentinel_received(handle: tokio::task::JoinHandle<ReceivedNotifi
 }
 
 #[tokio::test]
-async fn notification_varbind_validation_controls_trap_delivery() {
-    let mut tolerant = NotificationReceiver::spawn("127.0.0.1:0").await.unwrap();
+async fn named_identity_receiver_delivers_identity_only_trap() {
+    let mut receiver = NotificationReceiver::builder()
+        .bind("127.0.0.1:0")
+        .spawn()
+        .await
+        .unwrap();
+    let trap_oid = async_snmp::notification::oids::link_down();
+    let wire = encode_raw_v2c_notification(
+        PduType::TrapV2,
+        41,
+        vec![VarBind::new(
+            async_snmp::notification::oids::snmp_trap_oid(),
+            Value::ObjectIdentifier(trap_oid.clone()),
+        )],
+    );
     let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let malformed =
-        encode_raw_v2c_notification(PduType::TrapV2, 41, nonstandard_name_varbinds(1234));
     sender
-        .send_to(&malformed, tolerant.bound_addresses()[0].local_addr)
+        .send_to(&wire, receiver.bound_addresses()[0].local_addr)
+        .await
+        .unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.notification.trap_oid().unwrap(), trap_oid);
+    assert_eq!(event.notification.uptime(), None);
+    assert!(event.notification.varbinds().is_empty());
+}
+
+#[tokio::test]
+async fn notification_varbind_validation_controls_trap_delivery() {
+    let mut default_receiver = NotificationReceiver::spawn("127.0.0.1:0").await.unwrap();
+    let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let malformed = encode_raw_v2c_notification(PduType::TrapV2, 41, reversed_prefix(1234));
+    sender
+        .send_to(&malformed, default_receiver.bound_addresses()[0].local_addr)
         .await
         .unwrap();
 
-    let notification = tokio::time::timeout(Duration::from_secs(5), tolerant.recv())
+    let notification = tokio::time::timeout(Duration::from_secs(5), default_receiver.recv())
         .await
-        .expect("timeout waiting for tolerant trap")
+        .expect("timeout waiting for recovered trap")
         .unwrap()
         .notification;
+    assert_eq!(notification.uptime(), Some(1234));
     assert!(matches!(
         notification,
-        Notification::TrapV2c {
-            uptime: 1234,
-            request_id: 41,
-            ..
-        }
+        Notification::TrapV2c { request_id: 41, .. }
     ));
 
     let policy_calls = Arc::new(AtomicU32::new(0));
@@ -227,7 +254,7 @@ async fn notification_varbind_validation_controls_trap_delivery() {
         tokio::time::timeout(Duration::from_millis(300), &mut recv_handle)
             .await
             .is_err(),
-        "strict receiver returned malformed-name Trap"
+        "strict receiver returned a Trap with a reversed prefix"
     );
     assert_eq!(policy_calls.load(Ordering::Relaxed), 0);
     sender
@@ -240,23 +267,22 @@ async fn notification_varbind_validation_controls_trap_delivery() {
 
 #[tokio::test]
 async fn notification_varbind_validation_controls_inform_acknowledgement() {
-    let mut tolerant = NotificationReceiver::spawn("127.0.0.1:0").await.unwrap();
-    let tolerant_addr = tolerant.bound_addresses()[0].local_addr;
+    let mut default_receiver = NotificationReceiver::spawn("127.0.0.1:0").await.unwrap();
+    let default_addr = default_receiver.bound_addresses()[0].local_addr;
     let recv_handle = tokio::spawn(async move {
-        tokio::time::timeout(Duration::from_secs(5), tolerant.recv())
+        tokio::time::timeout(Duration::from_secs(5), default_receiver.recv())
             .await
-            .expect("timeout waiting for tolerant inform")
+            .expect("timeout waiting for recovered inform")
             .unwrap()
     });
     let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let malformed =
-        encode_raw_v2c_notification(PduType::InformRequest, 42, nonstandard_name_varbinds(2345));
-    sender.send_to(&malformed, tolerant_addr).await.unwrap();
+    let malformed = encode_raw_v2c_notification(PduType::InformRequest, 42, reversed_prefix(2345));
+    sender.send_to(&malformed, default_addr).await.unwrap();
 
     let mut response = [0u8; 2048];
     let (len, _) = tokio::time::timeout(Duration::from_secs(5), sender.recv_from(&mut response))
         .await
-        .expect("timeout waiting for tolerant Inform acknowledgement")
+        .expect("timeout waiting for recovered Inform acknowledgement")
         .unwrap();
     let response_msg = CommunityMessage::decode(
         Bytes::copy_from_slice(&response[..len]),
@@ -268,13 +294,10 @@ async fn notification_varbind_validation_controls_inform_acknowledgement() {
     assert_eq!(response_pdu.pdu_type(), PduType::Response);
     assert_eq!(response_pdu.request_id(), 42);
     let notification = recv_handle.await.unwrap().notification;
+    assert_eq!(notification.uptime(), Some(2345));
     assert!(matches!(
         notification,
-        Notification::InformV2c {
-            uptime: 2345,
-            request_id: 42,
-            ..
-        }
+        Notification::InformV2c { request_id: 42, .. }
     ));
 
     let mut strict = NotificationReceiver::builder()
@@ -295,7 +318,7 @@ async fn notification_varbind_validation_controls_inform_acknowledgement() {
         tokio::time::timeout(Duration::from_millis(300), sender.recv_from(&mut response))
             .await
             .is_err(),
-        "strict receiver acknowledged malformed-name Inform"
+        "strict receiver acknowledged an Inform with a reversed prefix"
     );
     sender
         .send_to(&valid_sentinel_trap(999), strict_addr)
@@ -307,7 +330,7 @@ async fn notification_varbind_validation_controls_inform_acknowledgement() {
 #[tokio::test]
 async fn notification_varbind_validation_rejects_unusable_prefixes_without_acknowledgement() {
     for policy in [
-        NotificationVarbindValidation::Tolerant,
+        NotificationVarbindValidation::NamedIdentity,
         NotificationVarbindValidation::Strict,
     ] {
         let mut receiver = NotificationReceiver::builder()
@@ -331,11 +354,8 @@ async fn notification_varbind_validation_rejects_unusable_prefixes_without_ackno
                 Value::TimeTicks(1234),
             )],
             vec![
-                VarBind::new(oid!(1, 3, 6, 1, 2, 1, 1, 3, 0), Value::Integer(1234)),
-                VarBind::new(
-                    oid!(1, 3, 6, 1, 6, 3, 1, 1, 4, 1, 0),
-                    Value::ObjectIdentifier(oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 3)),
-                ),
+                VarBind::new(oid!(1, 2, 3, 4), Value::TimeTicks(1234)),
+                VarBind::new(oid!(1, 2, 3, 5), Value::ObjectIdentifier(oid!(1, 2, 3))),
             ],
             vec![
                 VarBind::new(oid!(1, 3, 6, 1, 2, 1, 1, 3, 0), Value::TimeTicks(1234)),
@@ -396,16 +416,14 @@ async fn v2c_trap_send_receive() {
     match notification {
         Notification::TrapV2c {
             community,
-            uptime,
-            trap_oid: received_oid,
-            varbinds,
+            bindings,
             ..
         } => {
             assert!(community.matches(b"public"));
-            assert_eq!(uptime, 12345);
-            assert_eq!(received_oid, trap_oid);
-            assert_eq!(varbinds.len(), 1);
-            assert_eq!(varbinds[0].value.as_str(), Some("test agent"));
+            assert_eq!(bindings.uptime, Some(12345));
+            assert_eq!(bindings.trap_oid, trap_oid);
+            assert_eq!(bindings.varbinds.len(), 1);
+            assert_eq!(bindings.varbinds[0].value.as_str(), Some("test agent"));
         }
         other => panic!("expected TrapV2c, got {other:?}"),
     }
@@ -443,15 +461,13 @@ async fn v2c_inform_send_receive() {
     match notification {
         Notification::InformV2c {
             community,
-            uptime,
-            trap_oid: received_oid,
-            varbinds,
+            bindings,
             ..
         } => {
             assert!(community.matches(b"public"));
-            assert_eq!(uptime, 5000);
-            assert_eq!(received_oid, trap_oid);
-            assert_eq!(varbinds.len(), 0);
+            assert_eq!(bindings.uptime, Some(5000));
+            assert_eq!(bindings.trap_oid, trap_oid);
+            assert_eq!(bindings.varbinds.len(), 0);
         }
         other => panic!("expected InformV2c, got {other:?}"),
     }
@@ -512,14 +528,11 @@ async fn v3_trap_send_receive() {
 
     match notification {
         Notification::TrapV3 {
-            username,
-            uptime,
-            trap_oid: received_oid,
-            ..
+            username, bindings, ..
         } => {
             assert_eq!(username.as_ref(), b"trapuser");
-            assert_eq!(uptime, 99);
-            assert_eq!(received_oid, trap_oid);
+            assert_eq!(bindings.uptime, Some(99));
+            assert_eq!(bindings.trap_oid, trap_oid);
         }
         other => panic!("expected TrapV3, got {other:?}"),
     }
@@ -619,8 +632,7 @@ async fn v3_inform_send_receive() {
             username,
             context_engine_id,
             context_name,
-            uptime,
-            trap_oid: received_oid,
+            bindings,
             ..
         } = event.notification
         else {
@@ -629,8 +641,8 @@ async fn v3_inform_send_receive() {
         assert_eq!(username.as_ref(), b"informuser");
         assert_eq!(context_engine_id.as_ref(), expected_id);
         assert_eq!(context_name.as_ref(), expected_name);
-        assert_eq!(uptime, 7777);
-        assert_eq!(received_oid, trap_oid);
+        assert_eq!(bindings.uptime, Some(7777));
+        assert_eq!(bindings.trap_oid, trap_oid);
     }
 }
 
@@ -855,13 +867,12 @@ async fn agent_v2c_trap_to_sink() {
     match notification {
         Notification::TrapV2c {
             community,
-            uptime,
-            trap_oid: received_oid,
+            bindings,
             ..
         } => {
             assert!(community.matches(b"public"));
-            assert_eq!(uptime, 500);
-            assert_eq!(received_oid, trap_oid);
+            assert_eq!(bindings.uptime, Some(500));
+            assert_eq!(bindings.trap_oid, trap_oid);
         }
         other => panic!("expected TrapV2c, got {other:?}"),
     }
@@ -962,7 +973,7 @@ async fn agent_trap_stream_is_lazy_and_preserves_sink_identity() {
         .expect("timeout waiting for lazily sent trap")
         .unwrap()
         .notification;
-    assert_eq!(notification.uptime(), 321);
+    assert_eq!(notification.uptime(), Some(321));
 }
 
 #[tokio::test]
@@ -1000,13 +1011,9 @@ async fn agent_v2c_inform_to_sink() {
     let notification = recv_handle.await.unwrap().notification;
 
     match notification {
-        Notification::InformV2c {
-            uptime,
-            trap_oid: received_oid,
-            ..
-        } => {
-            assert_eq!(uptime, 1000);
-            assert_eq!(received_oid, trap_oid);
+        Notification::InformV2c { bindings, .. } => {
+            assert_eq!(bindings.uptime, Some(1000));
+            assert_eq!(bindings.trap_oid, trap_oid);
         }
         other => panic!("expected InformV2c, got {other:?}"),
     }
@@ -1123,14 +1130,11 @@ async fn agent_v3_trap_to_sink() {
 
     match notification {
         Notification::TrapV3 {
-            username,
-            uptime,
-            trap_oid: received_oid,
-            ..
+            username, bindings, ..
         } => {
             assert_eq!(username.as_ref(), b"trapuser");
-            assert_eq!(uptime, 9999);
-            assert_eq!(received_oid, trap_oid);
+            assert_eq!(bindings.uptime, Some(9999));
+            assert_eq!(bindings.trap_oid, trap_oid);
         }
         other => panic!("expected TrapV3, got {other:?}"),
     }
@@ -1180,8 +1184,8 @@ async fn agent_multiple_sinks() {
         .unwrap()
         .notification;
 
-    assert_eq!(n1.uptime(), 42);
-    assert_eq!(n2.uptime(), 42);
+    assert_eq!(n1.uptime(), Some(42));
+    assert_eq!(n2.uptime(), Some(42));
 
     // Verify different communities
     match n1 {
@@ -1308,13 +1312,12 @@ async fn agent_mixed_v1_v2c_sinks() {
     match n2 {
         Notification::TrapV2c {
             community,
-            uptime,
-            trap_oid: received_oid,
+            bindings,
             ..
         } => {
             assert!(community.matches(b"v2comm"));
-            assert_eq!(uptime, 777);
-            assert_eq!(received_oid, trap_oid);
+            assert_eq!(bindings.uptime, Some(777));
+            assert_eq!(bindings.trap_oid, trap_oid);
         }
         other => panic!("expected TrapV2c, got {other:?}"),
     }
@@ -2021,7 +2024,7 @@ async fn agent_trap_reports_ordered_partial_success() {
         .expect("timeout waiting for successful partial trap")
         .unwrap()
         .notification;
-    assert_eq!(notification.uptime(), 7);
+    assert_eq!(notification.uptime(), Some(7));
     assert!(matches!(notification, Notification::TrapV2c { .. }));
 }
 

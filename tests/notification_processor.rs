@@ -772,9 +772,10 @@ async fn caller_owned_udp_defers_two_auth_priv_informs_until_persistence() {
             NotificationProcessResult::Accepted(event) => {
                 assert_eq!(event.receive_info, info);
                 assert!(
-                    matches!(&event.notification, Notification::InformV3 { username, uptime, security_level: SecurityLevel::AuthPriv, .. }
-                    if username.as_ref() == USER.as_bytes() && *uptime == tenant as u32 + 1)
+                    matches!(&event.notification, Notification::InformV3 { username, security_level: SecurityLevel::AuthPriv, .. }
+                    if username.as_ref() == USER.as_bytes())
                 );
+                assert_eq!(event.notification.uptime(), Some(tenant as u32 + 1));
                 assert!(pending[tenant].is_none());
                 pending[tenant] = Some(event);
             }

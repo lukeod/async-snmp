@@ -3,7 +3,7 @@ use crate::message::{CommunityMessage, MsgFlags, MsgGlobalData, ScopedPdu, V3Mes
 use crate::v3::UsmSecurityParams;
 use crate::{
     LocalEngine, NotificationPdu, ProcessingInput, ProcessingLimits, ReceivedMessageInfo,
-    ReceivedPacket, oid,
+    ReceivedPacket, Value, oid,
 };
 #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
 use crate::{UsmSecurityContext, UsmUser, UsmUserEntry};
@@ -134,30 +134,39 @@ fn community_notification(
 ) -> Bytes {
     let mut buf = crate::ber::EncodeBuf::new();
     buf.push_sequence(|buf| {
-        buf.push_constructed(kind.tag(), |buf| {
-            buf.push_sequence(|buf| {
-                if let Some(binding) = extra_binding {
-                    buf.push_sequence(|buf| {
-                        buf.push_bytes(binding);
-                        Ok(())
-                    })?;
-                }
-                for binding in varbinds.iter().rev() {
-                    binding.encode(buf)?;
-                }
-                Ok(())
-            })?;
-            buf.push_integer(0);
-            buf.push_integer(0);
-            buf.push_integer(42);
-            Ok(())
-        })?;
+        push_notification_pdu(buf, kind, varbinds, extra_binding)?;
         buf.push_octet_string(b"public")?;
         buf.push_integer(Version::V2c.as_i32());
         Ok(())
     })
     .unwrap();
     buf.finish()
+}
+
+fn push_notification_pdu(
+    buf: &mut crate::ber::EncodeBuf,
+    kind: crate::PduType,
+    varbinds: &[VarBind],
+    extra_binding: Option<&[u8]>,
+) -> crate::Result<()> {
+    buf.push_constructed(kind.tag(), |buf| {
+        buf.push_sequence(|buf| {
+            if let Some(binding) = extra_binding {
+                buf.push_sequence(|buf| {
+                    buf.push_bytes(binding);
+                    Ok(())
+                })?;
+            }
+            for binding in varbinds.iter().rev() {
+                binding.encode(buf)?;
+            }
+            Ok(())
+        })?;
+        buf.push_integer(0);
+        buf.push_integer(0);
+        buf.push_integer(42);
+        Ok(())
+    })
 }
 
 #[test]
@@ -273,7 +282,7 @@ fn receive_only_inform_binding_obeys_admission_and_size_precedence() {
 }
 
 #[test]
-fn inform_echo_preserves_tolerated_names_and_duplicate_bindings() {
+fn inform_echo_preserves_renamed_uptime_and_duplicate_payload() {
     let processor = NotificationProcessor::builder().build().unwrap();
     let mut request = pdu(Version::V2c);
     request.varbinds[0].oid = oid!(1, 3, 6, 1, 9);
@@ -291,6 +300,159 @@ fn inform_echo_preserves_tolerated_names_and_duplicate_bindings() {
     assert_eq!(reply.pdu_type(), crate::PduType::Response);
     assert_eq!(reply.error_fields(), Some((0, 0)));
     assert_eq!(reply.varbinds(), request.varbinds());
+}
+
+#[test]
+fn named_identity_v2c_admission_and_delivery_share_prefix_and_echo() {
+    let (seen, observations) = std::sync::mpsc::channel();
+    let processor = NotificationProcessor::builder()
+        .varbind_validation(NotificationVarbindValidation::NamedIdentity)
+        .admission_policy(move |info| {
+            seen.send((
+                info.trap_oid().unwrap(),
+                info.uptime(),
+                info.prefix_deviations().to_vec(),
+            ))
+            .unwrap();
+            NotificationAdmissionDecision::Admit
+        })
+        .build()
+        .unwrap();
+    let identity = VarBind::new(
+        oids::snmp_trap_oid(),
+        Value::ObjectIdentifier(oids::link_up()),
+    );
+    let malformed = VarBind::new(oids::sys_uptime(), Value::Integer(17));
+    let payload = VarBind::new(oid!(1, 3, 6, 44), Value::TimeTicks(99));
+    let bindings = [
+        malformed.clone(),
+        payload.clone(),
+        identity,
+        payload.clone(),
+    ];
+    let expected_payload = [malformed, payload.clone(), payload];
+    for kind in [crate::PduType::TrapV2, crate::PduType::InformRequest] {
+        let wire = community_notification(kind, &bindings, None);
+        let result = processor
+            .process(input(wire, ProcessingLimits::UDP))
+            .unwrap();
+        let NotificationProcessResult::Accepted(event) = result else {
+            panic!("expected accepted {kind:?}, got {result:?}")
+        };
+        let notification = &event.notification;
+        let (oid, uptime, deviations) = observations.try_recv().unwrap();
+        assert_eq!(oid, oids::link_up());
+        assert_eq!(uptime, None);
+        assert_eq!(
+            deviations,
+            [
+                NotificationPrefixDeviation::WrongUptimeType {
+                    index: 0,
+                    actual: crate::ValueKind::Integer
+                },
+                NotificationPrefixDeviation::MisplacedTrapOid { index: 2 },
+            ]
+        );
+        assert_eq!(notification.trap_oid().unwrap(), oid);
+        assert_eq!(notification.uptime(), uptime);
+        assert_eq!(notification.prefix_deviations(), deviations);
+        assert_eq!(notification.varbinds(), expected_payload);
+        if kind == crate::PduType::InformRequest {
+            let bytes = ordinary_bytes(event.inform_response.unwrap());
+            let reply = CommunityMessage::decode(bytes, crate::DecodeConfig::STRICT)
+                .unwrap()
+                .value
+                .into_pdu()
+                .unwrap();
+            assert_eq!(reply.pdu_type(), crate::PduType::Response);
+            assert_eq!(reply.request_id(), 42);
+            assert_eq!(reply.error_fields(), Some((0, 0)));
+            assert_eq!(reply.varbinds(), bindings);
+        } else {
+            assert!(event.inform_response.is_none());
+        }
+    }
+}
+
+#[test]
+fn named_identity_rejects_invalid_identity_before_uptime_policy() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let policy_calls = Arc::clone(&calls);
+    let processor = NotificationProcessor::builder()
+        .varbind_validation(NotificationVarbindValidation::NamedIdentity)
+        .admission_policy(move |info| {
+            policy_calls.fetch_add(1, Ordering::Relaxed);
+            if info
+                .prefix_deviations()
+                .contains(&NotificationPrefixDeviation::MissingUptime)
+            {
+                NotificationAdmissionDecision::Reject
+            } else {
+                NotificationAdmissionDecision::Admit
+            }
+        })
+        .build()
+        .unwrap();
+    let kind = crate::PduType::InformRequest;
+    let identity = VarBind::new(
+        oids::snmp_trap_oid(),
+        Value::ObjectIdentifier(oids::link_up()),
+    );
+    let wire = community_notification(kind, std::slice::from_ref(&identity), None);
+    assert!(matches!(
+        processor
+            .process(input(wire, ProcessingLimits::UDP))
+            .unwrap(),
+        NotificationProcessResult::Rejected(NotificationRejection::PolicyDenied)
+    ));
+
+    let mut empty_identity = crate::ber::EncodeBuf::new();
+    empty_identity.push_bytes(&[0x06, 0]);
+    empty_identity.push_oid(&oids::snmp_trap_oid()).unwrap();
+    use NotificationPrefixRejection as R;
+    for (wire, reason) in [
+        (community_notification(kind, &[], None), R::MissingTrapOid),
+        (
+            community_notification(kind, &[identity.clone(), identity], None),
+            R::DuplicateTrapOid,
+        ),
+        (
+            community_notification(
+                kind,
+                &[VarBind::new(oids::snmp_trap_oid(), Value::Integer(7))],
+                None,
+            ),
+            R::WrongTrapOidType,
+        ),
+        (
+            community_notification(kind, &[], Some(&empty_identity.finish())),
+            R::UnencodableTrapOid,
+        ),
+    ] {
+        let (log, _guard) = crate::util::capture_traces();
+        let outcome = processor
+            .process(input(wire, ProcessingLimits::UDP))
+            .unwrap();
+        assert!(
+            matches!(outcome, NotificationProcessResult::Rejected(NotificationRejection::InvalidPrefix(actual)) if actual == reason)
+        );
+        let output = std::fs::read_to_string(log.path()).unwrap();
+        let mut rejections = output
+            .lines()
+            .filter(|line| line.contains("notification rejected"));
+        let event = rejections.next().unwrap();
+        assert!(rejections.next().is_none(), "{output}");
+        for field in [
+            "stage=\"prefix\"",
+            "request_id=42",
+            "peer=127.0.0.1:40000",
+            "transport=Udp",
+            &format!("reason=InvalidPrefix({reason:?})"),
+        ] {
+            assert!(event.contains(field), "missing {field}: {event}");
+        }
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
 }
 
 fn wire_no_auth(id: &[u8], user: &str) -> Bytes {
@@ -391,6 +553,136 @@ fn signed_input_for_pdu(
     )
     .unwrap();
     input(Bytes::from(encoded), ProcessingLimits::UDP)
+}
+
+#[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
+#[test]
+fn named_identity_authenticated_v3_trap_and_inform_echo() {
+    let local = engine();
+    let remote = b"named-trap-sender";
+    let security = crate::UsmConfig::new("named-user")
+        .auth(crate::AuthProtocol::Sha256, b"named-auth-password")
+        .unwrap();
+    let entries = [local.engine_id(), remote.as_slice()].map(|id| {
+        UsmUserEntry::localized(
+            security.username().clone(),
+            security.provision_localized_keys(id.to_vec()).unwrap(),
+        )
+    });
+    let context = UsmSecurityContext::new(entries).unwrap();
+    let make_processor = |policy| {
+        NotificationProcessor::builder()
+            .local_engine(local.clone())
+            .security_context(context.clone())
+            .varbind_validation(policy)
+            .admit_all_notifications()
+            .build()
+            .unwrap()
+    };
+    let processor = make_processor(NotificationVarbindValidation::default());
+    let strict = make_processor(NotificationVarbindValidation::Strict);
+    let bindings = [
+        VarBind::new(
+            oids::snmp_trap_oid(),
+            Value::ObjectIdentifier(oids::cold_start()),
+        ),
+        VarBind::new(oids::sys_uptime(), Value::TimeTicks(0)),
+    ];
+    for (kind, engine_id) in [
+        (crate::PduType::TrapV2, remote.as_slice()),
+        (crate::PduType::InformRequest, local.engine_id()),
+    ] {
+        let inform = kind == crate::PduType::InformRequest;
+        let key = security.derive_keys(engine_id).unwrap().auth_key.unwrap();
+        let header = MsgGlobalData::new(
+            77,
+            crate::MessageSize::new(8192).unwrap(),
+            MsgFlags::new(SecurityLevel::AuthNoPriv, inform),
+        )
+        .unwrap();
+        let usm = UsmSecurityParams::new(
+            Bytes::copy_from_slice(engine_id),
+            1,
+            0,
+            security.username().clone(),
+        )
+        .unwrap()
+        .with_auth_placeholder(key.mac_len())
+        .unwrap();
+        let mut buf = crate::ber::EncodeBuf::new();
+        buf.push_sequence(|buf| {
+            buf.push_sequence(|buf| {
+                push_notification_pdu(buf, kind, &bindings, None)?;
+                buf.push_octet_string(&[])?;
+                buf.push_octet_string(engine_id)
+            })?;
+            buf.push_octet_string(&usm.encode()?)?;
+            header.encode(buf)?;
+            buf.push_integer(3);
+            Ok(())
+        })
+        .unwrap();
+        let mut bytes = buf.finish_vec();
+        let (offset, len) = UsmSecurityParams::find_auth_params_offset(&bytes).unwrap();
+        crate::v3::auth::authenticate_message(&key, &mut bytes, offset, len).unwrap();
+
+        let bytes = Bytes::from(bytes);
+        let (log, _guard) = crate::util::capture_traces();
+        let rejected = strict
+            .process(input(bytes.clone(), ProcessingLimits::UDP))
+            .unwrap();
+        assert!(matches!(
+            rejected,
+            NotificationProcessResult::Rejected(NotificationRejection::InvalidPrefix(
+                NotificationPrefixRejection::WrongUptimeName
+            ))
+        ));
+        let output = std::fs::read_to_string(log.path()).unwrap();
+        let mut rejections = output
+            .lines()
+            .filter(|line| line.contains("notification rejected"));
+        let event = rejections.next().unwrap();
+        assert!(rejections.next().is_none());
+        assert!(event.contains("InvalidPrefix(WrongUptimeName)"));
+        assert!(event.contains("message_id=77") && event.contains("request_id=42"));
+        let result = processor
+            .process(input(bytes, ProcessingLimits::UDP))
+            .unwrap();
+        let NotificationProcessResult::Accepted(event) = result else {
+            panic!("expected accepted {kind:?}, got {result:?}")
+        };
+        assert_eq!(
+            event.notification.security_level(),
+            Some(SecurityLevel::AuthNoPriv)
+        );
+        assert_eq!(event.notification.is_confirmed(), inform);
+        assert_eq!(event.notification.trap_oid().unwrap(), oids::cold_start());
+        assert_eq!(event.notification.uptime(), Some(0));
+        assert!(event.notification.varbinds().is_empty());
+        assert_eq!(
+            event.notification.prefix_deviations(),
+            [
+                NotificationPrefixDeviation::MisplacedUptime { index: 1 },
+                NotificationPrefixDeviation::MisplacedTrapOid { index: 0 },
+            ]
+        );
+        if inform {
+            let bytes = ordinary_bytes(event.inform_response.unwrap());
+            let (offset, len) = UsmSecurityParams::find_auth_params_offset(&bytes).unwrap();
+            assert!(crate::v3::auth::verify_message(&key, &bytes, offset, len).unwrap());
+            let message = V3Message::decode(bytes, crate::DecodeConfig::STRICT)
+                .unwrap()
+                .value;
+            assert_eq!(message.msg_id(), 77);
+            let reply = message.pdu().unwrap();
+            assert_eq!(reply.pdu_type(), crate::PduType::Response);
+            assert_eq!(reply.request_id(), 42);
+            assert_eq!(reply.error_fields(), Some((0, 0)));
+            assert_eq!(reply.varbinds(), bindings);
+        } else {
+            assert!(event.inform_response.is_none());
+        }
+    }
 }
 
 fn assert_reply_construction_failure_trace(output: &str, reason: &str, message_id: i32) {

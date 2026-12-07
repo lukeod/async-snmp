@@ -217,7 +217,9 @@ fn print_notification(notification: &Notification, source: std::net::SocketAddr)
         source,
         notification.version(),
         trap_oid,
-        notification.uptime(),
+        notification
+            .uptime()
+            .map_or_else(|| "unavailable".to_owned(), |ticks| ticks.to_string()),
         notification.varbinds().len(),
     );
 }

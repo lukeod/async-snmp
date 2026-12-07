@@ -8,8 +8,8 @@ use bytes::Bytes;
 use super::varbind::extract_notification_varbinds;
 use super::{
     Community, Notification, NotificationAdmissionDecision, NotificationAdmissionInfo,
-    NotificationAdmissionPolicy, NotificationPduClass, NotificationVarbindValidation,
-    NotificationWireIdentity, V3NotificationWireIdentity,
+    NotificationAdmissionPolicy, NotificationPduClass, NotificationPrefixRejection,
+    NotificationVarbindValidation, NotificationWireIdentity, V3NotificationWireIdentity,
 };
 use crate::message::{CommunityMessage, CommunityPdu};
 use crate::pdu::{Pdu, PduType, ResponsePdu};
@@ -43,7 +43,7 @@ impl Default for NotificationProcessorBuilder {
             local_engine: None,
             security_context: None,
             communities: Vec::new(),
-            varbind_validation: NotificationVarbindValidation::Tolerant,
+            varbind_validation: NotificationVarbindValidation::default(),
             max_message_size: crate::MESSAGE_SIZE_MAXIMUM,
             decode_config: crate::DecodeConfig::DEFAULT,
             admission_policy: None,
@@ -73,7 +73,7 @@ impl NotificationProcessorBuilder {
         self
     }
 
-    /// Select notification-prefix validation (default: tolerant).
+    /// Select notification-prefix validation (default: named identity).
     pub fn varbind_validation(mut self, validation: NotificationVarbindValidation) -> Self {
         self.varbind_validation = validation;
         self
@@ -265,6 +265,8 @@ pub enum NotificationRejection {
     PolicyError,
     /// The admission policy panicked.
     PolicyPanicked,
+    /// The notification bindings failed the selected prefix policy.
+    InvalidPrefix(NotificationPrefixRejection),
     /// The community is outside the configured community policy.
     CommunityMismatch,
     /// The input does not belong to the notification receiver's role.
@@ -284,6 +286,7 @@ fn reject_notification(
     } else {
         let stage = match reason {
             NotificationRejection::PolicyDenied | NotificationRejection::PolicyError => "admission",
+            NotificationRejection::InvalidPrefix(_) => "prefix",
             _ => "receiver",
         };
         tracing::debug!(target: "async_snmp::notification", stage, ?reason, peer = %info.peer_addr(), transport = ?info.transport(), request_id, message_id, "notification rejected");
@@ -816,8 +819,20 @@ impl NotificationProcessor {
                         });
                         return Ok(NotificationProcessResult::UnknownPduHandler { report });
                     }
-                    let (uptime, trap_oid, varbinds) =
-                        extract_notification_varbinds(pdu, self.inner.varbind_validation)?;
+                    let bindings = match extract_notification_varbinds(
+                        pdu.varbinds(),
+                        self.inner.varbind_validation,
+                    ) {
+                        Ok(bindings) => bindings,
+                        Err(reason) => {
+                            return Ok(reject_notification(
+                                info,
+                                Some(pdu.request_id),
+                                Some(inbound.global_data.msg_id),
+                                NotificationRejection::InvalidPrefix(reason),
+                            ));
+                        }
+                    };
                     let identity = NotificationWireIdentity {
                         version,
                         request_id: Some(pdu.request_id),
@@ -835,9 +850,7 @@ impl NotificationProcessor {
                             context_engine_id: scoped.context_engine_id.clone(),
                             context_name: scoped.context_name.clone(),
                             security_level: inbound.security_level,
-                            uptime,
-                            trap_oid,
-                            varbinds,
+                            bindings,
                             request_id: pdu.request_id,
                             decode_anomalies: std::mem::take(&mut inbound.decode_anomalies),
                         }
@@ -847,9 +860,7 @@ impl NotificationProcessor {
                             context_engine_id: scoped.context_engine_id.clone(),
                             context_name: scoped.context_name.clone(),
                             security_level: inbound.security_level,
-                            uptime,
-                            trap_oid,
-                            varbinds,
+                            bindings,
                             request_id: pdu.request_id,
                             decode_anomalies: std::mem::take(&mut inbound.decode_anomalies),
                         }
@@ -913,25 +924,33 @@ impl NotificationProcessor {
                         NotificationRejection::OutsideRole,
                     ));
                 }
-                let (uptime, trap_oid, varbinds) =
-                    extract_notification_varbinds(&pdu, self.inner.varbind_validation)?;
+                let bindings = match extract_notification_varbinds(
+                    pdu.varbinds(),
+                    self.inner.varbind_validation,
+                ) {
+                    Ok(bindings) => bindings,
+                    Err(reason) => {
+                        return Ok(reject_notification(
+                            info,
+                            Some(pdu.request_id),
+                            None,
+                            NotificationRejection::InvalidPrefix(reason),
+                        ));
+                    }
+                };
                 let request_id = pdu.request_id;
                 let inform = pdu.pdu_type() == PduType::InformRequest;
                 let notification = if inform {
                     Notification::InformV2c {
                         community: community.clone(),
-                        uptime,
-                        trap_oid,
-                        varbinds,
+                        bindings,
                         request_id,
                         decode_anomalies: anomalies,
                     }
                 } else {
                     Notification::TrapV2c {
                         community: community.clone(),
-                        uptime,
-                        trap_oid,
-                        varbinds,
+                        bindings,
                         request_id,
                         decode_anomalies: anomalies,
                     }

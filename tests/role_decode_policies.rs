@@ -293,12 +293,15 @@ async fn notification_receiver_applies_only_targeted_empty_oid_normalization() {
     );
     let Notification::TrapV2c {
         request_id,
-        varbinds,
+        bindings,
         ..
     } = notification
     else {
         panic!("expected v2c trap")
     };
     assert_eq!(request_id, 2);
-    assert_eq!(varbinds[0].value, Value::ObjectIdentifier(Oid::empty()));
+    assert_eq!(
+        bindings.varbinds[0].value,
+        Value::ObjectIdentifier(Oid::empty())
+    );
 }

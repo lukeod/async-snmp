@@ -265,14 +265,22 @@
 //!
 //! # Notification varbind validation
 //!
-//! SNMPv2c and SNMPv3 TrapV2 and Inform PDUs start with an uptime value and a
-//! trap OID value. By default, [`NotificationVarbindValidation::Tolerant`]
-//! accepts non-standard names for those two varbinds, but still requires at
-//! least two varbinds with `TimeTicks` then `ObjectIdentifier` values.
-//! [`NotificationVarbindValidation::Strict`] additionally requires the exact
-//! `sysUpTime.0` then `snmpTrapOID.0` names and order. Configure strict mode with
-//! [`NotificationReceiverBuilder::varbind_validation`].
+//! Both policies use the RFC 3416 prefix when the first two bindings are
+//! TimeTicks-valued `sysUpTime.0` and OID-valued `snmpTrapOID.0`. Later bindings
+//! are application data, even if a notification's OBJECTS clause repeats uptime.
+//! The trap OID value must be wire-encodable.
 //!
+//! With a malformed prefix, the default [`NotificationVarbindValidation::NamedIdentity`]
+//! recovers a unique named identity anywhere in the list. A unique TimeTicks-valued
+//! `sysUpTime.0` supplies uptime. Missing, mistyped or ambiguous uptime yields
+//! `None`. Unconsumed bindings retain their wire order.
+//! [`NotificationVarbindValidation::Strict`] requires the RFC prefix.
+//! Select the policy with [`NotificationReceiverBuilder::varbind_validation`]
+//! or [`NotificationProcessorBuilder::varbind_validation`]. Admission and delivery
+//! expose [`NotificationPrefixDeviation`]s independently of BER decode anomalies.
+//! An ordinary Inform Response echoes the complete received binding list.
+//!
+//! The processor returns [`NotificationRejection::InvalidPrefix`] on prefix failure.
 //! A notification that fails the selected validation is dropped and not
 //! returned by [`NotificationReceiver::recv`]. A rejected Inform is not
 //! acknowledged. This policy does not affect SNMPv1 traps, community or USM
@@ -283,9 +291,9 @@
 //! [`NotificationReceiverBuilder::admission_policy`] receives one borrowed
 //! [`NotificationAdmissionInfo`] after community or USM processing and
 //! notification-prefix validation. The policy can use receive metadata, identity,
-//! security level, scoped context, class, and notification OID. A rejection, error,
-//! or panic discards the notification without an Inform Response. Discovery and
-//! USM failure Reports follow their protocol rules.
+//! security level, scoped context, class, notification OID, uptime and prefix
+//! deviations. A rejection, error, or panic discards the notification without an
+//! Inform Response. Discovery and USM failure Reports follow their protocol rules.
 //!
 //! The processor checks the ordinary Response size for an admitted Inform before
 //! delivery. If it fits, every echoed name and value must pass outbound Response
@@ -384,7 +392,10 @@ use crate::varbind::VarBind;
 use crate::version::Version;
 
 use crate::v3::UsmUserEntry;
-pub use varbind::{NotificationVarbindValidation, validate_notification_varbinds};
+pub use varbind::{
+    NotificationBindings, NotificationPrefixDeviation, NotificationPrefixRejection,
+    NotificationVarbindValidation, validate_notification_varbinds,
+};
 
 /// SNMPv3 scoped identity of the data conveyed in a notification.
 ///
@@ -671,6 +682,18 @@ impl<'a> NotificationAdmissionInfo<'a> {
         }
     }
 
+    /// Return uptime as interpreted by the receiver's validation policy.
+    #[must_use]
+    pub fn uptime(&self) -> Option<u32> {
+        self.notification.uptime()
+    }
+
+    /// Return the same accepted prefix deviations available on delivery.
+    #[must_use]
+    pub fn prefix_deviations(&self) -> &[NotificationPrefixDeviation] {
+        self.notification.prefix_deviations()
+    }
+
     /// Return the normalized notification OID.
     ///
     /// V1 trap OIDs are derived from the generic and specific trap fields.
@@ -923,7 +946,7 @@ impl NotificationReceiverBuilder {
     /// - Bind address: `0.0.0.0:162` (UDP, standard SNMP trap port)
     /// - No USM users (v3 notifications rejected until users are added)
     /// - No authoritative engine (required when adding a USM user)
-    /// - Tolerant notification varbind validation
+    /// - Named identity notification varbind validation
     /// - No explicit admission policy (required when adding a USM user)
     #[must_use]
     pub fn new() -> Self {
@@ -947,7 +970,7 @@ impl NotificationReceiverBuilder {
                 queue_capacity: 256,
                 max_processing: 64,
                 communities: Vec::new(),
-                varbind_validation: NotificationVarbindValidation::Tolerant,
+                varbind_validation: NotificationVarbindValidation::default(),
                 max_message_size: crate::UDP_RECEIVE_LIMITS.advertised().as_usize(),
                 decode_config: crate::DecodeConfig::default(),
                 admission_policy: None,
@@ -1048,12 +1071,10 @@ impl NotificationReceiverBuilder {
 
     /// Set validation for the standard SNMPv2c/v3 notification varbind prefix.
     ///
-    /// The default [`NotificationVarbindValidation::Tolerant`] mode accepts
-    /// arbitrary names when the first two values are `TimeTicks` then
-    /// `ObjectIdentifier`. [`NotificationVarbindValidation::Strict`] also
-    /// requires the exact `sysUpTime.0` then `snmpTrapOID.0` names and order.
-    /// In either mode, a failed notification is not returned from
-    /// [`NotificationReceiver::recv`], and a failed Inform is not acknowledged.
+    /// [`NotificationVarbindValidation::NamedIdentity`] (default) can recover a
+    /// named identity from a malformed prefix. [`NotificationVarbindValidation::Strict`]
+    /// requires the RFC prefix. A validation failure drops the notification
+    /// before admission and Inform acknowledgement.
     ///
     /// This setting does not apply to SNMPv1 traps and does not change
     /// authentication, SNMPv3 engine correlation, or outbound validation.
@@ -1616,7 +1637,7 @@ impl Default for NotificationReceiverBuilder {
 /// An SNMP notification received from the network.
 ///
 /// - SNMPv1 Trap (different PDU structure)
-/// - SNMPv2c/v3 Trap (standard PDU with sysUpTime.0 and snmpTrapOID.0)
+/// - SNMPv2c/v3 Trap (bindings interpreted by [`NotificationVarbindValidation`])
 /// - `InformRequest` (confirmed notification; managed automatic mode attempts
 ///   its response before delivery, manual mode returns a pending capability)
 ///
@@ -1640,12 +1661,8 @@ pub enum Notification {
     TrapV2c {
         /// Cleartext community string; unverified without a configured allowlist.
         community: Community,
-        /// sysUpTime.0 value (hundredths of seconds since agent init)
-        uptime: u32,
-        /// snmpTrapOID.0 value (trap type identifier)
-        trap_oid: Oid,
-        /// Additional variable bindings
-        varbinds: Vec<VarBind>,
+        /// Identity, optional uptime, application bindings and prefix deviations.
+        bindings: NotificationBindings,
         /// Original request ID (for logging/correlation)
         request_id: i32,
         /// Accepted BER/value deviations from the received message.
@@ -1664,12 +1681,8 @@ pub enum Notification {
         /// username, context, and notification content are unverified and
         /// spoofable. Callers requiring authentication must check this.
         security_level: SecurityLevel,
-        /// sysUpTime.0 value
-        uptime: u32,
-        /// snmpTrapOID.0 value
-        trap_oid: Oid,
-        /// Additional variable bindings
-        varbinds: Vec<VarBind>,
+        /// Identity, optional uptime, application bindings and prefix deviations.
+        bindings: NotificationBindings,
         /// Original request ID
         request_id: i32,
         /// Accepted BER/value deviations from the received message.
@@ -1684,12 +1697,8 @@ pub enum Notification {
     InformV2c {
         /// Cleartext community string; unverified without a configured allowlist.
         community: Community,
-        /// sysUpTime.0 value
-        uptime: u32,
-        /// snmpTrapOID.0 value
-        trap_oid: Oid,
-        /// Additional variable bindings
-        varbinds: Vec<VarBind>,
+        /// Identity, optional uptime, application bindings and prefix deviations.
+        bindings: NotificationBindings,
         /// Request ID (used in response)
         request_id: i32,
         /// Accepted BER/value deviations from the received message.
@@ -1712,12 +1721,8 @@ pub enum Notification {
         /// username, context, and notification content are unverified and
         /// spoofable. Callers requiring authentication must check this.
         security_level: SecurityLevel,
-        /// sysUpTime.0 value
-        uptime: u32,
-        /// snmpTrapOID.0 value
-        trap_oid: Oid,
-        /// Additional variable bindings
-        varbinds: Vec<VarBind>,
+        /// Identity, optional uptime, application bindings and prefix deviations.
+        bindings: NotificationBindings,
         /// Request ID
         request_id: i32,
         /// Accepted BER/value deviations from the received message.
@@ -1755,37 +1760,51 @@ impl Notification {
 
     /// Returns the trap or notification OID.
     ///
-    /// For `TrapV1`, this is derived from enterprise + generic/specific trap.
-    /// For v2c/v3, this is the snmpTrapOID.0 value.
+    /// For SNMPv1 this is derived from the enterprise and generic/specific trap fields.
     pub fn trap_oid(&self) -> Result<Oid> {
         match self {
-            Notification::TrapV1 { trap, .. } => trap.v2_trap_oid(),
-            Notification::TrapV2c { trap_oid, .. }
-            | Notification::TrapV3 { trap_oid, .. }
-            | Notification::InformV2c { trap_oid, .. }
-            | Notification::InformV3 { trap_oid, .. } => Ok(trap_oid.clone()),
+            Self::TrapV1 { trap, .. } => trap.v2_trap_oid(),
+            Self::TrapV2c { bindings, .. }
+            | Self::TrapV3 { bindings, .. }
+            | Self::InformV2c { bindings, .. }
+            | Self::InformV3 { bindings, .. } => Ok(bindings.trap_oid.clone()),
         }
     }
 
-    /// Returns the uptime value (`sysUpTime.0` or `time_stamp` for SNMPv1).
-    pub fn uptime(&self) -> u32 {
+    /// Return uptime in hundredths of a second. SNMPv1 supplies its trap timestamp.
+    /// Named recovery returns `None` for missing, mistyped or duplicate uptime.
+    #[must_use]
+    pub fn uptime(&self) -> Option<u32> {
         match self {
-            Notification::TrapV1 { trap, .. } => trap.time_stamp,
-            Notification::TrapV2c { uptime, .. }
-            | Notification::TrapV3 { uptime, .. }
-            | Notification::InformV2c { uptime, .. }
-            | Notification::InformV3 { uptime, .. } => *uptime,
+            Self::TrapV1 { trap, .. } => Some(trap.time_stamp),
+            Self::TrapV2c { bindings, .. }
+            | Self::TrapV3 { bindings, .. }
+            | Self::InformV2c { bindings, .. }
+            | Self::InformV3 { bindings, .. } => bindings.uptime,
         }
     }
 
-    /// Returns the variable bindings.
+    /// Return the accepted notification prefix deviations. SNMPv1 has a separate
+    /// Trap-PDU format and returns an empty slice.
+    #[must_use]
+    pub fn prefix_deviations(&self) -> &[NotificationPrefixDeviation] {
+        match self {
+            Self::TrapV1 { .. } => &[],
+            Self::TrapV2c { bindings, .. }
+            | Self::TrapV3 { bindings, .. }
+            | Self::InformV2c { bindings, .. }
+            | Self::InformV3 { bindings, .. } => &bindings.prefix_deviations,
+        }
+    }
+
+    /// Return the unconsumed variable bindings in their received order.
     pub fn varbinds(&self) -> &[VarBind] {
         match self {
-            Notification::TrapV1 { trap, .. } => &trap.varbinds,
-            Notification::TrapV2c { varbinds, .. }
-            | Notification::TrapV3 { varbinds, .. }
-            | Notification::InformV2c { varbinds, .. }
-            | Notification::InformV3 { varbinds, .. } => varbinds,
+            Self::TrapV1 { trap, .. } => &trap.varbinds,
+            Self::TrapV2c { bindings, .. }
+            | Self::TrapV3 { bindings, .. }
+            | Self::InformV2c { bindings, .. }
+            | Self::InformV3 { bindings, .. } => &bindings.varbinds,
         }
     }
 
@@ -2035,8 +2054,8 @@ impl NotificationReceiver {
     /// Bind to a local address.
     ///
     /// The standard SNMP notification port is 162. This construction path uses
-    /// [`NotificationVarbindValidation::Tolerant`]; use the builder to select
-    /// strict validation.
+    /// [`NotificationVarbindValidation::NamedIdentity`]; use the builder to select
+    /// a different validation policy.
     ///
     /// This convenience constructor receives v1 and v2c notifications. The
     /// default USM user table is empty, so v3 messages that pass engine ID
@@ -2336,7 +2355,8 @@ mod tests {
 
         assert!(!notification.is_confirmed());
         assert_eq!(notification.version(), Version::V1);
-        assert_eq!(notification.uptime(), 12345);
+        assert_eq!(notification.uptime(), Some(12345));
+        assert!(notification.prefix_deviations().is_empty());
         assert_eq!(notification.trap_oid().unwrap(), oids::link_down());
     }
 
@@ -2344,16 +2364,19 @@ mod tests {
     fn test_notification_trap_v2c() {
         let notification = Notification::TrapV2c {
             community: Community::from(Bytes::from_static(b"public")),
-            uptime: 54321,
-            trap_oid: oids::link_up(),
-            varbinds: vec![],
+            bindings: NotificationBindings {
+                uptime: Some(54321),
+                trap_oid: oids::link_up(),
+                varbinds: vec![],
+                prefix_deviations: vec![],
+            },
             request_id: 1,
             decode_anomalies: Vec::new(),
         };
 
         assert!(!notification.is_confirmed());
         assert_eq!(notification.version(), Version::V2c);
-        assert_eq!(notification.uptime(), 54321);
+        assert_eq!(notification.uptime(), Some(54321));
         assert_eq!(notification.trap_oid().unwrap(), oids::link_up());
     }
 
@@ -2361,9 +2384,12 @@ mod tests {
     fn test_notification_inform() {
         let notification = Notification::InformV2c {
             community: Community::from(Bytes::from_static(b"public")),
-            uptime: 11111,
-            trap_oid: oids::cold_start(),
-            varbinds: vec![],
+            bindings: NotificationBindings {
+                uptime: Some(11111),
+                trap_oid: oids::cold_start(),
+                varbinds: vec![],
+                prefix_deviations: vec![],
+            },
             request_id: 42,
             decode_anomalies: Vec::new(),
         };
@@ -2379,11 +2405,11 @@ mod tests {
         assert!(builder.usm_users.is_empty());
         assert_eq!(
             builder.role.varbind_validation,
-            NotificationVarbindValidation::Tolerant
+            NotificationVarbindValidation::NamedIdentity
         );
         assert_eq!(
             NotificationVarbindValidation::default(),
-            NotificationVarbindValidation::Tolerant
+            NotificationVarbindValidation::NamedIdentity
         );
     }
 
@@ -2420,7 +2446,7 @@ mod tests {
             assert!(protocol.communities.is_empty());
             assert_eq!(
                 protocol.varbind_validation,
-                NotificationVarbindValidation::Tolerant
+                NotificationVarbindValidation::NamedIdentity
             );
             crate::v3::validate_engine_id(receiver.engine_id()).unwrap();
             assert!(engine.salt_counter().is_none());
@@ -2907,16 +2933,19 @@ mod tests {
             context_engine_id: Bytes::from_static(b"engine123"),
             context_name: Bytes::new(),
             security_level: SecurityLevel::AuthNoPriv,
-            uptime: 99999,
-            trap_oid: oids::warm_start(),
-            varbinds: vec![],
+            bindings: NotificationBindings {
+                uptime: Some(99999),
+                trap_oid: oids::warm_start(),
+                varbinds: vec![],
+                prefix_deviations: vec![],
+            },
             request_id: 100,
             decode_anomalies: Vec::new(),
         };
 
         assert!(notification.is_confirmed());
         assert_eq!(notification.version(), Version::V3);
-        assert_eq!(notification.uptime(), 99999);
+        assert_eq!(notification.uptime(), Some(99999));
         assert_eq!(notification.trap_oid().unwrap(), oids::warm_start());
     }
 
@@ -2927,9 +2956,12 @@ mod tests {
             context_engine_id: Bytes::from_static(b"engine123"),
             context_name: Bytes::new(),
             security_level: SecurityLevel::AuthPriv,
-            uptime: 1,
-            trap_oid: oids::cold_start(),
-            varbinds: vec![],
+            bindings: NotificationBindings {
+                uptime: Some(1),
+                trap_oid: oids::cold_start(),
+                varbinds: vec![],
+                prefix_deviations: vec![],
+            },
             request_id: 1,
             decode_anomalies: Vec::new(),
         };
@@ -2940,9 +2972,12 @@ mod tests {
             context_engine_id: Bytes::from_static(b"engine123"),
             context_name: Bytes::new(),
             security_level: SecurityLevel::NoAuthNoPriv,
-            uptime: 1,
-            trap_oid: oids::cold_start(),
-            varbinds: vec![],
+            bindings: NotificationBindings {
+                uptime: Some(1),
+                trap_oid: oids::cold_start(),
+                varbinds: vec![],
+                prefix_deviations: vec![],
+            },
             request_id: 1,
             decode_anomalies: Vec::new(),
         };
@@ -2953,9 +2988,12 @@ mod tests {
 
         let trap_v2c = Notification::TrapV2c {
             community: Community::from(Bytes::from_static(b"public")),
-            uptime: 1,
-            trap_oid: oids::cold_start(),
-            varbinds: vec![],
+            bindings: NotificationBindings {
+                uptime: Some(1),
+                trap_oid: oids::cold_start(),
+                varbinds: vec![],
+                prefix_deviations: vec![],
+            },
             request_id: 1,
             decode_anomalies: Vec::new(),
         };

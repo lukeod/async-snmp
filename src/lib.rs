@@ -508,7 +508,7 @@
 //! |---|---|---|
 //! | [`DecodeConfig`] | `DEFAULT` | Applies one immutable snapshot to correlation and every decode stage. TCP frames one declared TLV at a time, so adjacent stream messages are not suffixes. |
 //! | [`ResponseShapePolicy`] | `Compatible` | Fixed-cardinality operations preserve all received varbinds and return bounded anomalies for count, OID, successor, or SET-echo problems. `Strict` returns [`Error::ResponseShape`] with the same data and diagnostics. |
-//! | [`NotificationVarbindValidation`] | `Tolerant` | V2c/v3 TrapV2 and Inform prefixes may use non-standard names, but still require `TimeTicks` then `ObjectIdentifier` values. `Strict` also requires the RFC names and order. Rejected notifications are dropped, rejected Informs are not acknowledged, and validation failures are traced. |
+//! | [`NotificationVarbindValidation`] | `NamedIdentity` | V2c/v3 Traps and Informs use the RFC prefix when present. The default can recover a unique named identity with optional uptime. `Strict` requires the RFC prefix. A prefix rejection precedes admission and Inform acknowledgement. |
 //! | [`WalkOptions`] | `Auto`, `Strict`, no result limit, 25 max-repetitions | `GetNext` avoids broken GETBULK. `AllowNonIncreasing` tracks all seen OIDs to detect cycles and therefore requires a result limit to bound O(n) memory; abort reasons and tracing identify ordering failures. Smaller max-repetitions reduce datagram size at the cost of more round trips. |
 //! | UDP source correlation | off-target replies accepted with a warning | [`TargetClientBuilder::strict_source`] drops off-target datagrams while leaving the request pending; drops increment [`UdpStats::discarded_datagrams`]. Permissive source handling supports multihomed agents but weakens peer identity. TCP remains bound to its connected peer. |
 //! | [`CommunityResponsePolicy`] | `Exact` | V1/v2c response communities match byte-for-byte. Rewrite policies emit warnings when used; accepting rewrites from any source weakens spoof resistance, especially with permissive UDP source handling. |
@@ -694,13 +694,13 @@ pub use notification::{
     EncodedInformResponse, InformAckOutcome, InformAcknowledgementMode, InformResponse,
     Notification, NotificationAcknowledgement, NotificationAdmissionDecision,
     NotificationAdmissionError, NotificationAdmissionInfo, NotificationAdmissionPolicy,
-    NotificationAdmissionResult, NotificationControl, NotificationPduClass,
-    NotificationProcessResult, NotificationProcessor, NotificationProcessorBuilder,
-    NotificationReceiver, NotificationReceiverBuilder, NotificationRejection, NotificationReply,
-    NotificationRunner, NotificationScope, NotificationStatus, NotificationVarbindValidation,
-    NotificationWireIdentity, PendingInformAck, PreparedNotificationReceiver,
-    ProcessedNotification, ReceivedNotification, RunningNotificationReceiver,
-    V3NotificationWireIdentity, validate_notification_varbinds,
+    NotificationAdmissionResult, NotificationBindings, NotificationControl, NotificationPduClass,
+    NotificationPrefixDeviation, NotificationPrefixRejection, NotificationProcessResult,
+    NotificationProcessor, NotificationProcessorBuilder, NotificationReceiver,
+    NotificationReceiverBuilder, NotificationRejection, NotificationReply, NotificationRunner,
+    NotificationScope, NotificationStatus, NotificationVarbindValidation, NotificationWireIdentity,
+    PendingInformAck, PreparedNotificationReceiver, ProcessedNotification, ReceivedNotification,
+    RunningNotificationReceiver, V3NotificationWireIdentity, validate_notification_varbinds,
 };
 pub use oid::Oid;
 pub use pdu::{
