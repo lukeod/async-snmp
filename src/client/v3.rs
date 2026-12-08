@@ -11,7 +11,9 @@ use crate::message::{
     combine_staged_v3_anomalies, decode_scoped_pdu,
 };
 use crate::pdu::{Pdu, PduType};
-use crate::transport::{Candidate, CorrelationWindow, RequestRegistration, RequestTransport};
+use crate::transport::{
+    Candidate, CorrelationWindow, RequestRegistration, RequestTransport, shared_peer_key,
+};
 use crate::v3::prepared::PreparedV3;
 use crate::v3::{
     DiscoveredEngine, EngineCache, EngineState, ReportStatus, TimelinessPublicationOutcome,
@@ -231,7 +233,7 @@ impl<T: RequestTransport> Client<T> {
 
             // Share a flight only when its participants admit the same discovery Reports.
             let key = DiscoveryKey {
-                target: self.peer_addr(),
+                target: shared_peer_key(self.peer_addr()),
                 remote_engine_id_policy: self.inner.config.remote_engine_id_policy,
                 expected_engine_id: self
                     .inner
@@ -3010,7 +3012,26 @@ mod tests {
 
     #[tokio::test]
     async fn independently_constructed_clients_share_cache_discovery() {
-        let target = SocketAddr::from((Ipv4Addr::LOCALHOST, 161));
+        let target = std::net::SocketAddrV6::new("fe80::1".parse().unwrap(), 161, 17, 3);
+        let mut other_flow = target;
+        other_flow.set_flowinfo(42);
+        let mut other_link = target;
+        other_link.set_scope_id(4);
+        assert_shared_discovery(target.into(), other_flow.into(), other_link.into()).await;
+    }
+
+    #[tokio::test]
+    async fn mapped_and_native_ipv4_clients_share_discovery() {
+        let ip = Ipv4Addr::LOCALHOST;
+        let mapped = SocketAddr::from((ip.to_ipv6_mapped(), 161));
+        assert_shared_discovery(mapped, (ip, 161).into(), (ip, 162).into()).await;
+    }
+
+    async fn assert_shared_discovery(
+        target: SocketAddr,
+        equivalent: SocketAddr,
+        distinct: SocketAddr,
+    ) {
         let cache = Arc::new(EngineCache::new());
         let calls = Arc::new(AtomicUsize::new(0));
         let entered = Arc::new(tokio::sync::Notify::new());
@@ -3030,8 +3051,15 @@ mod tests {
         };
         let first = Client::with_engine_cache(transport.clone(), config.clone(), cache.clone())
             .expect("first client");
-        let second =
-            Client::with_engine_cache(transport, config, cache.clone()).expect("second client");
+        let second = Client::with_engine_cache(
+            GatedDiscoveryTransport {
+                peer: equivalent,
+                ..transport
+            },
+            config,
+            cache.clone(),
+        )
+        .expect("second client");
 
         let leader_entered = entered.notified();
         let leader = tokio::spawn(async move { first.ensure_engine_discovered().await });
@@ -3067,9 +3095,12 @@ mod tests {
         );
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert_eq!(
-            cache.get(&target).unwrap().engine_id().as_ref(),
+            cache.get(&equivalent).unwrap().engine_id().as_ref(),
             b"shared-engine"
         );
+        assert!(cache.get(&distinct).is_none());
+        assert!(cache.remove(&target).is_some());
+        assert!(cache.is_empty());
         assert_eq!(cache.discovery_coordinator.flight_count(), 0);
     }
 
@@ -4880,7 +4911,7 @@ mod response_validation_tests {
     }
 
     /// RFC 3412 Section 6.3: an outgoing request advertises the manager's own
-    /// receive capacity (the transport's `max_message_size`), not the remote
+    /// receive capacity (the transport's `receive_capacity`), not the remote
     /// engine's cached advertised limit.
     #[tokio::test]
     async fn v3_advertises_local_receive_capacity_not_remote() {

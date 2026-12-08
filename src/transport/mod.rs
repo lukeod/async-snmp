@@ -426,36 +426,30 @@ impl RequestRegistration {
     ///
     /// This checks the outer request ID (or SNMPv3 `msgID`) against the primary
     /// ID and aliases, verifies the registered protocol version, and applies
-    /// the configured community response policy. `source_is_target` must report
-    /// whether the packet source equals the transport's configured target.
+    /// the configured community response policy. Pass whether the received
+    /// peer matches the target under the transport's address comparison rules.
     ///
     /// A matching identity is only a candidate. Callers must still decode and
     /// validate the response PDU and, for SNMPv3, perform the required security
     /// and scoped-PDU checks before accepting it.
     #[must_use]
-    pub fn evaluate_response_identity(
+    pub fn evaluate_response_identity(&self, data: &[u8], matches: bool) -> ResponseIdentity {
+        self.evaluate_with_envelope(data, None, matches)
+    }
+
+    fn evaluate_with_envelope(
         &self,
         data: &[u8],
+        envelope: Option<CorrelationEnvelope>,
         source_is_target: bool,
     ) -> ResponseIdentity {
         #[cfg(test)]
-        if matches!(self.correlation, ResponseCorrelation::Unchecked) {
+        if envelope.is_none() && matches!(self.correlation, ResponseCorrelation::Unchecked) {
             return ResponseIdentity::Match;
         }
-
-        let Some(envelope) = CorrelationEnvelope::parse(data) else {
+        let Some(envelope) = envelope.or_else(|| CorrelationEnvelope::parse(data)) else {
             return ResponseIdentity::Reject(CorrelationRejection::MalformedEnvelope);
         };
-
-        self.evaluate_parsed_response_identity(data, envelope, source_is_target)
-    }
-
-    fn evaluate_parsed_response_identity(
-        &self,
-        data: &[u8],
-        envelope: CorrelationEnvelope,
-        source_is_target: bool,
-    ) -> ResponseIdentity {
         if !self.decode_config.trailing_bytes && envelope.content_end != data.len() {
             return ResponseIdentity::Reject(CorrelationRejection::TrailingBytes);
         }
@@ -1227,16 +1221,33 @@ pub(crate) fn checked_deadline(timeout: Duration, description: &str) -> Result<I
     })
 }
 
-/// Normalize a UDP target to the address family selected by a local bind.
-///
-/// IPv6 binds retain IPv6 targets and map IPv4 targets into the dual-stack
-/// address space. IPv4 binds retain IPv4 targets, convert mapped IPv6 targets
-/// back to IPv4, and reject native IPv6 targets.
+/// Select a peer address compatible with the socket's bind address and IPv6 mode.
 pub(crate) fn normalize_udp_target(
     local_addr: SocketAddr,
+    ipv6_only: bool,
     target: SocketAddr,
 ) -> Result<SocketAddr> {
+    if let SocketAddr::V6(local) = local_addr {
+        let ipv4_target = target.ip().to_canonical().is_ipv4();
+        let local_ip = local.ip();
+        if (ipv6_only && ipv4_target)
+            || (!local_ip.is_unspecified() && local_ip.to_ipv4_mapped().is_some() != ipv4_target)
+        {
+            return Err(Error::Config(
+                format!("UDP target {target} is incompatible with IPv6 socket {local_addr}").into(),
+            )
+            .boxed());
+        }
+    }
     match (local_addr, target) {
+        (SocketAddr::V6(local), SocketAddr::V6(mut target))
+            if local.ip().is_unicast_link_local()
+                && target.ip().is_unicast_link_local()
+                && target.scope_id() == 0 =>
+        {
+            target.set_scope_id(local.scope_id());
+            Ok(SocketAddr::V6(target))
+        }
         (SocketAddr::V6(_), SocketAddr::V4(target)) => Ok(SocketAddr::new(
             target.ip().to_ipv6_mapped().into(),
             target.port(),

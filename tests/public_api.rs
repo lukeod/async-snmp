@@ -18,7 +18,7 @@ use async_snmp::{
     ConstructionStage, DEFAULT_CONSTRUCTION_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, DEFAULT_SEND_TIMEOUT,
     DecodeConfig, DecodeError, DecodeErrorKind, DecodeErrorOrigin, Error, ErrorIndex, ErrorKind,
     ErrorStatus, GetBulkPdu, Oid, Pdu, PduBody, RequestPdu, RequestRegistration, ResponsePdu,
-    StandardPduType, Target, UdpControl, UdpEndpoint, UdpHandle, UdpStats, Value, ValueKind,
+    StandardPduType, UdpControl, UdpEndpoint, UdpHandle, UdpStats, Value, ValueKind,
     VarBind, Version, WalkAbortReason,
 };
 use bytes::Bytes;
@@ -147,7 +147,7 @@ fn timeout_apis_are_separate_and_public() {
     assert_eq!(DEFAULT_CONSTRUCTION_TIMEOUT, Duration::from_secs(5));
 
     let error = Error::ConstructionTimeout {
-        target: Target::from("unresolved.example"),
+        target: "unresolved.example:161".parse().unwrap(),
         stage: ConstructionStage::Resolve,
         elapsed: Duration::from_secs(5),
     };

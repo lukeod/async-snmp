@@ -1276,7 +1276,7 @@ mod tests {
             ),
             (
                 Error::ConstructionTimeout {
-                    target: crate::client::Target::from("unresolved.example"),
+                    target: "unresolved.example:161".parse().unwrap(),
                     stage: ConstructionStage::Connect,
                     elapsed: Duration::from_secs(2),
                 },

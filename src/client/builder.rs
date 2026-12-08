@@ -4,13 +4,12 @@
 //! of transport construction. [`TargetClientBuilder`] adds the target-only
 //! policy used to construct built-in UDP and TCP transports.
 
-use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::Client;
+use super::{Client, IntoTarget, Target, TargetParseError};
 use crate::client::retry::Retry;
 use crate::client::walk::WalkOptions;
 use crate::client::{Auth, ClientConfig};
@@ -19,88 +18,6 @@ use crate::transport::{
     CommunityResponsePolicy, RequestTransport, TcpTransport, UdpControl, UdpEndpoint, UdpHandle,
 };
 use crate::v3::{DesSaltState, EngineCache};
-
-/// Target address for an SNMP client.
-///
-/// Specifies where to connect. Accepts either a combined address string
-/// or a separate host and port, which is useful when host and port are
-/// stored independently (avoids needing to format IPv6 bracket syntax).
-///
-/// # Examples
-///
-/// ```rust
-/// use async_snmp::Target;
-///
-/// // From a string (port defaults to 161 if omitted)
-/// let t: Target = "192.168.1.1:161".into();
-/// let t: Target = "switch.local".into();
-///
-/// // From a (host, port) tuple - no bracket formatting needed for IPv6
-/// let t: Target = ("fe80::1", 161).into();
-/// let t: Target = ("switch.local".to_string(), 162).into();
-///
-/// // From a SocketAddr
-/// let t: Target = "192.168.1.1:161".parse::<std::net::SocketAddr>().unwrap().into();
-/// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Target {
-    /// A combined address string, e.g. `"192.168.1.1:161"` or `"[::1]:162"`.
-    /// Port defaults to 161 if not specified.
-    Address(String),
-    /// A separate host and port, e.g. `("fe80::1", 161)`.
-    HostPort(String, u16),
-}
-
-impl fmt::Display for Target {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Target::Address(addr) => f.write_str(addr),
-            Target::HostPort(host, port) => {
-                if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
-                    write!(f, "[{host}]:{port}")
-                } else {
-                    write!(f, "{host}:{port}")
-                }
-            }
-        }
-    }
-}
-
-impl From<&str> for Target {
-    fn from(s: &str) -> Self {
-        Target::Address(s.to_string())
-    }
-}
-
-impl From<String> for Target {
-    fn from(s: String) -> Self {
-        Target::Address(s)
-    }
-}
-
-impl From<&String> for Target {
-    fn from(s: &String) -> Self {
-        Target::Address(s.clone())
-    }
-}
-
-impl From<(&str, u16)> for Target {
-    fn from((host, port): (&str, u16)) -> Self {
-        Target::HostPort(host.to_string(), port)
-    }
-}
-
-impl From<(String, u16)> for Target {
-    fn from((host, port): (String, u16)) -> Self {
-        Target::HostPort(host, port)
-    }
-}
-
-impl From<SocketAddr> for Target {
-    fn from(addr: SocketAddr) -> Self {
-        Target::HostPort(addr.ip().to_string(), addr.port())
-    }
-}
 
 /// Builder for SNMP protocol and client configuration.
 ///
@@ -176,7 +93,7 @@ pub struct ClientBuilder {
 #[derive(Debug, Clone)]
 pub struct TargetClientBuilder {
     client: ClientBuilder,
-    target: Target,
+    target: std::result::Result<Target, TargetParseError>,
     construction_timeout: Duration,
     strict_source: bool,
 }
@@ -223,10 +140,10 @@ impl ClientBuilder {
     /// The target accepts address strings, `(host, port)` tuples, and
     /// [`SocketAddr`]. Strings without an explicit port default to 161.
     #[must_use]
-    pub fn target(self, target: impl Into<Target>) -> TargetClientBuilder {
+    pub fn target(self, target: impl IntoTarget) -> TargetClientBuilder {
         TargetClientBuilder {
             client: self,
-            target: target.into(),
+            target: target.into_target(Some(161)),
             construction_timeout: DEFAULT_CONSTRUCTION_TIMEOUT,
             strict_source: false,
         }
@@ -604,8 +521,8 @@ impl TargetClientBuilder {
 
     /// Replace the target while retaining all client and target policies.
     #[must_use]
-    pub fn target(mut self, target: impl Into<Target>) -> Self {
-        self.target = target.into();
+    pub fn target(mut self, target: impl IntoTarget) -> Self {
+        self.target = target.into_target(Some(161));
         self
     }
 
@@ -760,72 +677,10 @@ impl TargetClientBuilder {
     /// `(host, port)` tuples. When no port is specified, SNMP port 161 is used.
     #[cfg(test)]
     async fn resolve_targets(&self) -> Result<Vec<SocketAddr>> {
-        let deadline = ConstructionDeadline::new(&self.target, self.construction_timeout)?;
-        self.resolve_targets_with(&deadline, |host, port| async move {
-            tokio::net::lookup_host((host.as_str(), port))
-                .await
-                .map(|addresses| addresses.collect())
-                .map_err(|error| {
-                    Error::Config(format!("could not resolve address '{host}': {error}").into())
-                        .boxed()
-                })
-        })
-        .await
-    }
-
-    async fn resolve_targets_with<F, Fut>(
-        &self,
-        deadline: &ConstructionDeadline,
-        resolver: F,
-    ) -> Result<Vec<SocketAddr>>
-    where
-        F: FnOnce(String, u16) -> Fut,
-        Fut: Future<Output = Result<Vec<SocketAddr>>>,
-    {
-        let (host, port) = match &self.target {
-            Target::Address(addr) => split_host_port(addr),
-            Target::HostPort(host, port) => (host.as_str(), *port),
-        };
-        let host = host.to_owned();
-        let original_target = self.target.clone();
-
+        let deadline = ConstructionDeadline::new(self.target.clone()?, self.construction_timeout)?;
         deadline
-            .run(ConstructionStage::Resolve, async move {
-                if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-                    return Ok(vec![SocketAddr::new(ip, port)]);
-                }
-
-                let addresses = resolver(host, port).await?;
-                if addresses.is_empty() {
-                    return Err(Error::Config(
-                        format!("could not resolve address '{original_target}'").into(),
-                    )
-                    .boxed());
-                }
-                Ok(addresses)
-            })
+            .resolve_targets_with(crate::Target::lookup_host)
             .await
-    }
-
-    fn select_udp_handle(
-        transport: &UdpEndpoint,
-        target: &Target,
-        candidates: &[SocketAddr],
-    ) -> Result<UdpHandle> {
-        for candidate in candidates {
-            if let Ok(handle) = transport.handle(*candidate) {
-                return Ok(handle);
-            }
-        }
-
-        Err(Error::Config(
-            format!(
-                "no resolved address for '{target}' is compatible with UDP socket {}",
-                transport.local_addr()
-            )
-            .into(),
-        )
-        .boxed())
     }
 
     /// Connect via UDP (default).
@@ -892,22 +747,11 @@ impl TargetClientBuilder {
     /// # }
     /// ```
     pub async fn connect_with_control(self) -> Result<(Client<UdpHandle>, UdpControl)> {
-        self.connect_with_control_using(
-            |host, port| async move {
-                tokio::net::lookup_host((host.as_str(), port))
-                    .await
-                    .map(|addresses| addresses.collect())
-                    .map_err(|error| {
-                        Error::Config(format!("could not resolve address '{host}': {error}").into())
-                            .boxed()
-                    })
-            },
-            |bind_addr| async move {
-                UdpEndpoint::spawn(bind_addr)
-                    .await
-                    .map(|running| running.into_managed())
-            },
-        )
+        self.connect_with_control_using(crate::Target::lookup_host, |bind_addr| async move {
+            UdpEndpoint::spawn(bind_addr)
+                .await
+                .map(|running| running.into_managed())
+        })
         .await
     }
 
@@ -923,12 +767,9 @@ impl TargetClientBuilder {
         BFut: Future<Output = Result<UdpEndpoint>>,
     {
         self.client.validate_and_precompute()?;
-        let deadline = ConstructionDeadline::new(&self.target, self.construction_timeout)?;
-        let addr = self.resolve_targets_with(&deadline, resolver).await?[0];
-        // Match bind address to target address family for cross-platform
-        // compatibility. Dual-stack ([::]:0) only works reliably on Linux;
-        // macOS/BSD default to IPV6_V6ONLY=1 and reject IPv4 targets.
-        let bind_addr = if addr.is_ipv6() {
+        let deadline = ConstructionDeadline::new(self.target?, self.construction_timeout)?;
+        let addr = deadline.resolve_targets_with(resolver).await?[0];
+        let bind_addr = if addr.ip().to_canonical().is_ipv6() {
             "[::]:0"
         } else {
             "0.0.0.0:0"
@@ -973,16 +814,8 @@ impl TargetClientBuilder {
     /// # }
     /// ```
     pub async fn build_with(self, transport: &UdpEndpoint) -> Result<Client<UdpHandle>> {
-        self.build_with_resolver(transport, |host, port| async move {
-            tokio::net::lookup_host((host.as_str(), port))
-                .await
-                .map(|addresses| addresses.collect())
-                .map_err(|error| {
-                    Error::Config(format!("could not resolve address '{host}': {error}").into())
-                        .boxed()
-                })
-        })
-        .await
+        self.build_with_resolver(transport, crate::Target::lookup_host)
+            .await
     }
 
     async fn build_with_resolver<R, RFut>(
@@ -995,9 +828,11 @@ impl TargetClientBuilder {
         RFut: Future<Output = Result<Vec<SocketAddr>>>,
     {
         self.client.validate_and_precompute()?;
-        let deadline = ConstructionDeadline::new(&self.target, self.construction_timeout)?;
-        let candidates = self.resolve_targets_with(&deadline, resolver).await?;
-        let handle = Self::select_udp_handle(transport, &self.target, &candidates)?
+        let deadline = ConstructionDeadline::new(self.target?, self.construction_timeout)?;
+        let candidates = deadline.resolve_targets_with(resolver).await?;
+        let handle = deadline
+            .target
+            .udp_handle(transport, &candidates)?
             .strict_source(self.strict_source);
         self.client.build_inner(handle)
     }
@@ -1039,18 +874,9 @@ impl TargetClientBuilder {
     /// # }
     /// ```
     pub async fn connect_tcp(self) -> Result<Client<TcpTransport>> {
-        self.connect_tcp_with(
-            |host, port| async move {
-                tokio::net::lookup_host((host.as_str(), port))
-                    .await
-                    .map(|addresses| addresses.collect())
-                    .map_err(|error| {
-                        Error::Config(format!("could not resolve address '{host}': {error}").into())
-                            .boxed()
-                    })
-            },
-            |address| async move { TcpTransport::connect(address).await },
-        )
+        self.connect_tcp_with(crate::Target::lookup_host, |address| async move {
+            TcpTransport::connect(address).await
+        })
         .await
     }
 
@@ -1066,8 +892,8 @@ impl TargetClientBuilder {
         CFut: Future<Output = Result<TcpTransport>>,
     {
         self.client.validate_and_precompute()?;
-        let deadline = ConstructionDeadline::new(&self.target, self.construction_timeout)?;
-        let candidates = self.resolve_targets_with(&deadline, resolver).await?;
+        let deadline = ConstructionDeadline::new(self.target?, self.construction_timeout)?;
+        let candidates = deadline.resolve_targets_with(resolver).await?;
         let mut last_error = None;
 
         for address in candidates {
@@ -1088,7 +914,7 @@ impl TargetClientBuilder {
             None => Err(Error::Config(
                 format!(
                     "could not connect to any resolved address for '{}'",
-                    self.target
+                    deadline.target
                 )
                 .into(),
             )
@@ -1104,16 +930,28 @@ struct ConstructionDeadline {
 }
 
 impl ConstructionDeadline {
-    fn new(target: &Target, timeout: Duration) -> Result<Self> {
+    fn new(target: Target, timeout: Duration) -> Result<Self> {
         let started = tokio::time::Instant::now();
         let deadline = started.checked_add(timeout).ok_or_else(|| {
             Error::Config("construction timeout exceeds the representable deadline".into()).boxed()
         })?;
         Ok(Self {
-            target: target.clone(),
+            target,
             started,
             deadline,
         })
+    }
+
+    async fn resolve_targets_with<F, Fut>(&self, resolver: F) -> Result<Vec<SocketAddr>>
+    where
+        F: FnOnce(String, u16) -> Fut,
+        Fut: Future<Output = Result<Vec<SocketAddr>>>,
+    {
+        self.run(
+            ConstructionStage::Resolve,
+            self.target.resolve_with(resolver),
+        )
+        .await
     }
 
     async fn run<T, F>(&self, stage: ConstructionStage, future: F) -> Result<T>
@@ -1124,9 +962,11 @@ impl ConstructionDeadline {
             return Err(self.timeout_error(stage));
         }
 
-        tokio::time::timeout_at(self.deadline, future)
-            .await
-            .map_err(|_| self.timeout_error(stage))?
+        // Tokio can poll a ready stage to completion after its deadline.
+        match tokio::time::timeout_at(self.deadline, future).await {
+            Ok(result) if tokio::time::Instant::now() < self.deadline => result,
+            _ => Err(self.timeout_error(stage)),
+        }
     }
 
     fn timeout_error(&self, stage: ConstructionStage) -> Box<Error> {
@@ -1141,38 +981,6 @@ impl ConstructionDeadline {
 
 /// Default total timeout for resolving and creating a built-in transport.
 pub const DEFAULT_CONSTRUCTION_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Default SNMP port.
-const DEFAULT_PORT: u16 = 161;
-
-/// Split a target string into (host, port), defaulting to port 161.
-///
-/// Handles IPv4 (`192.168.1.1`), IPv4 with port (`192.168.1.1:162`),
-/// bare IPv6 (`fe80::1`), bracketed IPv6 (`[::1]`, `[::1]:162`),
-/// and hostnames (`switch.local`, `switch.local:162`).
-fn split_host_port(target: &str) -> (&str, u16) {
-    // Bracketed IPv6: [addr]:port or [addr]
-    if let Some(rest) = target.strip_prefix('[') {
-        if let Some((addr, port)) = rest.rsplit_once("]:")
-            && let Ok(p) = port.parse()
-        {
-            return (addr, p);
-        }
-        return (rest.trim_end_matches(']'), DEFAULT_PORT);
-    }
-
-    // IPv4 or hostname: last colon is the port separator, but only if the
-    // host part doesn't also contain colons (which would make it bare IPv6)
-    if let Some((host, port)) = target.rsplit_once(':')
-        && !host.contains(':')
-        && let Ok(p) = port.parse::<u16>()
-    {
-        return (host, p);
-    }
-
-    // No port found (bare IPv4, IPv6, or hostname)
-    (target, DEFAULT_PORT)
-}
 
 #[cfg(test)]
 mod tests {
@@ -1218,7 +1026,7 @@ mod tests {
         assert!(!builder.config.allow_unauthenticated_v3_time_correction);
 
         let target = builder.target("192.168.1.1:161");
-        assert!(matches!(target.target, Target::Address(ref s) if s == "192.168.1.1:161"));
+        assert_eq!(target.target.unwrap(), "192.168.1.1:161".parse().unwrap());
         assert_eq!(target.construction_timeout, DEFAULT_CONSTRUCTION_TIMEOUT);
         assert!(!target.strict_source);
     }
@@ -1384,11 +1192,52 @@ mod tests {
                 stage,
                 elapsed,
             } => {
-                assert_eq!(target, Target::Address("device.example:1161".to_owned()));
+                assert_eq!(target, "device.example:1161".parse().unwrap());
                 assert_eq!(stage, ConstructionStage::Connect);
                 assert_eq!(elapsed, Duration::from_secs(5));
             }
             other => panic!("expected construction timeout, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ready_tcp_connect_polled_after_deadline_reports_construction_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let transport = TcpTransport::connect(address).await.unwrap();
+        let elapsed = Duration::from_secs(2);
+
+        for succeeds in [true, false] {
+            let connect = Client::builder("device.example", Auth::v2c("public"))
+                .construction_timeout(Duration::from_secs(1))
+                .connect_tcp_with(
+                    |_, _| async { Ok(vec![address]) },
+                    |_| async {
+                        tokio::task::yield_now().await;
+                        if succeeds {
+                            Ok(transport.clone())
+                        } else {
+                            Err(Error::Network {
+                                target: address,
+                                source: std::io::ErrorKind::ConnectionRefused.into(),
+                            }
+                            .boxed())
+                        }
+                    },
+                );
+            tokio::pin!(connect);
+            assert!(futures::poll!(connect.as_mut()).is_pending());
+            tokio::time::advance(elapsed).await;
+
+            let error = connect
+                .await
+                .err()
+                .expect("late connection result must time out");
+            assert!(matches!(
+                *error,
+                Error::ConstructionTimeout { target, stage: ConstructionStage::Connect, elapsed: actual }
+                    if target.to_string() == "device.example:161" && actual == elapsed
+            ));
         }
     }
 
@@ -1533,10 +1382,10 @@ mod tests {
         assert!(matches!(
             *error,
             Error::ConstructionTimeout {
-                target: Target::Address(ref target),
+                ref target,
                 stage: ConstructionStage::Resolve,
                 ..
-            } if target == "device.example"
+            } if target.to_string() == "device.example:161"
         ));
         assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
@@ -1727,10 +1576,7 @@ mod tests {
             targeted.client.config.request_timeout,
             Duration::from_secs(11)
         );
-        assert_eq!(
-            targeted.target,
-            Target::Address("192.0.2.2:1161".to_owned())
-        );
+        assert_eq!(targeted.target.unwrap(), "192.0.2.2:1161".parse().unwrap());
         assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 
@@ -1877,79 +1723,72 @@ mod tests {
     }
 
     #[test]
-    fn test_builder_with_host_port_tuple() {
-        let builder = Client::builder(("fe80::1", 161), Auth::default());
-        assert!(matches!(
-            builder.target,
-            Target::HostPort(ref h, 161) if h == "fe80::1"
+    fn client_target_forms_share_a_canonical_address() {
+        let addr: SocketAddr = "[fe80::1%3]:161".parse().unwrap();
+        for target in [
+            Client::builder(addr, Auth::default()).target,
+            Client::builder("[fe80::1%3]", Auth::default()).target,
+            Client::builder(("fe80::1%3", 161), Auth::default()).target,
+        ] {
+            assert_eq!(target.unwrap(), Target::from(addr));
+        }
+        assert_eq!(
+            "switch.local:162".parse::<Target>().unwrap(),
+            ("switch.local", 162).into_target(None).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn typed_scoped_peer_reaches_udp_and_tcp_without_resolution() {
+        let peer = SocketAddr::V6(std::net::SocketAddrV6::new(
+            "fe80::1".parse().unwrap(),
+            162,
+            17,
+            3,
         ));
-    }
+        let builder = || Client::builder(peer, Auth::v2c("public"));
+        let endpoint = UdpEndpoint::spawn("[::]:0").await.unwrap();
+        let client = builder()
+            .build_with_resolver(&endpoint, |_, _| async { panic!("unexpected DNS lookup") })
+            .await
+            .unwrap();
+        assert_eq!(client.peer_addr(), peer);
 
-    #[test]
-    fn test_builder_with_string_host_port_tuple() {
-        let builder = Client::builder(("switch.local".to_string(), 162), Auth::v2c("public"));
-        assert!(matches!(
-            builder.target,
-            Target::HostPort(ref h, 162) if h == "switch.local"
-        ));
-    }
-
-    #[test]
-    fn test_target_from_str() {
-        let t: Target = "192.168.1.1:161".into();
-        assert!(matches!(t, Target::Address(ref s) if s == "192.168.1.1:161"));
-    }
-
-    #[test]
-    fn test_target_from_tuple() {
-        let t: Target = ("fe80::1", 161).into();
-        assert!(matches!(t, Target::HostPort(ref h, 161) if h == "fe80::1"));
-    }
-
-    #[test]
-    fn test_target_from_socket_addr() {
-        let addr: SocketAddr = "192.168.1.1:162".parse().unwrap();
-        let t: Target = addr.into();
-        assert!(matches!(t, Target::HostPort(ref h, 162) if h == "192.168.1.1"));
-    }
-
-    #[test]
-    fn test_target_display() {
-        let t: Target = "192.168.1.1:161".into();
-        assert_eq!(t.to_string(), "192.168.1.1:161");
-
-        let t: Target = ("fe80::1", 161).into();
-        assert_eq!(t.to_string(), "[fe80::1]:161");
-
-        let addr: SocketAddr = "[::1]:162".parse().unwrap();
-        let t: Target = addr.into();
-        assert_eq!(t.to_string(), "[::1]:162");
+        let error = builder()
+            .connect_tcp_with(
+                |_, _| async { panic!("unexpected DNS lookup") },
+                |address| async move { Err(Error::Closed { target: address }.boxed()) },
+            )
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(*error, Error::Closed { target } if target == peer));
     }
 
     #[tokio::test]
     async fn test_udp_candidate_selection_skips_incompatible_family() {
         let transport = UdpEndpoint::spawn("127.0.0.1:0").await.unwrap();
-        let target = Target::from("example.invalid");
+        let target = "example.invalid:161".parse::<Target>().unwrap();
         let candidates = [
             "[2001:db8::1]:161".parse().unwrap(),
             "192.0.2.1:161".parse().unwrap(),
         ];
 
-        let handle =
-            TargetClientBuilder::select_udp_handle(&transport, &target, &candidates).unwrap();
+        let handle = target.udp_handle(&transport, &candidates).unwrap();
         assert_eq!(handle.peer_addr(), candidates[1]);
     }
 
     #[tokio::test]
     async fn test_udp_candidate_selection_rejects_ipv6_only_for_ipv4_transport() {
         let transport = UdpEndpoint::spawn("127.0.0.1:0").await.unwrap();
-        let target = Target::from("example.invalid");
+        let target = "example.invalid:161".parse::<Target>().unwrap();
         let candidates = [
             "[2001:db8::1]:161".parse().unwrap(),
             "[2001:db8::2]:161".parse().unwrap(),
         ];
 
-        let error = TargetClientBuilder::select_udp_handle(&transport, &target, &candidates)
+        let error = target
+            .udp_handle(&transport, &candidates)
             .err()
             .expect("IPv6-only candidates must be rejected for an IPv4 transport");
         assert!(matches!(*error, Error::Config(_)));
@@ -1959,11 +1798,10 @@ mod tests {
     #[tokio::test]
     async fn test_udp_candidate_selection_normalizes_mapped_ipv6() {
         let transport = UdpEndpoint::spawn("127.0.0.1:0").await.unwrap();
-        let target = Target::from("example.invalid");
+        let target = "example.invalid:161".parse::<Target>().unwrap();
         let candidates = ["[::ffff:192.0.2.1]:161".parse().unwrap()];
 
-        let handle =
-            TargetClientBuilder::select_udp_handle(&transport, &target, &candidates).unwrap();
+        let handle = target.udp_handle(&transport, &candidates).unwrap();
         assert_eq!(handle.peer_addr(), "192.0.2.1:161".parse().unwrap());
     }
 
@@ -1988,6 +1826,23 @@ mod tests {
         assert_eq!(resolved, vec![addr]);
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn named_ipv6_zone_resolves_to_the_interface_index() {
+        let scope = nix::net::if_::if_nametoindex("lo").unwrap();
+        let expected = SocketAddr::V6(std::net::SocketAddrV6::new(
+            "fe80::1".parse().unwrap(),
+            162,
+            0,
+            scope,
+        ));
+        let addresses = Client::builder("[fe80::1%lo]:162", Auth::default())
+            .resolve_targets()
+            .await
+            .unwrap();
+        assert_eq!(addresses, [expected]);
+    }
+
     #[tokio::test]
     async fn test_resolve_target_host_port_ipv4() {
         let builder = Client::builder(("192.168.1.1", 162), Auth::default());
@@ -2010,43 +1865,31 @@ mod tests {
     }
 
     #[test]
-    fn test_split_host_port_ipv4_with_port() {
-        assert_eq!(split_host_port("192.168.1.1:162"), ("192.168.1.1", 162));
-    }
-
-    #[test]
-    fn test_split_host_port_ipv4_default() {
-        assert_eq!(split_host_port("192.168.1.1"), ("192.168.1.1", 161));
-    }
-
-    #[test]
-    fn test_split_host_port_ipv6_bare() {
-        assert_eq!(split_host_port("fe80::1"), ("fe80::1", 161));
-    }
-
-    #[test]
-    fn test_split_host_port_ipv6_loopback() {
-        assert_eq!(split_host_port("::1"), ("::1", 161));
-    }
-
-    #[test]
-    fn test_split_host_port_ipv6_bracketed_with_port() {
-        assert_eq!(split_host_port("[fe80::1]:162"), ("fe80::1", 162));
-    }
-
-    #[test]
-    fn test_split_host_port_ipv6_bracketed_default() {
-        assert_eq!(split_host_port("[::1]"), ("::1", 161));
-    }
-
-    #[test]
-    fn test_split_host_port_hostname() {
-        assert_eq!(split_host_port("switch.local"), ("switch.local", 161));
-    }
-
-    #[test]
-    fn test_split_host_port_hostname_with_port() {
-        assert_eq!(split_host_port("switch.local:162"), ("switch.local", 162));
+    fn parsed_client_targets_apply_the_default_only_when_a_port_is_omitted() {
+        for (text, expected) in [
+            ("192.168.1.1", "192.168.1.1:161"),
+            ("192.168.1.1:162", "192.168.1.1:162"),
+            ("fe80::1", "[fe80::1]:161"),
+            ("[::1]", "[::1]:161"),
+            ("[::1]:162", "[::1]:162"),
+            ("switch.local", "switch.local:161"),
+            ("switch.local:162", "switch.local:162"),
+            ("[fe80::1%eth0]:162", "[fe80::1%eth0]:162"),
+        ] {
+            assert_eq!(text.into_target(Some(161)).unwrap().to_string(), expected);
+        }
+        for malformed in [
+            "[::1",
+            "[::1]]",
+            "[::1]:",
+            "[::1]extra",
+            "server:bad",
+            "server:65536",
+            "",
+        ] {
+            assert!(malformed.into_target(Some(161)).is_err(), "{malformed}");
+            assert!(malformed.parse::<Target>().is_err(), "{malformed}");
+        }
     }
 
     #[test]

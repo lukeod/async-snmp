@@ -262,12 +262,7 @@ impl UdpEndpoint {
     /// Returns [`Error::Config`] when an IPv4 socket is paired with a native
     /// IPv6 target, or an IPv6-only socket is paired with an IPv4/mapped target.
     pub fn handle(&self, target: SocketAddr) -> Result<UdpHandle> {
-        let target = normalize_udp_target(self.inner.local_addr, target)?;
-        if self.inner.ipv6_only && target.ip().to_canonical().is_ipv4() {
-            return Err(
-                Error::Config("IPv6-only UDP socket cannot address an IPv4 target".into()).boxed(),
-            );
-        }
+        let target = normalize_udp_target(self.inner.local_addr, self.inner.ipv6_only, target)?;
         Ok(UdpHandle {
             _service_lease: self._service_lease.clone(),
             inner: self.inner.clone(),
@@ -1313,7 +1308,7 @@ impl UdpHandle {
             .wait_for_response_with(registration, self.target, |packet| {
                 let info = packet.info();
                 let source = info.peer_addr();
-                if self.inner.config.warn_on_source_mismatch && source != self.target {
+                if self.inner.config.warn_on_source_mismatch && !info.peer_matches(self.target) {
                     let (request_id, message_id) = super::diagnostic_ids(packet.bytes());
                     tracing::warn!(target: "async_snmp::transport", { request_id, message_id, target = %self.target, peer = %source, transport = ?info.transport() }, "response source address mismatch");
                 }

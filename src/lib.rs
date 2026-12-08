@@ -667,10 +667,11 @@ pub use client::{
     Auth, BulkResponse, Client, ClientBuilder, ClientConfig, DEFAULT_CONSTRUCTION_TIMEOUT,
     DEFAULT_MAX_OIDS_PER_REQUEST, DEFAULT_MAX_REPETITIONS, DEFAULT_REQUEST_TIMEOUT,
     DEFAULT_SEND_TIMEOUT, FixedCardinalityChunk, FixedCardinalityChunkError,
-    FixedCardinalityChunkStream, FixedCardinalityOperation, FixedCardinalityResponse, MAX_RETRIES,
-    OidOrdering, ReceivedResponse, ResponseMetadata, ResponseShapeAnomaly, ResponseShapePolicy,
-    Retry, RetryBuilder, RetryConfigError, Target, TargetClientBuilder, WalkCollection, WalkError,
-    WalkItem, WalkMetadataStream, WalkMethod, WalkOptions, WalkStream,
+    FixedCardinalityChunkStream, FixedCardinalityOperation, FixedCardinalityResponse, IntoTarget,
+    MAX_RETRIES, OidOrdering, ReceivedResponse, ResponseMetadata, ResponseShapeAnomaly,
+    ResponseShapePolicy, Retry, RetryBuilder, RetryConfigError, Target, TargetClientBuilder,
+    TargetParseError, WalkCollection, WalkError, WalkItem, WalkMetadataStream, WalkMethod,
+    WalkOptions, WalkStream,
 };
 pub use community::Community;
 pub use compatibility::{

@@ -6,17 +6,19 @@ mod chunks;
 mod rejection;
 mod response_shape;
 mod retry;
+mod target;
 mod v3;
 mod walk;
 
 pub use auth::Auth;
-pub use builder::{ClientBuilder, DEFAULT_CONSTRUCTION_TIMEOUT, Target, TargetClientBuilder};
+pub use builder::{ClientBuilder, DEFAULT_CONSTRUCTION_TIMEOUT, TargetClientBuilder};
 pub use chunks::{FixedCardinalityChunk, FixedCardinalityChunkError, FixedCardinalityChunkStream};
 pub use response_shape::{
     BulkResponse, FixedCardinalityOperation, FixedCardinalityResponse, ReceivedResponse,
     ResponseMetadata, ResponseShapeAnomaly, ResponseShapePolicy,
 };
 pub use retry::{MAX_RETRIES, Retry, RetryBuilder, RetryConfigError};
+pub use target::{IntoTarget, Target, TargetParseError};
 
 // New unified entry point
 impl Client<UdpHandle> {
@@ -57,7 +59,7 @@ impl Client<UdpHandle> {
     ///     client.shutdown().await;
     /// }
     /// ```
-    pub fn builder(target: impl Into<Target>, auth: impl Into<Auth>) -> TargetClientBuilder {
+    pub fn builder(target: impl IntoTarget, auth: impl Into<Auth>) -> TargetClientBuilder {
         ClientBuilder::new(auth).target(target)
     }
 
@@ -919,7 +921,7 @@ impl<T: RequestTransport> Client<T> {
                             let accepted = match self.inner.config.community_response_policy {
                                 crate::transport::CommunityResponsePolicy::Exact => false,
                                 crate::transport::CommunityResponsePolicy::AllowMismatchFromTarget => {
-                                    source == self.peer_addr()
+                                    info.peer_matches(self.peer_addr())
                                 }
                                 crate::transport::CommunityResponsePolicy::AllowMismatchFromAnySource => true,
                             };

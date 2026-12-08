@@ -2052,7 +2052,11 @@ impl AgentBuilder {
             if let (Some(local_addr), Some(TrapSinkTarget::Address(address))) =
                 (local_addr, &target)
             {
-                crate::transport::normalize_udp_target(local_addr, *address)?;
+                crate::transport::normalize_udp_target(
+                    local_addr,
+                    crate::util::UDP_IPV6_ONLY,
+                    *address,
+                )?;
             }
             trap_sinks.push(ValidatedTrapSink {
                 id,
@@ -8247,7 +8251,11 @@ mod tests {
         let Some(TrapSinkTarget::Address(address)) = target else {
             panic!("numeric destination must remain an address");
         };
-        crate::transport::normalize_udp_target(bind.parse().unwrap(), *address)
+        crate::transport::normalize_udp_target(
+            bind.parse().unwrap(),
+            crate::util::UDP_IPV6_ONLY,
+            *address,
+        )
     }
 
     #[test]

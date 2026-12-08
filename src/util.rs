@@ -97,10 +97,13 @@ impl ValidatedAuthoritativeEngine {
     }
 }
 
+// OpenBSD permanently separates native IPv4 and IPv6 sockets.
+pub(crate) const UDP_IPV6_ONLY: bool = cfg!(target_os = "openbsd");
+
 /// Create and bind a UDP socket with optional buffer sizes.
 ///
-/// For IPv6 addresses, sets `IPV6_V6ONLY = false` to enable dual-stack mode
-/// where supported (Linux). On macOS/BSD this flag may be ignored.
+/// IPv6 wildcard binds request dual-stack operation on systems that support it.
+/// OpenBSD serves IPv4 and native IPv6 on separate sockets.
 ///
 /// # Arguments
 ///
@@ -127,9 +130,7 @@ pub(crate) async fn bind_udp_socket(
 
     let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
 
-    // For IPv6 sockets, attempt dual-stack mode. This works on Linux but
-    // macOS/BSD may ignore it (IPV6_V6ONLY defaults to true on those platforms).
-    if addr.is_ipv6() {
+    if addr.is_ipv6() && !UDP_IPV6_ONLY {
         socket.set_only_v6(false)?;
     }
 
