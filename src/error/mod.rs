@@ -450,7 +450,7 @@ pub enum BulkResponseShapeAnomaly {
     },
 }
 
-/// Asynchronous phase active when bounded client or Agent construction timed out.
+/// Phase active when bounded client construction timed out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ConstructionStage {
@@ -475,7 +475,7 @@ pub enum ErrorKind {
     Network,
     /// Request, send or acknowledgement timeout.
     Timeout,
-    /// Bounded client-construction timeout.
+    /// Client or agent construction timed out.
     ConstructionTimeout,
     /// Closed transport or acknowledgement capability.
     Closed,
@@ -683,7 +683,7 @@ pub enum Error {
     #[error("{0}")]
     Timeout(Timeout),
 
-    /// Client or Agent construction exceeded its single total deadline.
+    /// Client construction exceeded its single total deadline.
     #[error("construction timed out during {stage:?} after {elapsed:?} for {target}")]
     ConstructionTimeout {
         /// Original builder target, retained even when it is unresolved.
@@ -696,10 +696,8 @@ pub enum Error {
 
     /// Agent construction exceeded its single total deadline.
     #[cfg(feature = "agent")]
-    #[error("agent preparation timed out after {elapsed:?} (listener {listener:?})")]
+    #[error("agent preparation timed out after {elapsed:?}")]
     AgentConstructionTimeout {
-        /// Configured listener index, if preparation stopped at a listener.
-        listener: Option<usize>,
         /// Total elapsed time since environmental construction began.
         elapsed: Duration,
     },

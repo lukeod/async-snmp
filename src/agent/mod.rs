@@ -1199,7 +1199,9 @@ impl AgentBuilder {
     /// Set one total deadline for agent construction (default: 5 seconds).
     ///
     /// Pure configuration validation runs first. The deadline then spans listener
-    /// preparation and local protocol-state setup. [`Duration::ZERO`] is an immediate deadline.
+    /// preparation and local protocol-state setup. Expiry returns
+    /// [`Error::AgentConstructionTimeout`] with the total elapsed time.
+    /// [`Duration::ZERO`] is an immediate deadline.
     #[must_use]
     pub fn construction_timeout(mut self, timeout: Duration) -> Self {
         self.construction_timeout = timeout;
@@ -1289,13 +1291,15 @@ impl AgentBuilder {
                 )
                 .boxed()
             })?;
-        let timeout = |listener| {
+        let timeout = || {
             Error::AgentConstructionTimeout {
-                listener,
                 elapsed: started.elapsed(),
             }
             .boxed()
         };
+        if config.construction_timeout.is_zero() {
+            return Err(timeout());
+        }
         let capacity = config.concurrency_limit.clone();
         let (sender, receiver) = tokio::sync::mpsc::channel(capacity.available_permits());
         let tcp = crate::transport::TcpServiceSettings {
@@ -1311,78 +1315,73 @@ impl AgentBuilder {
             budget: config.buffer_budget,
             drops: Arc::new(AtomicU64::new(0)),
         };
-        let mut listeners = Vec::new();
-        for (index, source) in config.listeners.into_iter().enumerate() {
-            if tokio::time::Instant::now() >= deadline {
-                return Err(timeout(Some(index)));
+        let prepare = async {
+            let mut listeners = Vec::with_capacity(config.listeners.len());
+            for source in config.listeners {
+                listeners.push(source.prepare(tcp.clone()).await?);
             }
-            // A ready listener can complete on a poll after the timer expired.
-            match tokio::time::timeout_at(deadline, source.prepare(tcp.clone())).await {
-                Ok(result) if tokio::time::Instant::now() < deadline => listeners.push(result?),
-                _ => return Err(timeout(Some(index))),
-            }
-        }
-        let network = Arc::new(AgentNetwork::new(
-            &listeners,
-            config.max_connections,
-            ingress.drops.clone(),
-        )?);
+            let network = Arc::new(AgentNetwork::new(
+                &listeners,
+                config.max_connections,
+                ingress.drops.clone(),
+            )?);
 
-        let PreparedAuthoritativeEngine {
-            authoritative_engine,
-            engine_id,
-            engine_boots,
-        } = {
-            if tokio::time::Instant::now() >= deadline {
-                return Err(timeout(None));
-            }
-            config.engine.prepare(generate_engine_id)?
-        };
-        let local_engine = match config.local_engine {
-            Some(engine) => {
-                if config.requires_privacy {
-                    engine.ensure_salt_counter(create_salt_counter)?;
-                }
-                engine
-            }
-            None => crate::LocalEngine::from_prepared(
+            let PreparedAuthoritativeEngine {
                 authoritative_engine,
                 engine_id,
                 engine_boots,
-                config
-                    .requires_privacy
-                    .then(create_salt_counter)
-                    .transpose()?
-                    .map(Arc::new),
-                config.des_salt_state,
-            ),
+            } = config.engine.prepare(generate_engine_id)?;
+            let local_engine = match config.local_engine {
+                Some(engine) => {
+                    if config.requires_privacy {
+                        engine.ensure_salt_counter(create_salt_counter)?;
+                    }
+                    engine
+                }
+                None => crate::LocalEngine::from_prepared(
+                    authoritative_engine,
+                    engine_id,
+                    engine_boots,
+                    config
+                        .requires_privacy
+                        .then(create_salt_counter)
+                        .transpose()?
+                        .map(Arc::new),
+                    config.des_salt_state,
+                ),
+            };
+            let capacity_registration =
+                PreparedListener::register_receive_capacities(&mut listeners, &local_engine);
+            let inner = command::prepare_application(command::ApplicationConfig {
+                local_engine,
+                security_context: config.security_context,
+                communities: config.communities,
+                handlers: config.handlers,
+                set_handler: config.set_handler,
+                command_contexts: config.command_contexts,
+                max_message_size: config.max_message_size,
+                decode_config: config.decode_config,
+                concurrency_limit: config.concurrency_limit,
+                authorization: config.authorization,
+                command_stop: ingress.disabled.clone(),
+                cancel: config.cancel,
+                response_send_timeout: config.response_send_timeout,
+                request_deadline: config.request_deadline,
+                shutdown_policy: config.shutdown_policy,
+                disabled_builtins: config.disabled_builtins,
+            })?;
+            Result::Ok((listeners, network, capacity_registration, inner))
         };
+        let prepared = tokio::select! {
+            biased;
+            () = tokio::time::sleep_until(deadline) => return Err(timeout()),
+            result = prepare => result,
+        };
+        // Synchronous setup can finish a poll after the timer was checked.
         if tokio::time::Instant::now() >= deadline {
-            return Err(timeout(None));
+            return Err(timeout());
         }
-        let capacity_registration =
-            PreparedListener::register_receive_capacities(&mut listeners, &local_engine);
-        let inner = command::prepare_application(command::ApplicationConfig {
-            local_engine,
-            security_context: config.security_context,
-            communities: config.communities,
-            handlers: config.handlers,
-            set_handler: config.set_handler,
-            command_contexts: config.command_contexts,
-            max_message_size: config.max_message_size,
-            decode_config: config.decode_config,
-            concurrency_limit: config.concurrency_limit,
-            authorization: config.authorization,
-            command_stop: ingress.disabled.clone(),
-            cancel: config.cancel,
-            response_send_timeout: config.response_send_timeout,
-            request_deadline: config.request_deadline,
-            shutdown_policy: config.shutdown_policy,
-            disabled_builtins: config.disabled_builtins,
-        })?;
-        if tokio::time::Instant::now() >= deadline {
-            return Err(timeout(None));
-        }
+        let (mut listeners, network, capacity_registration, inner) = prepared?;
         let agent = Agent {
             inner: inner.clone(),
             network: network.clone(),
@@ -1455,10 +1454,6 @@ impl AgentBuilder {
         if let Some(deadline) = self.request_deadline {
             crate::transport::checked_deadline(deadline, "agent request deadline")?;
         }
-        crate::transport::checked_deadline(
-            self.construction_timeout,
-            "agent construction timeout",
-        )?;
         if let AgentShutdownPolicy::AbortCancellationSafeRetrievalsAfter(grace) =
             self.shutdown_policy
         {
@@ -7283,6 +7278,33 @@ mod tests {
             source: getrandom::Error::UNEXPECTED,
         }
         .boxed())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_deadline_precedes_a_late_local_setup_error() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let bind_addr = socket.local_addr().unwrap();
+        let timeout = Duration::from_micros(200);
+        let error = Agent::builder()
+            .listener(crate::ListenerSource::udp_socket(socket, 1472, 1472))
+            .construction_timeout(timeout)
+            .prepare_with_engine(
+                || {
+                    // Let the deadline pass inside one synchronous poll.
+                    tokio::time::resume();
+                    std::thread::sleep(timeout);
+                    unavailable_engine_id()
+                },
+                || panic!("salt generator must not run after engine entropy failure"),
+            )
+            .await
+            .err()
+            .expect("agent construction expired");
+
+        assert!(
+            matches!(*error, Error::AgentConstructionTimeout { elapsed } if elapsed >= timeout)
+        );
+        UdpSocket::bind(bind_addr).await.unwrap();
     }
 
     #[tokio::test]

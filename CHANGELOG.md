@@ -22,6 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reply from the receiving port and, for ordinary unicast, the addressed local
   IP when available. Deferred Inform ACKs use the same socket or connected TCP
   session.
+- Agent startup uses one deadline after configuration validation.
+  `Error::AgentConstructionTimeout { elapsed }` reports the total time spent
+  preparing listeners and local state.
 - **Breaking.** Configure managed notification admission and delivery with
   `NotificationRoleConfig`. A standalone socketless notification processor
   returns separate `Trap` and `Inform` outcomes. An accepted Inform owns a

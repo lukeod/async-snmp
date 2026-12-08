@@ -60,37 +60,51 @@ async fn configured_session_uses_the_connected_local_address() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn late_session_preparation_reports_its_listener_index() {
+async fn agent_startup_timeout_releases_prepared_listeners() {
     let timeout = Duration::from_secs(1);
-    for listening in [true, false] {
-        // A bound TCP socket reserves the port even in the connection-refused case.
-        let socket =
-            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
-        let address = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
-        socket.bind(&address.into()).unwrap();
-        if listening {
-            socket.listen(1).unwrap();
-        }
-        let target = socket.local_addr().unwrap().as_socket().unwrap();
-        let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let first_addr = first.local_addr().unwrap();
-        let preparation = Agent::builder()
-            .listener(ListenerSource::udp_socket(first, 1472, 1472))
-            .listener(ListenerSource::Session(
-                TcpTransport::builder().target(target),
+    let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let first_addr = first.local_addr().unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let preparation = Agent::builder()
+        .listener(ListenerSource::udp_socket(first, 1472, 1472))
+        .listener(ListenerSource::Session(
+            TcpTransport::builder().target(peer.local_addr().unwrap()),
+        ))
+        .construction_timeout(timeout)
+        .cancellation_token(cancel.clone())
+        .prepare();
+    tokio::pin!(preparation);
+    assert!(futures::poll!(preparation.as_mut()).is_pending());
+    tokio::time::advance(timeout * 2).await;
+    let error = preparation.await.err().expect("agent construction expired");
+    assert_eq!(error.kind(), async_snmp::ErrorKind::ConstructionTimeout);
+    assert!(
+        matches!(*error, Error::AgentConstructionTimeout { elapsed } if elapsed == timeout * 2)
+    );
+    UdpSocket::bind(first_addr).await.unwrap();
+    assert!(!cancel.is_cancelled());
+}
+
+#[tokio::test]
+async fn zero_startup_deadline_follows_configuration_validation_and_precedes_bind() {
+    let occupied = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let builder = || {
+        Agent::builder()
+            .listener(ListenerSource::udp(
+                occupied.local_addr().unwrap().to_string(),
             ))
-            .construction_timeout(timeout)
-            .prepare();
-        tokio::pin!(preparation);
-        assert!(futures::poll!(preparation.as_mut()).is_pending());
-        tokio::time::advance(timeout * 2).await;
-        let error = preparation.await.err().expect("agent construction expired");
-        assert!(
-            matches!(*error, Error::AgentConstructionTimeout { listener: Some(1), elapsed } if elapsed == timeout * 2),
-            "listening={listening}: {error:?}"
-        );
-        UdpSocket::bind(first_addr).await.unwrap();
-    }
+            .construction_timeout(Duration::ZERO)
+    };
+    let invalid = builder()
+        .max_concurrent_requests(0)
+        .prepare()
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(*invalid, Error::Config(_)));
+    let expired = builder().prepare().await.err().unwrap();
+    assert!(matches!(*expired, Error::AgentConstructionTimeout { .. }));
 }
 
 #[tokio::test]
