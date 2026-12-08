@@ -6,7 +6,8 @@
 //!
 //! This example uses a single-threaded runtime to reduce overhead.
 //!
-//! Run `cargo run --example lightweight_runtime`.
+//! Run `cargo run --example lightweight_runtime` with an SNMPv2c agent accepting
+//! community `public` on `127.0.0.1:11161` (see `examples/basic_client.rs`).
 
 use async_snmp::{Auth, Client, ResponseShapePolicy, Retry, oid};
 use std::time::Duration;

@@ -14,7 +14,9 @@ This crate is pre-1.0, so its API can change between releases. This README
 describes the `main` branch, which can differ from published crate versions.
 For version-specific API documentation, see
 [async-snmp on docs.rs](https://docs.rs/async-snmp/latest/async_snmp/).
-To upgrade from v0.18, see the [v0.19 migration guide](docs/migrations/0.19.md).
+For transport and service changes since v0.19.1, see the
+[0.20 migration guide](docs/migrations/0.20.md). Earlier changes are in the
+[0.19 migration guide](docs/migrations/0.19.md).
 
 ## Supported operations
 
@@ -76,24 +78,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 report response-shape issues in `anomalies`. Use `single()` when one
 unambiguous binding is required.
 
-The repository contains these examples:
+## Run the examples
 
-- [basic client operations](examples/basic_client.rs)
-- [walking a subtree](examples/walk_subtree.rs)
+For the polling examples that target `127.0.0.1:11161`, start the bundled
+Net-SNMP agent from the repository root. The fixture includes a writable
+`sysContact.0` for the SET example and the users for the SNMPv3 examples.
+
+```bash
+docker build -t async-snmp-test:latest tests/containers/snmpd/
+docker run --rm -p 127.0.0.1:11161:161/udp -p 127.0.0.1:11161:161/tcp async-snmp-test:latest
+```
+
+Leave the container running and use another terminal to run
+`cargo run --example basic_client`. Each example lists its own command
+and required features.
+
+- [a minimal GET](examples/minimal_get.rs) and [basic client operations](examples/basic_client.rs)
+- [one supervised polling socket per address family](examples/dual_family_poller.rs)
+- [walking a subtree and reporting partial progress](examples/walk_subtree.rs)
 - [SNMPv3](examples/snmpv3_client.rs)
 - [shared UDP transport](examples/shared_transport.rs)
 - [TCP](examples/tcp_client.rs)
 - [runtime transport selection](examples/runtime_transport.rs)
+- [transport observation](examples/transport_observation.rs)
+- [shared UDP](examples/shared_udp_roles.rs) and [shared TCP](examples/shared_tcp_roles.rs)
+  for polling and receiving notifications on the same endpoint
 - [a lightweight single-threaded runtime](examples/lightweight_runtime.rs)
 - [value extraction](examples/value_extraction.rs)
 - [trap and inform sending](examples/notification_sender.rs) and
   [receiving](examples/notification_receiver.rs)
-- [an agent with writable objects](examples/agent_with_set.rs)
+- [a writable agent with VACM read and write views](examples/agent_with_set.rs)
 - [caller-owned notification I/O and USM context selection](examples/notification_socketless.rs)
 - [persisting notifications before Inform acknowledgement](examples/notification_durable.rs)
 - [caller-owned command I/O and bounded shutdown](examples/command_socketless.rs)
 - [calling the library from synchronous code](examples/sync_wrapper.rs)
-- [MIB-backed queries](examples/mib_get.rs),
+- [streaming batched GETs with MIB names](examples/mib_get.rs),
   [walks](examples/mib_walk.rs), and
   [table index decoding](examples/mib_table.rs)
 
@@ -101,7 +120,10 @@ The repository contains these examples:
 
 | Use case | API | Execution ownership |
 | --- | --- | --- |
-| Queries and outgoing notifications | `Client` with a built-in or custom `RequestTransport` | Transport implementation owns I/O; client validates exchange results |
+| Poll a target | `Client::builder(target, auth).connect()` | Client owns peer-only UDP I/O |
+| Poll many targets | `Client` with a shared `UdpEndpoint` | One supervised reader per socket |
+| Poll over caller-owned I/O | `MessageManager` with a `MessageIo` adapter | Application moves complete messages and drives the reader. Library registers, validates and completes exchanges |
+| Send Traps and Informs | `Client` or a multi-sink `NotificationSender` (`agent` feature) | Each sender uses prepared peers |
 | Managed command listeners | `Agent` (`agent` feature) | Owned runner supervises listeners, requests and attached roles |
 | Managed notification listeners | `NotificationReceiver` | Owned runner supervises reception, delivery and acknowledgements |
 | Caller-owned notification I/O | `NotificationProcessor` | Synchronous complete-message processing; caller owns I/O, concurrency and retained-response bounds |
@@ -132,8 +154,8 @@ source of the notification data. USM uses the receiver's authoritative engine.
 Use `notification_context_name` to select a local name for Traps and implicit
 Informs. DES and 3DES privacy still require durable sender salt state.
 SNMPv2c clients use `send_inform` without an explicit wire scope.
-Pass `NotificationRequest::new(oid, uptime, varbinds)` to the Agent and
-NotificationPeer send methods. The Agent uses its local engine and the default
+Pass `NotificationRequest::new(oid, uptime, varbinds)` to a
+`NotificationSender` for fanout. The sender uses its local engine and the default
 context unless the request selects a name with `with_context_name`. The
 selected name applies to notify VACM and the SNMPv3 scoped PDU.
 
@@ -166,15 +188,15 @@ if the Report encodes zero. The originator decides whether to
 rediscover after a stale-engine Report. An established async-snmp `Client`
 can explicitly call `rediscover_engine()`.
 
-`NotificationProcessor` returns accepted content and an optional owned
-`InformResponse`. Encode it after application processing to use the current engine
+`NotificationProcessor` returns a Trap event or an Inform event with an owned
+`InformResponse`. Encode the response after successful persistence to use the current engine
 time and sender state with the original validated credentials. The result is an
 `EncodedInformResponse`. If updated SNMPv3 boots or time push the ordinary response
 over the limit, encoding returns a fitting empty-varbind `tooBig` reply or counts a
 silent drop. Use `into_bytes()` to get the reply if one fit.
 Send the reply on the original route and set any deadline for deferred responses.
 
-Use `admission_policy` on either notification builder to restrict validated
+Use `admission_policy` on `NotificationProcessorBuilder` or `NotificationRoleConfig` to restrict validated
 notifications by source, identity, security level, context, class, or OID.
 Admission runs before Inform sizing, delivery, and any Inform Response. Inspect
 the application payload after delivery and use deferred acknowledgement when
@@ -199,8 +221,8 @@ wrap the configured transport in `BuiltinTransport`.
 [Runtime transport example](examples/runtime_transport.rs)
 
 To use a prebound socket from socket activation or to configure socket options
-before handoff, pass the socket to `UdpEndpointBuilder::from_socket` for a
-client endpoint or to `ListenerSource::udp_socket` for a managed listener.
+before handoff, use `UdpEndpointBuilder::from_socket(socket, receive_capacity, send_capacity)` for polling or
+`ListenerSource::udp_socket(socket, receive_capacity, send_capacity)` for a managed listener.
 Use `ListenerSource::tcp_listener` to accept TCP connections on an existing
 listener. Use `TcpTransportBuilder::from_socket` to connect a configured TCP
 socket or `from_stream` to drive a connected stream.
@@ -217,39 +239,43 @@ and drive `runner.run()` from your supervisor. When you use `spawn()` or
 `spawn_on()`, retain the running owner to observe shutdown and failures. Control
 handles keep the service alive.
 Dropping the last public handle requests shutdown.
-Dropping an unpolled runner closes its endpoints. Timed sends and exchanges use
-their ordinary deadlines before startup. Direct TCP sends use the session's
-write timeout. Direct `UdpHandle::send` can transmit before startup, with any
-timeout supplied by the caller. Sends and exchanges fail after termination.
+Dropping an unpolled runner closes its endpoints. A client built on a prepared
+UDP handle can call `Client::send_trap` before the reader starts. The client's
+send timeout applies. Start the reader to receive GET responses and Inform
+acknowledgements. Sends and exchanges fail after termination.
 
-To receive notifications on command listeners, attach a notification role with
-`AgentBuilder::notifications`. Configure the listeners and USM on the Agent.
-If the Agent uses USM, set an explicit `admission_policy` on the attached role.
-`PreparedAgent::into_parts()` returns `(agent, runner, notifications)`, with an
-optional notification receiver. Keep the receiver alive to admit notifications.
-If you use `spawn()` or `spawn_on()`, call `RunningAgent::take_notifications()`
-to receive events.
+Configure a standalone receiver with
+`NotificationReceiver::builder().listener(source).role(role)`, where
+`NotificationRoleConfig` supplies filtering, admission and acknowledgement
+policy. Managed UDP listeners advertise 1,472 bytes by default and can send
+65,507. Set `UdpListenerSource::receive_capacity` to advertise a larger
+single-datagram capacity. A complete Trap can carry partial receive metadata.
+Wildcard unicast replies use the addressed local IP and receiving port where
+the OS supplies this information. Use one socket per routing domain or retain
+I/O ownership for application-defined routes.
 
-### Choose a notification target
+### Originate notifications
 
-Use `NotificationTarget::shared_udp(listener_index, destination)` to send through
-the command listener and keep its source port. The index follows configured
-listener order, with zero selecting the default UDP bind. Choose `udp` for a
-separate source address or port, `tcp` to give the Agent a dedicated TCP session, or
-`peer` to reuse an existing independently driven endpoint or session. The Agent
-prepares and supervises its dedicated endpoints and sessions. Outbound TCP
-targets connect during preparation. When a TCP session closes, create a new
-session for future sends. Use `Agent::notification_peer` for accepted sessions
-obtained after startup, enabling client exchanges on the selected service first.
-Sink outcomes include endpoint or session identity, transport, and limits.
+Start the command agent independently of sink setup. Build a
+`NotificationSender` from an engine, one or more already-prepared UDP peers
+or TCP sessions, and `NotificationCredentials` for each sink. The application
+owns those transports and supervises their readers. A sender created by
+`agent.notification_sender()` shares the agent's engine, notify views and
+shutdown token. Use `NotificationSender::builder(engine)` for an independent
+lifetime. SNMPv3 Traps use the sender's persisted engine and Informs discover
+the receiver's authoritative engine.
 
-See [shared UDP roles](examples/shared_udp_roles.rs) and
-[shared TCP roles](examples/shared_tcp_roles.rs) for command handling alongside
-Agent notification sends. SNMPv3 traps use the originating Agent's persisted engine;
-Informs discover the receiver's authoritative engine. Runtime v3 originators require
-prepared authoritative state and the applicable shared AES or durable DES sender
-state. Closing a notification consumer disables that role while other
-roles continue; root shutdown terminates all owned endpoints and pending exchanges.
+To originate an Inform from the command port, opt in with
+`Agent::builder().shared_port(SharedPort::Manager)`, obtain the bound UDP
+endpoint, and pass a handle for the destination to the sender. To receive
+notifications alongside commands, attach a `NotificationRoleConfig` through
+`SharedPort::ManagerAndNotifications(role)`. The service uses one reader and can
+route encrypted v3 traffic using its outstanding manager exchanges and USM
+context. An agent with USM needs an explicit notification admission policy.
+After `spawn()`, take and retain `RunningAgent::take_notifications()` to
+consume events. A notification-only service opts in to locally initiated
+exchanges with `NotificationReceiver::builder().shared_port()`.
+[Shared command port](examples/shared_udp_roles.rs) · [Shared TCP sessions](examples/shared_tcp_roles.rs)
 
 Managed Inform acknowledgement defaults to `Automatic`: the local attempt
 finishes before delivery. `inform_ack` is an enum, replacing the former optional

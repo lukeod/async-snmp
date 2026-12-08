@@ -9,6 +9,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking.** Custom manager I/O implements `MessageIo` for complete
+  sends and receives. `MessageManager` and each client own registration,
+  discovery, validation, retries and cancellation. Build a client on a
+  prepared peer with `ClientBuilder::with_peer`. Built-in UDP polling uses
+  peer-only reception and preserves scoped IPv6 target addresses.
+- **Breaking.** Configure command and notification listeners with
+  `ListenerSource`. Managed UDP listeners advertise 1,472 bytes by default
+  and can send 65,507. Adopt a UDP listener with explicit receive and send
+  capacities. Receive metadata distinguishes the observed destination and
+  ingress interface. UDP listeners reply from the receiving port and, for
+  ordinary unicast, the addressed local IP when available. Deferred Inform ACKs
+  use the same socket or connected TCP session.
+- **Breaking.** Configure managed notification admission and delivery with
+  `NotificationRoleConfig`. A standalone socketless notification processor
+  returns separate `Trap` and `Inform` outcomes. An accepted Inform owns a
+  response capability which can be consumed after persistence.
+- **Breaking.** Prepare notification senders independently of command
+  listeners. `NotificationSenderBuilder::sink` takes an already prepared
+  peer and credentials. Use `AgentBuilder::shared_port` for locally initiated
+  exchanges or notifications on command listeners. Standalone receivers
+  enable local exchanges with `NotificationReceiverBuilder::shared_port`.
+  [Migration guide](docs/migrations/0.20.md)
 - SNMPv3 commands and Inform senders can opt into nonreserved 1–4 octet
   authoritative engine IDs for individual peers with
   `.remote_engine_id_policy(RemoteEngineIdPolicy::AllowShort)`. The three
@@ -63,8 +85,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Match `Error::Timeout(timeout)` through `Error::exchange_source()`. Use
   `Timeout` accessors for the target, elapsed time and retry attempts started.
   `timeout.rejections()` provides a count and one typed observation when the
-  client rejected response candidates. Custom request transports construct
-  plain timeouts with `Timeout::new`.
+  client rejected response candidates.
 - Authenticated SNMPv3 exchanges keep waiting for a verified reply after a
   correlated unauthenticated unknown-user or wrong-digest Report. Read
   `RejectionReason::UnverifiedUnknownUserName` or `UnverifiedWrongDigest` from
@@ -146,7 +167,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   using the receiver's authoritative engine for USM. Standalone clients must
   supply `ScopedContext` to `send_inform_with_scope` or configure a local
   engine. SNMPv2c clients reject explicit wire scope. Pass
-  `NotificationRequest::new(oid, uptime, varbinds)` to Agent and NotificationPeer
+  `NotificationRequest::new(oid, uptime, varbinds)` to NotificationSender
   send methods. Select a named context with `with_context_name` in place of the
   former `send_*_in_context` methods. The context applies to notify VACM for
   every target and to the SNMPv3 scoped PDU alongside the Agent's engine ID.
@@ -155,8 +176,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or `TrapV1Address::Proxy`. Proxy translation reads `snmpTrapAddress.0` or
   uses `0.0.0.0`. High-level client and agent senders use the selected local
   IPv4 address and preserve `snmpTrapAddress.0` as a varbind. Library-bound
-  UDP sockets with wildcard binds look up the route to their target. An
-  adopted wildcard socket uses `0.0.0.0` when its source is unknown. Use
+  wildcard UDP sockets look up the route to their target. Adopted wildcard
+  UDP sockets use `0.0.0.0` for the header. Use
   `Client::send_v1_trap` with a `TrapV1Notification` to set explicit header
   fields.
 

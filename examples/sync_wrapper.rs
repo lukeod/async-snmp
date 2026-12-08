@@ -9,12 +9,12 @@
 //!   drop the runtime.
 //! - For repeated calls, keep a runtime and client alive.
 //!
-//! Run `cargo run --example sync_wrapper`.
+//! Run `cargo run --example sync_wrapper` with an SNMPv2c agent accepting
+//! community `public` on `127.0.0.1:11161` (see “Run the examples” in `README.md`).
 
 use async_snmp::{
     Auth, Client, Error, FixedCardinalityResponse, ResponseShapePolicy, Retry, Value, VarBind, oid,
 };
-use bytes::Bytes;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -31,15 +31,12 @@ fn oneshot_get(
         .expect("failed to create tokio runtime");
 
     rt.block_on(async {
-        let client = Client::builder(
-            target,
-            Auth::v2c(Bytes::copy_from_slice(community.as_bytes())),
-        )
-        .response_shape_policy(ResponseShapePolicy::Strict)
-        .request_timeout(Duration::from_secs(5))
-        .retry(Retry::fixed(2, Duration::ZERO).expect("valid retry count"))
-        .connect()
-        .await?;
+        let client = Client::builder(target, Auth::v2c(community))
+            .response_shape_policy(ResponseShapePolicy::Strict)
+            .request_timeout(Duration::from_secs(5))
+            .retry(Retry::fixed(2, Duration::ZERO).expect("valid retry count"))
+            .connect()
+            .await?;
 
         client.get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)).await
     })
@@ -61,15 +58,12 @@ impl SyncSnmpClient {
             .expect("failed to create tokio runtime");
 
         let client = rt.block_on(async {
-            Client::builder(
-                target,
-                Auth::v2c(Bytes::copy_from_slice(community.as_bytes())),
-            )
-            .response_shape_policy(ResponseShapePolicy::Strict)
-            .request_timeout(Duration::from_secs(5))
-            .retry(Retry::fixed(2, Duration::ZERO).expect("valid retry count"))
-            .connect()
-            .await
+            Client::builder(target, Auth::v2c(community))
+                .response_shape_policy(ResponseShapePolicy::Strict)
+                .request_timeout(Duration::from_secs(5))
+                .retry(Retry::fixed(2, Duration::ZERO).expect("valid retry count"))
+                .connect()
+                .await
         })?;
 
         Ok(Self { rt, client })
@@ -112,16 +106,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // =========================================================================
     println!("--- One-shot GET ---\n");
 
-    match oneshot_get(target, "public") {
-        Ok(response) => println!(
-            "sysDescr: {:?}",
-            response
-                .single()
-                .expect("strict response policy returns a singleton")
-                .value
-        ),
-        Err(e) => println!("Error: {e}"),
-    }
+    let response = oneshot_get(target, "public")?;
+    println!(
+        "sysDescr: {}",
+        response.single().expect("strict singleton GET").value
+    );
 
     // =========================================================================
     // Reuse a runtime and client across calls.

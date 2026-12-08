@@ -3,7 +3,7 @@
 //! The client performs these SNMPv2c operations:
 //!
 //! - GET retrieves one OID.
-//! - `get_many` retrieves multiple OIDs in one request.
+//! - `get_many` retrieves multiple OIDs in batches.
 //! - GETNEXT retrieves the next OID in lexicographic order.
 //! - SET modifies a writable object.
 //!
@@ -13,10 +13,13 @@
 //!
 //! ```text
 //! docker build -t async-snmp-test:latest tests/containers/snmpd/
-//! docker run --rm -p 11161:161/udp async-snmp-test:latest
+//! docker run --rm -p 127.0.0.1:11161:161/udp async-snmp-test:latest
 //! ```
 
-use async_snmp::{Auth, Client, Error, ErrorStatus, Retry, SnmpErrorLocation, Value, oid};
+use async_snmp::{
+    Auth, Client, Error, ErrorStatus, FixedCardinalityResponse, ResponseShapePolicy, Retry,
+    SnmpErrorLocation, Value, oid,
+};
 use std::time::Duration;
 
 #[tokio::main]
@@ -46,32 +49,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // =========================================================================
     println!("\n--- GET sysDescr.0 ---");
 
-    // The oid! macro creates an OID at compile time.
     let sys_descr = oid!(1, 3, 6, 1, 2, 1, 1, 1, 0);
+    let response = client
+        .get(&sys_descr)
+        .await
+        .inspect_err(|e| handle_error("GET", e))?;
+    print_response(&response);
 
-    match client.get(&sys_descr).await {
-        Ok(response) => {
-            for anomaly in &response.anomalies {
-                eprintln!("Response shape anomaly: {anomaly:?}");
-            }
-            for varbind in &response.varbinds {
-                print_varbind(varbind);
-            }
-
-            // Extract a value only from an unambiguous singleton response.
-            if let Some(varbind) = response.single()
-                && let Some(s) = varbind.value.as_str()
-            {
-                println!("As string: {s}");
-            }
-        }
-        Err(e) => {
-            handle_error("GET", &e);
-        }
+    // Extract a value only from an unambiguous singleton response.
+    if let Some(varbind) = response.single()
+        && let Some(s) = varbind.value.as_str()
+    {
+        println!("As string: {s}");
     }
 
     // =========================================================================
-    // GET_MANY: Retrieve multiple OIDs in a single request
+    // GET_MANY: Retrieve multiple OIDs in batches
     // =========================================================================
     println!("\n--- GET_MANY (system MIB) ---");
 
@@ -83,19 +76,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         oid!(1, 3, 6, 1, 2, 1, 1, 6, 0), // sysLocation
     ];
 
-    match client.get_many(&oids).await {
-        Ok(response) => {
-            for anomaly in &response.anomalies {
-                eprintln!("Response shape anomaly: {anomaly:?}");
-            }
-            for vb in response.varbinds {
-                print_varbind(&vb);
-            }
-        }
-        Err(e) => {
-            handle_error("GET_MANY", &e);
-        }
-    }
+    let response = client
+        .get_many(&oids)
+        .await
+        .inspect_err(|e| handle_error("GET_MANY", e))?;
+    print_response(&response);
 
     // =========================================================================
     // GETNEXT: Get the lexicographically next OID
@@ -105,20 +90,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Start at the system subtree (1.3.6.1.2.1.1).
     let system_oid = oid!(1, 3, 6, 1, 2, 1, 1);
 
-    match client.get_next(&system_oid).await {
-        Ok(response) => {
-            for anomaly in &response.anomalies {
-                eprintln!("Response shape anomaly: {anomaly:?}");
-            }
-            for varbind in response.varbinds {
-                println!("Next OID after {}: {}", system_oid, varbind.oid);
-                print_varbind(&varbind);
-            }
-        }
-        Err(e) => {
-            handle_error("GETNEXT", &e);
-        }
-    }
+    let response = client
+        .get_next(&system_oid)
+        .await
+        .inspect_err(|e| handle_error("GETNEXT", e))?;
+    print_response(&response);
 
     // =========================================================================
     // SET: Modify a writable value
@@ -127,6 +103,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Create a client with the "private" community to write sysContact.0.
     let write_client = Client::builder(target, Auth::v2c("private"))
+        .response_shape_policy(ResponseShapePolicy::Strict)
         .request_timeout(Duration::from_secs(5))
         .connect()
         .await?;
@@ -134,42 +111,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sys_contact = oid!(1, 3, 6, 1, 2, 1, 1, 4, 0);
     let new_value = Value::from("admin@example.com");
 
-    match write_client.set(&sys_contact, new_value).await {
-        Ok(response) => {
-            for anomaly in &response.anomalies {
-                eprintln!("Response shape anomaly: {anomaly:?}");
-            }
-            for varbind in response.varbinds {
-                print_varbind(&varbind);
-            }
-        }
-        Err(e) => {
-            // Access-control policy commonly rejects SET operations.
-            handle_error("SET", &e);
-        }
-    }
+    // Strict response checking requires the agent to echo the SET bindings.
+    write_client
+        .set(&sys_contact, new_value.clone())
+        .await
+        .inspect_err(|e| handle_error("SET", e))?;
 
-    // =========================================================================
-    // Verify the SET operation
-    // =========================================================================
-    println!("\n--- Verify SET ---");
-
-    match client.get(&sys_contact).await {
-        Ok(response) => {
-            for anomaly in &response.anomalies {
-                eprintln!("Response shape anomaly: {anomaly:?}");
-            }
-            for varbind in response.varbinds {
-                print_varbind(&varbind);
-            }
-        }
-        Err(e) => {
-            handle_error("GET (verify)", &e);
-        }
+    // Read the value back with the read-only community after the SET completes.
+    let readback = client
+        .get(&sys_contact)
+        .await
+        .inspect_err(|e| handle_error("GET (verify)", e))?;
+    let actual = readback
+        .single()
+        .ok_or_else(|| format!("Ambiguous sysContact.0 readback: {readback:?}"))?;
+    if actual.value != new_value {
+        return Err(format!(
+            "sysContact.0 readback differs: expected {new_value:?}, received {:?}",
+            actual.value
+        )
+        .into());
     }
+    println!("Verified sysContact.0: {}", actual.value);
 
     println!("\nExample complete!");
     Ok(())
+}
+
+fn print_response(response: &FixedCardinalityResponse) {
+    for anomaly in &response.anomalies {
+        eprintln!("Response shape anomaly: {anomaly:?}");
+    }
+    for varbind in &response.varbinds {
+        print_varbind(varbind);
+    }
 }
 
 /// Prints a variable binding and distinguishes SNMPv2 exception values from data.
@@ -195,13 +170,13 @@ fn handle_error(operation: &str, error: &Error) {
         Error::Snmp {
             status, location, ..
         } => {
-            println!("{operation} failed: SNMP error {status:?}");
+            eprintln!("{operation} failed: SNMP error {status:?}");
             match location {
                 SnmpErrorLocation::Binding { index, oid } => {
-                    println!("  Request binding {}: {oid}", index.get());
+                    eprintln!("  Request binding {}: {oid}", index.get());
                 }
                 SnmpErrorLocation::Invalid { raw, request_len } => {
-                    println!("  Invalid error-index {raw} for {request_len} request bindings");
+                    eprintln!("  Invalid error-index {raw} for {request_len} request bindings");
                 }
                 SnmpErrorLocation::Unindexed => {}
             }
@@ -209,13 +184,13 @@ fn handle_error(operation: &str, error: &Error) {
             // Provide guidance for selected error-status values.
             match status {
                 ErrorStatus::NoSuchName => {
-                    println!("  -> OID does not exist on this SNMPv1 agent");
+                    eprintln!("  -> OID does not exist on this SNMPv1 agent");
                 }
                 ErrorStatus::NotWritable => {
-                    println!("  -> OID is read-only");
+                    eprintln!("  -> OID is read-only");
                 }
                 ErrorStatus::AuthorizationError => {
-                    println!("  -> Access denied (check community string)");
+                    eprintln!("  -> Access denied (check community string)");
                 }
                 _ => {}
             }
@@ -223,18 +198,18 @@ fn handle_error(operation: &str, error: &Error) {
 
         // Report timeouts separately from other network errors.
         Error::Timeout(timeout) => {
-            println!("{operation} failed: {timeout}");
+            eprintln!("{operation} failed: {timeout}");
         }
 
         // Report other network errors and their target.
         Error::Network { target, source, .. } => {
-            println!("{operation} failed: Network error - {source}");
-            println!("  -> Target: {target}");
+            eprintln!("{operation} failed: Network error - {source}");
+            eprintln!("  -> Target: {target}");
         }
 
         // Use the error's display representation for all other variants.
         _ => {
-            println!("{operation} failed: {error}");
+            eprintln!("{operation} failed: {error}");
         }
     }
 }
