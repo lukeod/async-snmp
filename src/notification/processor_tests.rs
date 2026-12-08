@@ -37,10 +37,10 @@ fn pdu(version: Version) -> crate::Pdu {
 }
 
 fn response(result: NotificationProcessResult) -> InformResponse {
-    let NotificationProcessResult::Accepted(event) = result else {
+    let NotificationProcessResult::Inform(inform) = result else {
         panic!("expected accepted Inform")
     };
-    event.inform_response.unwrap()
+    inform.response
 }
 
 fn ordinary_bytes(pending: InformResponse) -> Bytes {
@@ -268,13 +268,12 @@ fn receive_only_inform_binding_obeys_admission_and_size_precedence() {
     );
 
     let trap = community_notification(crate::PduType::TrapV2, prefix.varbinds(), Some(&binding));
-    let NotificationProcessResult::Accepted(event) = processor
+    let NotificationProcessResult::Trap(event) = processor
         .process(input(trap, ProcessingLimits::UDP))
         .unwrap()
     else {
         panic!("expected a Trap");
     };
-    assert!(event.inform_response.is_none());
     assert_eq!(
         event.notification.varbinds()[0].value,
         crate::Value::UInteger32(7)
@@ -336,8 +335,10 @@ fn named_identity_v2c_admission_and_delivery_share_prefix_and_echo() {
         let result = processor
             .process(input(wire, ProcessingLimits::UDP))
             .unwrap();
-        let NotificationProcessResult::Accepted(event) = result else {
-            panic!("expected accepted {kind:?}, got {result:?}")
+        let (event, response) = match result {
+            NotificationProcessResult::Inform(inform) => (inform.event, Some(inform.response)),
+            NotificationProcessResult::Trap(trap) => (*trap, None),
+            other => panic!("expected accepted {kind:?}, got {other:?}"),
         };
         let notification = &event.notification;
         let (oid, uptime, deviations) = observations.try_recv().unwrap();
@@ -358,7 +359,7 @@ fn named_identity_v2c_admission_and_delivery_share_prefix_and_echo() {
         assert_eq!(notification.prefix_deviations(), deviations);
         assert_eq!(notification.varbinds(), expected_payload);
         if kind == crate::PduType::InformRequest {
-            let bytes = ordinary_bytes(event.inform_response.unwrap());
+            let bytes = ordinary_bytes(response.unwrap());
             let reply = CommunityMessage::decode(bytes, crate::DecodeConfig::STRICT)
                 .unwrap()
                 .value
@@ -369,7 +370,7 @@ fn named_identity_v2c_admission_and_delivery_share_prefix_and_echo() {
             assert_eq!(reply.error_fields(), Some((0, 0)));
             assert_eq!(reply.varbinds(), bindings);
         } else {
-            assert!(event.inform_response.is_none());
+            assert!(response.is_none());
         }
     }
 }
@@ -648,8 +649,10 @@ fn named_identity_authenticated_v3_trap_and_inform_echo() {
         let result = processor
             .process(input(bytes, ProcessingLimits::UDP))
             .unwrap();
-        let NotificationProcessResult::Accepted(event) = result else {
-            panic!("expected accepted {kind:?}, got {result:?}")
+        let (event, response) = match result {
+            NotificationProcessResult::Inform(inform) => (inform.event, Some(inform.response)),
+            NotificationProcessResult::Trap(trap) => (*trap, None),
+            other => panic!("expected accepted {kind:?}, got {other:?}"),
         };
         assert_eq!(
             event.notification.security_level(),
@@ -667,7 +670,7 @@ fn named_identity_authenticated_v3_trap_and_inform_echo() {
             ]
         );
         if inform {
-            let bytes = ordinary_bytes(event.inform_response.unwrap());
+            let bytes = ordinary_bytes(response.unwrap());
             let (offset, len) = UsmSecurityParams::find_auth_params_offset(&bytes).unwrap();
             assert!(crate::v3::auth::verify_message(&key, &bytes, offset, len).unwrap());
             let message = V3Message::decode(bytes, crate::DecodeConfig::STRICT)
@@ -680,7 +683,7 @@ fn named_identity_authenticated_v3_trap_and_inform_echo() {
             assert_eq!(reply.error_fields(), Some((0, 0)));
             assert_eq!(reply.varbinds(), bindings);
         } else {
-            assert!(event.inform_response.is_none());
+            assert!(response.is_none());
         }
     }
 }

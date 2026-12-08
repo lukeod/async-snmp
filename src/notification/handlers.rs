@@ -42,23 +42,26 @@ impl NotificationRole {
                 target: info.peer_addr(),
             }
             .boxed()),
-            NotificationProcessResult::Accepted(event) => {
-                if !admission.reserve_delivery(&self.inner, event.inform_response.is_some()) {
+            NotificationProcessResult::Trap(event) => {
+                if !admission.reserve_delivery(&self.inner, false) {
+                    return Ok(None);
+                }
+                Ok(Some(ReceivedNotification::trap(
+                    event.notification,
+                    event.receive_info,
+                    event.wire_identity,
+                )))
+            }
+            NotificationProcessResult::Inform(inform) => {
+                if !admission.reserve_delivery(&self.inner, true) {
                     return Ok(None);
                 }
                 let ProcessedNotification {
                     notification,
                     receive_info,
                     wire_identity,
-                    inform_response,
-                } = *event;
-                let Some(response) = inform_response else {
-                    return Ok(Some(ReceivedNotification::trap(
-                        notification,
-                        receive_info,
-                        wire_identity,
-                    )));
-                };
+                } = inform.event;
+                let response = inform.response;
                 if self.inner.acknowledgement_mode
                     == InformAcknowledgementMode::ApplicationControlled
                 {

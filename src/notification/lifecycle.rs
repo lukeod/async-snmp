@@ -689,7 +689,10 @@ impl NotificationRole {
         };
         // Reports and Inform tooBig replies terminate before event delivery.
         if let Ok((outcome, _)) = &work.result
-            && matches!(outcome, NotificationProcessResult::Accepted(_))
+            && matches!(
+                outcome,
+                NotificationProcessResult::Trap(_) | NotificationProcessResult::Inform(_)
+            )
         {
             let Some(admission) = self.reserve_tcp(fail_fast).await? else {
                 work.observation

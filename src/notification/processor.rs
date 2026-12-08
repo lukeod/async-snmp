@@ -226,8 +226,10 @@ impl std::fmt::Debug for NotificationReply {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum NotificationProcessResult {
-    /// Notification passed security, prefix validation and admission policy.
-    Accepted(Box<ProcessedNotification>),
+    /// A one-way Trap passed security, prefix validation and admission.
+    Trap(Box<ProcessedNotification>),
+    /// A deliverable Inform and its single-use response capability.
+    Inform(Box<ProcessedInform>),
     /// An admitted Inform exceeded the effective response-size limit.
     /// Processing ends before delivery.
     InformTooBig {
@@ -303,8 +305,16 @@ pub struct ProcessedNotification {
     pub receive_info: crate::ReceivedMessageInfo,
     /// Original version and wire transaction/security identity.
     pub wire_identity: NotificationWireIdentity,
-    /// Present for an Inform; absent for a trap. No response has been encoded.
-    pub inform_response: Option<InformResponse>,
+}
+
+/// An admitted Inform with its unencoded response. The caller can persist the
+/// event before consuming the response or drop both to withhold acknowledgment.
+#[derive(Debug)]
+pub struct ProcessedInform {
+    /// Decoded content and metadata from the complete input.
+    pub event: ProcessedNotification,
+    /// Response for this Inform, retaining its validated security context.
+    pub response: InformResponse,
 }
 
 /// An owned, validated Inform response capability.
@@ -717,14 +727,17 @@ impl NotificationProcessor {
         } else {
             None
         };
-        Ok(NotificationProcessResult::Accepted(Box::new(
-            ProcessedNotification {
-                notification,
-                receive_info: info,
-                wire_identity: identity,
-                inform_response: response,
-            },
-        )))
+        let event = ProcessedNotification {
+            notification,
+            receive_info: info,
+            wire_identity: identity,
+        };
+        Ok(match response {
+            Some(response) => {
+                NotificationProcessResult::Inform(Box::new(ProcessedInform { event, response }))
+            }
+            None => NotificationProcessResult::Trap(Box::new(event)),
+        })
     }
 
     fn process_inner(

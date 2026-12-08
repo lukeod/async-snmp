@@ -355,7 +355,8 @@ mod processor;
 mod processor_tests;
 pub use processor::{
     EncodedInformResponse, InformResponse, NotificationProcessResult, NotificationProcessor,
-    NotificationProcessorBuilder, NotificationRejection, NotificationReply, ProcessedNotification,
+    NotificationProcessorBuilder, NotificationRejection, NotificationReply, ProcessedInform,
+    ProcessedNotification,
 };
 #[cfg(test)]
 mod lifecycle_tests;

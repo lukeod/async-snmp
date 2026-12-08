@@ -186,7 +186,7 @@ async fn classifier_selects_a_clock_only_for_remote_authority() {
         crate::ProcessingInput::new(message.into_packet(), crate::ProcessingLimits::UDP).unwrap();
     assert!(matches!(
         processor.process(input).unwrap(),
-        crate::NotificationProcessResult::Accepted(_)
+        crate::NotificationProcessResult::Trap(_)
     ));
 }
 

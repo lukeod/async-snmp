@@ -701,7 +701,7 @@ pub use notification::{
     NotificationProcessor, NotificationProcessorBuilder, NotificationReceiver,
     NotificationReceiverBuilder, NotificationRejection, NotificationReply, NotificationRunner,
     NotificationStatus, NotificationVarbindValidation, NotificationWireIdentity, PendingInformAck,
-    PreparedNotificationReceiver, ProcessedNotification, ReceivedNotification,
+    PreparedNotificationReceiver, ProcessedInform, ProcessedNotification, ReceivedNotification,
     RunningNotificationReceiver, V3NotificationWireIdentity, validate_notification_varbinds,
 };
 pub use oid::Oid;
