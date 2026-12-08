@@ -6,9 +6,6 @@
 //!
 //! An asynchronous SNMP library built on Tokio.
 //!
-//! See the [0.19.1 to 0.20 migration guide](https://github.com/lukeod/async-snmp/blob/main/docs/migrations/0.20.md)
-//! for changes to transports, listeners, notification originators and protocol handling.
-//!
 //! ## Application and I/O layers
 //!
 //! A [`Client`] can poll with a dedicated socket or share one [`UdpEndpoint`]

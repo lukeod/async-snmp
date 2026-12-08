@@ -35,7 +35,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   schedule delivery to multiple destinations. Use `AgentBuilder::shared_port` for locally initiated
   exchanges or notifications on command listeners. Standalone receivers
   enable local exchanges with `NotificationReceiverBuilder::shared_port`.
-  [Migration guide](docs/migrations/0.20.md)
 - SNMPv3 commands and Inform senders can opt into nonreserved 1–4 octet
   authoritative engine IDs for individual peers with
   `.remote_engine_id_policy(RemoteEngineIdPolicy::AllowShort)`. The three

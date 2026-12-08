@@ -14,8 +14,8 @@ This crate is pre-1.0, so its API can change between releases. This README
 describes the `main` branch, which can differ from published crate versions.
 For version-specific API documentation, see
 [async-snmp on docs.rs](https://docs.rs/async-snmp/latest/async_snmp/).
-For transport and service changes since v0.19.1, see the
-[0.20 migration guide](docs/migrations/0.20.md). Earlier changes are in the
+For changes since v0.19.1, see the [changelog](CHANGELOG.md#unreleased).
+Earlier changes are in the
 [0.19 migration guide](docs/migrations/0.19.md).
 
 ## Supported operations
