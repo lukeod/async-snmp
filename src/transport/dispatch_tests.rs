@@ -110,26 +110,15 @@ async fn command_only_community_dispatch_keeps_admission_and_unmatched_responses
             .unwrap()
             .encode()
             .unwrap();
-            let received = crate::udp_responder::ReceivedDatagram {
-                len: bytes.len(),
-                source: peer.local_addr().unwrap(),
-                metadata: Default::default(),
-            };
             let info = ReceivedMessageInfo::udp(
                 endpoint,
                 local_addr,
-                received.source,
+                peer.local_addr().unwrap(),
                 None,
                 tokio::time::Instant::now(),
                 bytes.len(),
             );
-            ReceivedMessage::udp(
-                bytes,
-                info,
-                responder.clone(),
-                received,
-                ProcessingLimits::UDP,
-            )
+            ReceivedMessage::udp(bytes, info, responder.clone(), ProcessingLimits::UDP)
         };
 
         let first = message(crate::Pdu::get_request(1, &[get_oid()]));
@@ -220,11 +209,6 @@ async fn shared_correlation_rejection_still_reaches_the_command_application() {
         .unwrap();
     let mut request = community(crate::Pdu::get_request(request_id, &[get_oid()])).to_vec();
     request.push(0);
-    let received = crate::udp_responder::ReceivedDatagram {
-        len: request.len(),
-        source,
-        metadata: Default::default(),
-    };
     let request = bytes::Bytes::from(request);
     let message = || {
         ReceivedMessage::udp(
@@ -238,7 +222,6 @@ async fn shared_correlation_rejection_still_reaches_the_command_application() {
                 request.len(),
             ),
             responder.clone(),
-            received,
             ProcessingLimits::UDP,
         )
     };
@@ -1204,7 +1187,7 @@ async fn command_only_proxy_uses_listener_endpoint_for_upstream_request() {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
-async fn shared_wildcard_commands_and_inform_acks_preserve_received_destination() {
+async fn shared_wildcard_commands_and_inform_acks_use_the_listener_port() {
     let mut service =
         agent_with_listener(b"shared-wildcard", crate::ListenerSource::udp("0.0.0.0:0"))
             .spawn()
@@ -1222,7 +1205,7 @@ async fn shared_wildcard_commands_and_inform_acks_preserve_received_destination(
     ] {
         peer.send_to(&community(pdu), address).await.unwrap();
         let (_, source) = receive(&peer).await;
-        assert_eq!(source, address);
+        assert_eq!(source.port(), address.port());
     }
     assert_eq!(
         notifications
@@ -1231,7 +1214,7 @@ async fn shared_wildcard_commands_and_inform_acks_preserve_received_destination(
             .unwrap()
             .receive_info
             .datagram_destination(),
-        Some(address.ip())
+        None
     );
     service.shutdown().await.unwrap();
 }

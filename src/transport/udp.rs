@@ -165,7 +165,7 @@ impl UdpEndpointInner {
 async fn recv_datagram(
     responder: &UdpResponder,
     buf: &mut [u8],
-) -> std::io::Result<crate::udp_responder::ReceivedDatagram> {
+) -> std::io::Result<(usize, SocketAddr)> {
     responder.recv(buf).await
 }
 
@@ -175,7 +175,7 @@ async fn recv_datagram(
     receive_errors: &std::sync::Mutex<std::collections::VecDeque<std::io::Error>>,
     receive_error_ready: &tokio::sync::Notify,
     buf: &mut [u8],
-) -> std::io::Result<crate::udp_responder::ReceivedDatagram> {
+) -> std::io::Result<(usize, SocketAddr)> {
     loop {
         if let Some(error) = receive_errors.lock().unwrap().pop_front() {
             return Err(error);
@@ -466,10 +466,8 @@ impl UdpRunner {
                     &mut buf,
                 ) => {
                     match result {
-                        Ok(received) => {
-                            let len = received.len;
-                            let source = received.source;
-                            let info = crate::ReceivedMessageInfo::udp(endpoint_id, local_addr, source, received.metadata.destination, tokio::time::Instant::now(), len).with_ingress_interface(received.metadata.interface_index);
+                        Ok((len, source)) => {
+                            let info = crate::ReceivedMessageInfo::udp(endpoint_id, local_addr, source, None, tokio::time::Instant::now(), len);
                             self.observation.received(info);
                             recv_error_backoff.reset();
                             if len > receive_limits.advertised().as_usize() {
@@ -478,7 +476,7 @@ impl UdpRunner {
                             let data = Bytes::copy_from_slice(&buf[..len]);
 
                             if let Some(roles) = self.dispatch.get() {
-                                let message = super::ReceivedMessage::udp(data, info, responder.clone(), received, super::ProcessingLimits { receive: receive_limits, send: self.send_capacity });
+                                let message = super::ReceivedMessage::udp(data, info, responder.clone(), super::ProcessingLimits { receive: receive_limits, send: self.send_capacity });
                                 roles.dispatch(message, core.clone(), &mut dispatch_tasks);
                                 continue;
                             }
@@ -490,7 +488,7 @@ impl UdpRunner {
                         Err(e) => match classify_udp_recv_error(&e) {
                             UdpRecvErrorClass::DatagramLocal => {
                                 recv_error_backoff.reset();
-                                tracing::warn!(target: "async_snmp::transport", { error = %e }, "discarding datagram with invalid receive metadata");
+                                tracing::warn!(target: "async_snmp::transport", { error = %e }, "discarding invalid UDP datagram");
                             }
                             UdpRecvErrorClass::Transient => {
                                 let delay = recv_error_backoff.advance();
@@ -878,13 +876,9 @@ impl UdpEndpointBuilder {
                 local_addr,
                 receive_limits.advertised().as_usize(),
                 self.config.send_capacity,
-                usage,
             )?;
         }
-        let socket = match usage {
-            UdpUse::Polling => UdpResponder::peer_only(socket),
-            UdpUse::Listening => UdpResponder::new(socket),
-        };
+        let socket = UdpResponder::new(socket);
         let responder = Arc::new(socket.with_observation(self.observation.clone()));
         let shutdown_guard = responder.shutdown_token().clone().drop_guard();
         let shutdown_complete = CancellationToken::new();
@@ -1216,10 +1210,7 @@ impl UdpHandle {
                 permit = gate.acquire() => permit.expect("test send gate remains open").forget(),
             }
         }
-        self.inner
-            .responder
-            .send_to(data, self.inner.local_addr, self.target)
-            .await?;
+        self.inner.responder.send_to(data, self.target).await?;
         self.inner.observation.sent(super::SentMessageInfo {
             endpoint_id: self.inner.endpoint_id,
             session_id: None,

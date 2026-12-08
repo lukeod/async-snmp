@@ -1,5 +1,6 @@
 #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
 use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::time::Duration;
 
 #[cfg(feature = "agent")]
@@ -21,10 +22,6 @@ use async_snmp::{
 use bytes::Bytes;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
-
-#[path = "common/wildcard_udp.rs"]
-mod wildcard_udp;
-use wildcard_udp::wildcard_udp_destination;
 
 const WAIT: Duration = Duration::from_secs(3);
 
@@ -130,22 +127,53 @@ async fn udp_manual_ack_uses_the_concrete_ipv4_bind() {
     receiver.shutdown().await.unwrap();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
-async fn udp_manual_ack_preserves_wildcard_destination_and_close_keeps_admitted_token() {
+async fn deferred_acks_use_their_respective_sockets_on_a_shared_port() {
+    let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let first_addr = first.local_addr().unwrap();
+    let second_addr = SocketAddr::from(([127, 0, 0, 2], first_addr.port()));
+    let second = UdpSocket::bind(second_addr).await.unwrap();
+    let mut receiver = NotificationReceiver::builder()
+        .listener(ListenerSource::udp_socket(first, 1472, 1472))
+        .listener(ListenerSource::udp_socket(second, 1472, 1472))
+        .role(manual().max_pending_informs(2))
+        .spawn()
+        .await
+        .unwrap();
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    peer.send_to(&wire(31), first_addr).await.unwrap();
+    let first_ack = pending(event(&mut receiver).await);
+    peer.send_to(&wire(32), second_addr).await.unwrap();
+    let second_ack = pending(event(&mut receiver).await);
+    for (ack, addr, id) in [(second_ack, second_addr, 32), (first_ack, first_addr, 31)] {
+        assert!(matches!(ack.acknowledge().await, InformAckOutcome::Sent));
+        let (bytes, source) = udp_reply(&peer).await;
+        assert_eq!(source, addr);
+        let response = CommunityMessage::decode(bytes, async_snmp::DecodeConfig::DEFAULT)
+            .unwrap()
+            .value;
+        assert_eq!(response.pdu().standard().unwrap().request_id(), id);
+    }
+    receiver.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn udp_manual_ack_uses_receiving_port_after_consumer_closes() {
     let mut receiver = NotificationReceiver::builder()
         .listener(ListenerSource::udp("0.0.0.0:0"))
         .role(manual())
         .spawn()
         .await
         .unwrap();
-    let destination = wildcard_udp_destination(receiver.bound_addresses()[0].local_addr.port());
+    let destination = SocketAddr::from((
+        [127, 0, 0, 1],
+        receiver.bound_addresses()[0].local_addr.port(),
+    ));
     let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     peer.send_to(&wire(17), destination).await.unwrap();
     let notification = event(&mut receiver).await;
-    assert_eq!(
-        notification.receive_info.datagram_destination(),
-        Some(destination.ip())
-    );
+    assert_eq!(notification.receive_info.datagram_destination(), None);
     let ack = pending(notification);
     assert!(
         tokio::time::timeout(Duration::from_millis(30), peer.recv(&mut [0; 2048]))

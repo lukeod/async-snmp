@@ -1832,7 +1832,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn named_ipv6_zone_resolves_to_the_interface_index() {
-        let scope = nix::net::if_::if_nametoindex("lo").unwrap();
+        let scope = std::fs::read_to_string("/sys/class/net/lo/ifindex").unwrap();
+        let scope = scope.trim().parse().unwrap();
         let expected = SocketAddr::V6(std::net::SocketAddrV6::new(
             "fe80::1".parse().unwrap(),
             162,

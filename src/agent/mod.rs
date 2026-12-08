@@ -3082,7 +3082,7 @@ mod tests {
     #[test]
     fn receive_error_classification_treats_enobufs_as_transient() {
         assert_eq!(
-            classify_udp_recv_error(&std::io::Error::from_raw_os_error(nix::libc::ENOBUFS)),
+            classify_udp_recv_error(&std::io::Error::from_raw_os_error(libc::ENOBUFS)),
             UdpRecvErrorClass::Transient
         );
     }
@@ -3667,7 +3667,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn wildcard_agent_reply_uses_received_destination_as_source() {
+    async fn wildcard_agent_reply_uses_kernel_selected_source() {
         let (agent, runner, _) = Agent::builder()
             .listener(crate::ListenerSource::udp("0.0.0.0:0"))
             .community(b"public")
@@ -3699,7 +3699,10 @@ mod tests {
                 .await
                 .expect("wildcard agent did not respond")
                 .unwrap();
-        assert_eq!(source.ip(), destination.ip());
+        let route = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        route.connect(client.local_addr().unwrap()).await.unwrap();
+        assert_eq!(source.ip(), route.local_addr().unwrap().ip());
+        assert_eq!(source.port(), destination.port());
 
         agent.cancel();
         run_task.await.unwrap().unwrap();

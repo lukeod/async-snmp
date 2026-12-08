@@ -43,6 +43,7 @@ fn input(bytes: Bytes, limits: ProcessingLimits, tcp: bool) -> ProcessingInput {
             tokio::time::Instant::now(),
             bytes.len(),
         )
+        .with_ingress_interface(7)
     };
     ProcessingInput::new(ReceivedPacket::new(bytes, info), limits).unwrap()
 }

@@ -66,7 +66,7 @@ pub enum ListenerSource {
     Session(super::TcpTransportBuilder),
 }
 impl ListenerSource {
-    /// Bind a destination-aware UDP listener advertising 1472 bytes.
+    /// Bind a UDP listener advertising 1472 bytes.
     pub fn udp(address: impl AsRef<str>) -> Self {
         Self::Udp(UdpListenerSource::bind(address))
     }
@@ -187,7 +187,8 @@ impl ListenerSource {
     }
 }
 
-/// UDP listener configuration. Reception retains destination metadata for replies.
+/// UDP listener configuration. Replies use the receiving socket. Bind to a
+/// specific unicast IP when peers require that address as the reply source.
 pub struct UdpListenerSource {
     endpoint: UdpEndpointBuilder,
 }

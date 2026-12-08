@@ -15,8 +15,9 @@
 //!
 //! Managed command agents (`agent` feature) and [`NotificationReceiver`] listeners
 //! support supervised runners. Call `prepare` and drive `runner.run()`, or use
-//! `spawn` / `spawn_on`. Unicast replies use the receiving UDP socket and the
-//! addressed local IP when available, or the receiving TCP session. Opt into
+//! `spawn` / `spawn_on`. Replies use the receiving UDP socket or TCP session.
+//! Bind a UDP listener per local IP when peers require an exact source address.
+//! On wildcard binds the kernel selects the source IP. Opt into
 //! a shared command port with `AgentBuilder::shared_port`.
 //! Each `NotificationSender` uses one peer on that port or on a separate transport.
 //!

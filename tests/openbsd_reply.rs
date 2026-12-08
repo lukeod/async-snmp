@@ -39,24 +39,10 @@ fn managed_udp_replies_use_the_receiving_address_and_port() {
         .build()
         .unwrap()
         .block_on(async {
-            // Linux routes all of 127/8 to loopback. On OpenBSD, use the assigned
-            // outbound IPv4 address if present. UDP connect only queries the route.
             #[cfg(target_os = "linux")]
             let local_v4 = IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2));
             #[cfg(target_os = "openbsd")]
-            let local_v4 = {
-                let probe = UdpSocket::bind("0.0.0.0:0").await.unwrap();
-                probe
-                    .connect("192.0.2.1:161")
-                    .await
-                    .expect("a second local IPv4 address is required for the strict-source probe");
-                let address = probe.local_addr().unwrap().ip();
-                assert!(
-                    !address.is_loopback() && !address.is_unspecified(),
-                    "strict-source probe needs an assigned non-loopback IPv4 address"
-                );
-                address
-            };
+            let local_v4 = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
             #[cfg(target_os = "openbsd")]
             {
                 // SAFETY: the promises string is NUL terminated. No exec promises are needed.
@@ -104,15 +90,16 @@ async fn check_named_ipv6_zone() {
 }
 
 async fn check_replies(local: IpAddr, ack_mode: InformAcknowledgementMode) {
-    let (wildcard, loopback) = if local.is_ipv4() {
-        ("0.0.0.0:0", "127.0.0.1:0")
+    let bind = SocketAddr::new(local, 0);
+    let loopback = if local.is_ipv4() {
+        "127.0.0.1:0"
     } else {
-        ("[::]:0", "[::1]:0")
+        "[::1]:0"
     };
     let listener = match ack_mode {
-        InformAcknowledgementMode::Automatic => ListenerSource::udp(wildcard),
+        InformAcknowledgementMode::Automatic => ListenerSource::udp(bind.to_string()),
         InformAcknowledgementMode::ApplicationControlled => {
-            ListenerSource::udp_socket(UdpSocket::bind(wildcard).await.unwrap(), 1472, 1472)
+            ListenerSource::udp_socket(UdpSocket::bind(bind).await.unwrap(), 1472, 1472)
         }
     };
     let engine =
@@ -172,7 +159,7 @@ async fn check_replies(local: IpAddr, ack_mode: InformAcknowledgementMode) {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(event.receive_info.datagram_destination(), Some(local));
+        assert_eq!(event.receive_info.datagram_destination(), None);
         assert_eq!(event.receive_info.local_addr(), bound);
         assert_eq!(event.receive_info.peer_addr(), peer.local_addr());
         match (ack_mode, event.inform_ack) {
@@ -308,13 +295,11 @@ async fn adopted_collector_delivers_a_trap_queued_without_packet_info() {
     use async_snmp::NotificationReceiver;
 
     let socket = UdpSocket::bind("0.0.0.0:0").await.unwrap();
-    #[cfg(target_os = "linux")]
-    let options = socket2::SockRef::from(&socket).try_clone().unwrap();
     let address = SocketAddr::from(([127, 0, 0, 1], socket.local_addr().unwrap().port()));
     let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let wire = trap_datagram();
     sender.send_to(&wire, address).await.unwrap();
-    // OpenBSD queues the datagram with the options enabled at arrival.
+    // Ensure the packet is queued before handing the socket to the receiver.
     tokio::time::timeout(WAIT, socket.peek_from(&mut [0; 1]))
         .await
         .unwrap()
@@ -325,10 +310,6 @@ async fn adopted_collector_delivers_a_trap_queued_without_packet_info() {
         .role(NotificationRoleConfig::new().community("public"))
         .prepare()
         .await
-        .unwrap();
-    // Linux constructs IP_PKTINFO at recvmsg time, even for queued packets.
-    #[cfg(target_os = "linux")]
-    nix::sys::socket::setsockopt(&options, nix::sys::socket::sockopt::Ipv4PacketInfo, &false)
         .unwrap();
     let mut receiver = prepared.spawn();
     let event = tokio::time::timeout(WAIT, receiver.recv())
@@ -345,95 +326,4 @@ async fn adopted_collector_delivers_a_trap_queued_without_packet_info() {
         NotificationAcknowledgement::NotRequired
     ));
     receiver.shutdown().await.unwrap();
-}
-
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn adopted_collector_retains_the_reply_route_with_truncated_control_data() {
-    use async_snmp::NotificationReceiver;
-    use nix::sys::socket::{TimestampingFlag, setsockopt, sockopt};
-
-    let socket = UdpSocket::bind("0.0.0.0:0").await.unwrap();
-    // Linux can emit both a single timestamp and a three-timestamp record
-    // before IP_PKTINFO. IP_TTL and IP_TOS follow the routing record.
-    setsockopt(&socket, sockopt::ReceiveTimestampns, &true).unwrap();
-    setsockopt(
-        &socket,
-        sockopt::Timestamping,
-        &(TimestampingFlag::SOF_TIMESTAMPING_RX_SOFTWARE
-            | TimestampingFlag::SOF_TIMESTAMPING_SOFTWARE),
-    )
-    .unwrap();
-    setsockopt(&socket, sockopt::Ipv4RecvTtl, &true).unwrap();
-    socket2::SockRef::from(&socket)
-        .set_recv_tos_v4(true)
-        .unwrap();
-    let address = SocketAddr::from(([127, 0, 0, 2], socket.local_addr().unwrap().port()));
-    let mut receiver = NotificationReceiver::builder()
-        .listener(ListenerSource::udp_socket(socket, 1472, 1472))
-        .role(NotificationRoleConfig::new().community("public"))
-        .spawn()
-        .await
-        .unwrap();
-    let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let wire = trap_datagram();
-    sender.send_to(&wire, address).await.unwrap();
-    let event = tokio::time::timeout(WAIT, receiver.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(event.receive_info.received_len(), wire.len());
-    assert_eq!(event.receive_info.peer_addr(), sender.local_addr().unwrap());
-    assert_eq!(
-        event.receive_info.datagram_destination(),
-        Some(address.ip())
-    );
-    assert!(event.receive_info.ingress_interface().is_some());
-    let peer = UdpEndpoint::spawn("127.0.0.1:0").await.unwrap();
-    let client = Client::builder(address, Auth::v2c("public"))
-        .strict_source(true)
-        .retry(Retry::none())
-        .request_timeout(WAIT)
-        .build_with(&peer)
-        .await
-        .unwrap();
-    client
-        .send_inform(&oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1), 0, vec![])
-        .await
-        .unwrap();
-    peer.shutdown().await.unwrap();
-    receiver.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn multicast_bound_endpoint_refuses_to_originate_a_trap_from_the_group() {
-    use std::net::Ipv4Addr;
-
-    let group = Ipv4Addr::new(239, 1, 2, 3);
-    let socket = UdpSocket::bind((group, 0)).await.unwrap();
-    let endpoint = async_snmp::UdpEndpointBuilder::from_socket(socket, 1472, 1472)
-        .spawn()
-        .await
-        .unwrap();
-    let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let target = peer.local_addr().unwrap();
-    let client = Client::builder(target, Auth::v2c("public"))
-        .build_with(&endpoint)
-        .await
-        .unwrap();
-    let error = client
-        .send_trap(&oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1), 0, vec![])
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(&*error, async_snmp::Error::Network { target: actual, source }
-        if *actual == target && source.kind() == std::io::ErrorKind::AddrNotAvailable),
-        "{error}"
-    );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), peer.recv(&mut [0; 128]))
-            .await
-            .is_err()
-    );
-    endpoint.shutdown().await.unwrap();
 }

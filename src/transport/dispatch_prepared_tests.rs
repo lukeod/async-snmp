@@ -72,17 +72,7 @@ async fn message_with(pdu: crate::Pdu, config: crate::UsmConfig) -> ReceivedMess
         wire.len(),
     );
     let responder = Arc::new(crate::udp_responder::UdpResponder::new(socket));
-    ReceivedMessage::udp(
-        wire,
-        info,
-        responder,
-        crate::udp_responder::ReceivedDatagram {
-            len: info.received_len(),
-            source,
-            metadata: Default::default(),
-        },
-        super::super::ProcessingLimits::UDP,
-    )
+    ReceivedMessage::udp(wire, info, responder, super::super::ProcessingLimits::UDP)
 }
 fn context<'a>(
     engine: &'a Bytes,

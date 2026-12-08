@@ -249,10 +249,14 @@ Configure a standalone receiver with
 `NotificationRoleConfig` supplies filtering, admission and acknowledgement
 policy. Managed UDP listeners advertise 1,472 bytes by default and can send
 65,507. Set `UdpListenerSource::receive_capacity` to advertise a larger
-single-datagram capacity. A complete Trap can carry partial receive metadata.
-Wildcard unicast replies use the addressed local IP and receiving port where
-the OS supplies this information. Use one socket per routing domain or retain
-I/O ownership for application-defined routes.
+single-datagram capacity. Managed UDP reports the peer and the socket's bound
+address. Replies use the receiving socket and port. On a wildcard bind, the
+kernel chooses the source IP, which can differ from the IP the peer contacted.
+If peers require an exact source, configure one listener per local unicast IP.
+For a single wildcard socket that needs the destination or ingress interface of
+each datagram, keep ownership of I/O and use `CommandProcessor` or
+`NotificationProcessor`. If that socket also originates requests, the application
+must dispatch incoming messages between its manager and responder roles.
 
 ### Originate notifications
 
@@ -299,8 +303,7 @@ acceptance, including encoding and sending. These bounds survive dequeue. Tokens
 hold weak references; expiry frees service-owned request/key memory and permits
 even if the application retains a token. First polling `acknowledge()` commits a
 supervised attempt that continues under its deadline if its waiter is abandoned.
-It uses the original UDP destination/source route or exact TCP session, without
-replacement. `receiver.close()` stops admission. Admitted tokens remain usable
+It sends to the original peer through the receiving UDP socket or TCP session. `receiver.close()` stops admission. Admitted tokens remain usable
 until their deadlines while the runner stays active. Graceful shutdown drains
 admitted automatic response attempts. Shutdown, consumer drop and runner abort
 invalidate pending manual acknowledgements. Pending-slot saturation rejects
@@ -344,8 +347,8 @@ while observation records the physical input once. `Sent` records a completed lo
 socket write. Events contain metadata only.
 
 Complete-message counters include malformed UDP input and complete TCP frames before
-security processing. Socket-byte counters also include partial TCP I/O and UDP input
-rejected after ancillary-metadata validation. They exclude network headers, TCP
+security processing. Socket-byte counters also include partial TCP I/O.
+They exclude network headers, TCP
 retransmissions and kernel drops. Processing dispositions record individual stages,
 including candidate validation before an operation's final result. Full or dropped
 event consumers increase `dropped_events` while protocol work and counters continue.

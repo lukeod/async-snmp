@@ -19,11 +19,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking.** Configure command and notification listeners with
   `ListenerSource`. Managed UDP listeners advertise 1,472 bytes by default
   and can send 65,507. Adopt a UDP listener with explicit receive and send
-  capacities and provision its kernel queues before handoff. Receive metadata
-  distinguishes the observed destination and ingress interface. UDP listeners
-  reply from the receiving port and, for ordinary unicast, the addressed local
-  IP when available. Deferred Inform ACKs use the same socket or connected TCP
-  session. Standalone TCP listeners discard recognizable unmatched Responses
+  capacities and provision its kernel queues before handoff. UDP replies use
+  the receiving socket and port, including deferred Inform ACKs. On a wildcard
+  bind the kernel chooses the source IP. Bind one listener per local unicast
+  IP for peers that require replies from the address they contacted. Managed
+  UDP reports the bound address and peer. Applications that need per-datagram
+  destination or ingress interface information can retain socket ownership and
+  use the command or notification processor. TCP ACKs use the receiving session. Standalone TCP listeners discard recognizable unmatched Responses
   and Reports before they consume command or notification processing slots.
 - In v0.19.1, `AgentBuilder::bind(addr)` requested a 4 MiB kernel receive queue.
   Its replacement, `ListenerSource::udp(addr)`, uses the OS default, subject to

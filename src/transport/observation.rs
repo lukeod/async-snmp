@@ -81,10 +81,9 @@ pub enum ObservationEvent {
 ///
 /// Complete input includes malformed UDP and complete BER frames before security
 /// processing. Incomplete/oversized TCP frames contribute only socket bytes.
-/// Socket bytes count successful syscall/read results, including partial I/O and
-/// UDP input subsequently rejected for ancillary metadata. They exclude network
-/// headers, TCP retransmissions and kernel-dropped input. Dispositions never add
-/// message bytes. Atomic fields are sampled individually, not as one transaction.
+/// Socket bytes count successful reads and writes, including partial TCP I/O.
+/// They exclude network headers, TCP retransmissions and kernel-dropped input.
+/// Dispositions never add message bytes. Atomic fields are sampled individually.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ObservationStats {
     pub received_messages: u64,

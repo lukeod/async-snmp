@@ -396,7 +396,7 @@ use crate::message::SecurityLevel;
 use crate::oid::Oid;
 use crate::pdu::TrapV1Pdu;
 #[cfg(test)]
-use crate::udp_responder::{ReceivedDatagram, UdpResponder};
+use crate::udp_responder::UdpResponder;
 use crate::util::{PreparedAuthoritativeEngine, ValidatedAuthoritativeEngine};
 use crate::v3::{AuthoritativeEngine, DesSaltState, PrivProtocol, SaltCounter};
 use crate::varbind::VarBind;
@@ -2104,23 +2104,13 @@ impl NotificationReceiver {
 
 impl NotificationRole {
     #[cfg(test)]
-    fn test_message(
-        &self,
-        data: Bytes,
-        source: SocketAddr,
-        metadata: crate::udp_responder::ReceiveMetadata,
-    ) -> crate::transport::ReceivedMessage {
-        let received = ReceivedDatagram {
-            len: data.len(),
-            source,
-            metadata,
-        };
+    fn test_message(&self, data: Bytes, source: SocketAddr) -> crate::transport::ReceivedMessage {
         let responder = self.inner.udp_responder.clone().expect("UDP test fixture");
         let info = crate::ReceivedMessageInfo::udp(
             self.inner.endpoint_id,
             responder.test_socket(|socket| socket.local_addr().unwrap()),
             source,
-            received.metadata.destination,
+            None,
             tokio::time::Instant::now(),
             data.len(),
         );
@@ -2128,7 +2118,6 @@ impl NotificationRole {
             data,
             info,
             responder,
-            received,
             crate::transport::ProcessingLimits::UDP,
         )
     }
@@ -6109,7 +6098,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push_back(std::io::ErrorKind::BrokenPipe.into());
-            let message = role.test_message(wire.clone(), source, Default::default());
+            let message = role.test_message(wire.clone(), source);
             assert!(matches!(
                 role.process(message).await,
                 lifecycle::NotificationDisposition::Rejected
@@ -6276,7 +6265,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn wildcard_ipv4_inform_reply_uses_received_destination_as_source() {
+    async fn wildcard_ipv4_inform_reply_uses_receiving_port() {
         let mut receiver = NotificationReceiver::spawn("0.0.0.0:0").await.unwrap();
         let destination = SocketAddr::from(([127, 0, 0, 2], receiver.local_addr().port()));
         let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -6295,16 +6284,10 @@ mod tests {
         .await
         .expect("wildcard receiver did not acknowledge Inform")
         .unwrap();
-        assert_eq!(source.ip(), destination.ip());
+        assert_eq!(source.port(), destination.port());
 
         let received = receive_task.await.unwrap().unwrap();
-        assert_eq!(
-            received
-                .receive_info
-                .datagram_destination()
-                .map(|ip| ip.to_canonical()),
-            Some(destination.ip().to_canonical())
-        );
+        assert_eq!(received.receive_info.datagram_destination(), None);
         assert!(received.receive_info.local_addr().ip().is_unspecified());
         assert!(matches!(
             received.notification,
@@ -6482,11 +6465,10 @@ mod tests {
     }
 
     /// A dual-stack IPv6 wildcard socket receives this IPv4 datagram through
-    /// an IPv4-mapped address. The two loopback aliases make source selection
-    /// deterministic without requiring host network configuration.
+    /// an IPv4-mapped peer address.
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn wildcard_ipv6_dual_stack_inform_reply_preserves_mapped_destination() {
+    async fn dual_stack_inform_keeps_the_mapped_peer_and_receiving_port() {
         let mut receiver = NotificationReceiver::spawn("[::]:0").await.unwrap();
         let destination = SocketAddr::from(([127, 0, 0, 2], receiver.local_addr().port()));
         let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -6505,16 +6487,10 @@ mod tests {
         .await
         .expect("dual-stack wildcard receiver did not acknowledge Inform")
         .unwrap();
-        assert_eq!(source.ip(), destination.ip());
+        assert_eq!(source.port(), destination.port());
 
         let received = receive_task.await.unwrap().unwrap();
-        assert_eq!(
-            received
-                .receive_info
-                .datagram_destination()
-                .map(|ip| ip.to_canonical()),
-            Some(destination.ip().to_canonical())
-        );
+        assert_eq!(received.receive_info.datagram_destination(), None);
         assert!(received.receive_info.local_addr().ip().is_unspecified());
         assert!(matches!(
             received.notification,
@@ -6530,7 +6506,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn wildcard_ipv6_report_uses_received_destination_as_source() {
+    async fn wildcard_ipv6_discovery_report_uses_receiving_port() {
         let mut receiver = NotificationReceiver::builder()
             .listener(crate::ListenerSource::udp("[::]:0"))
             .engine_id(b"test-report-source".to_vec())
@@ -6557,7 +6533,7 @@ mod tests {
         .await
         .expect("wildcard receiver did not return discovery Report")
         .unwrap();
-        assert_eq!(source.ip(), destination.ip());
+        assert_eq!(source.port(), destination.port());
 
         receive_task.abort();
         let _ = receive_task.await;
@@ -6568,7 +6544,7 @@ mod tests {
         any(feature = "crypto-rustcrypto", feature = "crypto-fips")
     ))]
     #[tokio::test]
-    async fn wildcard_ipv4_v3_inform_reply_uses_received_destination_as_source() {
+    async fn wildcard_ipv4_v3_inform_reply_uses_receiving_port() {
         let mut receiver = NotificationReceiver::builder()
             .listener(crate::ListenerSource::udp("0.0.0.0:0"))
             .engine_id(b"wildcard-inform-engine".to_vec())
@@ -6607,16 +6583,10 @@ mod tests {
         .await
         .expect("wildcard receiver did not acknowledge v3 Inform")
         .unwrap();
-        assert_eq!(source.ip(), destination.ip());
+        assert_eq!(source.port(), destination.port());
 
         let received = receive_task.await.unwrap().unwrap();
-        assert_eq!(
-            received
-                .receive_info
-                .datagram_destination()
-                .map(|ip| ip.to_canonical()),
-            Some(destination.ip().to_canonical())
-        );
+        assert_eq!(received.receive_info.datagram_destination(), None);
         assert!(received.receive_info.local_addr().ip().is_unspecified());
         assert!(matches!(
             received.notification,

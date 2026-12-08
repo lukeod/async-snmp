@@ -301,11 +301,11 @@ impl ReceivedMessageInfo {
             TransportKind::Tcp => session_peer_matches(target, self.peer_addr),
         }
     }
-    /// Actual UDP destination, when supplied by platform receive metadata.
+    /// Actual UDP destination supplied by caller-owned I/O. Managed UDP returns `None`.
     pub const fn datagram_destination(self) -> Option<IpAddr> {
         self.datagram_destination
     }
-    /// Ingress interface index reported by the receiving UDP socket, when available.
+    /// Ingress interface supplied by caller-owned I/O. Managed UDP returns `None`.
     pub const fn ingress_interface(self) -> Option<std::num::NonZeroU32> {
         self.ingress_interface
     }
@@ -390,7 +390,7 @@ pub(crate) struct ReplyRoute {
 enum ReplyKind {
     Udp {
         responder: std::sync::Arc<crate::udp_responder::UdpResponder>,
-        received: crate::udp_responder::ReceivedDatagram,
+        peer: SocketAddr,
         endpoint_id: EndpointId,
         local_addr: SocketAddr,
     },
@@ -406,7 +406,7 @@ impl ReplyRoute {
 
     pub(crate) fn peer_addr(&self) -> SocketAddr {
         match &self.kind {
-            ReplyKind::Udp { received, .. } => received.source,
+            ReplyKind::Udp { peer, .. } => *peer,
             ReplyKind::Tcp(transport) => transport.peer_addr(),
         }
     }
@@ -428,11 +428,11 @@ impl ReplyRoute {
         match &self.kind {
             ReplyKind::Udp {
                 responder,
-                received,
+                peer,
                 endpoint_id,
                 local_addr,
             } => {
-                let send = responder.reply_to(&data, *local_addr, *received);
+                let send = responder.send_to(&data, *peer);
                 let result = tokio::select! { biased;
                     () = tokio::time::sleep_until(deadline) => Err(self.timeout_error(started)),
                     result = send => result,
@@ -443,7 +443,7 @@ impl ReplyRoute {
                         session_id: None,
                         transport: TransportKind::Udp,
                         local_addr: *local_addr,
-                        peer_addr: received.source,
+                        peer_addr: *peer,
                         sent_at: Instant::now(),
                         sent_len: data.len(),
                     });
@@ -524,11 +524,9 @@ impl ReceivedMessage {
         bytes: bytes::Bytes,
         info: ReceivedMessageInfo,
         responder: std::sync::Arc<crate::udp_responder::UdpResponder>,
-        received: crate::udp_responder::ReceivedDatagram,
         limits: ProcessingLimits,
     ) -> Self {
         debug_assert_eq!(info.received_len(), bytes.len());
-        debug_assert_eq!(info.peer_addr(), received.source);
         Self {
             bytes,
             info,
@@ -536,7 +534,7 @@ impl ReceivedMessage {
             reply: ReplyRoute {
                 kind: ReplyKind::Udp {
                     responder,
-                    received,
+                    peer: info.peer_addr(),
                     endpoint_id: info.endpoint_id(),
                     local_addr: info.local_addr(),
                 },
@@ -584,20 +582,12 @@ mod tests {
         let mut previous = None;
         for _ in 0..2 {
             peer.send_to(b"same bytes", local).await.unwrap();
-            let received = responder.recv(&mut buffer).await.unwrap();
-            let info = ReceivedMessageInfo::udp(
-                endpoint,
-                local,
-                received.source,
-                received.metadata.destination,
-                Instant::now(),
-                received.len,
-            );
+            let (len, source) = responder.recv(&mut buffer).await.unwrap();
+            let info = ReceivedMessageInfo::udp(endpoint, local, source, None, Instant::now(), len);
             let message = ReceivedMessage::udp(
-                bytes::Bytes::copy_from_slice(&buffer[..received.len]),
+                bytes::Bytes::copy_from_slice(&buffer[..len]),
                 info,
                 responder.clone(),
-                received,
                 ProcessingLimits::UDP,
             );
             assert_eq!(message.info, info);

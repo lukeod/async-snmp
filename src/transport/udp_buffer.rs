@@ -12,25 +12,12 @@ pub(super) fn prepare_owned(
     local: SocketAddr,
     receive_capacity: usize,
     send_capacity: usize,
-    usage: super::udp::UdpUse,
 ) -> Result<()> {
-    // sosend charges the outgoing control message against SO_SNDBUF.
-    // sbappendaddr also charges the sender sockaddr against SO_RCVBUF.
-    let (address_len, control_len) = if local.is_ipv4() {
-        (
-            size_of::<libc::sockaddr_in>(),
-            cmsg_space::<libc::in_addr>(),
-        )
+    // OpenBSD charges the sender sockaddr against the receive queue.
+    let address_len = if local.is_ipv4() {
+        size_of::<libc::sockaddr_in>()
     } else {
-        (
-            size_of::<libc::sockaddr_in6>(),
-            cmsg_space::<libc::in6_pktinfo>(),
-        )
-    };
-    let packet_info = if matches!(usage, super::udp::UdpUse::Listening) {
-        control_len
-    } else {
-        0
+        size_of::<libc::sockaddr_in6>()
     };
     // An owned full-size listener also accepts the larger native IPv6 UDP
     // payload (65,535 bytes minus the 8-byte UDP header).
@@ -64,7 +51,7 @@ pub(super) fn prepare_owned(
         }
         if effective < required {
             return Err(Error::Config(format!(
-                "UDP {direction} capacity {payload} on {local} requires a {direction} queue of at least {required} bytes including socket metadata (effective queue is {effective} bytes)"
+                "UDP {direction} capacity {payload} on {local} requires a {direction} queue of at least {required} bytes (effective queue is {effective} bytes)"
             ).into()).boxed());
         }
         Ok(())
@@ -72,7 +59,7 @@ pub(super) fn prepare_owned(
     ensure(
         "receive",
         receive_capacity,
-        receive_payload + address_len + packet_info,
+        receive_payload + address_len,
         Socket::recv_buffer_size,
         Socket::set_recv_buffer_size,
     )?;
@@ -80,7 +67,7 @@ pub(super) fn prepare_owned(
         ensure(
             "send",
             send_capacity,
-            send_capacity + packet_info,
+            send_capacity,
             Socket::send_buffer_size,
             Socket::set_send_buffer_size,
         )?;
@@ -88,30 +75,15 @@ pub(super) fn prepare_owned(
     Ok(())
 }
 
-#[allow(unsafe_code)]
-const fn cmsg_space<T>() -> usize {
-    // SAFETY: CMSG_SPACE only calculates an aligned length for a fixed-size
-    // native ancillary payload.
-    unsafe { libc::CMSG_SPACE(size_of::<T>() as _) as usize }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn owned_queues_cover_payload_address_and_control_bytes() {
-        for (bind, send_control, receive_overhead) in [
-            (
-                "0.0.0.0:0",
-                cmsg_space::<libc::in_addr>(),
-                std::mem::size_of::<libc::sockaddr_in>() + cmsg_space::<libc::in_addr>(),
-            ),
-            (
-                "[::]:0",
-                cmsg_space::<libc::in6_pktinfo>(),
-                std::mem::size_of::<libc::sockaddr_in6>() + cmsg_space::<libc::in6_pktinfo>(),
-            ),
+    async fn owned_queues_cover_one_datagram() {
+        for (bind, address_len) in [
+            ("0.0.0.0:0", size_of::<libc::sockaddr_in>()),
+            ("[::]:0", size_of::<libc::sockaddr_in6>()),
         ] {
             let (endpoint, _runner) = crate::UdpEndpoint::builder()
                 .bind(bind)
@@ -125,8 +97,8 @@ mod tests {
                 .into_parts();
             endpoint.test_responder().test_socket(|socket| {
                 let socket = SockRef::from(socket);
-                assert!(socket.recv_buffer_size().unwrap() >= 4096 + receive_overhead);
-                assert!(socket.send_buffer_size().unwrap() >= 2048 + send_control);
+                assert!(socket.recv_buffer_size().unwrap() >= 4096 + address_len);
+                assert!(socket.send_buffer_size().unwrap() >= 2048);
             });
         }
     }

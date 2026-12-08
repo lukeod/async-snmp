@@ -39,7 +39,7 @@ pub enum NotificationAcknowledgement {
     Pending(PendingInformAck),
 }
 
-/// An owned capability to acknowledge one accepted Inform on its original route.
+/// An owned capability to acknowledge one accepted Inform through its receiving UDP socket or TCP session.
 ///
 /// The service owns the request, keys and outstanding-work permit; this token
 /// retains only an identifier. Expiry/shutdown releases pending payloads even
@@ -768,8 +768,7 @@ mod tests {
             .into_parts();
         let role = receiver.processor();
         let data = inform(Arc::new(AtomicBool::new(false)));
-        let message =
-            role.test_message(data, "127.0.0.1:9999".parse().unwrap(), Default::default());
+        let message = role.test_message(data, "127.0.0.1:9999".parse().unwrap());
         let mut work = role.prepare(message).unwrap();
         assert!(work.admission.reserve(&role.inner.delivery));
         role.inner.pending.shutdown();

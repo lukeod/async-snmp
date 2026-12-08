@@ -179,7 +179,7 @@ impl NotificationRole {
         data: bytes::Bytes,
         source: std::net::SocketAddr,
     ) -> Result<Option<ReceivedNotification>> {
-        self.parse_and_respond(self.test_message(data, source, Default::default()))
+        self.parse_and_respond(self.test_message(data, source))
             .await
     }
 
@@ -189,17 +189,7 @@ impl NotificationRole {
         data: bytes::Bytes,
         source: std::net::SocketAddr,
     ) -> Result<Option<ReceivedNotification>> {
-        self.handle_v2c_at(data, source, Default::default()).await
-    }
-
-    #[cfg(test)]
-    pub(super) async fn handle_v2c_at(
-        &self,
-        data: bytes::Bytes,
-        source: std::net::SocketAddr,
-        metadata: crate::udp_responder::ReceiveMetadata,
-    ) -> Result<Option<ReceivedNotification>> {
-        self.parse_and_respond(self.test_message(data, source, metadata))
+        self.parse_and_respond(self.test_message(data, source))
             .await
     }
 
@@ -209,17 +199,7 @@ impl NotificationRole {
         data: bytes::Bytes,
         source: std::net::SocketAddr,
     ) -> Result<Option<ReceivedNotification>> {
-        self.handle_v3_at(data, source, Default::default()).await
-    }
-
-    #[cfg(test)]
-    pub(super) async fn handle_v3_at(
-        &self,
-        data: bytes::Bytes,
-        source: std::net::SocketAddr,
-        metadata: crate::udp_responder::ReceiveMetadata,
-    ) -> Result<Option<ReceivedNotification>> {
-        self.parse_and_respond(self.test_message(data, source, metadata))
+        self.parse_and_respond(self.test_message(data, source))
             .await
     }
 }

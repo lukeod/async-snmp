@@ -7,7 +7,7 @@ const BACKOFF_MAX: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum UdpRecvErrorClass {
-    /// The socket received one unusable datagram or ancillary record.
+    /// The socket received one unusable datagram.
     DatagramLocal,
     /// The socket may recover and the receive operation can be retried.
     Transient,
