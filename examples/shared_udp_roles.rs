@@ -22,13 +22,11 @@ async fn main() -> async_snmp::Result<()> {
     let bound = device.bound_addresses()[0];
     let socket = device.udp_endpoint(bound.endpoint_id).unwrap();
     let destination = collector.bound_addresses()[0].local_addr;
-    let sender = NotificationSender::builder(device.local_engine())
-        .sink(
-            NotificationSinkId::new("collector").unwrap(),
-            socket.handle(destination)?,
-            NotificationCredentials::v2c("public"),
-        )
-        .build()?;
+    let sender = NotificationSender::builder(device.local_engine()).build(
+        NotificationSinkId::new("collector").unwrap(),
+        socket.handle(destination)?,
+        NotificationCredentials::v2c("public"),
+    )?;
     let poller = Client::builder(bound.local_addr, Auth::v2c("public"))
         .connect()
         .await?;
@@ -39,7 +37,10 @@ async fn main() -> async_snmp::Result<()> {
         sender.send_inform(NotificationRequest::new(cold_start, 0, vec![]))
     );
     println!("Engine ID: {:?}", poll?.varbinds);
-    assert!(delivery.all_succeeded(), "{delivery:?}");
+    assert!(
+        matches!(delivery.status, async_snmp::SinkStatus::Succeeded),
+        "{delivery:?}"
+    );
     let event = collector.recv().await.unwrap();
     assert_eq!(event.receive_info.peer_addr(), bound.local_addr);
     device.shutdown().await?;

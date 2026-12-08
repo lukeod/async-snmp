@@ -171,9 +171,9 @@ mod set_handler;
 pub mod vacm;
 
 pub use notification::{
-    NotificationCredentials, NotificationOutcome, NotificationRequest, NotificationSendStream,
-    NotificationSender, NotificationSenderBuilder, NotificationSinkId, NotificationSinkIdError,
-    NotificationSinkSummary, NotificationUsm, SinkOutcome, SinkSkipReason, SinkStatus,
+    NotificationCredentials, NotificationRequest, NotificationSender, NotificationSenderBuilder,
+    NotificationSinkId, NotificationSinkIdError, NotificationSinkSummary, NotificationUsm,
+    SinkOutcome, SinkSkipReason, SinkStatus,
 };
 pub use vacm::{
     DuplicateVacmAccessEntry, VacmAccessIndex, VacmBuilder, VacmConfig, VacmSecurityModel, View,
@@ -1762,7 +1762,7 @@ impl Agent {
     }
 
     /// Prepare an originator sharing the agent's engine, VACM notify views, and
-    /// cancellation token. Add peers after their I/O has been prepared.
+    /// cancellation token. Supply a prepared peer when building the sender.
     pub fn notification_sender(&self) -> NotificationSenderBuilder {
         let builder = NotificationSender::builder(self.local_engine())
             .cancellation_token(self.cancellation_token());

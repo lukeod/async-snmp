@@ -26,14 +26,11 @@ async fn main() -> async_snmp::Result<()> {
         .spawn()
         .await?;
     let mut notifications = collector.take_notifications().unwrap();
-    let originator = device
-        .notification_sender()
-        .sink(
-            NotificationSinkId::new("collector").unwrap(),
-            device.tcp_sessions()[0].clone(),
-            async_snmp::NotificationCredentials::v2c("public"),
-        )
-        .build()?;
+    let originator = device.notification_sender().build(
+        NotificationSinkId::new("collector").unwrap(),
+        device.tcp_sessions()[0].clone(),
+        async_snmp::NotificationCredentials::v2c("public"),
+    )?;
     let outcome = originator
         .send_inform(NotificationRequest::new(
             oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1),
@@ -41,7 +38,10 @@ async fn main() -> async_snmp::Result<()> {
             vec![],
         ))
         .await;
-    assert!(outcome.all_succeeded(), "{outcome:?}");
+    assert!(
+        matches!(outcome.status, async_snmp::SinkStatus::Succeeded),
+        "{outcome:?}"
+    );
     let event = notifications.recv().await.unwrap();
     let session = collector
         .tcp_sessions()

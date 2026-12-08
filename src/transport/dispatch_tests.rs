@@ -801,7 +801,7 @@ async fn localized_inform_discovery_allows_colliding_commands() {
         .unwrap();
     let originator = source
         .notification_sender()
-        .sink(
+        .build(
             "receiver".try_into().unwrap(),
             endpoint(&source)
                 .handle(peer.local_addr().unwrap())
@@ -811,7 +811,6 @@ async fn localized_inform_discovery_allows_colliding_commands() {
                 Some(crate::NotificationUsm::localized("auth", keys)),
             ),
         )
-        .build()
         .unwrap();
     let pending = tokio::spawn(async move {
         originator
@@ -864,7 +863,10 @@ async fn localized_inform_discovery_allows_colliding_commands() {
         (request, _) = receive(&peer).await;
     }
     let outcome = pending.await.unwrap();
-    assert!(outcome.all_succeeded(), "{outcome:?}");
+    assert!(
+        matches!(outcome.status, async_snmp::SinkStatus::Succeeded),
+        "{outcome:?}"
+    );
     source.shutdown().await.unwrap();
     sink.shutdown().await.unwrap();
 }

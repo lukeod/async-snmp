@@ -155,7 +155,7 @@ Use `notification_context_name` to select a local name for Traps and implicit
 Informs. DES and 3DES privacy still require durable sender salt state.
 SNMPv2c clients use `send_inform` without an explicit wire scope.
 Pass `NotificationRequest::new(oid, uptime, varbinds)` to a
-`NotificationSender` for fanout. The sender uses its local engine and the default
+`NotificationSender` for one destination. The sender uses its local engine and the default
 context unless the request selects a name with `with_context_name`. The
 selected name applies to notify VACM and the SNMPv3 scoped PDU.
 
@@ -257,9 +257,10 @@ I/O ownership for application-defined routes.
 ### Originate notifications
 
 Start the command agent independently of sink setup. Build a
-`NotificationSender` from an engine, one or more already-prepared UDP peers
-or TCP sessions, and `NotificationCredentials` for each sink. The application
-owns those transports and supervises their readers. A sender created by
+`NotificationSender` from an engine, a prepared UDP peer or TCP session, and
+`NotificationCredentials`. The application owns the transport and supervises
+its reader. For multiple destinations, build one sender per destination and
+schedule their send futures together. A sender created by
 `agent.notification_sender()` shares the agent's engine, notify views and
 shutdown token. Use `NotificationSender::builder(engine)` for an independent
 lifetime. SNMPv3 Traps use the sender's persisted engine and Informs discover

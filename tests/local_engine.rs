@@ -229,14 +229,13 @@ async fn closed_tcp_sink_unregisters_capacity_even_after_inform_exchange() {
         .unwrap();
     let sender = agent
         .notification_sender()
-        .sink(
+        .inform_retry(Retry::none())
+        .inform_timeout(WAIT)
+        .build(
             NotificationSinkId::new("tcp").unwrap(),
             session.transport(),
             async_snmp::NotificationCredentials::v2c("public"),
         )
-        .inform_retry(Retry::none())
-        .inform_timeout(WAIT)
-        .build()
         .unwrap();
     let control = agent.control();
     let inform = sender
@@ -246,7 +245,10 @@ async fn closed_tcp_sink_unregisters_capacity_even_after_inform_exchange() {
             vec![],
         ))
         .await;
-    assert!(inform.all_succeeded(), "{inform:?}");
+    assert!(
+        matches!(inform.status, async_snmp::SinkStatus::Succeeded),
+        "{inform:?}"
+    );
     assert_eq!(engine.receive_capacity().unwrap().as_usize(), 8192);
 
     session.control().shutdown().await;

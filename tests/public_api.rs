@@ -15,9 +15,9 @@ use async_snmp::{
 };
 #[cfg(feature = "agent")]
 use async_snmp::{
-    BoxFuture, GetNextResult, GetResult, NotificationSendStream, NotificationSinkId,
-    NotificationSinkIdError, NotificationSinkSummary, SetFailure, SetHandler, SetRequest,
-    SetResult, SetValidationError, oid,
+    BoxFuture, GetNextResult, GetResult, NotificationSinkId, NotificationSinkIdError,
+    NotificationSinkSummary, SetFailure, SetHandler, SetRequest, SetResult, SetValidationError,
+    oid,
 };
 use bytes::Bytes;
 
@@ -726,5 +726,4 @@ fn notification_sink_identity_types_are_public() {
     assert_eq!(ordered.keys().next(), Some(&non_utf8));
 
     let _: Option<NotificationSinkSummary> = None;
-    let _: Option<NotificationSendStream<'static>> = None;
 }

@@ -665,11 +665,10 @@ pub mod mib_support;
 pub use agent::{
     Agent, AgentBuilder, AgentControl, AgentRunner, AgentShutdownPolicy, AgentStatus, BuiltinMib,
     CommandControl, CommandProcessor, CommandProcessorBuilder, CommandResponse,
-    DuplicateVacmAccessEntry, NotificationCredentials, NotificationOutcome, NotificationRequest,
-    NotificationSendStream, NotificationSender, NotificationSenderBuilder, NotificationSinkId,
-    NotificationSinkIdError, NotificationSinkSummary, NotificationUsm, PreparedAgent, RunningAgent,
-    SharedPort, SinkOutcome, SinkSkipReason, SinkStatus, VacmAccessIndex, VacmBuilder, VacmConfig,
-    VacmSecurityModel, View,
+    DuplicateVacmAccessEntry, NotificationCredentials, NotificationRequest, NotificationSender,
+    NotificationSenderBuilder, NotificationSinkId, NotificationSinkIdError,
+    NotificationSinkSummary, NotificationUsm, PreparedAgent, RunningAgent, SharedPort, SinkOutcome,
+    SinkSkipReason, SinkStatus, VacmAccessIndex, VacmBuilder, VacmConfig, VacmSecurityModel, View,
 };
 pub use client::{
     AttemptSnapshot, AttemptTotals, AttemptTracker, Auth, BulkResponse, Client, ClientBuilder,

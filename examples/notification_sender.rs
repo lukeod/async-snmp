@@ -62,32 +62,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .spawn()
         .await?;
 
-    let sender = agent
-        .notification_sender()
-        .sink(
-            NotificationSinkId::new("local-receiver")?,
-            agent
-                .udp_endpoint(agent.bound_addresses()[0].endpoint_id)
-                .unwrap()
-                .handle(destination)?,
-            NotificationCredentials::v3(
-                Some(NotificationUsm::localized("v3user", trap_keys)),
-                Some(NotificationUsm::localized("v3user", inform_keys)),
-            ),
-        )
-        .build()?;
+    let sender = agent.notification_sender().build(
+        NotificationSinkId::new("local-receiver")?,
+        agent
+            .udp_endpoint(agent.bound_addresses()[0].endpoint_id)
+            .unwrap()
+            .handle(destination)?,
+        NotificationCredentials::v3(
+            Some(NotificationUsm::localized("v3user", trap_keys)),
+            Some(NotificationUsm::localized("v3user", inform_keys)),
+        ),
+    )?;
     let outcome = sender
         .send_trap(NotificationRequest::new(oids::cold_start(), 100, vec![]))
         .await;
-    for sink in outcome.into_sinks() {
-        check_delivery("agent coldStart trap", sink)?;
-    }
+    check_delivery("agent coldStart trap", outcome)?;
     let warm_start = NotificationRequest::new(oids::warm_start(), 200, vec![]);
-    let mut completions = sender.send_inform_stream(warm_start);
-    while let Some(sink) = completions.next().await {
-        check_delivery("agent warmStart Inform", sink)?;
-    }
-    drop(completions);
+    check_delivery(
+        "agent warmStart Inform",
+        sender.send_inform(warm_start).await,
+    )?;
 
     // Standalone clients send directly to one destination. The example models
     // the same interface going down and coming back up.

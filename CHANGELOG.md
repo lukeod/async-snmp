@@ -27,8 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   returns separate `Trap` and `Inform` outcomes. An accepted Inform owns a
   response capability which can be consumed after persistence.
 - **Breaking.** Prepare notification senders independently of command
-  listeners. `NotificationSenderBuilder::sink` takes an already prepared
-  peer and credentials. Use `AgentBuilder::shared_port` for locally initiated
+  listeners. Call `NotificationSenderBuilder::build(id, peer, credentials)`
+  with one prepared peer. Each send returns a `SinkOutcome`. Applications
+  schedule delivery to multiple destinations. Use `AgentBuilder::shared_port` for locally initiated
   exchanges or notifications on command listeners. Standalone receivers
   enable local exchanges with `NotificationReceiverBuilder::shared_port`.
   [Migration guide](docs/migrations/0.20.md)

@@ -543,19 +543,21 @@ async fn shared_sender_originates_an_inform_from_the_selected_listener() {
         .unwrap();
     let sender = service
         .notification_sender()
-        .sink(
+        .inform_retry(Retry::none())
+        .inform_timeout(Duration::from_secs(2))
+        .build(
             crate::NotificationSinkId::new("selected").unwrap(),
             handle,
             crate::NotificationCredentials::v2c("public"),
         )
-        .inform_retry(Retry::none())
-        .inform_timeout(Duration::from_secs(2))
-        .build()
         .unwrap();
     let outcome = sender
         .send_inform(NotificationRequest::new(trap(), 1, vec![]))
         .await;
-    assert!(outcome.all_succeeded(), "{outcome:?}");
+    assert!(
+        matches!(outcome.status, async_snmp::SinkStatus::Succeeded),
+        "{outcome:?}"
+    );
     let event = receiver.recv().await.unwrap();
     assert_eq!(event.receive_info.peer_addr(), selected.local_addr);
     service.shutdown().await.unwrap();

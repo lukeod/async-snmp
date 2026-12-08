@@ -85,7 +85,9 @@ async fn shared_udp_observes_commands_sink_sends_and_inform_acknowledgements_onc
 
     let sender = agent
         .notification_sender()
-        .sink(
+        .inform_retry(Retry::none())
+        .inform_timeout(WAIT)
+        .build(
             NotificationSinkId::new("remote").unwrap(),
             agent
                 .udp_endpoint(agent.bound_addresses()[0].endpoint_id)
@@ -94,9 +96,6 @@ async fn shared_udp_observes_commands_sink_sends_and_inform_acknowledgements_onc
                 .unwrap(),
             async_snmp::NotificationCredentials::v2c("public"),
         )
-        .inform_retry(Retry::none())
-        .inform_timeout(WAIT)
-        .build()
         .unwrap();
     let bound = agent.bound_addresses()[0];
     let mut notifications = agent.take_notifications().unwrap();
@@ -118,8 +117,8 @@ async fn shared_udp_observes_commands_sink_sends_and_inform_acknowledgements_onc
     );
     get.unwrap();
     incoming.unwrap();
-    assert!(inform.all_succeeded());
-    assert!(sent.all_succeeded());
+    assert!(matches!(inform.status, async_snmp::SinkStatus::Succeeded));
+    assert!(matches!(sent.status, async_snmp::SinkStatus::Succeeded));
     let notification = tokio::time::timeout(WAIT, notifications.recv())
         .await
         .unwrap()

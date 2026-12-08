@@ -1561,7 +1561,9 @@ async fn managed_inform_binds_final_keys_to_one_short_authority_on_a_shared_list
 
     let sender = agent
         .notification_sender()
-        .sink(
+        .inform_timeout(LOOPBACK_TIMEOUT)
+        .inform_retry(Retry::none())
+        .build(
             NotificationSinkId::new("short-id").unwrap(),
             agent
                 .udp_endpoint(agent.bound_addresses()[0].endpoint_id)
@@ -1574,9 +1576,6 @@ async fn managed_inform_binds_final_keys_to_one_short_authority_on_a_shared_list
                 RemoteEngineIdPolicy::AllowShort,
             ),
         )
-        .inform_timeout(LOOPBACK_TIMEOUT)
-        .inform_retry(Retry::none())
-        .build()
         .unwrap();
     let listener = &agent.bound_addresses()[0];
     let udp_peer = agent
@@ -1587,12 +1586,11 @@ async fn managed_inform_binds_final_keys_to_one_short_authority_on_a_shared_list
     assert!(
         agent
             .notification_sender()
-            .sink(
+            .build(
                 NotificationSinkId::new("strict").unwrap(),
                 udp_peer,
                 NotificationCredentials::v3(None, Some(inform_user))
             )
-            .build()
             .is_err()
     );
 
@@ -1603,7 +1601,10 @@ async fn managed_inform_binds_final_keys_to_one_short_authority_on_a_shared_list
             vec![],
         ))
         .await;
-    assert!(outcome.all_succeeded(), "{outcome:?}");
+    assert!(
+        matches!(outcome.status, async_snmp::SinkStatus::Succeeded),
+        "{outcome:?}"
+    );
     let requests = receiver.log().snapshot();
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[1].usm.engine_id(), authority.as_bytes());
