@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   discovery, validation, retries and cancellation. Build a client on a
   prepared peer with `ClientBuilder::with_peer`. Built-in UDP polling uses
   peer-only reception and preserves scoped IPv6 target addresses.
+  Caller-owned TCP sessions accept a final response received before EOF.
+  IPv6 peer matching preserves meaningful zones and ignores flow information.
 - **Breaking.** Configure command and notification listeners with
   `ListenerSource`. Managed UDP listeners advertise 1,472 bytes by default
   and can send 65,507. Adopt a UDP listener with explicit receive and send
@@ -21,7 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   distinguishes the observed destination and ingress interface. UDP listeners
   reply from the receiving port and, for ordinary unicast, the addressed local
   IP when available. Deferred Inform ACKs use the same socket or connected TCP
-  session.
+  session. Standalone TCP listeners discard recognizable unmatched Responses
+  and Reports before they consume command or notification processing slots.
 - Agent startup uses one deadline after configuration validation.
   `Error::AgentConstructionTimeout { elapsed }` reports the total time spent
   preparing listeners and local state.

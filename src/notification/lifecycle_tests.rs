@@ -336,6 +336,52 @@ async fn running_shutdown_releases_udp_port_with_queued_inform() {
 }
 
 #[tokio::test]
+async fn notification_only_tcp_discards_responses_while_an_inform_is_in_progress() {
+    use crate::message::CommunityMessage;
+    use tokio::io::AsyncWriteExt;
+
+    let (observer, mut events) = TransportObserver::channel(16).unwrap();
+    let mut receiver = NotificationReceiver::builder()
+        .listener(crate::ListenerSource::Tcp(
+            crate::TcpListenerSource::bind("127.0.0.1:0").observer(observer),
+        ))
+        .role(crate::NotificationRoleConfig::new().max_processing(1))
+        .spawn()
+        .await
+        .unwrap();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *receiver.inner.response_send_gate.lock().unwrap() = Some(gate.clone());
+    let mut sender = tokio::net::TcpStream::connect(receiver.local_addr())
+        .await
+        .unwrap();
+    sender
+        .write_all(&build_v2c_inform(b"public"))
+        .await
+        .unwrap();
+    processing_started(&receiver).await;
+    let response = crate::Pdu::response(42, 0, 0, vec![]);
+    for message in [
+        CommunityMessage::v1("public", response.clone()),
+        CommunityMessage::v2c("public", response),
+    ] {
+        sender
+            .write_all(&message.unwrap().encode().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            next_disposition(&mut events).await,
+            MessageDisposition::Unmatched
+        );
+    }
+    gate.add_permits(1);
+    assert!(matches!(
+        receiver.recv().await.unwrap().inform_ack,
+        crate::NotificationAcknowledgement::Completed(InformAckOutcome::Sent)
+    ));
+    receiver.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn protocol_work_limit_drops_without_blocking_reader() {
     let mut receiver = NotificationReceiver::builder()
         .listener(crate::ListenerSource::udp("127.0.0.1:0"))

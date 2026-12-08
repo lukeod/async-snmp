@@ -1,4 +1,7 @@
 //! Complete-message I/O with real client registration, discovery and response validation.
+#[path = "custom_transport/session.rs"]
+mod session;
+
 #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
 #[path = "common/v3.rs"]
 #[allow(dead_code)]
@@ -39,6 +42,7 @@ impl MessageIo for ChannelIo {
             .expect("test wire stays open"))
     }
 }
+
 #[tokio::test]
 async fn v1_trap_does_not_infer_an_originator_from_the_adapter_bind() {
     for bind in ["239.1.2.3:162", "127.255.255.255:162"] {

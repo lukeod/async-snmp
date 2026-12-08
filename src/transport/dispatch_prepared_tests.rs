@@ -137,6 +137,7 @@ async fn classifier_selects_a_clock_only_for_remote_authority() {
         let envelope = CorrelationEnvelope::parse(&message.bytes);
         let mut client_context = true;
         let class = roles
+            .security_context
             .classify(
                 message,
                 Some(&registration),
@@ -217,6 +218,7 @@ async fn prepared_application_reuses_crypto_with_policy_and_budget_fallbacks() {
             let envelope = CorrelationEnvelope::parse(&message.bytes);
             assert_eq!(
                 roles
+                    .security_context
                     .classify(&mut message, None, envelope, &mut false, &mut buffers)
                     .unwrap(),
                 Some(PduType::GetRequest)
@@ -271,6 +273,7 @@ async fn udp_command_admission_accounts_for_optional_plaintext() {
             .into();
         let envelope = CorrelationEnvelope::parse(&message.bytes);
         roles
+            .security_context
             .classify(&mut message, None, envelope, &mut false, &mut classifier)
             .unwrap();
         assert!(message.prepared.as_ref().unwrap().plaintext_len() > 0);
@@ -330,6 +333,7 @@ async fn prepared_evidence_does_not_cross_credentials_or_replaced_input() {
         let (result, counts) = measure(|| {
             let envelope = CorrelationEnvelope::parse(&message.bytes);
             roles
+                .security_context
                 .classify(&mut message, None, envelope, &mut false, &mut buffers)
                 .unwrap();
             if replace_input {
@@ -409,6 +413,7 @@ async fn only_the_receiving_role_warns_about_v3_header_anomalies() {
                 .into();
             assert_eq!(
                 roles
+                    .security_context
                     .classify(&mut message, None, envelope, &mut false, &mut buffers)
                     .unwrap(),
                 Some(PduType::GetRequest)
@@ -501,6 +506,7 @@ async fn strict_application_rejects_cached_compatible_suffix_before_security_pub
     let (result, counts) = measure(|| {
         let envelope = CorrelationEnvelope::parse(&message.bytes);
         roles
+            .security_context
             .classify(&mut message, None, envelope, &mut false, &mut buffers)
             .unwrap();
         process_prepared_v3_inbound(
@@ -549,7 +555,13 @@ async fn credential_selection_survives_success_and_failed_auth_classification() 
         let stats = UsmStats::default();
         let (result, counts) = measure(|| {
             let envelope = CorrelationEnvelope::parse(&message.bytes);
-            let classified = roles.classify(&mut message, None, envelope, &mut false, &mut buffers);
+            let classified = roles.security_context.classify(
+                &mut message,
+                None,
+                envelope,
+                &mut false,
+                &mut buffers,
+            );
             assert_eq!(classified.is_ok(), initially_valid);
             let next_password = if initially_valid {
                 b"different-authentication".as_slice()
@@ -613,6 +625,7 @@ async fn malformed_v3_selection_survives_without_decoded_headers_or_crypto() {
     let envelope = CorrelationEnvelope::parse(&message.bytes);
     assert!(
         roles
+            .security_context
             .classify(&mut message, None, envelope, &mut false, &mut buffers)
             .is_err()
     );
@@ -689,6 +702,7 @@ async fn replacement_preserves_colliding_application_pdus_and_rejects_old_client
             let envelope = CorrelationEnvelope::parse(&message.bytes);
             assert_eq!(
                 roles
+                    .security_context
                     .classify(
                         &mut message,
                         Some(&registration),
@@ -712,7 +726,7 @@ async fn replacement_preserves_colliding_application_pdus_and_rejects_old_client
             .unwrap()
             .into();
         let envelope = CorrelationEnvelope::parse(&message.bytes);
-        let class = roles.classify(
+        let class = roles.security_context.classify(
             &mut message,
             Some(&registration),
             envelope,

@@ -1257,7 +1257,14 @@ async fn command_only_tcp_discards_unmatched_response_while_get_is_in_progress()
     let entered = Arc::new(AtomicUsize::new(0));
     let prefix = oid!(1, 3, 6, 1, 4, 1, 99999);
     let (observer, mut events) = TransportObserver::channel(16).unwrap();
-    let service = Agent::builder()
+    const ENGINE: &[u8] = b"standalone-commands";
+    let builder = Agent::builder().authoritative_engine(engine(ENGINE));
+    #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
+    let builder = builder.usm_user(crate::UsmUserEntry::localized(
+        "priv",
+        security("priv").provision_localized_keys(ENGINE).unwrap(),
+    ));
+    let service = builder
         .community("public")
         .allow_all_access()
         .max_concurrent_requests(1)
@@ -1279,21 +1286,45 @@ async fn command_only_tcp_discards_unmatched_response_while_get_is_in_progress()
         .await
         .unwrap();
     until(|| entered.load(Ordering::SeqCst) == 1).await;
-    stream
-        .write_all(&community(crate::Pdu::response(42, 0, 0, vec![])))
-        .await
-        .unwrap();
-
-    until(|| events.stats().dispositions >= 2).await;
-    assert!(
-        std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
-            event,
-            ObservationEvent::Disposition {
+    let replies = [
+        community(crate::Pdu::response(42, 0, 0, vec![])),
+        crate::v3::encode::encode_v3_report(
+            43,
+            Some(42),
+            crate::MessageSize::from_i32(65507).unwrap(),
+            crate::v3::UsmSecurityParams::new(ENGINE, 1, 0, "").unwrap(),
+            crate::v3::report_oids::unknown_engine_ids(),
+            1,
+            None,
+            stream.peer_addr().unwrap(),
+        )
+        .unwrap(),
+        #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
+        secured(
+            crate::Pdu::response(42, 0, 0, vec![]),
+            44,
+            ENGINE,
+            &security("priv"),
+            false,
+        ),
+    ];
+    for reply in &replies {
+        stream.write_all(reply).await.unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut unmatched = 0;
+        while unmatched < replies.len() {
+            if let ObservationEvent::Disposition {
                 disposition: MessageDisposition::Unmatched,
                 ..
+            } = events.recv().await.unwrap()
+            {
+                unmatched += 1;
             }
-        ))
-    );
+        }
+    })
+    .await
+    .unwrap();
     gate.add_permits(1);
     let response = crate::message::CommunityMessage::decode(
         read(&mut stream).await,

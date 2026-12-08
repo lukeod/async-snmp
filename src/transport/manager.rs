@@ -3,7 +3,7 @@
 use super::udp_core::{UdpCore, UdpRegistration};
 use super::{
     Candidate, CorrelationEnvelope, EndpointId, ProcessingLimits, ReceivedMessageInfo,
-    ReceivedPacket, RequestRegistration, RequestTransport, SessionId,
+    ReceivedPacket, RequestRegistration, RequestTransport, SessionId, session_peer_matches,
 };
 use crate::{Error, Result};
 use bytes::Bytes;
@@ -104,6 +104,7 @@ impl<I: MessageIo> MessageManager<I> {
     }
 
     /// Prepare a connected reliable endpoint. Every received frame must come from this peer.
+    /// IPv6 peer comparison ignores flow information and preserves meaningful scope IDs.
     pub fn session(
         io: I,
         local: SocketAddr,
@@ -156,7 +157,11 @@ impl<I: MessageIo> MessageManager<I> {
 
     /// Prepare a target before starting the reader.
     pub fn peer(&self, target: SocketAddr) -> Result<MessagePeer<I>> {
-        if self.inner.session.is_some_and(|(_, peer)| peer != target) {
+        if self
+            .inner
+            .session
+            .is_some_and(|(_, peer)| !session_peer_matches(peer, target))
+        {
             return Err(Error::Config("target differs from the connected session".into()).boxed());
         }
         Ok(MessagePeer {
@@ -199,7 +204,7 @@ impl<I: MessageIo> MessageDriver<I> {
 
             let now = Instant::now();
             let info = match inner.session {
-                Some((id, expected)) if expected == peer => {
+                Some((id, expected)) if session_peer_matches(expected, peer) => {
                     ReceivedMessageInfo::tcp(inner.endpoint, id, inner.local, peer, now, data.len())
                 }
                 Some(_) => {
@@ -319,7 +324,9 @@ impl<I: MessageIo> RequestTransport for MessagePeer<I> {
             target: self.target,
             strict: self.strict,
         }
-        .send_registered(registration, self.send(data))
+        .send_registered(registration, async {
+            self.io()?.send(self.target, data).await
+        })
         .await?;
         self.inner
             .core
@@ -383,11 +390,13 @@ impl Exchange<'_> {
         }
         tokio::select! {
             biased;
+            () = tokio::time::sleep_until(deadline) => return Err(slot.timeout_error(self.target)),
+            // The reader may have parked the final response and seen EOF while
+            // a completed write was waiting for the request task to resume.
+            result = send => result?,
             () = self.closed.cancelled() => {
                 return Err(Error::Closed { target: self.target }.boxed());
             }
-            () = tokio::time::sleep_until(deadline) => return Err(slot.timeout_error(self.target)),
-            result = send => result?,
         }
         Ok(slot)
     }

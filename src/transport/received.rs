@@ -190,6 +190,10 @@ pub(crate) fn peer_address_identity(mut addr: SocketAddr) -> SocketAddr {
     addr
 }
 
+pub(super) fn session_peer_matches(expected: SocketAddr, actual: SocketAddr) -> bool {
+    peer_address_identity(expected) == peer_address_identity(actual)
+}
+
 /// Compare UDP peers and key shared state across native and mapped IPv4
 /// representations. Preserve the port and meaningful IPv6 zones.
 pub(crate) fn shared_peer_key(peer: SocketAddr) -> SocketAddr {
@@ -294,7 +298,7 @@ impl ReceivedMessageInfo {
     pub(crate) fn peer_matches(self, target: SocketAddr) -> bool {
         match self.transport {
             TransportKind::Udp => shared_peer_key(self.peer_addr) == shared_peer_key(target),
-            TransportKind::Tcp => self.peer_addr == target,
+            TransportKind::Tcp => session_peer_matches(target, self.peer_addr),
         }
     }
     /// Actual UDP destination, when supplied by platform receive metadata.

@@ -1415,7 +1415,7 @@ impl AgentBuilder {
                         .map_or(64, |(processor, _)| processor.processing_limit()),
                 ))
             } else {
-                ListenerDispatch::commands(ingress)
+                ListenerDispatch::commands(ingress, inner.security_context.clone())
             };
             let roles = Arc::new(dispatch);
             for listener in &mut listeners {

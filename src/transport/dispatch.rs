@@ -27,11 +27,15 @@ use std::{
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-/// Selection made once while preparing an endpoint. A single application receives
-/// complete messages directly. Co-located applications and exchanges need classification.
+/// Roles selected during endpoint preparation. Standalone TCP listeners discard
+/// recognizable replies before admitting messages to their application. Mixed
+/// listeners also classify messages to select an application or exchange.
 pub(crate) enum ListenerDispatch {
     #[cfg(feature = "agent")]
-    Commands(ApplicationIngress),
+    Commands {
+        ingress: ApplicationIngress,
+        security_context: UsmSecurityContext,
+    },
     Notifications {
         role: crate::notification::NotificationRole,
         processing: Arc<Semaphore>,
@@ -42,8 +46,14 @@ pub(crate) enum ListenerDispatch {
 
 impl ListenerDispatch {
     #[cfg(feature = "agent")]
-    pub(crate) fn commands(ingress: ApplicationIngress) -> Self {
-        Self::Commands(ingress)
+    pub(crate) fn commands(
+        ingress: ApplicationIngress,
+        security_context: UsmSecurityContext,
+    ) -> Self {
+        Self::Commands {
+            ingress,
+            security_context,
+        }
     }
 
     pub(crate) fn notifications(role: crate::notification::NotificationRole) -> Self {
@@ -77,12 +87,12 @@ impl ListenerDispatch {
     ) {
         match self {
             #[cfg(feature = "agent")]
-            Self::Commands(commands) => {
+            Self::Commands { ingress, .. } => {
                 if is_community_response(&message) {
                     core.note_discarded();
                     message.observe(MessageDisposition::Unmatched);
                 } else {
-                    commands.deliver_udp(message);
+                    ingress.deliver_udp(message);
                 }
             }
             Self::Notifications {
@@ -121,30 +131,40 @@ impl ListenerDispatch {
 
     pub(crate) async fn dispatch_tcp(
         &self,
-        message: ReceivedMessage,
-        buffers: super::framing::BufferPermits,
+        mut message: ReceivedMessage,
+        mut buffers: super::framing::BufferPermits,
         core: Arc<UdpCore>,
         settings: &TcpSessionSettings,
         tasks: &mut JoinSet<()>,
     ) -> Result<()> {
-        let app = match self {
+        let (app, security_context) = match self {
             #[cfg(feature = "agent")]
-            Self::Commands(ingress) => {
-                if is_community_response(&message) {
-                    message.observe(MessageDisposition::Unmatched);
-                    return Ok(());
-                }
-                TcpApplication::Commands(ingress)
-            }
+            Self::Commands {
+                ingress,
+                security_context,
+            } => (TcpApplication::Commands(ingress), security_context),
             Self::Notifications {
                 role, processing, ..
-            } => TcpApplication::Notifications(role, processing),
+            } => (
+                TcpApplication::Notifications(role, processing),
+                role.security_context(),
+            ),
             Self::Mixed(roles) => {
                 return roles
                     .dispatch_tcp(message, buffers, core, settings, tasks)
                     .await;
             }
         };
+        // Standalone listeners have no exchange to receive a reply. Discard it
+        // before waiting for a command or notification processing slot.
+        let envelope = CorrelationEnvelope::parse(&message.bytes);
+        if matches!(
+            security_context.classify(&mut message, None, envelope, &mut false, &mut buffers),
+            Ok(Some(PduType::Response | PduType::Report))
+        ) {
+            message.observe(MessageDisposition::Unmatched);
+            return Ok(());
+        }
         app.deliver(message, buffers, settings, tasks, false, None)
             .await
     }
@@ -500,7 +520,7 @@ impl DispatchRoles {
         let roles = self.clone();
         tasks.spawn(async move {
             let mut client_context = candidate;
-            let class = roles.classify(
+            let class = roles.security_context.classify(
                 &mut message,
                 registration
                     .as_ref()
@@ -591,7 +611,7 @@ impl DispatchRoles {
         let envelope = CorrelationEnvelope::parse(&message.bytes);
         let (registration, rejected) = self.response_candidate(&core, &message, envelope);
         let mut client_context = registration.is_some();
-        let class = self.classify(
+        let class = self.security_context.classify(
             &mut message,
             registration
                 .as_ref()
@@ -635,6 +655,9 @@ impl DispatchRoles {
         )
         .await
     }
+}
+
+impl UsmSecurityContext {
     fn classify(
         &self,
         message: &mut ReceivedMessage,
@@ -681,24 +704,23 @@ impl DispatchRoles {
                     Ok((raw, usm)) => {
                         let engine = &usm.value.engine_id;
                         let username = &usm.value.username;
-                        self.security_context
-                            .select_input(engine, username, |users| {
-                                if !raw.value.security_level().requires_auth() {
-                                    return false;
-                                }
-                                if !self.security_context.is_local_engine(engine) {
-                                    return true;
-                                }
-                                // An opaque exchange candidate can be handed to a processor
-                                // on another engine. Only there can a discovery default
-                                // authenticate a Trap under this attachment's local ID.
-                                registration.is_some()
-                                    && self.security_context.trap_engine_discovery_enabled()
-                                    && matches!(raw.value.msg_data, RawMsgData::Encrypted(_))
-                                    && users.lookup_local(engine, username).is_none()
-                            })
+                        self.select_input(engine, username, |users| {
+                            if !raw.value.security_level().requires_auth() {
+                                return false;
+                            }
+                            if !self.is_local_engine(engine) {
+                                return true;
+                            }
+                            // An opaque exchange candidate can be handed to a processor
+                            // on another engine. Only there can a discovery default
+                            // authenticate a Trap under this attachment's local ID.
+                            registration.is_some()
+                                && self.trap_engine_discovery_enabled()
+                                && matches!(raw.value.msg_data, RawMsgData::Encrypted(_))
+                                && users.lookup_local(engine, username).is_none()
+                        })
                     }
-                    Err(_) => (self.security_context.snapshot(), None),
+                    Err(_) => (self.snapshot(), None),
                 };
                 let mut prepared = Box::new(crate::v3::prepared::PreparedV3::selected(
                     message.bytes.clone(),
@@ -756,10 +778,7 @@ impl DispatchRoles {
         prepared.client_conflict = *client_context
             && registration
                 .and_then(|registration| registration.classification_security.as_ref())
-                .zip(
-                    self.security_context
-                        .lookup(users, &usm.engine_id, &usm.username),
-                )
+                .zip(self.lookup(users, &usm.engine_id, &usm.username))
                 .map(|(context, user)| {
                     user.supports_outbound_credentials(&context.usm, &usm.engine_id)
                         .map(|same| !same)
@@ -775,9 +794,7 @@ impl DispatchRoles {
             }
             return class;
         }
-        let (keys, identity) = if let Some(user) =
-            self.security_context
-                .lookup(users, &usm.engine_id, &usm.username)
+        let (keys, identity) = if let Some(user) = self.lookup(users, &usm.engine_id, &usm.username)
         {
             (user.derive_keys(&usm.engine_id), user.credential_identity())
         } else if let Some(config) = registration

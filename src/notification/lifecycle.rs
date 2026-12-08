@@ -602,6 +602,10 @@ impl NotificationRole {
         self.inner.acknowledgement_mode == InformAcknowledgementMode::ApplicationControlled
     }
 
+    pub(crate) fn security_context(&self) -> &crate::UsmSecurityContext {
+        &self.inner.protocol.inner.security_context
+    }
+
     pub(crate) fn processing_limit(&self) -> usize {
         self.inner.max_processing
     }
