@@ -4,7 +4,8 @@
 //! The example starts a local receiver and sends traps and Informs using both APIs.
 //!
 //! - Prepare a notification sender on the agent’s command socket, sharing its engine
-//!   identity and notify views. A sender can also use independently prepared UDP or TCP peers.
+//!   identity and notify views. For a separate transport, build the sender with
+//!   a UDP handle or TCP session for its destination.
 //! - Create a `Client` per destination for standalone senders such as
 //!   `snmptrap` and `snmpinform`.
 

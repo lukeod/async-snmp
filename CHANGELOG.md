@@ -25,6 +25,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   IP when available. Deferred Inform ACKs use the same socket or connected TCP
   session. Standalone TCP listeners discard recognizable unmatched Responses
   and Reports before they consume command or notification processing slots.
+- In v0.19.1, `AgentBuilder::bind(addr)` requested a 4 MiB kernel receive queue.
+  Its replacement, `ListenerSource::udp(addr)`, uses the OS default, subject to
+  the single-datagram minimum on OpenBSD. To retain the 4 MiB request, use
+  `ListenerSource::Udp(UdpListenerSource::bind(addr).recv_buffer_size(4 * 1024 * 1024))`.
+  The agent's implicit UDP listener still requests 4 MiB.
 - Agent startup uses one deadline after configuration validation.
   `Error::AgentConstructionTimeout { elapsed }` reports the total time spent
   preparing listeners and local state.

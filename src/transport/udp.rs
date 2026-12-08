@@ -1,8 +1,7 @@
 //! UDP transport for SNMP clients.
 //!
-//! Provides [`UdpEndpoint`] as the socket owner, [`UdpHandle`] as a per-target
-//! [`RequestTransport`], and [`UdpControl`] as the explicit endpoint-wide lifecycle
-//! authority.
+//! [`UdpEndpoint`] owns the socket, [`UdpHandle`] identifies one target, and
+//! [`UdpControl`] controls the endpoint's lifetime.
 //!
 //! Preparation binds or accepts an owned socket without spawning. A prepared
 //! endpoint separates into cloneable public handles and one owned [`UdpRunner`].
@@ -23,12 +22,11 @@
 //!
 //! `connect()` creates a dedicated UDP endpoint per client.
 //! [`TargetClientBuilder::build_with`](crate::TargetClientBuilder::build_with)
-//! instead accepts a preconstructed `UdpEndpoint` socket owner and derives a
-//! per-target `UdpHandle`; it is distinct from target-free
-//! [`ClientBuilder::with_peer`](crate::ClientBuilder::with_peer),
-//! which accepts an arbitrary type that already implements `RequestTransport`. The
-//! demultiplexing logic is the same in both UDP cases; sharing avoids
-//! duplicating the socket and recv task.
+//! accepts a shared endpoint, resolves the target and creates its `UdpHandle`.
+//! Pass an already prepared handle to
+//! [`ClientBuilder::with_peer`](crate::ClientBuilder::with_peer). For caller-owned
+//! I/O, implement [`MessageIo`](crate::MessageIo) and obtain a peer from
+//! [`MessageManager`](crate::MessageManager).
 //! Dedicated endpoints are drop-managed by default. Call
 //! [`TargetClientBuilder::connect_with_control`](crate::TargetClientBuilder::connect_with_control)
 //! or [`UdpEndpoint::control`] only when orderly endpoint-wide shutdown is
@@ -58,12 +56,9 @@
 //!
 //! # Address family
 //!
-//! Bind to `0.0.0.0:0` for IPv4-only targets, `[::]:0` for IPv6-only targets,
-//! or `[::]:0` for mixed IPv4/IPv6 targets. When an IPv6 transport is given an
-//! IPv4 target, the address is automatically mapped to an IPv4-mapped IPv6
-//! address (`::ffff:x.x.x.x`). An IPv4 transport accepts IPv4 and mapped IPv6
-//! targets, but rejects native IPv6 targets during handle construction. An
-//! externally supplied IPv6-only socket also rejects IPv4 and mapped targets.
+//! An IPv4 endpoint (`0.0.0.0:0`) accepts native and mapped IPv4 targets. An
+//! IPv6 endpoint (`[::]:0`) also accepts IPv4 targets when the socket supports
+//! dual-stack operation. On OpenBSD, use a separate endpoint for each family.
 
 use super::udp_core::UdpCore;
 pub use super::udp_core::UdpStats;

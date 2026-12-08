@@ -123,7 +123,7 @@ and required features.
 | Poll a target | `Client::builder(target, auth).connect()` | Client owns peer-only UDP I/O |
 | Poll many targets | `Client` with a shared `UdpEndpoint` | One supervised reader per socket |
 | Poll over caller-owned I/O | `MessageManager` with a `MessageIo` adapter | Application moves complete messages and drives the reader. Library registers, validates and completes exchanges |
-| Send Traps and Informs | `Client` or a multi-sink `NotificationSender` (`agent` feature) | Each sender uses prepared peers |
+| Send Traps and Informs | `Client` or `NotificationSender` (`agent` feature) | Each sender uses one prepared peer. The application schedules sends across destinations |
 | Managed command listeners | `Agent` (`agent` feature) | Owned runner supervises listeners, requests and attached roles |
 | Managed notification listeners | `NotificationReceiver` | Owned runner supervises reception, delivery and acknowledgements |
 | Caller-owned notification I/O | `NotificationProcessor` | Synchronous complete-message processing; caller owns I/O, concurrency and retained-response bounds |

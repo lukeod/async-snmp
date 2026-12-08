@@ -1,12 +1,12 @@
 //! Observe one GET against an SNMPv2c agent accepting the community `public`.
 //! Run `cargo run --example transport_observation -- 127.0.0.1:161`.
 //! The target may be an address or hostname and the port defaults to 161.
+//! For link-local IPv6, include the interface, e.g. `fe80::1%eth0` or `[fe80::1%eth0]:1161`.
 
 use async_snmp::{
-    Auth, ClientBuilder, DEFAULT_OBSERVATION_CAPACITY, ResponseShapePolicy, Retry,
-    TransportObserver, UdpEndpoint, oid,
+    Auth, Client, DEFAULT_OBSERVATION_CAPACITY, ResponseShapePolicy, Retry, TransportObserver,
+    UdpEndpoint, oid,
 };
-use std::net::Ipv6Addr;
 use std::time::Duration;
 
 #[tokio::main(flavor = "current_thread")]
@@ -14,34 +14,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let target = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "127.0.0.1:161".into());
-    let address = if let Ok(ipv6) = target.parse::<Ipv6Addr>() {
-        format!("[{ipv6}]:161")
-    } else if !target.contains(':') || target.ends_with(']') {
-        format!("{target}:161")
-    } else {
-        target
-    };
-    let peer = tokio::net::lookup_host(address)
-        .await?
-        .min_by_key(|addr| addr.ip().to_canonical().is_ipv6())
-        .ok_or("target resolved to no addresses")?;
-    let bind = if peer.ip().to_canonical().is_ipv4() {
-        "0.0.0.0:0"
-    } else {
-        "[::]:0"
-    };
-
     let (observer, mut events) = TransportObserver::channel(DEFAULT_OBSERVATION_CAPACITY)?;
-    let endpoint = UdpEndpoint::builder()
-        .bind(bind)
-        .observer(observer.clone())
-        .spawn()
-        .await?;
-    let client = ClientBuilder::new(Auth::v2c("public"))
+    let builder = Client::builder(target, Auth::v2c("public"))
         .request_timeout(Duration::from_secs(1))
         .retry(Retry::none())
-        .response_shape_policy(ResponseShapePolicy::Strict)
-        .with_peer(endpoint.handle(peer)?)?;
+        .response_shape_policy(ResponseShapePolicy::Strict);
+    let connect = async |bind: &str| -> async_snmp::Result<_> {
+        let endpoint = UdpEndpoint::builder()
+            .bind(bind)
+            .observer(observer.clone())
+            .spawn()
+            .await?;
+        let client = builder.clone().build_with(&endpoint).await?;
+        Ok((client, endpoint))
+    };
+    // Prefer IPv4 when a hostname resolves to both families.
+    let (client, endpoint) = match connect("0.0.0.0:0").await {
+        Ok(pair) => pair,
+        Err(v4) => connect("[::]:0")
+            .await
+            .map_err(|v6| format!("IPv4 setup failed ({v4}), IPv6 setup failed ({v6})"))?,
+    };
 
     let result = client.get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)).await;
     let shutdown = endpoint.shutdown().await;

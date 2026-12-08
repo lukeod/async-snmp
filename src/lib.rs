@@ -18,7 +18,7 @@
 //! `spawn` / `spawn_on`. Unicast replies use the receiving UDP socket and the
 //! addressed local IP when available, or the receiving TCP session. Opt into
 //! a shared command port with `AgentBuilder::shared_port`.
-//! A `NotificationSender` can use that port or independently prepared peers.
+//! Each `NotificationSender` uses one peer on that port or on a separate transport.
 //!
 //! [`NotificationProcessor`] accepts complete [`ProcessingInput`] messages
 //! synchronously, without runtime, sockets or tasks. Its [`InformResponse`] is
