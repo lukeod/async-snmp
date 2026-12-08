@@ -4,9 +4,8 @@ use async_snmp::handler::{
     BoxFuture, GetNextResult, GetResult, HandlerResult, MibHandler, RequestContext,
 };
 use async_snmp::{
-    Agent, AgentStatus, Auth, AuthoritativeEngine, Client, Error, ListenerSource,
-    NotificationSinkId, NotificationTarget, Retry, TcpListenerSource, TcpOptions, TcpTransport,
-    TransportKind, UdpEndpoint, UdpStatus, Value, oid,
+    Agent, AgentStatus, Auth, AuthoritativeEngine, Client, Error, ListenerSource, Retry,
+    TcpListenerSource, TcpOptions, TcpTransport, TransportKind, UdpStatus, Value, oid,
 };
 use std::{convert::Infallible, sync::Arc, time::Duration};
 use tokio::io::AsyncWriteExt;
@@ -41,155 +40,114 @@ fn engine() -> AuthoritativeEngine {
 }
 
 #[tokio::test]
-async fn invalid_listener_and_sink_configs_never_connect_to_an_earlier_session_peer() {
+async fn configured_session_uses_the_connected_local_address() {
     let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let peer_addr = peer.local_addr().unwrap();
-    let agent = || Agent::builder().session(TcpTransport::builder().target(peer_addr));
-    let sink = || NotificationSinkId::new("sink").unwrap();
-    let auth = || async_snmp::NotificationCredentials::v2c("public");
-    let udp_bind = "127.0.0.1:0";
-    let udp_target = "127.0.0.1:162";
-    let options = TcpTransport::builder()
-        .target(peer_addr)
-        .max_message_size(8 * 1024 * 1024)
-        .send_capacity(26 * 1024 * 1024)
-        .max_buffered_bytes(34 * 1024 * 1024);
-
-    for (builder, expected) in [
-        (
-            agent().notification_sink(
-                sink(),
-                NotificationTarget::shared_udp(1, udp_target),
-                auth(),
-            ),
-            "existing UDP listener index",
-        ),
-        (
-            agent().notification_sink(
-                sink(),
-                NotificationTarget::shared_udp(0, udp_target),
-                auth(),
-            ),
-            "existing UDP listener index",
-        ),
-        (
-            agent().listener(ListenerSource::tcp("invalid address")),
-            "invalid TCP listener address",
-        ),
-        (
-            agent().notification_sink(
-                sink(),
-                NotificationTarget::udp(
-                    UdpEndpoint::builder().max_inflight_requests(0),
-                    udp_target,
-                ),
-                auth(),
-            ),
-            "UDP max_inflight_requests",
-        ),
-        (
-            agent().notification_sink(
-                sink(),
-                NotificationTarget::tcp(TcpTransport::builder()),
-                auth(),
-            ),
-            "TCP target or connected stream is required",
-        ),
-        (
-            agent().max_connections(1).notification_sink(
-                sink(),
-                NotificationTarget::tcp(TcpTransport::builder().target(peer_addr)),
-                auth(),
-            ),
-            "invalid listener, connection or aggregate buffer limit",
-        ),
-        (
-            agent().buffered_bytes(40 * 1024 * 1024).session(options),
-            "buffer budget must accommodate",
-        ),
-        (
-            agent()
-                .listener(ListenerSource::udp(udp_bind))
-                .notification_sink(
-                    sink(),
-                    NotificationTarget::shared_udp(1, "[::1]:162"),
-                    auth(),
-                ),
-            "incompatible with IPv4 socket",
-        ),
-    ] {
-        let error = builder
-            .prepare()
-            .await
-            .err()
-            .expect("invalid configuration");
-        assert!(
-            matches!(*error, Error::Config(ref message) if message.contains(expected)),
-            "{error}"
-        );
-        assert!(
-            tokio::time::timeout(Duration::from_millis(25), peer.accept())
-                .await
-                .is_err(),
-            "configuration error '{expected}' followed a connection to the peer",
-        );
-    }
-
-    let running = agent()
-        .listener(ListenerSource::udp(udp_bind))
-        .notification_sink(
-            sink(),
-            NotificationTarget::shared_udp(1, udp_target),
-            auth(),
-        )
+    let session = TcpTransport::builder().target(peer.local_addr().unwrap());
+    let agent = Agent::builder()
+        .listener(ListenerSource::Session(session))
         .spawn()
         .await
         .unwrap();
-    let (connected, _) = tokio::time::timeout(Duration::from_secs(1), peer.accept())
+    let (stream, _) = tokio::time::timeout(Duration::from_secs(1), peer.accept())
         .await
-        .expect("valid configuration must connect to its peer")
+        .unwrap()
         .unwrap();
     assert_eq!(
-        connected.peer_addr().unwrap(),
-        running.bound_addresses()[0].local_addr
+        stream.peer_addr().unwrap(),
+        agent.bound_addresses()[0].local_addr
     );
-    let sink = running.notification_sinks().next().unwrap();
-    assert_eq!(sink.endpoint_id(), running.bound_addresses()[1].endpoint_id);
-    running.shutdown().await.unwrap();
+    agent.shutdown().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_session_preparation_reports_its_listener_index() {
+    let timeout = Duration::from_secs(1);
+    for listening in [true, false] {
+        // A bound TCP socket reserves the port even in the connection-refused case.
+        let socket =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        let address = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+        socket.bind(&address.into()).unwrap();
+        if listening {
+            socket.listen(1).unwrap();
+        }
+        let target = socket.local_addr().unwrap().as_socket().unwrap();
+        let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let first_addr = first.local_addr().unwrap();
+        let preparation = Agent::builder()
+            .listener(ListenerSource::udp_socket(first, 1472, 1472))
+            .listener(ListenerSource::Session(
+                TcpTransport::builder().target(target),
+            ))
+            .construction_timeout(timeout)
+            .prepare();
+        tokio::pin!(preparation);
+        assert!(futures::poll!(preparation.as_mut()).is_pending());
+        tokio::time::advance(timeout * 2).await;
+        let error = preparation.await.err().expect("agent construction expired");
+        assert!(
+            matches!(*error, Error::AgentConstructionTimeout { listener: Some(1), elapsed } if elapsed == timeout * 2),
+            "listening={listening}: {error:?}"
+        );
+        UdpSocket::bind(first_addr).await.unwrap();
+    }
 }
 
 #[tokio::test]
-async fn default_udp_listener_index_is_validated_before_bind() {
-    let occupied = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let error = Agent::builder()
-        .bind(occupied.local_addr().unwrap().to_string())
-        .notification_sink(
-            NotificationSinkId::new("sink").unwrap(),
-            NotificationTarget::shared_udp(1, "127.0.0.1:162"),
-            async_snmp::NotificationCredentials::v2c("public"),
-        )
-        .prepare()
+async fn shared_udp_listener_enforces_its_outbound_exchange_limit() {
+    use async_snmp::{SharedPort, TransportObserver, UdpListenerSource};
+
+    let (observer, _events) = TransportObserver::channel(4).unwrap();
+    let agent = Agent::builder()
+        .listener(ListenerSource::Udp(
+            UdpListenerSource::bind("127.0.0.1:0")
+                .max_inflight_requests(1)
+                .observer(observer.clone()),
+        ))
+        .shared_port(SharedPort::Manager)
+        .spawn()
         .await
-        .err()
-        .expect("default UDP listener has index zero");
-    assert!(
-        matches!(*error, Error::Config(ref message) if message.contains("existing UDP listener index")),
-        "{error}"
-    );
+        .unwrap();
+    let endpoint = agent
+        .udp_endpoint(agent.bound_addresses()[0].endpoint_id)
+        .unwrap();
+    let first_peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let second_peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client = |peer: &UdpSocket, timeout| {
+        async_snmp::ClientBuilder::new(Auth::v2c("public"))
+            .request_timeout(timeout)
+            .retry(Retry::none())
+            .with_peer(endpoint.handle(peer.local_addr().unwrap()).unwrap())
+            .unwrap()
+    };
+    let first = client(&first_peer, Duration::from_secs(5));
+    let second = client(&second_peer, Duration::from_millis(50));
+    let oid = oid!(1, 3, 6, 1, 2, 1, 1, 3, 0);
+    let mut buffer = [0; 128];
+    let first_request = first.get(&oid);
+    tokio::pin!(first_request);
+    tokio::select! {
+        result = &mut first_request => panic!("silent peer completed: {result:?}"),
+        received = first_peer.recv_from(&mut buffer) => { received.unwrap(); }
+    }
+    let error = second.get(&oid).await.unwrap_err();
+    assert!(matches!(error.exchange_source(), Error::Timeout(_)));
+    assert_eq!(observer.stats().sent_messages, 1);
+    agent.shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn tcp_budget_reserves_space_for_a_maximum_sized_reply() {
     for budget in [1024, 2048] {
         let mut options = TcpOptions::default();
-        options.max_message_size = 1024;
+        options.receive_capacity = 1024;
         options.send_capacity = 1024;
         options.max_buffered_bytes = budget;
         let prepared = Agent::builder()
             .community(b"public")
             .allow_all_access()
             .buffered_bytes(2048)
-            .max_message_size(1024)
+            .max_response_size(1024)
             .read_handler(
                 oid!(1, 3, 6, 1, 4, 1, 99999),
                 Arc::new(BytesHandler(Value::OctetString(vec![42; 960].into()))),
@@ -231,7 +189,7 @@ async fn tcp_budget_reserves_space_for_a_maximum_sized_reply() {
 #[tokio::test]
 async fn agent_buffer_partition_includes_udp_command_capacity() {
     let mut options = TcpOptions::default();
-    options.max_message_size = 1024;
+    options.receive_capacity = 1024;
     options.send_capacity = 1024;
     options.max_buffered_bytes = 2048;
     let result = Agent::builder()
@@ -261,7 +219,7 @@ async fn receiver_tcp_buffer_partition_uses_only_tcp_listener_capacities() {
                 .listener(ListenerSource::udp("127.0.0.1:0"));
             for (receive, send) in capacities {
                 let mut options = TcpOptions::default();
-                options.max_message_size = receive;
+                options.receive_capacity = receive;
                 options.send_capacity = send;
                 options.max_buffered_bytes = receive + send;
                 builder = builder.listener(ListenerSource::Tcp(
@@ -293,7 +251,7 @@ async fn mixed_owned_listeners_share_engine_and_isolate_bad_sessions() {
         .community(b"public")
         .authoritative_engine(engine())
         .allow_all_access()
-        .listener(ListenerSource::udp_socket(udp))
+        .listener(ListenerSource::udp_socket(udp, 1472, 1472))
         .listener(ListenerSource::tcp_listener(tcp))
         .spawn()
         .await
@@ -342,13 +300,13 @@ async fn mixed_owned_listeners_share_engine_and_isolate_bad_sessions() {
 #[tokio::test]
 async fn tcp_can_reply_above_udp_limit_and_reports_its_capacity() {
     let mut options = TcpOptions::default();
-    options.max_message_size = 200_000;
+    options.receive_capacity = 200_000;
     options.send_capacity = 200_000;
     options.max_buffered_bytes = 400_000;
     let agent = Agent::builder()
         .community(b"public")
         .allow_all_access()
-        .max_message_size(200_000)
+        .max_response_size(200_000)
         .listener(ListenerSource::Tcp(
             TcpListenerSource::bind("127.0.0.1:0").session_options(options),
         ))
@@ -388,7 +346,7 @@ async fn failed_preparation_releases_previously_prepared_listeners() {
     let address = first.local_addr().unwrap();
     let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let result = Agent::builder()
-        .listener(ListenerSource::udp_socket(first))
+        .listener(ListenerSource::udp_socket(first, 1472, 1472))
         .listener(ListenerSource::tcp(
             occupied.local_addr().unwrap().to_string(),
         ))
@@ -401,7 +359,7 @@ async fn failed_preparation_releases_previously_prepared_listeners() {
 #[tokio::test]
 async fn unpolled_runner_drop_is_terminal_and_final_public_handle_stops_runner() {
     let (agent, runner, _) = Agent::builder()
-        .bind("127.0.0.1:0")
+        .listener(ListenerSource::udp("127.0.0.1:0"))
         .prepare()
         .await
         .unwrap()
@@ -510,7 +468,7 @@ async fn v3_discovery_authentication_and_privacy_across_udp_tcp() {
                 .unwrap()
                 .msg_max_size()
                 .as_usize(),
-            async_snmp::MAX_UDP_PAYLOAD
+            1472
         );
         assert_eq!(
             cache
@@ -518,16 +476,13 @@ async fn v3_discovery_authentication_and_privacy_across_udp_tcp() {
                 .unwrap()
                 .msg_max_size()
                 .as_usize(),
-            TcpOptions::default().max_message_size
+            TcpOptions::default().receive_capacity
         );
         let capacity = tcp
             .get(&oid!(1, 3, 6, 1, 6, 3, 10, 2, 1, 4, 0))
             .await
             .unwrap();
-        assert_eq!(
-            capacity.varbinds[0].value,
-            Value::Integer(async_snmp::MAX_UDP_PAYLOAD as i32)
-        );
+        assert_eq!(capacity.varbinds[0].value, Value::Integer(1472));
     }
     agent.shutdown().await.unwrap();
 }
@@ -535,14 +490,12 @@ async fn v3_discovery_authentication_and_privacy_across_udp_tcp() {
 #[tokio::test]
 async fn agent_udp_endpoint_shutdown_preserves_tcp_commands() {
     let mut options = TcpOptions::default();
-    options.max_message_size = 4096;
+    options.receive_capacity = 4096;
     let agent = Agent::builder()
         .community("public")
         .allow_all_access()
         .listener(ListenerSource::Udp(
-            UdpEndpoint::builder()
-                .bind("127.0.0.1:0")
-                .receive_capacity(484),
+            async_snmp::UdpListenerSource::bind("127.0.0.1:0").receive_capacity(484),
         ))
         .listener(ListenerSource::Tcp(
             TcpListenerSource::bind("127.0.0.1:0").session_options(options),
@@ -573,7 +526,11 @@ async fn agent_udp_endpoint_shutdown_preserves_tcp_commands() {
 
 #[tokio::test(start_paused = true)]
 async fn closing_the_only_udp_endpoint_leaves_agent_under_service_control() {
-    let agent = Agent::builder().bind("127.0.0.1:0").spawn().await.unwrap();
+    let agent = Agent::builder()
+        .listener(ListenerSource::udp("127.0.0.1:0"))
+        .spawn()
+        .await
+        .unwrap();
     let udp = agent
         .udp_endpoint(agent.bound_addresses()[0].endpoint_id)
         .unwrap()
@@ -590,7 +547,7 @@ async fn closing_the_only_udp_endpoint_leaves_agent_under_service_control() {
 #[tokio::test]
 async fn command_only_agent_ignores_informs() {
     let agent = Agent::builder()
-        .bind("127.0.0.1:0")
+        .listener(ListenerSource::udp("127.0.0.1:0"))
         .community(b"public")
         .allow_all_access()
         .spawn()
@@ -619,19 +576,19 @@ async fn attached_receiver_acknowledges_informs_and_returns_too_big() {
     use async_snmp::message::CommunityMessage;
     use async_snmp::{
         DecodeConfig, ErrorStatus, InformAckOutcome, NotificationAcknowledgement, NotificationPdu,
-        NotificationReceiver, PduType, VarBind, Version,
+        NotificationRoleConfig, PduType, SharedPort, VarBind, Version,
     };
 
     let mut agent = Agent::builder()
-        .bind("127.0.0.1:0")
+        .listener(ListenerSource::udp("127.0.0.1:0"))
         .community(b"public")
         .allow_all_access()
-        .notifications(
-            NotificationReceiver::builder()
+        .shared_port(SharedPort::Notifications(
+            NotificationRoleConfig::new()
                 .community(b"public")
-                .max_message_size(150)
+                .max_response_size(150)
                 .queue_capacity(1),
-        )
+        ))
         .spawn()
         .await
         .unwrap();

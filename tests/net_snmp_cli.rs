@@ -319,9 +319,9 @@ async fn community_traps_and_informs_over_udp_and_tcp() {
         return;
     }
     let mut receiver = NotificationReceiver::builder()
-        .communities(["public"])
         .listener(ListenerSource::udp("127.0.0.1:0"))
         .listener(ListenerSource::tcp("127.0.0.1:0"))
+        .role(async_snmp::NotificationRoleConfig::new().communities(["public"]))
         .spawn()
         .await
         .unwrap();
@@ -389,11 +389,11 @@ async fn v3_traps_and_informs_over_udp_and_tcp() {
         }
     }
     let mut receiver = NotificationReceiver::builder()
-        .admit_all_notifications()
         .authoritative_engine(engine)
         .security_context(UsmSecurityContext::new(entries).unwrap())
         .listener(ListenerSource::udp("127.0.0.1:0"))
         .listener(ListenerSource::tcp("127.0.0.1:0"))
+        .role(async_snmp::NotificationRoleConfig::new().admit_all_notifications())
         .spawn()
         .await
         .unwrap();

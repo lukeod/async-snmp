@@ -172,12 +172,13 @@ mod tests {
             let options = SockRef::from(&socket);
             options.set_recv_buffer_size(rx).unwrap();
             options.set_send_buffer_size(tx).unwrap();
-            let result = crate::UdpEndpoint::builder()
-                .from_socket(UdpSocket::from_std(socket.try_clone().unwrap()).unwrap())
-                .receive_capacity(4096)
-                .send_capacity(8192)
-                .prepare_socket(super::super::udp::UdpUse::Listening)
-                .await;
+            let result = crate::UdpEndpointBuilder::from_socket(
+                UdpSocket::from_std(socket.try_clone().unwrap()).unwrap(),
+                4096,
+                8192,
+            )
+            .prepare_socket(super::super::udp::UdpUse::Listening)
+            .await;
             match failure {
                 Some(direction) => {
                     let error = result

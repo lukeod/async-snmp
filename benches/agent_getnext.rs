@@ -55,7 +55,7 @@ fn bench_io_backed_handlers(c: &mut Criterion) {
     for handler_count in [4_u32, 8, 17] {
         let (agent, client, run) = runtime.block_on(async {
             let mut builder = Agent::builder()
-                .bind("127.0.0.1:0")
+                .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
                 .community(b"public")
                 .without_builtin_handlers();
             for index in 1..=handler_count {

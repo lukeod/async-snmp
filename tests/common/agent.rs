@@ -66,7 +66,7 @@ impl TestAgent {
         let cancel = CancellationToken::new();
 
         let agent = Agent::builder()
-            .bind(bind_addr)
+            .listener(async_snmp::ListenerSource::udp(bind_addr))
             .community(b"public")
             .cancellation_token(cancel.clone())
             .read_handler(oid!(1, 3, 6), handler.clone())
@@ -262,7 +262,7 @@ impl TestAgentBuilder {
         let cancel = CancellationToken::new();
 
         let mut builder = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
             .cancellation_token(cancel.clone())
             .read_handler(oid!(1, 3, 6), handler.clone())
             .set_handler(handler.clone());

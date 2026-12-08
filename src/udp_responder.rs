@@ -1424,13 +1424,7 @@ mod tests {
             platform::set_socket_option(&inherited, level, option).unwrap();
         }
         let builder = |socket| {
-            crate::ListenerSource::Udp(
-                crate::UdpEndpoint::builder()
-                    .from_socket(socket)
-                    .receive_capacity(PAYLOAD)
-                    .send_capacity(1472),
-            )
-            .prepare(TcpServiceSettings {
+            crate::ListenerSource::udp_socket(socket, PAYLOAD, 1472).prepare(TcpServiceSettings {
                 budget: Arc::new(BufferBudget::new(4 * 1024 * 1024)),
                 overload_timeout: std::time::Duration::from_secs(1),
             })

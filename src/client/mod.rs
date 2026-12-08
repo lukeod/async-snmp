@@ -10,6 +10,8 @@ mod response_shape;
 mod retry;
 mod target;
 mod v3;
+#[cfg(test)]
+mod v3_peer_tests;
 mod walk;
 
 pub use auth::Auth;
@@ -82,7 +84,9 @@ use crate::pdu::{
     ErrorIndex, GetBulkPdu, NotificationPdu, Pdu, PduType, RequestPdu, TrapV1Address,
     TrapV1Notification,
 };
-use crate::transport::{RequestTransport, UdpHandle, UdpStats};
+#[cfg(test)]
+use crate::transport::RequestTransport;
+use crate::transport::{UdpHandle, UdpStats};
 use crate::v3::{
     DerivedKeys, DesSaltState, EngineCache, EngineState, PrivProtocol, SaltCounter, UsmConfig,
 };
@@ -128,7 +132,7 @@ pub const DEFAULT_MAX_REPETITIONS: u32 = 25;
 /// SNMP client.
 ///
 /// Generic over transport type, with `UdpHandle` as default.
-pub struct Client<T: RequestTransport = UdpHandle> {
+pub struct Client<T: crate::ManagerPeer = UdpHandle> {
     inner: Arc<ClientInner<T>>,
 }
 
@@ -203,7 +207,7 @@ fn inform_echo_mismatch(request: &[VarBind], response: &[VarBind]) -> Option<Inf
     None
 }
 
-impl<T: RequestTransport> Clone for Client<T> {
+impl<T: crate::ManagerPeer> Clone for Client<T> {
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
@@ -360,7 +364,7 @@ impl ClientEngine {
     }
 }
 
-struct ClientInner<T: RequestTransport> {
+struct ClientInner<T: crate::ManagerPeer> {
     transport: T,
     config: ClientConfig,
     /// Coherent V3 identity, trusted time, and identity-localized keys.
@@ -610,11 +614,11 @@ impl ClientConfig {
     }
 }
 
-impl<T: RequestTransport> Client<T> {
+impl<T: crate::ManagerPeer> Client<T> {
     /// Create a client with the given transport and configuration.
     ///
     /// For most use cases, prefer [`Client::builder()`] for a library-created
-    /// transport or [`ClientBuilder::build_with_transport`] for a prepared manager peer.
+    /// transport or [`ClientBuilder::with_peer`] for a prepared manager peer.
     /// Use this lower-level constructor when configuring
     /// the client directly with [`ClientConfig`].
     ///
@@ -2826,7 +2830,7 @@ mod tests {
 
     #[test]
     fn client_config_validation() {
-        fn assert_config_error<T: RequestTransport>(result: Result<Client<T>>) {
+        fn assert_config_error<T: crate::ManagerPeer>(result: Result<Client<T>>) {
             match result {
                 Err(error) => assert!(matches!(*error, Error::Config(_))),
                 Ok(_) => panic!("invalid client configuration was accepted"),

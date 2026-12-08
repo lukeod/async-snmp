@@ -1,60 +1,48 @@
-//! Command handling, notification reception and client exchanges on one UDP port.
-//! Run: cargo run --example shared_udp_roles --features agent
+//! Poll an agent while it originates an Inform from the same UDP port.
+//! Run with `cargo run --example shared_udp_roles --features agent`.
 use async_snmp::{
-    Agent, Auth, ClientBuilder, NotificationReceiver, NotificationRequest, NotificationSinkId,
-    NotificationTarget, oid,
+    Agent, Auth, Client, ListenerSource, NotificationCredentials, NotificationReceiver,
+    NotificationRequest, NotificationSender, NotificationSinkId, SharedPort, oid,
 };
 
 #[tokio::main]
 async fn main() -> async_snmp::Result<()> {
-    let (collector, runner, notifications) = Agent::builder()
-        .bind("127.0.0.1:0")
-        .community(b"public")
-        .allow_all_access()
-        .client_exchanges(true)
-        .notifications(NotificationReceiver::builder().community("public"))
-        .prepare()
-        .await?
-        .into_parts();
-    let mut notifications = notifications.unwrap();
-    let collector_task = tokio::spawn(runner.run());
-    let collector_target = collector.bound_addresses()[0].local_addr;
-    let device = Agent::builder()
-        .bind("127.0.0.1:0")
-        .community(b"public")
-        .allow_all_access()
-        .notification_sink(
-            NotificationSinkId::new("collector").unwrap(),
-            NotificationTarget::shared_udp(0, collector_target.to_string()),
-            async_snmp::NotificationCredentials::v2c("public"),
-        )
+    let mut collector = NotificationReceiver::builder()
+        .listener(ListenerSource::udp("127.0.0.1:0"))
+        .role(async_snmp::NotificationRoleConfig::new().community("public"))
         .spawn()
         .await?;
-    let collector_bound = collector.bound_addresses()[0];
-    let device_bound = device.bound_addresses()[0];
-    let collector_endpoint = collector.udp_endpoint(collector_bound.endpoint_id).unwrap();
-    let poller = ClientBuilder::new(Auth::v2c("public"))
-        .build_with_transport(collector_endpoint.handle(device_bound.local_addr)?)?;
-
+    let device = Agent::builder()
+        .listener(ListenerSource::udp("127.0.0.1:0"))
+        .community(b"public")
+        .allow_all_access()
+        .shared_port(SharedPort::Manager)
+        .spawn()
+        .await?;
+    let bound = device.bound_addresses()[0];
+    let socket = device.udp_endpoint(bound.endpoint_id).unwrap();
+    let destination = collector.bound_addresses()[0].local_addr;
+    let sender = NotificationSender::builder(device.local_engine())
+        .sink(
+            NotificationSinkId::new("collector").unwrap(),
+            socket.handle(destination)?,
+            NotificationCredentials::v2c("public"),
+        )
+        .build()?;
+    let poller = Client::builder(bound.local_addr, Auth::v2c("public"))
+        .connect()
+        .await?;
     let engine_id = oid!(1, 3, 6, 1, 6, 3, 10, 2, 1, 1, 0);
     let cold_start = oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1);
-    let (poll, inform) = tokio::join!(
+    let (poll, delivery) = tokio::join!(
         poller.get(&engine_id),
-        device.send_inform(NotificationRequest::new(cold_start, 0, vec![]))
+        sender.send_inform(NotificationRequest::new(cold_start, 0, vec![]))
     );
-    println!("Polling result: {:?}", poll?.varbinds);
-    assert!(inform.all_succeeded(), "{inform:?}");
-    let event = notifications.recv().await.unwrap();
-    println!(
-        "Notification from listener port {}",
-        event.receive_info.peer_addr()
-    );
-
-    // Closing the consumer leaves commands and client exchanges active.
-    notifications.close();
-    poller.get(&engine_id).await?;
-    collector.control().request_shutdown();
-    collector_task.await.unwrap()?;
+    println!("Engine ID: {:?}", poll?.varbinds);
+    assert!(delivery.all_succeeded(), "{delivery:?}");
+    let event = collector.recv().await.unwrap();
+    assert_eq!(event.receive_info.peer_addr(), bound.local_addr);
     device.shutdown().await?;
+    collector.shutdown().await?;
     Ok(())
 }

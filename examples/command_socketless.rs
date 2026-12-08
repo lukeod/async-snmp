@@ -31,7 +31,8 @@ async fn serve(processor: CommandProcessor) -> Result<(), Box<dyn std::error::Er
     let socket = UdpSocket::bind("127.0.0.1:1161").await?;
     let local = socket.local_addr()?;
     let endpoint = EndpointId::new();
-    let limits = ProcessingLimits::UDP;
+    // This ordinary socket keeps the OS defaults for its kernel queues.
+    let limits = ProcessingLimits::new(async_snmp::ReceiveLimits::udp(1472)?, 1472)?;
     let capacity: ReceiveCapacityRegistration = processor
         .local_engine()
         .register_receive_capacity(limits.receive().advertised());
@@ -75,9 +76,8 @@ async fn serve(processor: CommandProcessor) -> Result<(), Box<dyn std::error::Er
     }
     .await;
 
-    // Close admission first. A cancelled caller/deadline can return before SET
-    // undo/free finishes. Mutation drain includes unclassified work; full request
-    // drain also waits for retrievals. Timeout does not abort retained cleanup.
+    // Close admission and wait for in-flight reads and writes. A SET writer can
+    // still be finishing its transaction after the caller times out.
     control.request_shutdown();
     let drained = control.drain_requests(Duration::from_secs(5)).await;
     drop(socket);

@@ -176,7 +176,7 @@ impl ReceiveLimits {
     }
 }
 
-/// Maximum UDP receive limits used by agents and notification receivers.
+/// Full-size UDP receive limits for endpoints provisioned for maximum-size datagrams.
 pub const UDP_RECEIVE_LIMITS: ReceiveLimits = ReceiveLimits {
     advertised: MessageSize(MAX_UDP_PAYLOAD as i32),
     accepted: UDP_RECEIVE_BUFFER_SIZE,

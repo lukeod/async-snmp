@@ -141,7 +141,7 @@ async fn test_tcp_advertised_max_matches_accepted_limit() {
     // Custom limit via the builder.
     let custom = 512 * 1024;
     let transport = TcpTransport::builder()
-        .max_message_size(custom)
+        .receive_capacity(custom)
         .connect(server_addr)
         .await
         .unwrap();
@@ -176,7 +176,7 @@ async fn receive_advertisement_and_send_capacity_are_independent() {
     });
 
     let transport = TcpTransport::builder()
-        .max_message_size(4096)
+        .receive_capacity(4096)
         .send_capacity(exact_limit)
         .connect(server_addr)
         .await
@@ -706,7 +706,7 @@ async fn invalid_tcp_message_sizes_are_rejected_before_connect() {
     let target = "127.0.0.1:9".parse().unwrap();
     for size in [0usize, 483, i32::MAX as usize + 1, usize::MAX] {
         let error = TcpTransport::builder()
-            .max_message_size(size)
+            .receive_capacity(size)
             .connect(target)
             .await
             .err()
@@ -918,7 +918,7 @@ async fn queued_write_retains_encoded_allocation_and_output_admission() {
     for shared in [false, true] {
         let service_budget = Arc::new(BufferBudget::new(1508));
         let mut builder = TcpTransport::builder()
-            .max_message_size(484)
+            .receive_capacity(484)
             .send_capacity(1024)
             .max_buffered_bytes(1508);
         if shared {
@@ -1261,7 +1261,7 @@ async fn framing_clean_eof_and_partial_eof_are_distinct() {
 
 #[tokio::test]
 async fn oversized_declared_body_is_rejected_before_allocation() {
-    let (prepared, mut peer) = pair(TcpTransport::builder().max_message_size(484)).await;
+    let (prepared, mut peer) = pair(TcpTransport::builder().receive_capacity(484)).await;
     let running = prepared.spawn();
     let initial = running.inner.state.budget.inbound.available_permits();
     peer.write_all(&[0x30, 0x84, 0x06, 0x40, 0, 0])
@@ -1575,7 +1575,7 @@ async fn partial_write_uses_original_exchange_deadline_and_closes_session() {
 async fn retained_candidates_exhaust_session_budget_without_unbounded_allocation() {
     let (prepared, mut peer) = pair(
         TcpTransport::builder()
-            .max_message_size(484)
+            .receive_capacity(484)
             .send_capacity(484)
             .max_buffered_bytes(968),
     )
@@ -1633,14 +1633,14 @@ fn supplied_stream_prepares_outside_runtime_and_runs_on_another_runtime() {
 async fn accepted_decoded_values_outlive_transport_buffer_accounting() {
     let (prepared, mut peer) = pair(
         TcpTransport::builder()
-            .max_message_size(484)
+            .receive_capacity(484)
             .send_capacity(484)
             .max_buffered_bytes(968),
     )
     .await;
     let running = prepared.spawn();
     let client = crate::ClientBuilder::new(crate::Auth::v2c("public"))
-        .build_with_transport(running.transport())
+        .with_peer(running.transport())
         .unwrap();
     let server = tokio::spawn(async move {
         let address = peer.peer_addr().unwrap();
@@ -1688,7 +1688,7 @@ async fn accepted_decoded_values_outlive_transport_buffer_accounting() {
 async fn receive_permit_is_held_during_validation_and_released_on_acceptance() {
     let (prepared, mut peer) = pair(
         TcpTransport::builder()
-            .max_message_size(484)
+            .receive_capacity(484)
             .send_capacity(484)
             .max_buffered_bytes(968),
     )

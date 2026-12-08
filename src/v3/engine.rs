@@ -254,7 +254,7 @@ impl DiscoveredEngine {
     ///
     /// Pass the peer's advertised `msgMaxSize` from the decoded message header.
     /// For a manually encoded request, enforce the smaller of that value and
-    /// the local transport's [`send_capacity`](crate::RequestTransport::send_capacity).
+    /// the local transport's send capacity.
     pub fn new(engine_id: impl Into<Bytes>, msg_max_size: MessageSize) -> Result<Self> {
         Ok(Self::from_engine_id(
             RemoteEngineIdPolicy::Standard.admit(engine_id)?,

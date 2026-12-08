@@ -403,7 +403,7 @@ impl ReplyRoute {
     pub(crate) fn peer_addr(&self) -> SocketAddr {
         match &self.kind {
             ReplyKind::Udp { received, .. } => received.source,
-            ReplyKind::Tcp(transport) => super::RequestTransport::peer_addr(transport),
+            ReplyKind::Tcp(transport) => transport.peer_addr(),
         }
     }
 
@@ -501,7 +501,6 @@ impl ReceivedMessage {
         info: ReceivedMessageInfo,
         transport: super::TcpTransport,
     ) -> Self {
-        use super::RequestTransport;
         let limits = ProcessingLimits {
             receive: transport.receive_limits(),
             send: transport.send_capacity(),

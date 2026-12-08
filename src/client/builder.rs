@@ -14,17 +14,17 @@ use crate::client::retry::Retry;
 use crate::client::walk::WalkOptions;
 use crate::client::{Auth, ClientConfig};
 use crate::error::{ConstructionStage, Error, Result};
-use crate::transport::{
-    CommunityResponsePolicy, RequestTransport, TcpTransport, UdpControl, UdpEndpoint, UdpHandle,
-};
+#[cfg(test)]
+use crate::transport::RequestTransport;
+use crate::transport::{CommunityResponsePolicy, TcpTransport, UdpControl, UdpEndpoint, UdpHandle};
 use crate::v3::{DesSaltState, EngineCache};
 
 /// Builder for SNMP protocol and client configuration.
 ///
 /// This builder deliberately has no target or built-in transport settings.
 /// Call [`target`](Self::target) to configure library-created UDP or TCP
-/// transport, or [`build_with_transport`](Self::build_with_transport) when the
-/// caller already owns any type that implements [`RequestTransport`]. Shared
+/// transport, or [`with_peer`](Self::with_peer) when the
+/// caller has already prepared a manager peer. Shared
 /// [`UdpEndpoint`] socket owners are the exception: call
 /// [`TargetClientBuilder::build_with`] to resolve a target and derive a
 /// per-target [`UdpHandle`].
@@ -87,7 +87,7 @@ pub struct ClientBuilder {
 /// use async_snmp::{TargetClientBuilder, TcpTransport};
 ///
 /// fn invalid(builder: TargetClientBuilder, transport: TcpTransport) {
-///     let _ = builder.build_with_transport(transport);
+///     let _ = builder.with_peer(transport);
 /// }
 /// ```
 #[derive(Debug, Clone)]
@@ -460,17 +460,16 @@ impl ClientBuilder {
         Ok(())
     }
 
-    /// Build a client around an already-created transport implementation.
+    /// Attach client policy to a prepared peer.
     ///
-    /// This accepts any [`RequestTransport`], including a [`TcpTransport`], a
-    /// per-target [`UdpHandle`], a [`BuiltinTransport`](crate::BuiltinTransport),
-    /// or a custom transport.
+    /// Supply a [`TcpTransport`], per-target [`UdpHandle`], [`BuiltinTransport`](crate::BuiltinTransport),
+    /// or a peer prepared by [`MessageManager`](crate::MessageManager).
     /// The supplied transport owns its peer address, source-validation policy,
     /// construction, and any construction deadline. This path performs no
     /// target resolution or socket creation.
     ///
     /// A shared [`UdpEndpoint`] is a socket owner rather than a per-target
-    /// [`RequestTransport`]. Use [`TargetClientBuilder::build_with`] to resolve the
+    /// [`ManagerPeer`](crate::ManagerPeer). Use [`TargetClientBuilder::build_with`] to resolve the
     /// target and create its [`UdpHandle`] on that shared socket.
     ///
     /// # Errors
@@ -486,12 +485,12 @@ impl ClientBuilder {
     /// let target = "192.0.2.1:161".parse().unwrap();
     /// let transport = TcpTransport::connect(target).await?;
     /// let client = ClientBuilder::new(Auth::v2c("public"))
-    ///     .build_with_transport(transport)?;
+    ///     .with_peer(transport)?;
     /// # let _ = client;
     /// # Ok(())
     /// # }
     /// ```
-    pub fn build_with_transport<T: RequestTransport>(self, transport: T) -> Result<Client<T>> {
+    pub fn with_peer<T: crate::ManagerPeer>(self, transport: T) -> Result<Client<T>> {
         self.build_inner(transport)
     }
 
@@ -502,7 +501,7 @@ impl ClientBuilder {
     }
 
     /// Build the client with the given transport.
-    fn build_inner<T: RequestTransport>(self, transport: T) -> Result<Client<T>> {
+    fn build_inner<T: crate::ManagerPeer>(self, transport: T) -> Result<Client<T>> {
         let config = self.config;
 
         if let Some(cache) = self.engine_cache {
@@ -796,8 +795,8 @@ impl TargetClientBuilder {
     /// builder's target, and creates a
     /// [`UdpHandle`] for the first compatible address. All clients built this
     /// way share one socket and one recv loop. For an arbitrary already-created
-    /// type that implements [`RequestTransport`], use
-    /// [`ClientBuilder::build_with_transport`] instead.
+    /// type that implements [`ManagerPeer`](crate::ManagerPeer), use
+    /// [`ClientBuilder::with_peer`] instead.
     ///
     /// # Errors
     ///
@@ -860,7 +859,7 @@ impl TargetClientBuilder {
     ///
     /// For advanced TCP configuration (connection timeout, keepalive, buffer
     /// sizes), construct a [`TcpTransport`] directly and pass it to
-    /// [`ClientBuilder::build_with_transport`]. [`TcpTransport::connect`]
+    /// [`ClientBuilder::with_peer`]. [`TcpTransport::connect`]
     /// remains unbounded for applications that own a different deadline
     /// policy.
     ///
@@ -1478,7 +1477,7 @@ mod tests {
     }
 
     #[test]
-    fn test_build_with_transport() {
+    fn test_with_peer() {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let transport = CustomTransport {
             calls: Arc::clone(&calls),
@@ -1493,7 +1492,7 @@ mod tests {
                 ordering: crate::OidOrdering::AllowNonIncreasing,
                 result_limit: Some(99),
             })
-            .build_with_transport(transport.clone())
+            .with_peer(transport.clone())
             .expect("valid custom-transport client");
 
         assert_eq!(client.inner.config.request_timeout, Duration::from_secs(9));
@@ -1519,12 +1518,11 @@ mod tests {
 
         let invalid = ClientBuilder::new(Auth::v2c("public"))
             .max_oids_per_request(0)
-            .build_with_transport(transport.clone());
+            .with_peer(transport.clone());
         assert!(matches!(invalid, Err(ref error) if matches!(&**error, Error::Config(_))));
         assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
 
-        let invalid_usm =
-            ClientBuilder::new(Auth::Usm(UsmConfig::new(""))).build_with_transport(transport);
+        let invalid_usm = ClientBuilder::new(Auth::Usm(UsmConfig::new(""))).with_peer(transport);
         assert!(matches!(
             invalid_usm,
             Err(ref error)
@@ -1548,14 +1546,12 @@ mod tests {
             (Auth::usm("operator"), crate::Version::V3),
         ] {
             let custom_client = ClientBuilder::new(auth.clone())
-                .build_with_transport(custom.clone())
+                .with_peer(custom.clone())
                 .unwrap();
             assert_eq!(custom_client.version(), expected);
 
             let builtin = crate::BuiltinTransport::from(endpoint.handle(peer).unwrap());
-            let builtin_client = ClientBuilder::new(auth)
-                .build_with_transport(builtin)
-                .unwrap();
+            let builtin_client = ClientBuilder::new(auth).with_peer(builtin).unwrap();
             assert_eq!(builtin_client.version(), expected);
         }
 
@@ -1569,7 +1565,7 @@ mod tests {
 
         let custom = base
             .clone()
-            .build_with_transport(CustomTransport {
+            .with_peer(CustomTransport {
                 calls: Arc::clone(&calls),
             })
             .unwrap();
@@ -1591,7 +1587,7 @@ mod tests {
     async fn target_resolution_errors_are_confined_to_builtin_construction() {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         ClientBuilder::new(Auth::v2c("public"))
-            .build_with_transport(CustomTransport {
+            .with_peer(CustomTransport {
                 calls: Arc::clone(&calls),
             })
             .unwrap();

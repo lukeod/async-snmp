@@ -48,7 +48,7 @@ async fn v1_trap_does_not_infer_an_originator_from_the_adapter_bind() {
             .peer("127.0.0.1:1162".parse().unwrap())
             .unwrap();
         let client = ClientBuilder::new(Auth::v1("public"))
-            .build_with_transport(peer)
+            .with_peer(peer)
             .unwrap();
         let error = client
             .send_trap(&async_snmp::notification::oids::cold_start(), 0, vec![])
@@ -100,7 +100,7 @@ async fn v1_trap_encodes_the_originator_selected_by_the_adapter() {
     )
     .unwrap();
     let client = ClientBuilder::new(Auth::v1("public"))
-        .build_with_transport(manager.peer(target).unwrap())
+        .with_peer(manager.peer(target).unwrap())
         .unwrap();
     client
         .send_trap(&async_snmp::notification::oids::cold_start(), 0, vec![])
@@ -151,10 +151,10 @@ async fn concurrent_v3_exchanges_retain_registration_across_rejection_and_cancel
         .retry(Retry::none());
     let first = builder
         .clone()
-        .build_with_transport(manager.peer(blocked).unwrap())
+        .with_peer(manager.peer(blocked).unwrap())
         .unwrap();
     let other = builder
-        .build_with_transport(manager.peer(active).unwrap().strict_source(true))
+        .with_peer(manager.peer(active).unwrap().strict_source(true))
         .unwrap();
     let reader = tokio::spawn(reader.run());
     let cancelled = tokio::spawn(async move { first.get(&oid!(1, 3, 6, 1, 2, 1, 1, 3, 0)).await });
@@ -227,7 +227,7 @@ async fn rejected_datagrams_retain_the_original_deadline() {
     let client = ClientBuilder::new(Auth::v2c("public"))
         .retry(Retry::none())
         .request_timeout(Duration::from_secs(5))
-        .build_with_transport(manager.peer(peer).unwrap().strict_source(true))
+        .with_peer(manager.peer(peer).unwrap().strict_source(true))
         .unwrap();
     let reader = tokio::spawn(driver.run());
     let started = tokio::time::Instant::now();
@@ -306,7 +306,7 @@ async fn closing_reader_releases_adapter_with_idle_client() {
     let local = "127.0.0.1:11161".parse().unwrap();
     let endpoint = TestEndpoint::new(local);
     let client = ClientBuilder::new(Auth::v2c("public"))
-        .build_with_transport(endpoint.manager.peer(local).unwrap())
+        .with_peer(endpoint.manager.peer(local).unwrap())
         .unwrap();
 
     endpoint.manager.close();
@@ -329,7 +329,7 @@ async fn manager_close_wakes_request_between_transmissions() {
     let client = ClientBuilder::new(Auth::v2c("public"))
         .request_timeout(Duration::from_secs(1))
         .retry(Retry::fixed(1, Duration::from_secs(60)).unwrap())
-        .build_with_transport(endpoint.manager.peer(local).unwrap())
+        .with_peer(endpoint.manager.peer(local).unwrap())
         .unwrap();
     let oid = oid!(1, 3, 6);
     let request = client.get(&oid);
@@ -359,10 +359,10 @@ async fn closing_discovery_waiter_leaves_other_managers_exchange_pending() {
         .engine_cache(std::sync::Arc::new(async_snmp::EngineCache::new()));
     let first = builder
         .clone()
-        .build_with_transport(leader.manager.peer(target).unwrap())
+        .with_peer(leader.manager.peer(target).unwrap())
         .unwrap();
     let second = builder
-        .build_with_transport(waiter.manager.peer(target).unwrap())
+        .with_peer(waiter.manager.peer(target).unwrap())
         .unwrap();
 
     let oid = oid!(1, 3, 6);
@@ -389,7 +389,7 @@ async fn v3_discovery_admission_expires_before_backoff() {
     let mut endpoint = TestEndpoint::new("127.0.0.1:1161".parse().unwrap());
     let peer = endpoint.manager.peer(target).unwrap();
     let occupying_client = ClientBuilder::new(Auth::v2c("public"))
-        .build_with_transport(peer.clone())
+        .with_peer(peer.clone())
         .unwrap();
     let oid = oid!(1, 3, 6);
     let mut occupying = Box::pin(occupying_client.get(&oid));
@@ -401,7 +401,7 @@ async fn v3_discovery_admission_expires_before_backoff() {
         .request_timeout(Duration::from_secs(1))
         .retry(Retry::fixed(1, Duration::from_secs(4)).unwrap())
         .track_attempts(tracker.clone())
-        .build_with_transport(peer)
+        .with_peer(peer)
         .unwrap();
     let discovery = client.rediscover_engine();
     tokio::pin!(discovery);
@@ -431,7 +431,7 @@ async fn v3_command_write_expires_before_backoff() {
     let peer = endpoint.manager.peer(target).unwrap();
     let oid = oid!(1, 3, 6);
     let other = ClientBuilder::new(Auth::v2c("public"))
-        .build_with_transport(peer.clone())
+        .with_peer(peer.clone())
         .unwrap();
     // Leave the outgoing channel full so the first V3 send must wait.
     other.send_trap(&oid, 0, vec![]).await.unwrap();
@@ -453,7 +453,7 @@ async fn v3_command_write_expires_before_backoff() {
         .request_timeout(Duration::from_secs(1))
         .retry(Retry::fixed(1, Duration::from_secs(4)).unwrap())
         .track_attempts(tracker.clone())
-        .build_with_transport(peer)
+        .with_peer(peer)
         .unwrap();
     let get = client.get(&oid);
     tokio::pin!(get);

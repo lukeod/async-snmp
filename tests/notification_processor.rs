@@ -623,9 +623,9 @@ async fn managed_notification_listener_sends_missing_handler_reports() {
     let mut receiver = NotificationReceiver::builder()
         .local_engine(local.clone())
         .security_context(context)
-        .admit_all_notifications()
         .listener(ListenerSource::udp("127.0.0.1:0"))
         .listener(ListenerSource::tcp("127.0.0.1:0"))
+        .role(async_snmp::NotificationRoleConfig::new().admit_all_notifications())
         .spawn()
         .await
         .unwrap();
@@ -644,7 +644,7 @@ async fn managed_notification_listener_sends_missing_handler_reports() {
                     .command_context(async_snmp::CommandContext::authoritative("client-scope"))
                     .request_timeout(Duration::from_secs(2))
                     .retry(Retry::none())
-                    .build_with_transport(transport.transport())
+                    .with_peer(transport.transport())
                     .unwrap();
                 client.get(&target).await.unwrap_err()
             } else {

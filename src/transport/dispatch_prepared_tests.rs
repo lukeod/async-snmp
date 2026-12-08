@@ -648,7 +648,7 @@ async fn replacement_preserves_colliding_application_pdus_and_rejects_old_client
         let security_context =
             crate::UsmSecurityContext::new([entry(b"prepared-authentication")]).unwrap();
         let roles = DispatchRoles::new(None, None, security_context.clone(), true, 1);
-        let registration = crate::RequestRegistration::v3(
+        let registration = crate::transport::RequestRegistration::v3(
             9,
             tokio::time::Instant::now() + std::time::Duration::from_secs(10),
         )

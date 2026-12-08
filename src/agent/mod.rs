@@ -1,15 +1,13 @@
 //! SNMP agent implementation (RFC 3413).
 //!
-//! [`Agent`] responds to GET, GETNEXT, GETBULK, and SET requests and can send
-//! traps and informs to configured sinks.
+//! [`Agent`] responds to GET, GETNEXT, GETBULK, and SET requests.
 //!
 //! # Components
 //!
 //! - Async [`MibHandler`] methods
 //! - Application-owned whole-request SET transactions under RFC 3416
 //! - Optional View-based Access Control Model (VACM, RFC 3415)
-//! - Trap and inform delivery through [`Agent::send_trap`] and
-//!   [`Agent::send_inform`]
+//! - Shared-port notification origination through [`Agent::notification_sender`]
 //! - Read-only handlers for the snmpEngine, usmStats, and mpdStats groups; see
 //!   [`BuiltinMib`]
 //!
@@ -39,10 +37,9 @@
 //!
 //! # Shared UDP roles
 //!
-//! Enable `client_exchanges(true)` before preparation, then select a listener
-//! with `udp_endpoint(id)` and derive its target handles. Attach a
-//! [`NotificationReceiverBuilder`](crate::notification::NotificationReceiverBuilder)
-//! with `notifications(...)`. [`PreparedAgent::into_parts`] returns the unique
+//! Pass [`SharedPort`] to [`AgentBuilder::shared_port`] to enable manager
+//! exchanges on command listeners. Attach a [`crate::NotificationRoleConfig`]
+//! using [`SharedPort::ManagerAndNotifications`]. [`PreparedAgent::into_parts`] returns the unique
 //! consumer alongside the handle and runner. For a spawned agent, use
 //! [`RunningAgent::take_notifications`]. The notification role inherits the
 //! prepared engine, USM users, privacy sender state and message/security counters.
@@ -70,7 +67,7 @@
 //! Inform acknowledgement. Classification of a colliding request transfers off
 //! the response allowance.
 //!
-//! Add `.session(TcpTransport::builder().target(peer))` to prepare an outbound
+//! Add `.listener(ListenerSource::Session(TcpTransport::builder().target(peer)))` to prepare an outbound
 //! connection with these same roles, or use `from_stream` for an owned connection.
 //! Explicit sources suppress the default UDP bind. `tcp_sessions()` returns exact
 //! live connections; their handles and controls retain the containing service.
@@ -104,7 +101,7 @@
 //! ```rust,no_run
 //! use async_snmp::agent::Agent;
 //! use async_snmp::handler::{MibHandler, RequestContext, GetResult, GetNextResult, HandlerResult, BoxFuture};
-//! use async_snmp::{Oid, Value, VarBind, oid};
+//! use async_snmp::{ListenerSource, Oid, Value, VarBind, oid};
 //! use std::sync::Arc;
 //!
 //! // Define a simple handler for the system MIB subtree
@@ -145,7 +142,7 @@
 //! #[tokio::main]
 //! async fn main() -> Result<(), Box<async_snmp::Error>> {
 //!     let agent = Agent::builder()
-//!         .bind("0.0.0.0:1161")
+//!         .listener(ListenerSource::udp("0.0.0.0:1161"))
 //!         .community(b"public")
 //!         .read_handler(oid!(1, 3, 6, 1, 2, 1, 1), Arc::new(SystemMibHandler))
 //!         .allow_all_access()
@@ -174,9 +171,9 @@ mod set_handler;
 pub mod vacm;
 
 pub use notification::{
-    NotificationCredentials, NotificationOutcome, NotificationPeer, NotificationRequest,
-    NotificationSendStream, NotificationSinkId, NotificationSinkIdError, NotificationSinkSummary,
-    NotificationTarget, NotificationUsm, SinkOutcome, SinkSkipReason, SinkStatus,
+    NotificationCredentials, NotificationOutcome, NotificationRequest, NotificationSendStream,
+    NotificationSender, NotificationSenderBuilder, NotificationSinkId, NotificationSinkIdError,
+    NotificationSinkSummary, NotificationUsm, SinkOutcome, SinkSkipReason, SinkStatus,
 };
 pub use vacm::{
     DuplicateVacmAccessEntry, VacmAccessIndex, VacmBuilder, VacmConfig, VacmSecurityModel, View,
@@ -194,18 +191,17 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::stream::{FuturesUnordered, StreamExt};
+#[cfg(test)]
 use tokio::net::UdpSocket;
 use tokio::sync::Semaphore;
 use tokio::task::{AbortHandle, JoinError, JoinSet};
 use tokio_util::sync::CancellationToken;
 
-use crate::error::{ConstructionStage, Error, ErrorStatus, Result};
+use crate::error::{Error, ErrorStatus, Result};
 use crate::handler::{
     GetNextResult, GetResult, HandlerResult, MibHandler, RequestContext, RequestLifecycle,
     RequestTaskPhase,
 };
-#[cfg(test)]
-use crate::message_size::UDP_RECEIVE_LIMITS;
 use crate::oid::Oid;
 use crate::pdu::{Pdu, PduBody, PduType, ResponsePdu};
 use crate::transport::framing::BufferBudget;
@@ -216,7 +212,7 @@ use crate::transport::udp_error::UdpRecvErrorBackoff;
 use crate::transport::udp_error::{UdpRecvErrorClass, classify_udp_recv_error};
 use crate::util::{
     EmptyCommunityPolicy, PreparedAuthoritativeEngine, ValidatedAuthoritativeEngine,
-    bind_udp_socket, community_matches,
+    community_matches,
 };
 use crate::v3::SaltCounter;
 use crate::v3::{AuthoritativeEngine, DesSaltState, LocalEngineHealth, PrivProtocol, UsmUserEntry};
@@ -636,7 +632,7 @@ impl AgentAuthorization {
 /// ```rust,no_run
 /// use async_snmp::agent::Agent;
 /// use async_snmp::handler::{MibHandler, RequestContext, GetResult, GetNextResult, HandlerResult, BoxFuture};
-/// use async_snmp::{Oid, Value, VarBind, oid};
+/// use async_snmp::{ListenerSource, Oid, Value, VarBind, oid};
 /// use std::sync::Arc;
 ///
 /// struct MyHandler;
@@ -651,7 +647,7 @@ impl AgentAuthorization {
 ///
 /// # async fn example() -> Result<(), Box<async_snmp::Error>> {
 /// let agent = Agent::builder()
-///     .bind("0.0.0.0:1161")  // Use non-privileged port
+///     .listener(ListenerSource::udp("0.0.0.0:1161"))  // Use non-privileged port
 ///     .community(b"public")
 ///     .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(MyHandler))
 ///     .allow_all_access()
@@ -662,14 +658,11 @@ impl AgentAuthorization {
 /// ```
 pub struct AgentBuilder {
     listeners: Vec<crate::transport::ListenerSource>,
-    bind_explicit: bool,
-    recv_buffer_explicit: bool,
     max_connections: usize,
     buffered_bytes: usize,
     overload_timeout: Duration,
-    client_exchanges: bool,
-    notifications: Option<crate::notification::NotificationReceiverBuilder>,
-    bind_addr: String,
+
+    shared_port: Option<SharedPort>,
     communities: Vec<crate::Community>,
     usm_users: Vec<UsmUserEntry>,
     security_context: Option<crate::UsmSecurityContext>,
@@ -682,39 +675,13 @@ pub struct AgentBuilder {
     max_message_size: usize,
     decode_config: crate::DecodeConfig,
     max_concurrent_requests: usize,
-    recv_buffer_size: Option<usize>,
     authorization: AgentAuthorization,
     cancel: Option<CancellationToken>,
-    trap_sinks: Vec<(
-        NotificationSinkId,
-        NotificationTarget,
-        NotificationCredentials,
-    )>,
-    trap_send_timeout: Duration,
-    inform_timeout: Duration,
-    inform_retry: crate::client::Retry,
     response_send_timeout: Duration,
     request_deadline: Option<Duration>,
     shutdown_policy: AgentShutdownPolicy,
     construction_timeout: Duration,
-    notification_fanout_limit: usize,
     disabled_builtins: HashSet<BuiltinMib>,
-}
-
-enum TrapSinkTarget {
-    Address(SocketAddr),
-    HostPort {
-        original: String,
-        host: String,
-        port: u16,
-    },
-}
-
-struct ValidatedTrapSink {
-    id: NotificationSinkId,
-    target: Option<TrapSinkTarget>,
-    transport: NotificationTarget,
-    auth: NotificationCredentials,
 }
 
 struct ValidatedAgentBuilder {
@@ -724,7 +691,6 @@ struct ValidatedAgentBuilder {
     overload_timeout: Duration,
     client_exchanges: bool,
     notifications: Option<crate::notification::ValidatedNotificationRole>,
-    bind_addr: SocketAddr,
     communities: Vec<crate::Community>,
     engine: ValidatedAuthoritativeEngine,
     security_context: crate::UsmSecurityContext,
@@ -735,74 +701,38 @@ struct ValidatedAgentBuilder {
     max_message_size: usize,
     decode_config: crate::DecodeConfig,
     concurrency_limit: Arc<Semaphore>,
-    recv_buffer_size: Option<usize>,
     authorization: AgentAuthorization,
     cancel: CancellationToken,
-    trap_sinks: Vec<ValidatedTrapSink>,
-    trap_send_timeout: Duration,
-    inform_timeout: Duration,
-    inform_retry: crate::client::Retry,
     response_send_timeout: Duration,
     request_deadline: Option<Duration>,
     shutdown_policy: AgentShutdownPolicy,
     construction_timeout: Duration,
-    notification_fanout_limit: usize,
     disabled_builtins: HashSet<BuiltinMib>,
     requires_privacy: bool,
     des_salt_state: Option<DesSaltState>,
 }
 
+/// Additional roles served by the command listeners' existing readers.
+pub enum SharedPort {
+    /// Originate exchanges and correlate their responses on these listeners.
+    Manager,
+    /// Receive notifications with the command engine and USM context.
+    Notifications(crate::NotificationRoleConfig),
+    /// Originate exchanges and receive notifications on the command port.
+    ManagerAndNotifications(crate::NotificationRoleConfig),
+}
+
 impl AgentBuilder {
-    /// Enable client exchanges on all configured listeners and sessions (default false).
-    /// A shared UDP notification sink enables exchanges on its selected listener.
-    /// The existing endpoint runner remains the sole socket reader.
+    /// Enable explicitly composed roles on the command service's port.
     #[must_use]
-    pub fn client_exchanges(mut self, enabled: bool) -> Self {
-        self.client_exchanges = enabled;
-        self
-    }
-    /// Receive notifications on the agent's command listeners and sessions.
-    ///
-    /// Set listeners, network limits, client exchanges, the local engine, and
-    /// USM credentials on this agent builder. The notification builder accepts
-    /// its own community, admission, decoding, delivery, and acknowledgement
-    /// policies. When the agent has USM users or an explicit USM security
-    /// context, set an explicit notification
-    /// [admission policy](crate::NotificationReceiverBuilder::admission_policy).
-    ///
-    /// Get the single consumer from [`PreparedAgent::into_parts`] or
-    /// [`RunningAgent::take_notifications`].
-    ///
-    /// # Example
-    ///
-    /// Attach a receiver to an agent builder with USM already configured.
-    /// The receiver admits authenticated SNMPv3 notifications.
-    ///
-    /// ```rust
-    /// use async_snmp::{AgentBuilder, NotificationAdmissionDecision, NotificationReceiver};
-    /// use async_snmp::SecurityLevel;
-    ///
-    /// fn attach_notifications(agent: AgentBuilder) -> AgentBuilder {
-    ///     let receiver = NotificationReceiver::builder().admission_policy(|info| {
-    ///         if info.security_level >= Some(SecurityLevel::AuthNoPriv) {
-    ///             NotificationAdmissionDecision::Admit
-    ///         } else {
-    ///             NotificationAdmissionDecision::Reject
-    ///         }
-    ///     });
-    ///     agent.notifications(receiver)
-    /// }
-    /// ```
-    #[must_use]
-    pub fn notifications(mut self, role: crate::notification::NotificationReceiverBuilder) -> Self {
-        self.notifications = Some(role);
+    pub fn shared_port(mut self, roles: SharedPort) -> Self {
+        self.shared_port = Some(roles);
         self
     }
 
     /// Add a UDP endpoint or a TCP listener to the service.
     ///
-    /// Explicit sources replace the default UDP bind and conflict with
-    /// [`Self::bind`] and [`Self::recv_buffer_size`]. To use a supplied socket
+    /// The first explicit source replaces the default UDP bind. To use a supplied socket
     /// in a listener set, add
     /// [`ListenerSource::udp_socket`](crate::ListenerSource::udp_socket) or
     /// [`ListenerSource::tcp_listener`](crate::ListenerSource::tcp_listener).
@@ -811,18 +741,9 @@ impl AgentBuilder {
         self.listeners.push(source);
         self
     }
-    /// Add an outbound or supplied connected TCP session with this service's roles.
-    ///
-    /// This is an explicit source and follows the same configuration rules as
-    /// [`Self::listener`].
-    pub fn session(mut self, source: crate::TcpTransportBuilder) -> Self {
-        self.listeners.push(crate::ListenerSource::Session(source));
-        self
-    }
     /// Bound simultaneous TCP connections (default 128).
     ///
-    /// The limit counts accepted sessions, configured command sessions, and
-    /// dedicated TCP notification sinks.
+    /// The limit counts accepted and configured sessions.
     #[must_use]
     pub fn max_connections(mut self, count: usize) -> Self {
         self.max_connections = count;
@@ -836,7 +757,6 @@ impl AgentBuilder {
     /// and one full datagram if UDP command listeners are configured.
     /// UDP application classification and notification processing share a separate
     /// dispatch budget. UDP response candidates have their own dispatch budget.
-    /// Separately prepared sink endpoints use their own limits.
     #[must_use]
     pub fn buffered_bytes(mut self, bytes: usize) -> Self {
         self.buffered_bytes = bytes;
@@ -877,14 +797,10 @@ impl AgentBuilder {
     pub fn new() -> Self {
         Self {
             listeners: Vec::new(),
-            bind_explicit: false,
-            recv_buffer_explicit: false,
             max_connections: 128,
             buffered_bytes: 64 * 1024 * 1024,
             overload_timeout: Duration::from_secs(5),
-            client_exchanges: false,
-            notifications: None,
-            bind_addr: "0.0.0.0:161".to_string(),
+            shared_port: None,
             communities: Vec::new(),
             usm_users: Vec::new(),
             security_context: None,
@@ -897,64 +813,14 @@ impl AgentBuilder {
             max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
             decode_config: crate::DecodeConfig::default(),
             max_concurrent_requests: 1000,
-            recv_buffer_size: Some(4 * 1024 * 1024), // 4MB
             authorization: AgentAuthorization::Unset,
             cancel: None,
-            trap_sinks: Vec::new(),
-            trap_send_timeout: crate::client::DEFAULT_SEND_TIMEOUT,
-            inform_timeout: Duration::from_secs(5),
-            inform_retry: crate::client::Retry::default(),
             response_send_timeout: crate::client::DEFAULT_SEND_TIMEOUT,
             request_deadline: None,
             shutdown_policy: AgentShutdownPolicy::Drain,
             construction_timeout: crate::client::DEFAULT_CONSTRUCTION_TIMEOUT,
-            notification_fanout_limit: 32,
             disabled_builtins: HashSet::new(),
         }
-    }
-
-    /// Set the UDP bind address.
-    ///
-    /// The default is `0.0.0.0:161`, the standard SNMP agent port. Binding to
-    /// UDP port 161 typically requires root or administrator privileges.
-    ///
-    /// # IPv4 examples
-    ///
-    /// ```rust,no_run
-    /// use async_snmp::agent::Agent;
-    ///
-    /// # async fn example() -> Result<(), Box<async_snmp::Error>> {
-    /// // Bind to all IPv4 interfaces on standard port (requires privileges)
-    /// let agent = Agent::builder().bind("0.0.0.0:161").community(b"public").allow_all_access().spawn().await?;
-    ///
-    /// // Bind to localhost only on non-privileged port
-    /// let agent = Agent::builder().bind("127.0.0.1:1161").community(b"public").allow_all_access().spawn().await?;
-    ///
-    /// // Bind to specific interface
-    /// let agent = Agent::builder().bind("192.168.1.100:161").community(b"public").allow_all_access().spawn().await?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    ///
-    /// # IPv6 and dual-stack examples
-    ///
-    /// ```rust,no_run
-    /// use async_snmp::agent::Agent;
-    ///
-    /// # async fn example() -> Result<(), Box<async_snmp::Error>> {
-    /// // Bind to all interfaces (IPv6, with dual-stack on Linux)
-    /// let agent = Agent::builder().bind("[::]:161").community(b"public").allow_all_access().spawn().await?;
-    ///
-    /// // Bind to IPv6 localhost only
-    /// let agent = Agent::builder().bind("[::1]:1161").community(b"public").allow_all_access().spawn().await?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    #[must_use]
-    pub fn bind(mut self, addr: impl Into<String>) -> Self {
-        self.bind_explicit = true;
-        self.bind_addr = addr.into();
-        self
     }
 
     /// Add an accepted community string for v1/v2c requests.
@@ -965,11 +831,12 @@ impl AgentBuilder {
     /// # Example
     ///
     /// ```rust,no_run
+    /// use async_snmp::ListenerSource;
     /// use async_snmp::agent::Agent;
     ///
     /// # async fn example() -> Result<(), Box<async_snmp::Error>> {
     /// let agent = Agent::builder()
-    ///     .bind("0.0.0.0:1161")
+    ///     .listener(ListenerSource::udp("0.0.0.0:1161"))
     ///     .community(b"public")
     ///     .community(b"private")
     ///     .allow_all_access()
@@ -989,12 +856,13 @@ impl AgentBuilder {
     /// # Example
     ///
     /// ```rust,no_run
+    /// use async_snmp::ListenerSource;
     /// use async_snmp::agent::Agent;
     ///
     /// # async fn example() -> Result<(), Box<async_snmp::Error>> {
     /// let communities = ["public", "private", "monitor"];
     /// let agent = Agent::builder()
-    ///     .bind("0.0.0.0:1161")
+    ///     .listener(ListenerSource::udp("0.0.0.0:1161"))
     ///     .communities(communities)
     ///     .allow_all_access()
     ///     .spawn()
@@ -1018,7 +886,7 @@ impl AgentBuilder {
     ///
     /// Authenticated entries use final keys bound to the local engine for
     /// commands and Informs, or to the sender's engine for Traps delivered
-    /// to an [attached receiver](Self::notifications). Distinct engines may
+    /// to an [attached receiver](SharedPort::Notifications). Distinct engines may
     /// share a username. Preparation rejects duplicate bindings and validates
     /// entries as a managed [`crate::UsmSecurityContext`].
     /// Use [`Self::security_context`] to share a table or replace users at runtime.
@@ -1026,7 +894,7 @@ impl AgentBuilder {
     /// # Example
     ///
     /// ```rust,no_run
-    /// use async_snmp::{Agent, AuthProtocol, AuthoritativeEngine, UsmConfig, UsmUserEntry};
+    /// use async_snmp::{ListenerSource, Agent, AuthProtocol, AuthoritativeEngine, UsmConfig, UsmUserEntry};
     /// use std::convert::Infallible;
     ///
     /// # async fn example() -> Result<(), Box<async_snmp::Error>> {
@@ -1038,7 +906,7 @@ impl AgentBuilder {
     ///     Ok::<(), Infallible>(())
     /// })?;
     /// let agent = Agent::builder()
-    ///     .bind("0.0.0.0:1161")
+    ///     .listener(ListenerSource::udp("0.0.0.0:1161"))
     ///     .authoritative_engine(engine)
     ///     .usm_user(UsmUserEntry::localized("monitor", keys))
     ///     .allow_all_access()
@@ -1086,7 +954,7 @@ impl AgentBuilder {
 
     /// Set the persisted local authoritative engine state for `SNMPv3`.
     ///
-    /// An agent with USM users or V3 trap sinks requires this value. Construct
+    /// An agent with USM users requires this value. Construct
     /// it with [`AuthoritativeEngine::install`] on first installation or
     /// [`AuthoritativeEngine::restart`] on later process starts. Those
     /// constructors persist the stable engine ID and startup boots counter
@@ -1095,6 +963,7 @@ impl AgentBuilder {
     /// increments before they are used.
     ///
     /// ```rust,no_run
+    /// use async_snmp::ListenerSource;
     /// use async_snmp::agent::Agent;
     /// use async_snmp::v3::AuthoritativeEngine;
     /// use std::convert::Infallible;
@@ -1105,7 +974,7 @@ impl AgentBuilder {
     ///     Ok::<(), Infallible>(())
     /// })?;
     /// let agent = Agent::builder()
-    ///     .bind("0.0.0.0:1161")
+    ///     .listener(ListenerSource::udp("0.0.0.0:1161"))
     ///     .authoritative_engine(engine)
     ///     .community(b"public")
     ///     .allow_all_access()
@@ -1166,7 +1035,7 @@ impl AgentBuilder {
     /// Values below the V3 advertisement minimum, including zero, are allowed:
     /// they are response/drop policy and are never copied into a V3 header.
     #[must_use]
-    pub fn max_message_size(mut self, size: usize) -> Self {
+    pub fn max_response_size(mut self, size: usize) -> Self {
         self.max_message_size = size;
         self
     }
@@ -1197,20 +1066,6 @@ impl AgentBuilder {
         self
     }
 
-    /// Set the UDP socket receive buffer size.
-    ///
-    /// The default is 4 MiB. The kernel may cap this at `net.core.rmem_max`.
-    /// A larger buffer prevents packet loss during request bursts.
-    ///
-    /// Set to `None` to use the kernel default. For an explicit UDP listener set,
-    /// configure the buffer on its [`crate::UdpEndpointBuilder`] or supplied socket.
-    #[must_use]
-    pub fn recv_buffer_size(mut self, size: Option<usize>) -> Self {
-        self.recv_buffer_explicit = true;
-        self.recv_buffer_size = size;
-        self
-    }
-
     /// Register a MIB retrieval handler for an OID subtree.
     ///
     /// GET, GETNEXT and GETBULK use the longest matching prefix for each OID.
@@ -1223,7 +1078,7 @@ impl AgentBuilder {
     /// ```rust,no_run
     /// use async_snmp::agent::Agent;
     /// use async_snmp::handler::{MibHandler, RequestContext, GetResult, GetNextResult, HandlerResult, BoxFuture};
-    /// use async_snmp::{Oid, Value, VarBind, oid};
+    /// use async_snmp::{ListenerSource, Oid, Value, VarBind, oid};
     /// use std::sync::Arc;
     ///
     /// struct SystemHandler;
@@ -1244,7 +1099,7 @@ impl AgentBuilder {
     ///
     /// # async fn example() -> Result<(), Box<async_snmp::Error>> {
     /// let agent = Agent::builder()
-    ///     .bind("0.0.0.0:1161")
+    ///     .listener(ListenerSource::udp("0.0.0.0:1161"))
     ///     .community(b"public")
     ///     // Register handler for system MIB subtree
     ///     .read_handler(oid!(1, 3, 6, 1, 2, 1, 1), Arc::new(SystemHandler))
@@ -1282,6 +1137,7 @@ impl AgentBuilder {
     /// # Example
     ///
     /// ```rust,no_run
+    /// use async_snmp::ListenerSource;
     /// use async_snmp::agent::{Agent, VacmBuilder};
     /// use async_snmp::handler::SecurityModel;
     /// use async_snmp::message::SecurityLevel;
@@ -1289,7 +1145,7 @@ impl AgentBuilder {
     ///
     /// # async fn example() -> Result<(), Box<async_snmp::Error>> {
     /// let agent = Agent::builder()
-    ///     .bind("0.0.0.0:161")
+    ///     .listener(ListenerSource::udp("0.0.0.0:161"))
     ///     .community(b"public")
     ///     .community(b"private")
     ///     .vacm(|v| v
@@ -1340,120 +1196,13 @@ impl AgentBuilder {
         self
     }
 
-    /// Add a trap/inform destination.
-    ///
-    /// [`Agent::send_trap()`] and [`Agent::send_inform()`] send notifications
-    /// to all configured sinks.
-    /// For V3 traps, the Agent is authoritative and uses its persisted
-    /// [`AuthoritativeEngine`]. For V3 Informs, the receiving sink is
-    /// authoritative and the Agent discovers the sink's engine. Configuring
-    /// any V3 sink still requires local authoritative state because it may be
-    /// used by [`Agent::send_trap()`].
-    ///
-    /// `id` must be unique within the agent. Its 1-to-32-octet length was
-    /// validated when the [`NotificationSinkId`] was constructed.
-    /// It is included in delivery outcomes and should remain stable across
-    /// restarts when the application retains sink status. UDP destinations include
-    /// a port and may be an IPv4 address, bracketed IPv6 address, or hostname.
-    /// IPv4 binds accept IPv4 and mapped-IPv6 destinations, normalizing the
-    /// latter to IPv4, and reject native IPv6 destinations. IPv6 binds retain
-    /// IPv6 destinations and map IPv4 destinations into the dual-stack address
-    /// space. Hostname candidates are considered in resolver order under the
-    /// same rules against the selected endpoint. See [`NotificationTarget`] for
-    /// how to choose the source endpoint or connection.
-    ///
-    /// # Example
-    ///
-    /// ```rust,no_run
-    /// use async_snmp::agent::Agent;
-    /// use async_snmp::{
-    ///     AuthoritativeEngine, NotificationCredentials, NotificationSinkId, NotificationUsm,
-    /// };
-    /// use std::convert::Infallible;
-    ///
-    /// # async fn example() -> Result<(), Box<async_snmp::Error>> {
-    /// // Persist the engine ID and boots in durable storage in a deployed application.
-    /// let engine = AuthoritativeEngine::install(b"agent-engine".to_vec(), |_| {
-    ///     Ok::<(), Infallible>(())
-    /// })?;
-    /// let agent = Agent::builder()
-    ///     .bind("0.0.0.0:1161")
-    ///     .authoritative_engine(engine)
-    ///     .community(b"public")
-    ///     .notification_sink(NotificationSinkId::new("primary").unwrap(), async_snmp::NotificationTarget::shared_udp(0, "192.168.1.100:162"), NotificationCredentials::v2c("public"))
-    ///     .notification_sink(
-    ///         NotificationSinkId::new("diagnostics").unwrap(),
-    ///         async_snmp::NotificationTarget::shared_udp(0, "10.0.0.1:162"),
-    ///         NotificationCredentials::v3(Some(NotificationUsm::no_auth("traps")), None),
-    ///     )
-    ///     .allow_all_access()
-    ///     .spawn()
-    ///     .await?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    #[must_use]
-    pub fn notification_sink(
-        mut self,
-        id: NotificationSinkId,
-        target: NotificationTarget,
-        auth: NotificationCredentials,
-    ) -> Self {
-        self.trap_sinks.push((id, target, auth));
-        self
-    }
-
-    /// Set the timeout for each unconfirmed trap send to a configured sink.
-    ///
-    /// Defaults to [`crate::DEFAULT_SEND_TIMEOUT`] (5 seconds), including local
-    /// queueing and socket writes for each UDP or TCP sink. Use
-    /// [`Self::inform_timeout`] to set the wait for an Inform response.
-    #[must_use]
-    pub fn trap_send_timeout(mut self, timeout: Duration) -> Self {
-        self.trap_send_timeout = timeout;
-        self
-    }
-
-    /// Set the timeout for inform requests sent to trap sinks.
-    ///
-    /// Default is 5 seconds. This bounds each wait for an inform response and
-    /// only affects `send_inform`; unconfirmed trap sends use
-    /// [`trap_send_timeout`](Self::trap_send_timeout).
-    #[must_use]
-    pub fn inform_timeout(mut self, timeout: Duration) -> Self {
-        self.inform_timeout = timeout;
-        self
-    }
-
-    /// Set the retry policy for inform requests sent to trap sinks.
-    ///
-    /// Default is `Retry::default()` (3 retries with 1-second delay).
-    /// Only affects `send_inform`, not `send_trap`.
-    #[must_use]
-    pub fn inform_retry(mut self, retry: crate::client::Retry) -> Self {
-        self.inform_retry = retry;
-        self
-    }
-
     /// Set one total deadline for agent construction (default: 5 seconds).
     ///
     /// Pure configuration validation runs first. The deadline then spans listener
-    /// preparation, every hostname sink lookup in configuration order, and local
-    /// protocol-state setup. [`Duration::ZERO`] is an immediate deadline.
+    /// preparation and local protocol-state setup. [`Duration::ZERO`] is an immediate deadline.
     #[must_use]
     pub fn construction_timeout(mut self, timeout: Duration) -> Self {
         self.construction_timeout = timeout;
-        self
-    }
-
-    /// Set the maximum number of concurrent trap or Inform sink operations.
-    ///
-    /// A notification stream admits at most this many sink futures and admits
-    /// the next configured sink after a prior outcome completes. Outcomes are
-    /// still yielded in completion order.
-    #[must_use]
-    pub fn notification_fanout_limit(mut self, limit: usize) -> Self {
-        self.notification_fanout_limit = limit;
         self
     }
 
@@ -1516,67 +1265,37 @@ impl AgentBuilder {
 
     /// Prepare every listener and application state without spawning tasks.
     ///
-    /// Returns a configuration error when inbound identities do not have an
-    /// explicit access policy, VACM and unrestricted access are both selected,
-    /// notification sink IDs are duplicated; trap sink destinations are
-    /// invalid or cannot be resolved;
-    /// USM credentials are invalid; USM users or V3 trap sinks are configured
-    /// without a persisted [`AuthoritativeEngine`]; a timeout cannot be
-    /// represented; or response or listener limits are outside their valid range. Returns [`Error::RandomSource`] when a generated engine ID or
-    /// required privacy salt cannot be initialized.
-    ///
-    /// Pure deterministic validation and normalization precedes socket I/O,
-    /// DNS, entropy, and authoritative engine clock or persistence access.
-    /// Socket properties such as the address family of a supplied socket are
-    /// checked during preparation.
-    /// Checking whether configured durations can form deadlines observes the
-    /// process monotonic clock during that validation phase.
+    /// Validates command authorization, handler registrations, message limits, and
+    /// USM configuration before opening listeners. Services accepting USM users
+    /// require a persisted [`AuthoritativeEngine`]. A failure while opening a
+    /// listener or preparing the engine releases the previously opened listeners.
     pub async fn prepare(self) -> Result<PreparedAgent> {
-        self.prepare_with_dependencies(
-            |addr, recv_buffer_size| bind_udp_socket(addr, recv_buffer_size, None, false),
-            |host, port| async move {
-                tokio::net::lookup_host((host.as_str(), port))
-                    .await
-                    .map(|addresses| addresses.collect())
-                    .map_err(|error| {
-                        Error::Config(
-                            format!("could not resolve trap sink address '{host}': {error}").into(),
-                        )
-                        .boxed()
-                    })
-            },
-            crate::v3::generate_engine_id,
-            SaltCounter::new,
-        )
-        .await
+        self.prepare_with_engine(crate::v3::generate_engine_id, SaltCounter::new)
+            .await
     }
 
-    async fn prepare_with_dependencies<B, BFut, R, RFut, G, S>(
+    async fn prepare_with_engine(
         self,
-        bind_socket: B,
-        mut resolve_host: R,
-        generate_engine_id: G,
-        create_salt_counter: S,
-    ) -> Result<PreparedAgent>
-    where
-        B: FnOnce(SocketAddr, Option<usize>) -> BFut,
-        BFut: Future<Output = std::io::Result<UdpSocket>>,
-        R: FnMut(String, u16) -> RFut,
-        RFut: Future<Output = Result<Vec<SocketAddr>>>,
-        G: FnOnce() -> Result<Bytes>,
-        S: FnOnce() -> Result<SaltCounter>,
-    {
-        // Pure deterministic validation and normalization completes before
-        // socket I/O, DNS, entropy, or authoritative clock/persistence access.
-        // Deadline representability checks also observe the monotonic clock but
-        // have no external effect. Environmental errors then have stable
-        // precedence: bind, trap-sink resolution, authoritative engine
-        // preparation, privacy salt.
-        let mut config = self.validate_and_normalize()?;
-
-        let construction =
-            AgentConstructionDeadline::new(config.bind_addr, config.construction_timeout)?;
-
+        generate_engine_id: impl FnOnce() -> Result<Bytes>,
+        create_salt_counter: impl FnOnce() -> Result<SaltCounter>,
+    ) -> Result<PreparedAgent> {
+        let config = self.validate_and_normalize()?;
+        let started = tokio::time::Instant::now();
+        let deadline = started
+            .checked_add(config.construction_timeout)
+            .ok_or_else(|| {
+                Error::Config(
+                    "agent construction timeout exceeds the representable deadline".into(),
+                )
+                .boxed()
+            })?;
+        let timeout = |listener| {
+            Error::AgentConstructionTimeout {
+                listener,
+                elapsed: started.elapsed(),
+            }
+            .boxed()
+        };
         let capacity = config.concurrency_limit.clone();
         let (sender, receiver) = tokio::sync::mpsc::channel(capacity.available_permits());
         let tcp = crate::transport::TcpServiceSettings {
@@ -1593,129 +1312,15 @@ impl AgentBuilder {
             drops: Arc::new(AtomicU64::new(0)),
         };
         let mut listeners = Vec::new();
-        if config.listeners.is_empty() {
-            let socket = construction
-                .run(ConstructionStage::Bind, None, None, async {
-                    bind_socket(config.bind_addr, config.recv_buffer_size)
-                        .await
-                        .map_err(|source| {
-                            Error::Network {
-                                target: config.bind_addr,
-                                source,
-                            }
-                            .boxed()
-                        })
-                })
-                .await?;
-            listeners.push(
-                crate::ListenerSource::Udp(
-                    crate::UdpEndpoint::builder()
-                        .with_library_bound_socket(socket)
-                        .max_message_size(crate::MAX_UDP_PAYLOAD),
-                )
-                .prepare(tcp.clone())
-                .await?,
-            );
-        } else {
-            for source in config.listeners.drain(..) {
-                listeners.push(
-                    construction
-                        .run(
-                            ConstructionStage::Bind,
-                            None,
-                            None,
-                            source.prepare(tcp.clone()),
-                        )
-                        .await?,
-                );
+        for (index, source) in config.listeners.into_iter().enumerate() {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(timeout(Some(index)));
             }
-        }
-        // The command and notification roles share the sources prepared above.
-        // Dedicated notification sinks are appended as exchange-only sources.
-        let shared_listener_count = listeners.len();
-        let mut shared_sink_listeners = HashSet::new();
-        let mut trap_sinks = Vec::with_capacity(config.trap_sinks.len());
-        for (index, sink) in config.trap_sinks.into_iter().enumerate() {
-            let peer = match sink.transport {
-                NotificationTarget::SharedUdp { listener, .. } => {
-                    let PreparedListener::Udp { endpoint, .. } = &listeners[listener] else {
-                        unreachable!("validated shared UDP listener index");
-                    };
-                    shared_sink_listeners.insert(listener);
-                    let peer = resolve_udp_sink_handle(
-                        sink.target.expect("validated UDP target"),
-                        endpoint,
-                        &construction,
-                        index,
-                        &mut resolve_host,
-                    )
-                    .await?;
-                    crate::BuiltinTransport::from(peer)
-                }
-                NotificationTarget::Udp {
-                    endpoint: builder, ..
-                } => {
-                    let (endpoint, runner) = construction
-                        .run(
-                            ConstructionStage::Bind,
-                            Some(index),
-                            None,
-                            builder.prepare(),
-                        )
-                        .await?
-                        .into_parts();
-                    let peer = resolve_udp_sink_handle(
-                        sink.target.expect("validated UDP target"),
-                        &endpoint,
-                        &construction,
-                        index,
-                        &mut resolve_host,
-                    )
-                    .await?;
-                    listeners.push(PreparedListener::Udp {
-                        bound: crate::BoundListener {
-                            endpoint_id: endpoint.endpoint_id(),
-                            transport: crate::TransportKind::Udp,
-                            local_addr: endpoint.local_addr(),
-                        },
-                        endpoint,
-                        runner,
-                    });
-                    crate::BuiltinTransport::from(peer)
-                }
-                NotificationTarget::Tcp(builder) => {
-                    let (transport, runner) = construction
-                        .run(
-                            ConstructionStage::Bind,
-                            Some(index),
-                            None,
-                            builder.prepare(),
-                        )
-                        .await?
-                        .into_parts();
-                    let peer = transport.clone();
-                    listeners.push(PreparedListener::Session {
-                        bound: crate::BoundListener {
-                            endpoint_id: transport.endpoint_id(),
-                            transport: crate::TransportKind::Tcp,
-                            local_addr: crate::RequestTransport::local_addr(&transport),
-                        },
-                        transport,
-                        runner,
-                    });
-                    crate::BuiltinTransport::from(peer)
-                }
-                NotificationTarget::Peer(peer) => peer,
-            };
-            trap_sinks.push(notification::TrapSink::new(
-                index,
-                sink.id,
-                peer,
-                sink.auth,
-                config.trap_send_timeout,
-                config.inform_timeout,
-                config.inform_retry.clone(),
-            ));
+            // A ready listener can complete on a poll after the timer expired.
+            match tokio::time::timeout_at(deadline, source.prepare(tcp.clone())).await {
+                Ok(result) if tokio::time::Instant::now() < deadline => listeners.push(result?),
+                _ => return Err(timeout(Some(index))),
+            }
         }
         let network = Arc::new(AgentNetwork::new(
             &listeners,
@@ -1728,7 +1333,9 @@ impl AgentBuilder {
             engine_id,
             engine_boots,
         } = {
-            construction.check(ConstructionStage::Prepare, None, None)?;
+            if tokio::time::Instant::now() >= deadline {
+                return Err(timeout(None));
+            }
             config.engine.prepare(generate_engine_id)?
         };
         let local_engine = match config.local_engine {
@@ -1750,7 +1357,9 @@ impl AgentBuilder {
                 config.des_salt_state,
             ),
         };
-        construction.check(ConstructionStage::Prepare, None, None)?;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(timeout(None));
+        }
         let capacity_registration =
             PreparedListener::register_receive_capacities(&mut listeners, &local_engine);
         let inner = command::prepare_application(command::ApplicationConfig {
@@ -1766,18 +1375,15 @@ impl AgentBuilder {
             authorization: config.authorization,
             command_stop: ingress.disabled.clone(),
             cancel: config.cancel,
-            trap_send_timeout: config.trap_send_timeout,
-            inform_timeout: config.inform_timeout,
-            inform_retry: config.inform_retry,
             response_send_timeout: config.response_send_timeout,
             request_deadline: config.request_deadline,
             shutdown_policy: config.shutdown_policy,
-            notification_fanout_limit: config.notification_fanout_limit,
             disabled_builtins: config.disabled_builtins,
         })?;
-        construction.check(ConstructionStage::Prepare, None, None)?;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(timeout(None));
+        }
         let agent = Agent {
-            sinks: Arc::new(trap_sinks),
             inner: inner.clone(),
             network: network.clone(),
             lease: Arc::new(AgentLease::new(inner.cancel.clone())),
@@ -1787,7 +1393,7 @@ impl AgentBuilder {
                 inner.state.local_engine.clone(),
                 inner.security_context.clone(),
                 network.io.clone(),
-                shared_listener_count,
+                listeners.len(),
                 None,
             );
             consumer.attach_lifetime(agent.lease.clone());
@@ -1796,29 +1402,25 @@ impl AgentBuilder {
             (None, None)
         };
         {
-            let roles = Arc::new(crate::transport::dispatch::DispatchRoles::new(
-                Some(ingress),
-                notification_role
-                    .as_ref()
-                    .map(|(processor, _)| processor.clone()),
-                inner.security_context.clone(),
-                config.client_exchanges,
-                notification_role
-                    .as_ref()
-                    .map_or(64, |(processor, _)| processor.processing_limit()),
-            ));
-            let shared_sink_roles = if config.client_exchanges || shared_sink_listeners.is_empty() {
-                roles.clone()
+            use crate::transport::dispatch::{DispatchRoles, ListenerDispatch};
+            let dispatch = if config.client_exchanges || notification_role.is_some() {
+                ListenerDispatch::mixed(DispatchRoles::new(
+                    Some(ingress),
+                    notification_role
+                        .as_ref()
+                        .map(|(processor, _)| processor.clone()),
+                    inner.security_context.clone(),
+                    config.client_exchanges,
+                    notification_role
+                        .as_ref()
+                        .map_or(64, |(processor, _)| processor.processing_limit()),
+                ))
             } else {
-                Arc::new(roles.with_client_exchanges())
+                ListenerDispatch::commands(ingress)
             };
-            for (index, listener) in listeners.iter_mut().take(shared_listener_count).enumerate() {
-                let listener_roles = if shared_sink_listeners.contains(&index) {
-                    &shared_sink_roles
-                } else {
-                    &roles
-                };
-                listener.configure_dispatch(listener_roles.clone());
+            let roles = Arc::new(dispatch);
+            for listener in &mut listeners {
+                listener.configure_dispatch(roles.clone());
             }
         }
         let mut runner =
@@ -1840,16 +1442,15 @@ impl AgentBuilder {
         }
         let security_context_required =
             self.security_context.is_some() || !self.usm_users.is_empty();
-        let notifications = self
-            .notifications
-            .take()
-            .map(|role| role.validate_attached(security_context_required))
+        let (client_exchanges, notifications) = match self.shared_port.take() {
+            None => (false, None),
+            Some(SharedPort::Manager) => (true, None),
+            Some(SharedPort::Notifications(role)) => (false, Some(role)),
+            Some(SharedPort::ManagerAndNotifications(role)) => (true, Some(role)),
+        };
+        let notifications = notifications
+            .map(|role| role.validate(security_context_required))
             .transpose()?;
-        // Stable validation precedence: deadline representability (which reads
-        // the monotonic clock), authorization, read registrations, sink IDs,
-        // sizes/concurrency, security configuration, then address syntax and family.
-        crate::transport::checked_deadline(self.trap_send_timeout, "trap send timeout")?;
-        crate::transport::checked_deadline(self.inform_timeout, "inform timeout")?;
         crate::transport::checked_deadline(self.response_send_timeout, "response send timeout")?;
         if let Some(deadline) = self.request_deadline {
             crate::transport::checked_deadline(deadline, "agent request deadline")?;
@@ -1870,31 +1471,16 @@ impl AgentBuilder {
         )?;
         command::validate_read_registrations(&self.handlers, &self.disabled_builtins)?;
 
-        let mut sink_ids = HashSet::with_capacity(self.trap_sinks.len());
-        for (id, _, _) in &self.trap_sinks {
-            if !sink_ids.insert(id.clone()) {
-                return Err(
-                    Error::Config(format!("duplicate notification sink ID: {id}").into()).boxed(),
-                );
-            }
-        }
-
-        if !self.listeners.is_empty() && (self.bind_explicit || self.recv_buffer_explicit) {
-            return Err(Error::Config(
-                "explicit listeners conflict with bind or receive-buffer configuration".into(),
-            )
-            .boxed());
+        if self.listeners.is_empty() {
+            self.listeners.push(crate::ListenerSource::Udp(
+                crate::UdpListenerSource::bind("0.0.0.0:161").recv_buffer_size(4 * 1024 * 1024),
+            ));
         }
         let configured_sessions = self
             .listeners
             .iter()
             .filter(|source| matches!(source, crate::ListenerSource::Session(_)))
-            .count()
-            + self
-                .trap_sinks
-                .iter()
-                .filter(|(_, target, _)| matches!(target, NotificationTarget::Tcp(_)))
-                .count();
+            .count();
         if self.listeners.len() > 32
             || configured_sessions > self.max_connections
             || self.max_connections == 0
@@ -1909,11 +1495,10 @@ impl AgentBuilder {
             .boxed());
         }
         let buffer_budget = Arc::new(BufferBudget::new(self.buffered_bytes));
-        if self.listeners.is_empty()
-            || self
-                .listeners
-                .iter()
-                .any(|source| matches!(source, crate::ListenerSource::Udp(_)))
+        if self
+            .listeners
+            .iter()
+            .any(|source| matches!(source, crate::ListenerSource::Udp(_)))
         {
             buffer_budget.reserve(crate::UDP_RECEIVE_BUFFER_SIZE, 0)?;
         }
@@ -1923,7 +1508,7 @@ impl AgentBuilder {
         crate::transport::checked_deadline(self.overload_timeout, "listener overload timeout")?;
         if self.max_message_size > crate::message_size::MESSAGE_SIZE_MAXIMUM {
             return Err(Error::Config(
-                "max_message_size exceeds the SNMP size range"
+                "max_response_size exceeds the SNMP size range"
                     .to_string()
                     .into(),
             )
@@ -1936,12 +1521,6 @@ impl AgentBuilder {
                 Error::Config("max_concurrent_requests must be greater than 0".into()).boxed(),
             );
         }
-        if self.notification_fanout_limit == 0 {
-            return Err(
-                Error::Config("notification_fanout_limit must be greater than 0".into()).boxed(),
-            );
-        }
-
         if let Some(engine) = &self.local_engine {
             if self.authoritative_engine.is_some() || self.des_salt_state.is_some() {
                 return Err(Error::Config(
@@ -1966,17 +1545,11 @@ impl AgentBuilder {
         let uses_des = users.local_values(local_id).any(|user| {
             user.priv_protocol()
                 .is_some_and(PrivProtocol::is_des_family)
-        }) || self
-            .trap_sinks
-            .iter()
-            .any(|(_, _, auth)| auth.uses_privacy(PrivProtocol::is_des_family));
+        });
         let uses_aes = users.local_values(local_id).any(|user| {
             user.priv_protocol()
                 .is_some_and(|protocol| !protocol.is_des_family())
-        }) || self
-            .trap_sinks
-            .iter()
-            .any(|(_, _, auth)| auth.uses_privacy(|p| !p.is_des_family()));
+        });
         if uses_des && self.des_salt_state.is_none() {
             return Err(Error::Config(
                 "durable DES sender state is required for DES/3DES agent roles".into(),
@@ -1992,80 +1565,16 @@ impl AgentBuilder {
             )
             .boxed());
         }
-        let requires_authoritative_engine =
-            security_context_required || self.trap_sinks.iter().any(|(_, _, auth)| auth.is_v3());
-
-        for (_, _, auth) in &mut self.trap_sinks {
-            auth.validate(local_id)?;
-        }
         let engine = ValidatedAuthoritativeEngine::new(
             self.authoritative_engine,
-            requires_authoritative_engine,
+            security_context_required,
             "authoritative engine state is required for SNMPv3 agent roles",
             true,
         )?;
 
-        let bind_addr = self.bind_addr.parse().map_err(|_| {
-            Error::Config(format!("invalid bind address: {}", self.bind_addr).into()).boxed()
-        })?;
-        let configured_udp_binds = self
-            .listeners
-            .iter()
-            .map(|source| source.validate_config(&buffer_budget))
-            .collect::<Result<Vec<_>>>()?;
-        let mut trap_sinks = Vec::with_capacity(self.trap_sinks.len());
-        for (id, transport, auth) in self.trap_sinks {
-            let (destination, local_addr) = match &transport {
-                NotificationTarget::SharedUdp {
-                    listener,
-                    destination,
-                } => {
-                    let local_addr = if self.listeners.is_empty() && *listener == 0 {
-                        Some(bind_addr)
-                    } else if matches!(
-                        self.listeners.get(*listener),
-                        Some(crate::ListenerSource::Udp(_))
-                    ) {
-                        configured_udp_binds[*listener]
-                    } else {
-                        return Err(Error::Config(
-                            "notification sink must select an existing UDP listener index".into(),
-                        )
-                        .boxed());
-                    };
-                    (Some(destination), local_addr)
-                }
-                NotificationTarget::Udp {
-                    endpoint,
-                    destination,
-                } => (Some(destination), endpoint.validate_config()?.1),
-                NotificationTarget::Tcp(builder) => {
-                    builder.validate_config(None)?;
-                    (None, None)
-                }
-                NotificationTarget::Peer(_) => (None, None),
-            };
-            let target = destination
-                .cloned()
-                .map(parse_trap_sink_target)
-                .transpose()?;
-            if let (Some(local_addr), Some(TrapSinkTarget::Address(address))) =
-                (local_addr, &target)
-            {
-                crate::transport::normalize_udp_target(
-                    local_addr,
-                    crate::util::UDP_IPV6_ONLY,
-                    *address,
-                )?;
-            }
-            trap_sinks.push(ValidatedTrapSink {
-                id,
-                target,
-                transport,
-                auth,
-            });
+        for source in &self.listeners {
+            source.validate_config(&buffer_budget)?;
         }
-
         let concurrency_limit = Arc::new(Semaphore::new(self.max_concurrent_requests));
 
         Ok(ValidatedAgentBuilder {
@@ -2073,9 +1582,8 @@ impl AgentBuilder {
             max_connections: self.max_connections,
             buffer_budget,
             overload_timeout: self.overload_timeout,
-            client_exchanges: self.client_exchanges,
+            client_exchanges,
             notifications,
-            bind_addr,
             communities: self.communities,
             engine,
             security_context,
@@ -2086,173 +1594,17 @@ impl AgentBuilder {
             max_message_size: self.max_message_size,
             decode_config: self.decode_config,
             concurrency_limit,
-            recv_buffer_size: self.recv_buffer_size,
             authorization: self.authorization,
             cancel: self.cancel.unwrap_or_default(),
-            trap_sinks,
-            trap_send_timeout: self.trap_send_timeout,
-            inform_timeout: self.inform_timeout,
-            inform_retry: self.inform_retry,
             response_send_timeout: self.response_send_timeout,
             request_deadline: self.request_deadline,
             shutdown_policy: self.shutdown_policy,
             construction_timeout: self.construction_timeout,
-            notification_fanout_limit: self.notification_fanout_limit,
             disabled_builtins: self.disabled_builtins,
             requires_privacy: uses_aes,
             des_salt_state: self.des_salt_state,
         })
     }
-}
-
-struct AgentConstructionDeadline {
-    bind_addr: SocketAddr,
-    started: tokio::time::Instant,
-    deadline: tokio::time::Instant,
-}
-
-impl AgentConstructionDeadline {
-    fn new(bind_addr: SocketAddr, timeout: Duration) -> Result<Self> {
-        let started = tokio::time::Instant::now();
-        let deadline = started.checked_add(timeout).ok_or_else(|| {
-            Error::Config("agent construction timeout exceeds the representable deadline".into())
-                .boxed()
-        })?;
-        Ok(Self {
-            bind_addr,
-            started,
-            deadline,
-        })
-    }
-
-    async fn run<T, F>(
-        &self,
-        stage: ConstructionStage,
-        sink_index: Option<usize>,
-        sink_destination: Option<String>,
-        future: F,
-    ) -> Result<T>
-    where
-        F: Future<Output = Result<T>>,
-    {
-        self.check(stage, sink_index, sink_destination.clone())?;
-        tokio::time::timeout_at(self.deadline, future)
-            .await
-            .map_err(|_| self.timeout_error(stage, sink_index, sink_destination))?
-    }
-
-    fn check(
-        &self,
-        stage: ConstructionStage,
-        sink_index: Option<usize>,
-        sink_destination: Option<String>,
-    ) -> Result<()> {
-        if tokio::time::Instant::now() >= self.deadline {
-            return Err(self.timeout_error(stage, sink_index, sink_destination));
-        }
-        Ok(())
-    }
-
-    fn timeout_error(
-        &self,
-        stage: ConstructionStage,
-        sink_index: Option<usize>,
-        sink_destination: Option<String>,
-    ) -> Box<Error> {
-        Error::AgentConstructionTimeout {
-            bind_addr: self.bind_addr,
-            stage,
-            sink_index,
-            sink_destination,
-            elapsed: self.started.elapsed(),
-        }
-        .boxed()
-    }
-}
-
-async fn resolve_udp_sink_handle<R, F>(
-    target: TrapSinkTarget,
-    endpoint: &crate::UdpEndpoint,
-    construction: &AgentConstructionDeadline,
-    index: usize,
-    resolve: &mut R,
-) -> Result<crate::UdpHandle>
-where
-    R: FnMut(String, u16) -> F,
-    F: Future<Output = Result<Vec<SocketAddr>>>,
-{
-    match target {
-        TrapSinkTarget::Address(address) => endpoint.handle(address),
-        TrapSinkTarget::HostPort {
-            original,
-            host,
-            port,
-        } => {
-            let addresses = construction
-                .run(
-                    ConstructionStage::Resolve,
-                    Some(index),
-                    Some(original.clone()),
-                    resolve(host, port),
-                )
-                .await?;
-            addresses
-                .into_iter()
-                .find_map(|address| endpoint.handle(address).ok())
-                .ok_or_else(|| {
-                    Error::Config(
-                        format!(
-                            "no address resolved for notification sink '{original}' is compatible with selected endpoint {}",
-                            endpoint.local_addr()
-                        )
-                        .into(),
-                    )
-                    .boxed()
-                })
-        }
-    }
-}
-
-fn parse_trap_sink_target(destination: String) -> Result<TrapSinkTarget> {
-    if let Ok(address) = destination.parse() {
-        return Ok(TrapSinkTarget::Address(address));
-    }
-
-    let (host, port) = if let Some(bracketed) = destination.strip_prefix('[') {
-        let (host, remainder) = bracketed.split_once(']').ok_or_else(|| {
-            Error::Config(format!("invalid trap sink address: {destination}").into()).boxed()
-        })?;
-        let port = remainder.strip_prefix(':').ok_or_else(|| {
-            Error::Config(format!("invalid trap sink address: {destination}").into()).boxed()
-        })?;
-        (host, port)
-    } else {
-        let (host, port) = destination.rsplit_once(':').ok_or_else(|| {
-            Error::Config(format!("invalid trap sink address: {destination}").into()).boxed()
-        })?;
-        if host.contains(':') {
-            return Err(
-                Error::Config(format!("invalid trap sink address: {destination}").into()).boxed(),
-            );
-        }
-        (host, port)
-    };
-
-    if host.is_empty() || host.chars().any(char::is_whitespace) {
-        return Err(
-            Error::Config(format!("invalid trap sink address: {destination}").into()).boxed(),
-        );
-    }
-    let port = port.parse::<u16>().map_err(|_| {
-        Error::Config(format!("invalid trap sink address: {destination}").into()).boxed()
-    })?;
-    let host = host.to_owned();
-
-    Ok(TrapSinkTarget::HostPort {
-        original: destination,
-        host,
-        port,
-    })
 }
 
 impl Default for AgentBuilder {
@@ -2300,13 +1652,6 @@ pub(crate) struct AgentInner {
     pub(crate) authorization: AgentAuthorization,
     /// Cancellation token for graceful shutdown.
     pub(crate) cancel: CancellationToken,
-    pub(crate) trap_send_timeout: Duration,
-    pub(crate) inform_timeout: Duration,
-    pub(crate) inform_retry: crate::Retry,
-    /// Per-agent monotonic counter for trap request-ids and v3 notification msgIDs.
-    pub(crate) notification_id: std::sync::atomic::AtomicI32,
-    /// Maximum sink futures admitted by one notification stream.
-    pub(crate) notification_fanout_limit: usize,
     /// Shared across clones to enforce one active service loop.
     pub(crate) run_active: AtomicBool,
     /// True while a dropped run future still owns live request tasks.
@@ -2337,12 +1682,13 @@ pub(crate) struct AgentInner {
 /// # Example
 ///
 /// ```rust,no_run
+/// use async_snmp::ListenerSource;
 /// use async_snmp::agent::Agent;
 /// use async_snmp::oid;
 ///
 /// # async fn example() -> Result<(), Box<async_snmp::Error>> {
 /// let agent = Agent::builder()
-///     .bind("0.0.0.0:161")
+///     .listener(ListenerSource::udp("0.0.0.0:161"))
 ///     .community(b"public")
 ///     .allow_all_access()
 ///     .spawn()
@@ -2352,7 +1698,6 @@ pub(crate) struct AgentInner {
 /// # }
 /// ```
 pub struct Agent {
-    pub(crate) sinks: Arc<Vec<notification::TrapSink>>,
     pub(crate) inner: Arc<AgentInner>,
     pub(crate) network: Arc<AgentNetwork>,
     lease: Arc<AgentLease>,
@@ -2370,7 +1715,7 @@ impl Agent {
     }
 
     /// Identified addresses of the agent's prepared UDP endpoints, TCP listeners,
-    /// and configured TCP sessions, including dedicated notification sinks.
+    /// and configured TCP sessions.
     pub fn bound_addresses(&self) -> &[crate::transport::BoundListener] {
         &self.network.bound
     }
@@ -2416,11 +1761,15 @@ impl Agent {
         self.inner.state.decode_config
     }
 
-    /// Iterate over credential-free notification sink summaries in configuration order.
-    pub fn notification_sinks(
-        &self,
-    ) -> impl ExactSizeIterator<Item = &NotificationSinkSummary> + DoubleEndedIterator {
-        self.sinks.iter().map(|sink| &sink.summary)
+    /// Prepare an originator sharing the agent's engine, VACM notify views, and
+    /// cancellation token. Add peers after their I/O has been prepared.
+    pub fn notification_sender(&self) -> NotificationSenderBuilder {
+        let builder = NotificationSender::builder(self.local_engine())
+            .cancellation_token(self.cancellation_token());
+        match self.inner.authorization.vacm() {
+            Some(vacm) => builder.vacm(vacm.clone()),
+            None => builder,
+        }
     }
 
     /// Shared local engine state, independent of this service's endpoints.
@@ -3337,7 +2686,6 @@ impl AgentProcessor {
 impl Clone for Agent {
     fn clone(&self) -> Self {
         Self {
-            sinks: self.sinks.clone(),
             inner: Arc::clone(&self.inner),
             network: self.network.clone(),
             lease: self.lease.clone(),
@@ -3360,7 +2708,7 @@ mod tests {
     #[tokio::test]
     async fn decoding_policy_defaults_strict_preset_and_targeted_override() {
         let (default, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .prepare()
             .await
             .unwrap()
@@ -3370,7 +2718,7 @@ mod tests {
         let mut targeted = crate::DecodeConfig::STRICT;
         targeted.empty_counter64_as_zero = true;
         let (configured, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .decode_config(targeted)
             .prepare()
             .await
@@ -3567,7 +2915,7 @@ mod tests {
         let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
         let grace = Duration::from_millis(10);
         let (agent, runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .set_handler(Arc::new(ProtectedSetHandler {
                 mode,
@@ -3651,7 +2999,7 @@ mod tests {
     #[tokio::test]
     async fn cloned_agent_observes_the_owned_runner() {
         let (agent, runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(TestHandler))
             .without_builtin_handlers()
@@ -3747,7 +3095,7 @@ mod tests {
     #[tokio::test]
     async fn recoverable_receive_errors_do_not_stop_agent() {
         let (agent, runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(TestHandler))
             .without_builtin_handlers()
@@ -3798,7 +3146,7 @@ mod tests {
     #[tokio::test]
     async fn fatal_receive_error_stops_agent() {
         let (agent, runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .allow_all_access()
             .prepare()
             .await
@@ -3835,7 +3183,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn cancellation_interrupts_receive_error_backoff() {
         let (agent, runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .allow_all_access()
             .prepare()
             .await
@@ -3861,7 +3209,7 @@ mod tests {
     #[tokio::test]
     async fn stalled_response_send_does_not_block_graceful_shutdown() {
         let (agent, runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(TestHandler))
             .without_builtin_handlers()
@@ -3945,7 +3293,7 @@ mod tests {
         let (log, _guard) = crate::util::capture_traces();
         let storage = Arc::new(WritableOctets::default());
         let (agent, runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"reply-trace-community".as_slice())
             .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), storage.clone())
             .set_handler(storage)
@@ -4041,7 +3389,7 @@ mod tests {
             observations: observations.clone(),
         };
         let (agent, runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(handler))
             .without_builtin_handlers()
@@ -4079,7 +3427,7 @@ mod tests {
         };
         let budget = Duration::from_millis(20);
         let (agent, runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(handler))
             .without_builtin_handlers()
@@ -4138,7 +3486,7 @@ mod tests {
             observations: Arc::new(std::sync::Mutex::new(Vec::new())),
         };
         let (agent, runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(handler))
             .without_builtin_handlers()
@@ -4176,7 +3524,7 @@ mod tests {
             observations: Arc::new(std::sync::Mutex::new(Vec::new())),
         };
         let (agent, runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(handler))
             .without_builtin_handlers()
@@ -4253,7 +3601,7 @@ mod tests {
             observations: Arc::new(std::sync::Mutex::new(Vec::new())),
         };
         let (agent, runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(handler))
             .without_builtin_handlers()
@@ -4290,7 +3638,7 @@ mod tests {
     #[tokio::test]
     async fn zero_response_timeout_emits_no_agent_response() {
         let (agent, runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(TestHandler))
             .without_builtin_handlers()
@@ -4326,7 +3674,7 @@ mod tests {
     #[tokio::test]
     async fn wildcard_agent_reply_uses_received_destination_as_source() {
         let (agent, runner, _) = Agent::builder()
-            .bind("0.0.0.0:0")
+            .listener(crate::ListenerSource::udp("0.0.0.0:0"))
             .community(b"public")
             .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(TestHandler))
             .without_builtin_handlers()
@@ -4365,7 +3713,7 @@ mod tests {
     #[tokio::test]
     async fn dropping_the_run_future_interrupts_the_agent() {
         let (agent, runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .allow_all_access()
             .prepare()
@@ -4384,7 +3732,7 @@ mod tests {
     #[tokio::test]
     async fn aborting_the_runner_task_interrupts_the_agent() {
         let (agent, runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .allow_all_access()
             .prepare()
@@ -4404,7 +3752,7 @@ mod tests {
     #[test]
     fn test_agent_builder_defaults() {
         let builder = AgentBuilder::new();
-        assert_eq!(builder.bind_addr, "0.0.0.0:161");
+        assert!(builder.listeners.is_empty());
         assert!(builder.communities.is_empty());
         assert!(builder.usm_users.is_empty());
         assert!(builder.handlers.is_empty());
@@ -4434,7 +3782,7 @@ mod tests {
     #[tokio::test]
     async fn agent_without_writer_rejects_nonempty_set() {
         let agent = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community("public")
             .allow_all_access()
             .prepare()
@@ -4666,7 +4014,7 @@ mod tests {
             .collect(),
         ));
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .without_builtin_handlers()
             .read_handler(parent, parent_reader.clone())
@@ -4747,7 +4095,7 @@ mod tests {
                 .collect(),
         ));
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .allow_all_access()
             .authoritative_engine(engine.clone())
@@ -4789,13 +4137,11 @@ mod tests {
         );
 
         let result = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .without_builtin_handler(BuiltinMib::SnmpEngine)
             .read_handler(prefix.clone(), reader.clone())
             .read_handler(prefix.clone(), reader.clone())
-            .prepare_with_dependencies(
-                |_, _| async { panic!("duplicate registrations must fail before binding") },
-                |_, _| async { panic!("resolver must not run") },
+            .prepare_with_engine(
                 || panic!("engine ID must not be generated"),
                 || panic!("privacy salt must not be created"),
             )
@@ -4823,7 +4169,7 @@ mod tests {
                 .read_handler(prefix.clone(), reader.clone())
                 .build();
             let managed = Agent::builder()
-                .bind("127.0.0.1:0")
+                .listener(crate::ListenerSource::udp("127.0.0.1:0"))
                 .read_handler(prefix.clone(), reader.clone())
                 .prepare()
                 .await;
@@ -4861,7 +4207,7 @@ mod tests {
         let next = sibling.child(1);
         let calls = Arc::new(AtomicUsize::new(0));
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .without_builtin_handlers()
             .read_handler(
@@ -4958,7 +4304,7 @@ mod tests {
 
         for (expected_error, prefix, cursor, candidate) in cases {
             let (agent, _runner, _) = Agent::builder()
-                .bind("127.0.0.1:0")
+                .listener(crate::ListenerSource::udp("127.0.0.1:0"))
                 .community(b"public")
                 .without_builtin_handlers()
                 .read_handler(prefix, Arc::new(FixedNextHandler { candidate }))
@@ -5020,7 +4366,7 @@ mod tests {
             ..serial_probe("later", Vec::new(), later_calls.clone(), order.clone())
         };
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .without_builtin_handlers()
             .read_handler(prefix.child(1), Arc::new(first))
@@ -5073,7 +4419,7 @@ mod tests {
             ..serial_probe("later", Vec::new(), later_calls.clone(), order.clone())
         };
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .without_builtin_handlers()
             .read_handler(prefix.child(1), Arc::new(first))
@@ -5127,7 +4473,7 @@ mod tests {
             ..serial_probe("later", Vec::new(), later_calls.clone(), order.clone())
         };
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .without_builtin_handlers()
             .read_handler(prefix.child(1), Arc::new(first))
@@ -5164,7 +4510,7 @@ mod tests {
         let order = Arc::new(std::sync::Mutex::new(Vec::new()));
         let release = Arc::new(tokio::sync::Notify::new());
         let mut builder = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .without_builtin_handlers();
         for index in 0..=MAX_CONCURRENT_GETNEXT_PROBES {
@@ -5220,7 +4566,7 @@ mod tests {
         let first_release = Arc::new(tokio::sync::Notify::new());
         let last_release = Arc::new(tokio::sync::Notify::new());
         let mut builder = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .without_builtin_handlers()
             .read_handler(
@@ -5311,7 +4657,7 @@ mod tests {
 
     async fn failing_backend_agent() -> PreparedAgent {
         AgentBuilder::new()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .read_handler(
                 oid!(1, 3, 6, 1, 4, 1, 99999),
@@ -5498,7 +4844,7 @@ mod tests {
         let first = prefix.child(1);
         let second = prefix.child(2);
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community("public")
             .engine_id(engine_id.to_vec())
             .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new("user")))
@@ -5620,7 +4966,7 @@ mod tests {
                 Arc::new(FailingBackendHandler)
             };
             let (agent, _runner, _) = AgentBuilder::new()
-                .bind("127.0.0.1:0")
+                .listener(crate::ListenerSource::udp("127.0.0.1:0"))
                 .community(b"public")
                 .authoritative_engine(AuthoritativeEngine::for_test(
                     b"handler-drop-engine".to_vec(),
@@ -5724,7 +5070,7 @@ mod tests {
         let first = root.child(1).child(0);
         let calls = Arc::new(AtomicUsize::new(0));
         let (agent, runner, _) = AgentBuilder::new()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .allow_all_access()
             .max_concurrent_requests(1)
@@ -5837,7 +5183,7 @@ mod tests {
         let first = root.child(1).child(0);
         let calls = Arc::new(AtomicUsize::new(0));
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .without_builtin_handlers()
             .read_handler(root.clone(), Arc::new(CountingDropHandler(calls.clone())))
@@ -5906,7 +5252,7 @@ mod tests {
                 oid!(1, 3, 6, 1, 4, 100000)
             };
             let (agent, _runner, _) = Agent::builder()
-                .bind("127.0.0.1:0")
+                .listener(crate::ListenerSource::udp("127.0.0.1:0"))
                 .community(b"public")
                 .without_builtin_handlers()
                 .allow_all_access()
@@ -5981,7 +5327,7 @@ mod tests {
         let first = root.child(1).child(0);
         let calls = Arc::new(AtomicUsize::new(0));
         let (agent, runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .without_builtin_handlers()
             .allow_all_access()
             .max_concurrent_requests(1)
@@ -6136,7 +5482,7 @@ mod tests {
     /// 1, 3, 5 are denied). This exercises the VACM walk-past logic.
     async fn test_agent_with_restricted_vacm() -> PreparedAgent {
         Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(FiveOidHandler))
             .vacm(|v| {
@@ -6299,7 +5645,7 @@ mod tests {
     async fn test_getnext_vacm_denied_range_is_capped() {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .read_handler(
                 oid!(1, 3, 6, 1, 4, 1, 99999),
@@ -6394,7 +5740,7 @@ mod tests {
     ) -> (PreparedAgent, Arc<std::sync::atomic::AtomicUsize>) {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let agent = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .read_handler(
                 oid!(1, 3, 6, 1, 4, 1, 99999),
@@ -6510,7 +5856,7 @@ mod tests {
     /// .99999.1 and .99999.3 but excludes .99999.2.
     async fn test_agent_with_gap_vacm() -> PreparedAgent {
         Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(ThreeOidHandler))
             .vacm(|v| {
@@ -6612,7 +5958,7 @@ mod tests {
     async fn test_getbulk_without_vacm_returns_all_oids() {
         // Sanity check: without VACM, both OIDs should be returned
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(TestHandler))
             .allow_all_access()
@@ -6657,7 +6003,7 @@ mod tests {
     async fn test_v1_getbulk_rejected() {
         // SNMPv1 does not support GETBULK. Should return GenErr.
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(TestHandler))
             .allow_all_access()
@@ -6739,7 +6085,7 @@ mod tests {
 
     async fn test_agent_with_counter64() -> PreparedAgent {
         Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(Counter64Handler))
             .allow_all_access()
@@ -6818,9 +6164,9 @@ mod tests {
         // The agent has a large max_message_size, but the client advertises
         // a small msgMaxSize that can only fit a few varbinds.
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
-            .max_message_size(65507) // agent allows large responses
+            .max_response_size(65507) // agent allows large responses
             .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(FiveOidHandler))
             .allow_all_access()
             .prepare()
@@ -6904,7 +6250,7 @@ mod tests {
         // A 17-octet engine ID is carried twice (authoritative + context).
         let engine_id = vec![0x11u8; 17];
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .engine_id(engine_id.clone())
             .allow_all_access()
@@ -6967,7 +6313,7 @@ mod tests {
     #[tokio::test]
     async fn test_response_overhead_counts_community_length() {
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .allow_all_access()
             .prepare()
@@ -7001,9 +6347,9 @@ mod tests {
         // budgeted identically and the authPriv Response could exceed the limit.
         let limit = 200;
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
-            .max_message_size(limit)
+            .max_response_size(limit)
             .engine_id(vec![0x11u8; 17])
             .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(FiveOidHandler))
             .allow_all_access()
@@ -7126,9 +6472,9 @@ mod tests {
         // may appear in the response. Regression test for the fall-through bug
         // where a dropped non-repeater let repeater varbinds bleed into its slot.
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
-            .max_message_size(65507)
+            .max_response_size(65507)
             .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(MixedSizeHandler))
             .without_builtin_handlers()
             .allow_all_access()
@@ -7205,9 +6551,9 @@ mod tests {
         // The dispatch-layer budget is only an optimization. Its first
         // candidate must survive for exact message-envelope finalization.
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
-            .max_message_size(65507)
+            .max_response_size(65507)
             .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(MixedSizeHandler))
             .without_builtin_handlers()
             .allow_all_access()
@@ -7255,9 +6601,9 @@ mod tests {
         // The first repeater candidate likewise reaches exact envelope
         // finalization rather than letting the estimate select tooBig.
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
-            .max_message_size(65507)
+            .max_response_size(65507)
             .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(MixedSizeHandler))
             .without_builtin_handlers()
             .allow_all_access()
@@ -7310,9 +6656,9 @@ mod tests {
         // Without msg_max_size (v1/v2c), the agent's own max_message_size is used.
         // With a large agent max, all 5 OIDs should be returned.
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
-            .max_message_size(65507)
+            .max_response_size(65507)
             .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(FiveOidHandler))
             .without_builtin_handlers()
             .allow_all_access()
@@ -7476,7 +6822,7 @@ mod tests {
         })
         .unwrap();
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .authoritative_engine(engine)
             .allow_all_access()
@@ -7501,7 +6847,7 @@ mod tests {
         })
         .unwrap();
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .authoritative_engine(engine.clone())
             .allow_all_access()
             .prepare()
@@ -7552,7 +6898,7 @@ mod tests {
         })
         .unwrap();
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new("user")))
             .authoritative_engine(engine.clone())
@@ -7627,7 +6973,7 @@ mod tests {
     #[tokio::test]
     async fn inbound_identities_require_explicit_authorization_before_bind() {
         let result = Agent::builder()
-            .bind("not a socket address")
+            .listener(crate::ListenerSource::udp("not a socket address"))
             .community(b"public")
             .prepare()
             .await;
@@ -7638,7 +6984,7 @@ mod tests {
         ));
 
         let result = Agent::builder()
-            .bind("not a socket address")
+            .listener(crate::ListenerSource::udp("not a socket address"))
             .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new("user")))
             .prepare()
             .await;
@@ -7653,13 +6999,13 @@ mod tests {
     async fn conflicting_agent_authorization_selections_are_rejected() {
         for result in [
             Agent::builder()
-                .bind("not a socket address")
+                .listener(crate::ListenerSource::udp("not a socket address"))
                 .allow_all_access()
                 .vacm(|vacm| vacm)
                 .prepare()
                 .await,
             Agent::builder()
-                .bind("not a socket address")
+                .listener(crate::ListenerSource::udp("not a socket address"))
                 .vacm(|vacm| vacm)
                 .allow_all_access()
                 .prepare()
@@ -7676,7 +7022,7 @@ mod tests {
     #[tokio::test]
     async fn duplicate_vacm_access_rows_are_rejected_before_bind() {
         let result = Agent::builder()
-            .bind("not a socket address")
+            .listener(crate::ListenerSource::udp("not a socket address"))
             .community(b"public")
             .vacm(|vacm| {
                 vacm.access(
@@ -7704,7 +7050,7 @@ mod tests {
     #[tokio::test]
     async fn empty_vacm_is_an_explicit_deny_all_policy() {
         let _prepared = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .vacm(|vacm| vacm)
             .prepare()
@@ -7715,32 +7061,9 @@ mod tests {
     #[tokio::test]
     async fn test_v3_agent_requires_authoritative_engine_before_bind() {
         let result = Agent::builder()
-            .bind("not a socket address")
+            .listener(crate::ListenerSource::udp("not a socket address"))
             .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new("user")))
             .allow_all_access()
-            .prepare()
-            .await;
-
-        let err = result.err().expect("expected build to fail");
-        assert!(matches!(
-            *err,
-            Error::Config(ref message)
-                if message.contains("authoritative engine state is required")
-        ));
-    }
-
-    #[tokio::test]
-    async fn test_v3_trap_sink_requires_authoritative_engine_before_bind() {
-        let result = Agent::builder()
-            .bind("not a socket address")
-            .notification_sink(
-                NotificationSinkId::new("v3-sink").unwrap(),
-                crate::NotificationTarget::shared_udp(0, "127.0.0.1:162"),
-                crate::NotificationCredentials::v3(
-                    Some(crate::NotificationUsm::no_auth("trapuser")),
-                    None,
-                ),
-            )
             .prepare()
             .await;
 
@@ -7759,13 +7082,11 @@ mod tests {
             b"test-agent-engine".to_vec(),
         );
         let error = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .security_context(context)
             .authoritative_engine(engine)
             .allow_all_access()
-            .prepare_with_dependencies(
-                |_, _| async { panic!("socket binder must not run") },
-                |_, _| async { panic!("resolver must not run") },
+            .prepare_with_engine(
                 || panic!("engine ID generator must not run"),
                 || panic!("salt generator must not run"),
             )
@@ -7784,7 +7105,7 @@ mod tests {
             b"test-agent-engine".to_vec(),
         );
         let result = Agent::builder()
-            .bind("not a socket address")
+            .listener(crate::ListenerSource::udp("not a socket address"))
             .community(b"public")
             .authoritative_engine(engine)
             .allow_all_access()
@@ -7808,7 +7129,7 @@ mod tests {
         );
 
         let error = Agent::builder()
-            .bind(bind_addr.to_string())
+            .listener(crate::ListenerSource::udp(bind_addr.to_string()))
             .community(b"public")
             .authoritative_engine(engine)
             .allow_all_access()
@@ -7844,7 +7165,7 @@ mod tests {
     #[tokio::test]
     async fn test_agent_community_matching_preserves_deny_empty_policy() {
         let (empty, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .prepare()
             .await
             .unwrap()
@@ -7854,7 +7175,7 @@ mod tests {
         assert!(empty.inner.state.local_engine.salt_counter().is_none());
 
         let (configured, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .communities([b"public".as_slice(), b"monitor"])
             .allow_all_access()
             .prepare()
@@ -7872,7 +7193,7 @@ mod tests {
     #[tokio::test]
     async fn test_invalid_usm_user_is_rejected_before_bind() {
         let result = Agent::builder()
-            .bind("not a socket address")
+            .listener(crate::ListenerSource::udp("not a socket address"))
             .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new("")))
             .allow_all_access()
             .prepare()
@@ -7888,8 +7209,8 @@ mod tests {
     #[tokio::test]
     async fn test_subminimum_response_cap_is_not_an_advertised_capacity() {
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
-            .max_message_size(0)
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
+            .max_response_size(0)
             .without_builtin_handlers()
             .prepare()
             .await
@@ -7898,23 +7219,23 @@ mod tests {
         assert_eq!(agent.inner.state.max_message_size, 0);
         assert_eq!(
             agent.inner.state.local_engine.receive_capacity().unwrap(),
-            UDP_RECEIVE_LIMITS.advertised()
+            1472
         );
     }
 
     #[tokio::test]
-    async fn test_max_message_size_above_snmp_range_rejected_before_bind() {
+    async fn max_response_size_above_snmp_range_is_rejected() {
         let max_snmp_message_size = i32::MAX as usize;
         let result = Agent::builder()
-            .bind("not a socket address")
-            .max_message_size(max_snmp_message_size + 1)
+            .listener(crate::ListenerSource::udp("not a socket address"))
+            .max_response_size(max_snmp_message_size + 1)
             .prepare()
             .await;
 
         let err = result.err().expect("expected build to fail");
         match *err {
-            Error::Config(message) => assert!(message.contains("max_message_size")),
-            other => panic!("expected max_message_size configuration error, got {other}"),
+            Error::Config(message) => assert!(message.contains("max_response_size")),
+            other => panic!("expected max_response_size configuration error, got {other}"),
         }
     }
 
@@ -7923,7 +7244,7 @@ mod tests {
         // A zero-permit concurrency limit would never grant a permit and wedge
         // the agent on the first packet, so the builder must reject it.
         let result = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .max_concurrent_requests(0)
             .allow_all_access()
@@ -7937,7 +7258,7 @@ mod tests {
     #[tokio::test]
     async fn invalid_response_send_timeout_precedes_bind() {
         let error = Agent::builder()
-            .bind("not a socket address")
+            .listener(crate::ListenerSource::udp("not a socket address"))
             .response_send_timeout(Duration::MAX)
             .prepare()
             .await
@@ -7946,78 +7267,6 @@ mod tests {
         assert!(matches!(
             *error,
             Error::Config(ref message) if message.contains("response send timeout")
-        ));
-    }
-
-    #[tokio::test]
-    async fn invalid_construction_timeout_precedes_bind_and_resolution() {
-        let error = Agent::builder()
-            .bind("not a socket address")
-            .construction_timeout(Duration::MAX)
-            .notification_sink(
-                NotificationSinkId::new("never-resolved").unwrap(),
-                crate::NotificationTarget::shared_udp(0, "sink.example:162"),
-                crate::NotificationCredentials::v2c("public"),
-            )
-            .prepare_with_dependencies(
-                |_, _| async { panic!("socket binder must not run") },
-                |_, _| async { panic!("resolver must not run") },
-                || panic!("engine ID generator must not run"),
-                || panic!("salt generator must not run"),
-            )
-            .await
-            .err()
-            .expect("invalid construction timeout must fail");
-
-        assert!(matches!(
-            *error,
-            Error::Config(ref message) if message.contains("agent construction timeout")
-        ));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn one_agent_construction_deadline_spans_all_sink_dns() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let resolver_calls = Arc::clone(&calls);
-        let error = Agent::builder()
-            .bind("127.0.0.1:0")
-            .construction_timeout(Duration::from_millis(100))
-            .notification_sink(
-                NotificationSinkId::new("first").unwrap(),
-                crate::NotificationTarget::shared_udp(0, "first.example:162"),
-                crate::NotificationCredentials::v2c("public"),
-            )
-            .notification_sink(
-                NotificationSinkId::new("second").unwrap(),
-                crate::NotificationTarget::shared_udp(0, "second.example:162"),
-                crate::NotificationCredentials::v2c("public"),
-            )
-            .prepare_with_dependencies(
-                |addr, recv_buffer_size| bind_udp_socket(addr, recv_buffer_size, None, false),
-                move |_, _| {
-                    let calls = Arc::clone(&resolver_calls);
-                    async move {
-                        calls.fetch_add(1, Ordering::Relaxed);
-                        tokio::time::sleep(Duration::from_millis(60)).await;
-                        Ok(vec!["127.0.0.1:162".parse().unwrap()])
-                    }
-                },
-                || Ok(Bytes::from_static(b"generated-engine")),
-                || panic!("privacy salt must not be created"),
-            )
-            .await
-            .err()
-            .expect("aggregate DNS deadline must expire");
-
-        assert_eq!(calls.load(Ordering::Relaxed), 2);
-        assert!(matches!(
-            *error,
-            Error::AgentConstructionTimeout {
-                stage: ConstructionStage::Resolve,
-                sink_index: Some(1),
-                ref sink_destination,
-                ..
-            } if sink_destination.as_deref() == Some("second.example:162")
         ));
     }
 
@@ -8037,158 +7286,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deterministic_validation_precedes_invalid_bind_and_dependencies() {
-        let error = Agent::builder()
-            .bind("not a socket address")
-            .max_concurrent_requests(0)
-            .notification_sink(
-                NotificationSinkId::new("resolver-must-not-run").unwrap(),
-                crate::NotificationTarget::shared_udp(0, "unresolvable.invalid:162"),
-                crate::NotificationCredentials::v2c("public"),
-            )
-            .prepare_with_dependencies(
-                |_, _| async { panic!("socket binder must not run") },
-                |_, _| async { panic!("resolver must not run") },
-                || panic!("engine ID generator must not run"),
-                || panic!("salt generator must not run"),
-            )
-            .await
-            .err()
-            .expect("deterministic configuration must fail");
-
-        assert!(matches!(
-            *error,
-            Error::Config(ref message)
-                if message.as_ref() == "max_concurrent_requests must be greater than 0"
-        ));
-    }
-
-    #[tokio::test]
-    async fn invalid_inform_timeout_precedes_occupied_bind() {
-        let occupied = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let occupied_addr = occupied.local_addr().unwrap();
-
-        let error = Agent::builder()
-            .bind(occupied_addr.to_string())
-            .inform_timeout(Duration::MAX)
-            .prepare()
-            .await
-            .err()
-            .expect("unrepresentable inform timeout must fail");
-
-        assert!(matches!(
-            *error,
-            Error::Config(ref message) if message.contains("inform timeout")
-        ));
-    }
-
-    #[tokio::test]
-    async fn invalid_sink_address_precedes_occupied_bind_without_socket_attempt() {
-        let occupied = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let occupied_addr = occupied.local_addr().unwrap();
-        let bind_calls = Arc::new(AtomicUsize::new(0));
-        let bind_calls_for_builder = Arc::clone(&bind_calls);
-
-        let error = Agent::builder()
-            .bind(occupied_addr.to_string())
-            .notification_sink(
-                NotificationSinkId::new("invalid").unwrap(),
-                crate::NotificationTarget::shared_udp(0, "missing-port"),
-                crate::NotificationCredentials::v2c("public"),
-            )
-            .prepare_with_dependencies(
-                move |addr, recv_buffer_size| {
-                    bind_calls_for_builder.fetch_add(1, Ordering::Relaxed);
-                    bind_udp_socket(addr, recv_buffer_size, None, false)
-                },
-                |_, _| async { panic!("resolver must not run") },
-                || panic!("engine ID generator must not run"),
-                || panic!("salt generator must not run"),
-            )
-            .await
-            .err()
-            .expect("invalid sink address must fail");
-
-        assert!(matches!(
-            *error,
-            Error::Config(ref message)
-                if message.as_ref() == "invalid trap sink address: missing-port"
-        ));
-        assert_eq!(bind_calls.load(Ordering::Relaxed), 0);
-    }
-
-    #[tokio::test]
-    async fn occupied_bind_precedes_dns_and_entropy() {
-        let occupied = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let occupied_addr = occupied.local_addr().unwrap();
-
-        let error = Agent::builder()
-            .bind(occupied_addr.to_string())
-            .notification_sink(
-                NotificationSinkId::new("unresolved").unwrap(),
-                crate::NotificationTarget::shared_udp(0, "unresolvable.invalid:162"),
-                crate::NotificationCredentials::v2c("public"),
-            )
-            .prepare_with_dependencies(
-                |addr, recv_buffer_size| bind_udp_socket(addr, recv_buffer_size, None, false),
-                |_, _| async { panic!("resolver must not run after bind failure") },
-                || panic!("engine ID generator must not run after bind failure"),
-                || panic!("salt generator must not run after bind failure"),
-            )
-            .await
-            .err()
-            .expect("occupied bind must fail");
-
-        assert!(matches!(
-            *error,
-            Error::Network { target, ref source }
-                if target == occupied_addr && source.kind() == std::io::ErrorKind::AddrInUse
-        ));
-    }
-
-    #[tokio::test]
-    async fn dns_failure_precedes_entropy_and_releases_socket() {
-        let reservation = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let bind_addr = reservation.local_addr().unwrap();
-        drop(reservation);
-
-        let error = Agent::builder()
-            .bind(bind_addr.to_string())
-            .notification_sink(
-                NotificationSinkId::new("unresolved").unwrap(),
-                crate::NotificationTarget::shared_udp(0, "unresolvable.invalid:162"),
-                crate::NotificationCredentials::v2c("public"),
-            )
-            .prepare_with_dependencies(
-                |addr, recv_buffer_size| bind_udp_socket(addr, recv_buffer_size, None, false),
-                |host, _| async move {
-                    Err(Error::Config(format!("injected DNS failure for {host}").into()).boxed())
-                },
-                || panic!("engine ID generator must not run after DNS failure"),
-                || panic!("salt generator must not run after DNS failure"),
-            )
-            .await
-            .err()
-            .expect("injected DNS resolution must fail");
-
-        assert!(error.to_string().contains("injected DNS failure"));
-        let _rebound = UdpSocket::bind(bind_addr).await.unwrap();
-    }
-
-    #[tokio::test]
     async fn engine_id_entropy_failure_releases_socket() {
         let reservation = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let bind_addr = reservation.local_addr().unwrap();
         drop(reservation);
 
         let error = Agent::builder()
-            .bind(bind_addr.to_string())
-            .prepare_with_dependencies(
-                |addr, recv_buffer_size| bind_udp_socket(addr, recv_buffer_size, None, false),
-                |_, _| async { panic!("resolver must not run") },
-                unavailable_engine_id,
-                || panic!("salt generator must not run after engine entropy failure"),
-            )
+            .listener(crate::ListenerSource::udp(bind_addr.to_string()))
+            .prepare_with_engine(unavailable_engine_id, || {
+                panic!("salt generator must not run after engine entropy failure")
+            })
             .await
             .err()
             .expect("injected engine entropy must fail");
@@ -8205,7 +7312,7 @@ mod tests {
         drop(reservation);
 
         let error = Agent::builder()
-            .bind(bind_addr.to_string())
+            .listener(crate::ListenerSource::udp(bind_addr.to_string()))
             .authoritative_engine(AuthoritativeEngine::for_test(
                 b"test-agent-engine".to_vec(),
                 1,
@@ -8224,9 +7331,7 @@ mod tests {
                     .unwrap(),
             ))
             .allow_all_access()
-            .prepare_with_dependencies(
-                |addr, recv_buffer_size| bind_udp_socket(addr, recv_buffer_size, None, false),
-                |_, _| async { panic!("resolver must not run") },
+            .prepare_with_engine(
                 || panic!("configured engine must avoid engine ID generation"),
                 unavailable_salt_counter,
             )
@@ -8238,317 +7343,11 @@ mod tests {
         let _rebound = UdpSocket::bind(bind_addr).await.unwrap();
     }
 
-    fn validated_numeric_trap_sink(bind: &str, destination: SocketAddr) -> Result<SocketAddr> {
-        let config = Agent::builder()
-            .bind(bind)
-            .notification_sink(
-                NotificationSinkId::new("numeric").unwrap(),
-                crate::NotificationTarget::shared_udp(0, destination.to_string()),
-                crate::NotificationCredentials::v2c("public"),
-            )
-            .validate_and_normalize()?;
-        let target = &config.trap_sinks[0].target;
-        let Some(TrapSinkTarget::Address(address)) = target else {
-            panic!("numeric destination must remain an address");
-        };
-        crate::transport::normalize_udp_target(
-            bind.parse().unwrap(),
-            crate::util::UDP_IPV6_ONLY,
-            *address,
-        )
-    }
-
-    #[test]
-    fn numeric_trap_sinks_follow_udp_bind_family_normalization() {
-        let ipv4: SocketAddr = "192.0.2.1:1161".parse().unwrap();
-        let mapped: SocketAddr = "[::ffff:192.0.2.2]:1162".parse().unwrap();
-        let native_v6 = SocketAddr::V6(std::net::SocketAddrV6::new(
-            "fe80::1".parse().unwrap(),
-            1163,
-            0,
-            7,
-        ));
-
-        assert_eq!(
-            validated_numeric_trap_sink("127.0.0.1:0", ipv4).unwrap(),
-            ipv4
-        );
-        assert_eq!(
-            validated_numeric_trap_sink("127.0.0.1:0", mapped).unwrap(),
-            "192.0.2.2:1162".parse().unwrap()
-        );
-        let error = validated_numeric_trap_sink("127.0.0.1:0", native_v6)
-            .expect_err("native IPv6 sink must be rejected for an IPv4 bind");
-        assert!(error.to_string().contains("incompatible with IPv4 socket"));
-
-        assert_eq!(
-            validated_numeric_trap_sink("[::]:0", ipv4).unwrap(),
-            "[::ffff:192.0.2.1]:1161".parse().unwrap()
-        );
-        assert_eq!(
-            validated_numeric_trap_sink("[::]:0", mapped).unwrap(),
-            mapped
-        );
-        assert_eq!(
-            validated_numeric_trap_sink("[::]:0", native_v6).unwrap(),
-            native_v6,
-            "native IPv6 scope must be preserved"
-        );
-    }
-
-    async fn agent_with_resolved_trap_sink(
-        bind: &str,
-        candidates: Vec<SocketAddr>,
-    ) -> Result<PreparedAgent> {
-        Agent::builder()
-            .bind(bind)
-            .notification_sink(
-                NotificationSinkId::new("hostname").unwrap(),
-                crate::NotificationTarget::shared_udp(0, "sink.example:162"),
-                crate::NotificationCredentials::v2c("public"),
-            )
-            .prepare_with_dependencies(
-                |addr, recv_buffer_size| bind_udp_socket(addr, recv_buffer_size, None, false),
-                move |host, port| {
-                    let candidates = candidates.clone();
-                    async move {
-                        assert_eq!(host, "sink.example");
-                        assert_eq!(port, 162);
-                        Ok(candidates)
-                    }
-                },
-                || Ok(Bytes::from_static(b"generated-engine")),
-                || panic!("privacy salt must not be created"),
-            )
-            .await
-    }
-
-    #[tokio::test]
-    async fn resolved_trap_sinks_follow_udp_bind_family_normalization() {
-        let ipv4: SocketAddr = "192.0.2.1:1161".parse().unwrap();
-        let mapped: SocketAddr = "[::ffff:192.0.2.2]:1162".parse().unwrap();
-        let native_v6 = SocketAddr::V6(std::net::SocketAddrV6::new(
-            "fe80::1".parse().unwrap(),
-            1163,
-            9,
-            7,
-        ));
-
-        let (agent, _runner, _) = agent_with_resolved_trap_sink("127.0.0.1:0", vec![ipv4])
-            .await
-            .unwrap()
-            .into_parts();
-        assert_eq!(agent.sinks[0].summary.dest(), ipv4);
-
-        let (agent, _runner, _) = agent_with_resolved_trap_sink("127.0.0.1:0", vec![mapped])
-            .await
-            .unwrap()
-            .into_parts();
-        assert_eq!(
-            agent.sinks[0].summary.dest(),
-            "192.0.2.2:1162".parse().unwrap()
-        );
-
-        let error = agent_with_resolved_trap_sink("127.0.0.1:0", vec![native_v6])
-            .await
-            .err()
-            .expect("native IPv6 sink must be rejected for an IPv4 bind");
-        assert!(error.to_string().contains("no address resolved"));
-
-        let (agent, _runner, _) = agent_with_resolved_trap_sink("[::]:0", vec![ipv4])
-            .await
-            .unwrap()
-            .into_parts();
-        assert_eq!(
-            agent.sinks[0].summary.dest(),
-            "[::ffff:192.0.2.1]:1161".parse().unwrap()
-        );
-
-        let (agent, _runner, _) = agent_with_resolved_trap_sink("[::]:0", vec![mapped])
-            .await
-            .unwrap()
-            .into_parts();
-        assert_eq!(agent.sinks[0].summary.dest(), mapped);
-
-        let (agent, _runner, _) = agent_with_resolved_trap_sink("[::]:0", vec![native_v6])
-            .await
-            .unwrap()
-            .into_parts();
-        assert_eq!(
-            agent.sinks[0].summary.dest(),
-            native_v6,
-            "native IPv6 flow information and scope must be preserved"
-        );
-    }
-
-    #[tokio::test]
-    async fn resolved_trap_sink_uses_first_compatible_candidate_in_order() {
-        let incompatible: SocketAddr = "[2001:db8::1]:1161".parse().unwrap();
-        let first_compatible: SocketAddr = "[::ffff:192.0.2.2]:1162".parse().unwrap();
-        let later_compatible: SocketAddr = "192.0.2.3:1163".parse().unwrap();
-
-        let (agent, _runner, _) = agent_with_resolved_trap_sink(
-            "127.0.0.1:0",
-            vec![incompatible, first_compatible, later_compatible],
-        )
-        .await
-        .unwrap()
-        .into_parts();
-        assert_eq!(
-            agent.sinks[0].summary.dest(),
-            "192.0.2.2:1162".parse().unwrap()
-        );
-
-        let (agent, _runner, _) =
-            agent_with_resolved_trap_sink("[::]:0", vec![later_compatible, incompatible])
-                .await
-                .unwrap()
-                .into_parts();
-        assert_eq!(
-            agent.sinks[0].summary.dest(),
-            "[::ffff:192.0.2.3]:1163".parse().unwrap(),
-            "IPv6 binds must retain resolver order even when a later native IPv6 candidate exists"
-        );
-    }
-
-    #[tokio::test]
-    async fn ipv6_only_udp_sinks_skip_ipv4_dns_candidates() {
-        let ipv6_only_socket = || {
-            let socket = socket2::Socket::new(
-                socket2::Domain::IPV6,
-                socket2::Type::DGRAM,
-                Some(socket2::Protocol::UDP),
-            )
-            .unwrap();
-            socket.set_only_v6(true).unwrap();
-            socket.set_nonblocking(true).unwrap();
-            socket
-                .bind(&"[::1]:0".parse::<SocketAddr>().unwrap().into())
-                .unwrap();
-            UdpSocket::from_std(socket.into()).unwrap()
-        };
-        let shared = ipv6_only_socket();
-        let dedicated = ipv6_only_socket();
-        let local_addresses = [
-            shared.local_addr().unwrap(),
-            dedicated.local_addr().unwrap(),
-        ];
-        let ipv6_target = "[::1]:162".parse::<SocketAddr>().unwrap();
-        let (agent, _runner, _) = Agent::builder()
-            .listener(crate::ListenerSource::udp_socket(shared))
-            .notification_sink(
-                NotificationSinkId::new("shared").unwrap(),
-                crate::NotificationTarget::shared_udp(0, "sink.example:162"),
-                crate::NotificationCredentials::v2c("public"),
-            )
-            .notification_sink(
-                NotificationSinkId::new("dedicated").unwrap(),
-                crate::NotificationTarget::udp(
-                    crate::UdpEndpoint::builder().from_socket(dedicated),
-                    "sink.example:162",
-                ),
-                crate::NotificationCredentials::v2c("public"),
-            )
-            .prepare_with_dependencies(
-                |_, _| async { panic!("the agent must use its supplied socket") },
-                |host, port| async move {
-                    assert_eq!(host, "sink.example");
-                    assert_eq!(port, 162);
-                    Ok(vec!["127.0.0.1:162".parse().unwrap(), ipv6_target])
-                },
-                || Ok(Bytes::from_static(b"generated-engine")),
-                || panic!("privacy salt must not be created"),
-            )
-            .await
-            .unwrap()
-            .into_parts();
-
-        let sinks: Vec<_> = agent.notification_sinks().collect();
-        assert_eq!(sinks.len(), local_addresses.len());
-        for (sink, addr) in sinks.into_iter().zip(local_addresses) {
-            assert_eq!(sink.local_addr(), addr);
-            assert_eq!(sink.dest(), ipv6_target);
-        }
-    }
-
-    #[tokio::test]
-    async fn trap_sink_resolution_preserves_sink_vector_and_index_order() {
-        let resolver_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let resolver_calls_for_builder = Arc::clone(&resolver_calls);
-        let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
-            .notification_sink(
-                NotificationSinkId::new("numeric-mapped").unwrap(),
-                crate::NotificationTarget::shared_udp(0, "[::ffff:192.0.2.10]:1162"),
-                crate::NotificationCredentials::v2c("public"),
-            )
-            .notification_sink(
-                NotificationSinkId::new("resolved").unwrap(),
-                crate::NotificationTarget::shared_udp(0, "first.example:162"),
-                crate::NotificationCredentials::v2c("public"),
-            )
-            .notification_sink(
-                NotificationSinkId::new("numeric-v4").unwrap(),
-                crate::NotificationTarget::shared_udp(0, "192.0.2.30:1162"),
-                crate::NotificationCredentials::v2c("public"),
-            )
-            .notification_sink(
-                NotificationSinkId::new("mapped").unwrap(),
-                crate::NotificationTarget::shared_udp(0, "second.example:162"),
-                crate::NotificationCredentials::v2c("public"),
-            )
-            .prepare_with_dependencies(
-                |addr, recv_buffer_size| bind_udp_socket(addr, recv_buffer_size, None, false),
-                move |host, port| {
-                    resolver_calls_for_builder
-                        .lock()
-                        .unwrap()
-                        .push(host.clone());
-                    async move {
-                        assert_eq!(port, 162);
-                        match host.as_str() {
-                            "first.example" => Ok(vec![
-                                "[2001:db8::1]:1162".parse().unwrap(),
-                                "192.0.2.20:1162".parse().unwrap(),
-                            ]),
-                            "second.example" => {
-                                Ok(vec!["[::ffff:192.0.2.40]:1162".parse().unwrap()])
-                            }
-                            _ => panic!("unexpected resolver host: {host}"),
-                        }
-                    }
-                },
-                || Ok(Bytes::from_static(b"generated-engine")),
-                || panic!("privacy salt must not be created"),
-            )
-            .await
-            .unwrap()
-            .into_parts();
-
-        assert_eq!(
-            *resolver_calls.lock().unwrap(),
-            ["first.example", "second.example"]
-        );
-        let summaries: Vec<_> = agent.notification_sinks().collect();
-        assert_eq!(summaries.len(), 4);
-        for (expected_index, summary) in summaries.iter().enumerate() {
-            assert_eq!(summary.index(), expected_index);
-        }
-        assert_eq!(summaries[0].id().as_bytes(), b"numeric-mapped");
-        assert_eq!(summaries[0].dest(), "192.0.2.10:1162".parse().unwrap());
-        assert_eq!(summaries[1].id().as_bytes(), b"resolved");
-        assert_eq!(summaries[1].dest(), "192.0.2.20:1162".parse().unwrap());
-        assert_eq!(summaries[2].id().as_bytes(), b"numeric-v4");
-        assert_eq!(summaries[2].dest(), "192.0.2.30:1162".parse().unwrap());
-        assert_eq!(summaries[3].id().as_bytes(), b"mapped");
-        assert_eq!(summaries[3].dest(), "192.0.2.40:1162".parse().unwrap());
-    }
-
     #[tokio::test]
     async fn test_engine_boots_default() {
         // Default engine_boots is 1
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .allow_all_access()
             .prepare()
@@ -8562,7 +7361,7 @@ mod tests {
     #[tokio::test]
     async fn test_usm_counter_accessors_default_zero() {
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .allow_all_access()
             .prepare()
@@ -8593,7 +7392,7 @@ mod tests {
     #[tokio::test]
     async fn test_uptime_hundredths() {
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .allow_all_access()
             .prepare()
@@ -8615,7 +7414,7 @@ mod tests {
     #[tokio::test]
     async fn test_builtin_handlers_registered_by_default() {
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .allow_all_access()
             .prepare()
@@ -8672,7 +7471,9 @@ mod tests {
             (BuiltinMib::MpdStats, 4),
         ];
         for view in ["unrestricted", "hide-instance", "instance-only"] {
-            let builder = Agent::builder().bind("127.0.0.1:0").community("public");
+            let builder = Agent::builder()
+                .listener(crate::ListenerSource::udp("127.0.0.1:0"))
+                .community("public");
             let builder = if view == "unrestricted" {
                 builder.allow_all_access()
             } else {
@@ -8806,7 +7607,7 @@ mod tests {
         ] {
             let calls = Arc::new(AtomicUsize::new(0));
             let builder = Agent::builder()
-                .bind("127.0.0.1:0")
+                .listener(crate::ListenerSource::udp("127.0.0.1:0"))
                 .community("public")
                 .read_handler(
                     custom_prefix.clone(),
@@ -8988,7 +7789,7 @@ mod tests {
                 result,
             });
             let builder = Agent::builder()
-                .bind("127.0.0.1:0")
+                .listener(crate::ListenerSource::udp("127.0.0.1:0"))
                 .community("public")
                 .read_handler(custom_oid.clone(), handler.clone())
                 .read_handler(
@@ -9074,7 +7875,7 @@ mod tests {
         let prefix = Oid::from_slice(BuiltinMib::SnmpEngine.prefix());
         let instance = prefix.child(1).child(0);
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community("public")
             .vacm(|vacm| {
                 vacm.group("public", SecurityModel::V1, "readers")
@@ -9120,7 +7921,7 @@ mod tests {
     #[tokio::test]
     async fn test_builtin_handlers_disabled() {
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .without_builtin_handlers()
             .allow_all_access()
@@ -9152,7 +7953,7 @@ mod tests {
     #[tokio::test]
     async fn test_builtin_handler_selective_disable() {
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .without_builtin_handler(BuiltinMib::UsmStats)
             .allow_all_access()
@@ -9185,9 +7986,9 @@ mod tests {
     // varbinds, used to exercise the RFC 3416 tooBig paths for GET/GETNEXT.
     async fn small_limit_agent() -> PreparedAgent {
         Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
-            .max_message_size(80)
+            .max_response_size(80)
             .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(FiveOidHandler))
             .without_builtin_handlers()
             .allow_all_access()
@@ -9264,9 +8065,9 @@ mod tests {
     #[tokio::test]
     async fn test_v1_exact_size_overrides_conservative_estimate() {
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
-            .max_message_size(150)
+            .max_response_size(150)
             .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(FiveOidHandler))
             .without_builtin_handlers()
             .allow_all_access()

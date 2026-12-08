@@ -61,7 +61,7 @@ impl LossyAgent {
         // transport. For now, we use a standard agent.
 
         let agent = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .cancellation_token(cancel.clone())
             .read_handler(oid!(1, 3, 6), handler.clone())
@@ -132,7 +132,7 @@ impl SlowAgent {
         // Note: This is a simplified implementation. True delay injection
         // would require modifying Agent or using a custom transport.
         let agent = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .cancellation_token(cancel.clone())
             .read_handler(oid!(1, 3, 6), handler.clone())
@@ -205,7 +205,7 @@ impl PausableAgent {
         let resume = Arc::new(tokio::sync::Notify::new());
 
         let agent = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .cancellation_token(cancel.clone())
             .read_handler(oid!(1, 3, 6), handler.clone())

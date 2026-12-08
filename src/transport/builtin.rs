@@ -12,8 +12,8 @@ use std::time::Duration;
 /// transports at runtime while retaining the generic [`Client`](crate::Client)
 /// API. Configure and construct the concrete transport first, convert it with
 /// [`From`], and pass it to
-/// [`ClientBuilder::build_with_transport`](crate::ClientBuilder::build_with_transport).
-/// Use `Client<T>` directly for custom transports.
+/// [`ClientBuilder::with_peer`](crate::ClientBuilder::with_peer).
+/// Use [`MessageManager`](crate::MessageManager) for application-owned I/O.
 ///
 /// ```rust,no_run
 /// use async_snmp::{Auth, BuiltinTransport, ClientBuilder, RuntimeClient, TcpTransport};
@@ -21,11 +21,11 @@ use std::time::Duration;
 /// # async fn example() -> async_snmp::Result<()> {
 /// let target = "192.0.2.1:161".parse().unwrap();
 /// let transport = TcpTransport::builder()
-///     .max_message_size(256 * 1024)
+///     .receive_capacity(256 * 1024)
 ///     .connect(target)
 ///     .await?;
 /// let client: RuntimeClient = ClientBuilder::new(Auth::v2c("public"))
-///     .build_with_transport(BuiltinTransport::from(transport))?;
+///     .with_peer(BuiltinTransport::from(transport))?;
 /// # let _ = client;
 /// # Ok(())
 /// # }
@@ -40,6 +40,34 @@ pub enum BuiltinTransport {
 }
 
 impl BuiltinTransport {
+    #[cfg(feature = "agent")]
+    pub(crate) fn closed_token(&self) -> tokio_util::sync::CancellationToken {
+        match self {
+            Self::Udp(peer) => peer.closed_token(),
+            Self::Tcp(peer) => peer.closed_token(),
+        }
+    }
+
+    /// Address of the prepared peer.
+    pub fn peer_addr(&self) -> SocketAddr {
+        RequestTransport::peer_addr(self)
+    }
+
+    /// Bound local address of this peer's endpoint.
+    pub fn local_addr(&self) -> SocketAddr {
+        RequestTransport::local_addr(self)
+    }
+
+    /// Advertised and accepted input sizes for this peer.
+    pub fn receive_limits(&self) -> ReceiveLimits {
+        RequestTransport::receive_limits(self)
+    }
+
+    /// Exact encoded-send limit for this peer.
+    pub fn send_capacity(&self) -> usize {
+        RequestTransport::send_capacity(self)
+    }
+
     /// Selected transport protocol.
     pub fn transport_kind(&self) -> super::TransportKind {
         match self {
@@ -179,7 +207,8 @@ mod tests {
         let server_addr = server.local_addr().unwrap();
         let endpoint = UdpEndpoint::builder()
             .bind("127.0.0.1:0")
-            .max_message_size(4096)
+            .receive_capacity(4096)
+            .send_capacity(4096)
             .spawn()
             .await
             .unwrap();
@@ -240,7 +269,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server_addr = listener.local_addr().unwrap();
         let tcp = TcpTransport::builder()
-            .max_message_size(8192)
+            .receive_capacity(8192)
             .connect(server_addr)
             .await
             .unwrap();

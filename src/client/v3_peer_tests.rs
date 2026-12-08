@@ -2,7 +2,12 @@
 
 //! Scripted-peer characterization for the SNMPv3 client receive path.
 
-mod common;
+mod common {
+    pub mod v3 {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common/v3.rs"));
+        include!("scripted_peer.rs");
+    }
+}
 
 use async_snmp::message::{ScopedPdu, SecurityLevel, V3Message, V3MessageData};
 use async_snmp::transport::RequestTransport;
@@ -32,12 +37,13 @@ fn client_config(
     retry: Retry,
     allow_unauthenticated_v3_time_correction: bool,
 ) -> ClientConfig {
-    let mut config = ClientConfig::default();
-    config.auth = auth;
-    config.request_timeout = LOOPBACK_TIMEOUT;
-    config.retry = retry;
-    config.allow_unauthenticated_v3_time_correction = allow_unauthenticated_v3_time_correction;
-    config
+    ClientConfig {
+        auth,
+        request_timeout: LOOPBACK_TIMEOUT,
+        retry,
+        allow_unauthenticated_v3_time_correction,
+        ..ClientConfig::default()
+    }
 }
 
 fn user_for(level: SecurityLevel) -> UsmConfig {
@@ -172,6 +178,11 @@ async fn udp_success_at_level(level: SecurityLevel) {
     assert_eq!(result.varbinds[0].value.as_str(), Some("scripted response"));
 
     assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].source, requests[1].source);
+    assert_eq!(
+        matches!(requests[1].wire_data, V3MessageData::Encrypted(_)),
+        level.requires_priv()
+    );
     assert!(requests[0].usm.engine_id().is_empty());
     assert!(requests[0].usm.username().is_empty());
     assert_eq!(requests[1].usm.engine_id().as_ref(), ENGINE_ID);
@@ -1494,7 +1505,7 @@ async fn short_authority_supports_authenticated_commands_proxy_contexts_and_info
 async fn managed_inform_binds_final_keys_to_one_short_authority_on_a_shared_listener() {
     use async_snmp::{
         Agent, AuthoritativeEngine, LocalizedUsmKeys, NotificationCredentials, NotificationRequest,
-        NotificationSinkId, NotificationTarget, NotificationUsm, UsmSecurityContext, UsmUserEntry,
+        NotificationSinkId, NotificationUsm, UsmSecurityContext, UsmUserEntry,
     };
     let level = SecurityLevel::AuthPriv;
     let authority = RemoteEngineIdPolicy::AllowShort.admit("abcd").unwrap();
@@ -1540,12 +1551,23 @@ async fn managed_inform_binds_final_keys_to_one_short_authority_on_a_shared_list
             .unwrap();
     let inform_user = NotificationUsm::localized(USERNAME, imported);
     let agent = Agent::builder()
-        .bind("127.0.0.1:0")
+        .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
         .authoritative_engine(local)
         .allow_all_access()
-        .notification_sink(
+        .shared_port(async_snmp::SharedPort::Manager)
+        .spawn()
+        .await
+        .unwrap();
+
+    let sender = agent
+        .notification_sender()
+        .sink(
             NotificationSinkId::new("short-id").unwrap(),
-            NotificationTarget::shared_udp(0, receiver.addr().to_string()),
+            agent
+                .udp_endpoint(agent.bound_addresses()[0].endpoint_id)
+                .unwrap()
+                .handle(receiver.addr())
+                .unwrap(),
             NotificationCredentials::v3_with_inform_policy(
                 None,
                 inform_user.clone(),
@@ -1554,8 +1576,7 @@ async fn managed_inform_binds_final_keys_to_one_short_authority_on_a_shared_list
         )
         .inform_timeout(LOOPBACK_TIMEOUT)
         .inform_retry(Retry::none())
-        .spawn()
-        .await
+        .build()
         .unwrap();
     let listener = &agent.bound_addresses()[0];
     let udp_peer = agent
@@ -1565,15 +1586,17 @@ async fn managed_inform_binds_final_keys_to_one_short_authority_on_a_shared_list
         .unwrap();
     assert!(
         agent
-            .notification_peer(
+            .notification_sender()
+            .sink(
                 NotificationSinkId::new("strict").unwrap(),
                 udp_peer,
                 NotificationCredentials::v3(None, Some(inform_user))
             )
+            .build()
             .is_err()
     );
 
-    let outcome = agent
+    let outcome = sender
         .send_inform(NotificationRequest::new(
             oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1),
             8,
@@ -4827,11 +4850,11 @@ async fn scripted_transport_returns_arbitrary_bytes_without_id_filtering() {
     let (actual, _) = RequestTransport::request_with(
         &transport,
         request.clone(),
-        async_snmp::RequestRegistration::v3(
+        crate::transport::RequestRegistration::v3(
             999,
             tokio::time::Instant::now() + Duration::from_secs(5),
         ),
-        |packet| Ok(async_snmp::Candidate::Accept(packet.into_parts())),
+        |packet| Ok(crate::transport::Candidate::Accept(packet.into_parts())),
     )
     .await
     .unwrap();
@@ -4858,11 +4881,11 @@ async fn report_builder_uses_reporting_engine_context() {
     let (response, _) = RequestTransport::request_with(
         &transport,
         request.clone(),
-        async_snmp::RequestRegistration::v3(
+        crate::transport::RequestRegistration::v3(
             41,
             tokio::time::Instant::now() + Duration::from_secs(5),
         ),
-        |packet| Ok(async_snmp::Candidate::Accept(packet.into_parts())),
+        |packet| Ok(crate::transport::Candidate::Accept(packet.into_parts())),
     )
     .await
     .unwrap();

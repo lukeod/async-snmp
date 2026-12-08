@@ -6,7 +6,7 @@ use std::time::Duration;
 use async_snmp::Auth;
 use async_snmp::message::CommunityMessage;
 #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
-use async_snmp::{AuthoritativeEngine, RequestTransport, TransportKind};
+use async_snmp::{AuthoritativeEngine, ManagerPeer, TransportKind};
 #[cfg(any(
     feature = "agent",
     feature = "crypto-rustcrypto",
@@ -28,8 +28,8 @@ use wildcard_udp::wildcard_udp_destination;
 
 const WAIT: Duration = Duration::from_secs(3);
 
-fn manual() -> async_snmp::NotificationReceiverBuilder {
-    NotificationReceiver::builder()
+fn manual() -> async_snmp::NotificationRoleConfig {
+    async_snmp::NotificationRoleConfig::new()
         .acknowledgement_mode(InformAcknowledgementMode::ApplicationControlled)
         .max_pending_informs(1)
         .pending_inform_timeout(WAIT)
@@ -114,8 +114,30 @@ async fn assert_tcp_too_big(peer: &mut TcpStream, request_id: i32) {
 }
 
 #[tokio::test]
+async fn udp_manual_ack_uses_the_concrete_ipv4_bind() {
+    let mut receiver = NotificationReceiver::builder()
+        .listener(ListenerSource::udp("127.0.0.1:0"))
+        .role(manual())
+        .spawn()
+        .await
+        .unwrap();
+    let destination = receiver.bound_addresses()[0].local_addr;
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    peer.send_to(&wire(31), destination).await.unwrap();
+    let ack = pending(event(&mut receiver).await);
+    assert!(matches!(ack.acknowledge().await, InformAckOutcome::Sent));
+    assert_eq!(udp_reply(&peer).await.1, destination);
+    receiver.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn udp_manual_ack_preserves_wildcard_destination_and_close_keeps_admitted_token() {
-    let mut receiver = manual().bind("0.0.0.0:0").spawn().await.unwrap();
+    let mut receiver = NotificationReceiver::builder()
+        .listener(ListenerSource::udp("0.0.0.0:0"))
+        .role(manual())
+        .spawn()
+        .await
+        .unwrap();
     let destination = wildcard_udp_destination(receiver.bound_addresses()[0].local_addr.port());
     let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     peer.send_to(&wire(17), destination).await.unwrap();
@@ -143,9 +165,10 @@ async fn udp_manual_ack_preserves_wildcard_destination_and_close_keeps_admitted_
 
 #[tokio::test]
 async fn receiver_udp_endpoint_shutdown_preserves_tcp_informs() {
-    let mut receiver = manual()
+    let mut receiver = NotificationReceiver::builder()
         .listener(ListenerSource::udp("127.0.0.1:0"))
         .listener(ListenerSource::tcp("127.0.0.1:0"))
+        .role(manual())
         .spawn()
         .await
         .unwrap();
@@ -195,8 +218,9 @@ async fn closing_the_only_udp_endpoint_leaves_receiver_under_service_control() {
 
 #[tokio::test]
 async fn tcp_pending_saturation_preserves_session_and_drop_releases_outstanding_slot() {
-    let mut receiver = manual()
+    let mut receiver = NotificationReceiver::builder()
         .listener(ListenerSource::tcp("127.0.0.1:0"))
+        .role(manual())
         .spawn()
         .await
         .unwrap();
@@ -245,10 +269,11 @@ async fn unencodable_inform_leaves_the_manual_ack_slot_available() {
     use async_snmp::ber::tag::application::{GAUGE32, UINTEGER32};
 
     let (observer, mut observations) = TransportObserver::channel(8).unwrap();
-    let mut receiver = manual()
+    let mut receiver = NotificationReceiver::builder()
         .listener(ListenerSource::Tcp(
             TcpListenerSource::bind("127.0.0.1:0").observer(observer),
         ))
+        .role(manual())
         .spawn()
         .await
         .unwrap();
@@ -313,23 +338,28 @@ async fn oversized_tcp_inform_gets_toobig_while_the_event_queue_is_full() {
     .encode()
     .unwrap();
     let oversized = oversized_wire(2);
-    for client_exchanges in [false, true] {
+    for shared_port in [false, true] {
         for mode in [
             InformAcknowledgementMode::Automatic,
             InformAcknowledgementMode::ApplicationControlled,
         ] {
             let (observer, mut observations) = TransportObserver::channel(8).unwrap();
-            let mut receiver = NotificationReceiver::builder()
+            let builder = NotificationReceiver::builder()
                 .listener(ListenerSource::Tcp(
                     TcpListenerSource::bind("127.0.0.1:0").observer(observer),
                 ))
-                .client_exchanges(client_exchanges)
-                .acknowledgement_mode(mode)
-                .queue_capacity(1)
-                .max_message_size(wire(1).len())
-                .spawn()
-                .await
-                .unwrap();
+                .role(
+                    async_snmp::NotificationRoleConfig::new()
+                        .acknowledgement_mode(mode)
+                        .queue_capacity(1)
+                        .max_response_size(wire(1).len()),
+                );
+            let builder = if shared_port {
+                builder.shared_port()
+            } else {
+                builder
+            };
+            let mut receiver = builder.spawn().await.unwrap();
             let mut peer = TcpStream::connect(receiver.bound_addresses()[0].local_addr)
                 .await
                 .unwrap();
@@ -360,10 +390,9 @@ async fn oversized_tcp_inform_gets_toobig_while_the_event_queue_is_full() {
 async fn oversized_tcp_inform_gets_toobig_while_the_only_manual_slot_is_occupied() {
     let ordinary = wire(1);
     let oversized = oversized_wire(2);
-    let mut receiver = manual()
+    let mut receiver = NotificationReceiver::builder()
         .listener(ListenerSource::tcp("127.0.0.1:0"))
-        .queue_capacity(1)
-        .max_message_size(ordinary.len())
+        .role(manual().queue_capacity(1).max_response_size(ordinary.len()))
         .spawn()
         .await
         .unwrap();
@@ -389,8 +418,9 @@ async fn oversized_tcp_inform_gets_toobig_while_the_only_manual_slot_is_occupied
 
 #[tokio::test]
 async fn closing_original_tcp_session_never_retargets_pending_ack_to_a_replacement() {
-    let mut receiver = manual()
+    let mut receiver = NotificationReceiver::builder()
         .listener(ListenerSource::tcp("127.0.0.1:0"))
+        .role(manual())
         .spawn()
         .await
         .unwrap();
@@ -450,7 +480,7 @@ async fn closing_original_tcp_session_never_retargets_pending_ack_to_a_replaceme
 }
 
 #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
-async fn client_inform<T: RequestTransport + 'static>(
+async fn client_inform<T: ManagerPeer + 'static>(
     client: Client<T>,
     receiver: &mut async_snmp::RunningNotificationReceiver,
     kind: TransportKind,
@@ -508,14 +538,14 @@ async fn v3_udp_tcp_manual_ack_retains_captured_credentials_at_every_security_le
                 Ok::<_, Infallible>(())
             })
             .unwrap();
-            let builder = manual()
+            let builder = NotificationReceiver::builder()
                 .authoritative_engine(engine)
                 .security_context(context.clone())
-                .admit_all_notifications();
+                .role(manual().admit_all_notifications());
             let builder = if tcp {
                 builder.listener(ListenerSource::tcp("127.0.0.1:0"))
             } else {
-                builder.bind("127.0.0.1:0")
+                builder.listener(ListenerSource::udp("127.0.0.1:0"))
             };
             let mut receiver = builder.spawn().await.unwrap();
             let config = async_snmp::UsmConfig::new("user");
@@ -563,11 +593,12 @@ async fn v3_udp_tcp_manual_ack_retains_captured_credentials_at_every_security_le
 #[tokio::test]
 async fn attached_manual_role_shutdown_invalidates_tokens_without_stopping_commands_or_clients() {
     let mut service = async_snmp::Agent::builder()
-        .bind("127.0.0.1:0")
+        .listener(ListenerSource::udp("127.0.0.1:0"))
         .community("public")
         .allow_all_access()
-        .client_exchanges(true)
-        .notifications(manual().community("public"))
+        .shared_port(async_snmp::SharedPort::ManagerAndNotifications(
+            manual().community("public"),
+        ))
         .spawn()
         .await
         .unwrap();
@@ -612,7 +643,7 @@ async fn attached_manual_role_shutdown_invalidates_tokens_without_stopping_comma
         .await
         .unwrap();
     let device = async_snmp::Agent::builder()
-        .bind("127.0.0.1:0")
+        .listener(ListenerSource::udp("127.0.0.1:0"))
         .community("public")
         .allow_all_access()
         .spawn()
@@ -624,7 +655,7 @@ async fn attached_manual_role_shutdown_invalidates_tokens_without_stopping_comma
     let poller = async_snmp::ClientBuilder::new(Auth::v2c("public"))
         .request_timeout(WAIT)
         .retry(Retry::none())
-        .build_with_transport(
+        .with_peer(
             endpoint
                 .handle(device.bound_addresses()[0].local_addr)
                 .unwrap(),
@@ -640,13 +671,19 @@ async fn attached_manual_role_shutdown_invalidates_tokens_without_stopping_comma
 
 #[tokio::test]
 async fn manual_configuration_is_validated_before_binding() {
-    for builder in [
+    for role in [
         manual().max_pending_informs(0),
         manual().pending_inform_timeout(Duration::ZERO),
         manual().pending_inform_timeout(Duration::MAX),
     ] {
         assert!(matches!(
-            *builder.bind("invalid").prepare().await.err().unwrap(),
+            *NotificationReceiver::builder()
+                .role(role)
+                .listener(ListenerSource::udp("invalid"))
+                .prepare()
+                .await
+                .err()
+                .unwrap(),
             async_snmp::Error::Config(_)
         ));
     }
@@ -676,11 +713,11 @@ async fn manual_des_receives_before_sender_state_is_installed_and_encodes_on_com
         )
     };
     let context = async_snmp::UsmSecurityContext::new([provision(&config)]).unwrap();
-    let mut receiver = manual()
-        .bind("127.0.0.1:0")
+    let mut receiver = NotificationReceiver::builder()
+        .listener(ListenerSource::udp("127.0.0.1:0"))
         .authoritative_engine(engine)
         .security_context(context.clone())
-        .admit_all_notifications()
+        .role(manual().admit_all_notifications())
         .spawn()
         .await
         .unwrap();

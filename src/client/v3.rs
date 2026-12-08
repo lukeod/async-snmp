@@ -11,9 +11,7 @@ use crate::message::{
     combine_staged_v3_anomalies, decode_scoped_pdu,
 };
 use crate::pdu::{Pdu, PduType};
-use crate::transport::{
-    Candidate, CorrelationWindow, RequestRegistration, RequestTransport, shared_peer_key,
-};
+use crate::transport::{Candidate, CorrelationWindow, RequestRegistration, shared_peer_key};
 use crate::v3::prepared::PreparedV3;
 use crate::v3::{
     DiscoveredEngine, EngineCache, EngineState, ReportStatus, TimelinessPublicationOutcome,
@@ -175,7 +173,7 @@ fn check_and_update_engine_timeliness(
 }
 
 // V3-specific Client implementation
-impl<T: RequestTransport> Client<T> {
+impl<T: crate::ManagerPeer> Client<T> {
     fn verify_provisioned_engine(&self, engine_id: &[u8]) -> Result<()> {
         if self
             .inner
@@ -2178,7 +2176,7 @@ mod tests {
         let build = || {
             let client = crate::ClientBuilder::new(security.clone())
                 .local_engine(local.clone())
-                .build_with_transport(TestTransport::new())
+                .with_peer(TestTransport::new())
                 .unwrap();
             let remote = EngineState::new(Bytes::from_static(b"remote-aes"), 77, 123);
             let keys = security.derive_keys(remote.engine_id()).unwrap();
@@ -2235,7 +2233,7 @@ mod tests {
             .unwrap();
         let client = crate::ClientBuilder::new(security.clone())
             .local_engine(local.clone())
-            .build_with_transport(TestTransport::new())
+            .with_peer(TestTransport::new())
             .unwrap();
         let remote = EngineState::new(Bytes::from_static(b"remote-des"), 77, 123);
         let remote_keys = security.derive_keys(remote.engine_id()).unwrap();
@@ -2336,7 +2334,7 @@ mod tests {
             .unwrap();
         let error = crate::ClientBuilder::new(security)
             .local_engine(local.clone())
-            .build_with_transport(TestTransport::new())
+            .with_peer(TestTransport::new())
             .err()
             .expect("stale local DES epoch must fail client construction");
         assert!(matches!(

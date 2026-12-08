@@ -277,7 +277,7 @@ impl NotificationReceiver {
     /// Return the UDP endpoint with the matching ID in this role's bound addresses.
     ///
     /// To initiate requests on a standalone receiver's endpoint, configure
-    /// [`client_exchanges(true)`](NotificationReceiverBuilder::client_exchanges)
+    /// [`shared_port()`](NotificationReceiverBuilder::shared_port)
     /// during preparation. An attached receiver uses the selected agent
     /// endpoint's exchange capability.
     pub fn udp_endpoint(&self, id: crate::EndpointId) -> Option<crate::UdpEndpoint> {

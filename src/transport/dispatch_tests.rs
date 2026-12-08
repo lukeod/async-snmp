@@ -16,13 +16,20 @@ fn engine(id: &'static [u8]) -> crate::AuthoritativeEngine {
     crate::AuthoritativeEngine::install(id.to_vec(), |_| Ok::<_, Infallible>(())).unwrap()
 }
 fn agent(id: &'static [u8]) -> crate::agent::AgentBuilder {
+    agent_with_listener(id, crate::ListenerSource::udp("127.0.0.1:0"))
+}
+fn agent_with_listener(
+    id: &'static [u8],
+    listener: crate::ListenerSource,
+) -> crate::agent::AgentBuilder {
     Agent::builder()
-        .bind("127.0.0.1:0")
+        .listener(listener)
         .community(b"public")
         .allow_all_access()
         .authoritative_engine(engine(id))
-        .client_exchanges(true)
-        .notifications(NotificationReceiver::builder().admit_all_notifications())
+        .shared_port(crate::SharedPort::ManagerAndNotifications(
+            crate::NotificationRoleConfig::new().admit_all_notifications(),
+        ))
 }
 fn endpoint(agent: &Agent) -> UdpEndpoint {
     agent
@@ -33,7 +40,7 @@ fn client(endpoint: &UdpEndpoint, target: std::net::SocketAddr, auth: Auth) -> C
     ClientBuilder::new(auth)
         .retry(Retry::none())
         .request_timeout(Duration::from_secs(2))
-        .build_with_transport(endpoint.handle(target).unwrap())
+        .with_peer(endpoint.handle(target).unwrap())
         .unwrap()
 }
 fn get_oid() -> crate::Oid {
@@ -65,7 +72,7 @@ fn registration(id: i32) -> RequestRegistration {
 
 #[tokio::test]
 async fn command_only_community_dispatch_keeps_admission_and_unmatched_responses() {
-    use super::dispatch::DispatchRoles;
+    use super::dispatch::ListenerDispatch;
     use super::framing::BufferBudget;
     use super::ingress::ApplicationIngress;
     use tokio::sync::{Semaphore, mpsc};
@@ -92,13 +99,7 @@ async fn command_only_community_dispatch_keeps_admission_and_unmatched_responses
             budget: Arc::new(BufferBudget::new(1024)),
             drops: drops.clone(),
         };
-        let roles = Arc::new(DispatchRoles::new(
-            Some(ingress),
-            None,
-            crate::UsmSecurityContext::default(),
-            false,
-            1,
-        ));
+        let roles = ListenerDispatch::commands(ingress);
         let core = Arc::new(super::udp_core::UdpCore::new());
         let mut tasks = JoinSet::new();
         let message = |pdu| {
@@ -453,14 +454,49 @@ async fn colliding_community_ids_deliver_each_role_for_same_and_distinct_peers()
 }
 
 #[tokio::test]
+async fn shared_udp_listener_controls_source_mismatch_warnings() {
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    for warn in [true, false] {
+        let (log, _guard) = crate::util::capture_traces();
+        let service = Agent::builder()
+            .shared_port(crate::SharedPort::Manager)
+            .listener(ListenerSource::Udp(
+                UdpListenerSource::bind("127.0.0.1:0").warn_on_source_mismatch(warn),
+            ))
+            .spawn()
+            .await
+            .unwrap();
+        let handle = endpoint(&service)
+            .handle(peer.local_addr().unwrap())
+            .unwrap();
+        let exchange = handle.request_with(
+            community(crate::Pdu::get_request(41, &[get_oid()])),
+            registration(41),
+            |packet| Ok(Candidate::Accept(packet.info().peer_addr())),
+        );
+        let remote = async {
+            let (_, source) = receive(&peer).await;
+            other
+                .send_to(&community(crate::Pdu::response(41, 0, 0, vec![])), source)
+                .await
+                .unwrap();
+        };
+        let (result, ()) = tokio::join!(exchange, remote);
+        assert_eq!(result.unwrap(), other.local_addr().unwrap());
+        let output = std::fs::read_to_string(log.path()).unwrap();
+        assert_eq!(output.contains("response source address mismatch"), warn);
+        service.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn shared_udp_counts_discarded_responses_without_consuming_request() {
     let (observer, mut observations) = TransportObserver::channel(16).unwrap();
     let service = Agent::builder()
-        .client_exchanges(true)
+        .shared_port(crate::SharedPort::Manager)
         .listener(crate::ListenerSource::Udp(
-            UdpEndpoint::builder()
-                .bind("127.0.0.1:0")
-                .observer(observer),
+            crate::UdpListenerSource::bind("127.0.0.1:0").observer(observer),
         ))
         .spawn()
         .await
@@ -764,7 +800,8 @@ async fn localized_inform_discovery_allows_colliding_commands() {
         .provision_localized_keys("inform-engine")
         .unwrap();
     let originator = source
-        .notification_peer(
+        .notification_sender()
+        .sink(
             "receiver".try_into().unwrap(),
             endpoint(&source)
                 .handle(peer.local_addr().unwrap())
@@ -774,6 +811,7 @@ async fn localized_inform_discovery_allows_colliding_commands() {
                 Some(crate::NotificationUsm::localized("auth", keys)),
             ),
         )
+        .build()
         .unwrap();
     let pending = tokio::spawn(async move {
         originator
@@ -826,10 +864,7 @@ async fn localized_inform_discovery_allows_colliding_commands() {
         (request, _) = receive(&peer).await;
     }
     let outcome = pending.await.unwrap();
-    assert!(
-        matches!(outcome.status, crate::SinkStatus::Succeeded),
-        "{outcome:?}"
-    );
+    assert!(outcome.all_succeeded(), "{outcome:?}");
     source.shutdown().await.unwrap();
     sink.shutdown().await.unwrap();
 }
@@ -1121,7 +1156,7 @@ async fn command_only_proxy_uses_listener_endpoint_for_upstream_request() {
         }
     }
     let upstream = Agent::builder()
-        .bind("127.0.0.1:0")
+        .listener(crate::ListenerSource::udp("127.0.0.1:0"))
         .community(b"public")
         .allow_all_access()
         .spawn()
@@ -1129,10 +1164,10 @@ async fn command_only_proxy_uses_listener_endpoint_for_upstream_request() {
         .unwrap();
     let proxy = Arc::new(Proxy(std::sync::OnceLock::new()));
     let prepared = Agent::builder()
-        .bind("127.0.0.1:0")
+        .listener(crate::ListenerSource::udp("127.0.0.1:0"))
         .community(b"public")
         .allow_all_access()
-        .client_exchanges(true)
+        .shared_port(crate::SharedPort::Manager)
         .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), proxy.clone())
         .prepare()
         .await
@@ -1168,11 +1203,11 @@ async fn command_only_proxy_uses_listener_endpoint_for_upstream_request() {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn shared_wildcard_commands_and_inform_acks_preserve_received_destination() {
-    let mut service = agent(b"shared-wildcard")
-        .bind("0.0.0.0:0")
-        .spawn()
-        .await
-        .unwrap();
+    let mut service =
+        agent_with_listener(b"shared-wildcard", crate::ListenerSource::udp("0.0.0.0:0"))
+            .spawn()
+            .await
+            .unwrap();
     let mut notifications = service.take_notifications().unwrap();
     let address = std::net::SocketAddr::from((
         [127, 0, 0, 2],
@@ -1201,28 +1236,34 @@ async fn shared_wildcard_commands_and_inform_acks_preserve_received_destination(
 
 #[tokio::test]
 async fn one_peers_parked_candidates_leave_response_bytes_for_other_peers() {
-    let mut service = agent(b"peer-response-fairness").spawn().await.unwrap();
+    let mut service = agent_with_listener(
+        b"peer-response-fairness",
+        crate::ListenerSource::Udp(
+            crate::UdpListenerSource::bind("127.0.0.1:0").receive_capacity(crate::MAX_UDP_PAYLOAD),
+        ),
+    )
+    .spawn()
+    .await
+    .unwrap();
     let _notifications = service.take_notifications();
     let endpoint = endpoint(&service);
     let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    // The default macOS send buffer is smaller than the response datagrams below.
     socket2::SockRef::from(&peer)
         .set_send_buffer_size(crate::UDP_RECEIVE_BUFFER_SIZE)
         .unwrap();
     let handle = endpoint.handle(peer.local_addr().unwrap()).unwrap();
-    let request = community(crate::Pdu::get_request(1, &[get_oid()]));
+    let control = service.control();
     let mut pending = Vec::new();
-    for id in 1..=80 {
-        let mut exchange = Box::pin(handle.request_with(request.clone(), registration(id), |_| {
-            Ok(Candidate::Accept(()))
-        }));
+    // Seventeen 60 KB responses fit in this peer's 1 MiB budget.
+    for id in 1..=18 {
+        let request = community(crate::Pdu::get_request(id, &[get_oid()]));
+        let mut exchange =
+            Box::pin(handle.request_with(request, registration(id), |_| Ok(Candidate::Accept(()))));
         tokio::select! {
             result = &mut exchange => panic!("request completed before peer received it: {result:?}"),
             _ = receive(&peer) => {}
         }
-        pending.push(exchange); // Deliberately leave response validation unpolled.
-    }
-    for id in 1..=80 {
+        pending.push(exchange); // Keep each admitted candidate's byte permits.
         let response = community(crate::Pdu::response(
             id,
             0,
@@ -1235,16 +1276,18 @@ async fn one_peers_parked_candidates_leave_response_bytes_for_other_peers() {
         peer.send_to(&response, endpoint.local_addr())
             .await
             .unwrap();
-        tokio::task::yield_now().await;
+        // Wait for dispatch before sending another large response. The kernel
+        // queue only needs room for one datagram for this fairness check.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while endpoint.stats().correlated_datagrams + control.overload_drops() < id as u64 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("response did not reach dispatch");
     }
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while service.control().overload_drops() == 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    assert!(endpoint.stats().correlated_datagrams <= 17);
+    assert_eq!(endpoint.stats().correlated_datagrams, 17);
+    assert_eq!(control.overload_drops(), 1);
     let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let handle = endpoint.handle(other.local_addr().unwrap()).unwrap();
     let progress = tokio::spawn(async move {
@@ -1272,9 +1315,9 @@ async fn one_peers_parked_candidates_leave_response_bytes_for_other_peers() {
 #[tokio::test]
 async fn standalone_collector_polls_with_full_queue_and_after_consumer_drop() {
     let (mut collector, runner) = NotificationReceiver::builder()
-        .bind("127.0.0.1:0")
-        .client_exchanges(true)
-        .queue_capacity(1)
+        .listener(crate::ListenerSource::udp("127.0.0.1:0"))
+        .shared_port()
+        .role(crate::NotificationRoleConfig::new().queue_capacity(1))
         .prepare()
         .await
         .unwrap()
@@ -1442,7 +1485,9 @@ async fn combined_application_failures_publish_shared_counters_once() {
 #[tokio::test]
 async fn attached_notification_silent_drop_is_visible_on_shared_engine() {
     let mut service = agent(b"shared-silent-drop")
-        .notifications(NotificationReceiver::builder().max_message_size(1))
+        .shared_port(crate::SharedPort::ManagerAndNotifications(
+            crate::NotificationRoleConfig::new().max_response_size(1),
+        ))
         .spawn()
         .await
         .unwrap();
@@ -1521,12 +1566,11 @@ async fn replaced_credentials_preserve_udp_application_collisions_and_reject_old
             .authoritative_engine(engine(b"replacement-collision-engine"))
             .security_context(security_context.clone())
             .allow_all_access()
-            .client_exchanges(true)
-            .notifications(NotificationReceiver::builder().admit_all_notifications())
+            .shared_port(crate::SharedPort::ManagerAndNotifications(
+                crate::NotificationRoleConfig::new().admit_all_notifications(),
+            ))
             .listener(crate::ListenerSource::Udp(
-                UdpEndpoint::builder()
-                    .bind("127.0.0.1:0")
-                    .observer(observer),
+                crate::UdpListenerSource::bind("127.0.0.1:0").observer(observer),
             ))
             .spawn()
             .await

@@ -11,8 +11,8 @@ use async_snmp::handler::{
     BoxFuture, GetNextResult, GetResult, HandlerResult, MibHandler, RequestContext,
 };
 use async_snmp::{
-    Agent, Auth, AuthProtocol, AuthoritativeEngine, Client, ClientBuilder, Oid, PrivProtocol,
-    RequestTransport, Retry, TcpTransport, UsmConfig, Value, oid,
+    Agent, Auth, AuthProtocol, AuthoritativeEngine, Client, ClientBuilder, ManagerPeer, Oid,
+    PrivProtocol, Retry, TcpTransport, UsmConfig, Value, oid,
 };
 use bytes::Bytes;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
@@ -46,7 +46,7 @@ impl MibHandler for ValueHandler {
 
 fn secure_builder(engine_id: &[u8]) -> async_snmp::agent::AgentBuilder {
     Agent::builder()
-        .bind("127.0.0.1:0")
+        .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
         .authoritative_engine(
             AuthoritativeEngine::install(engine_id.to_vec(), |_| {
                 Ok::<_, std::convert::Infallible>(())
@@ -69,7 +69,7 @@ fn secure_builder(engine_id: &[u8]) -> async_snmp::agent::AgentBuilder {
         .allow_all_access()
 }
 
-fn benchmark_client<T: RequestTransport>(
+fn benchmark_client<T: ManagerPeer>(
     criterion: &mut Criterion,
     runtime: &Runtime,
     name: &str,
@@ -113,7 +113,7 @@ fn transport_pipeline(criterion: &mut Criterion) {
 
     let (agent, client) = runtime.block_on(async {
         let agent = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .allow_all_access()
             .read_handler(prefix.clone(), Arc::new(ValueHandler(vec![42; 32].into())))
@@ -142,7 +142,7 @@ fn transport_pipeline(criterion: &mut Criterion) {
                 .await
                 .unwrap();
             let manager = secure_builder(b"benchmark-manager")
-                .client_exchanges(true)
+                .shared_port(async_snmp::SharedPort::Manager)
                 .spawn()
                 .await
                 .unwrap();
@@ -164,7 +164,7 @@ fn transport_pipeline(criterion: &mut Criterion) {
             };
             let client = ClientBuilder::new(Auth::from(auth))
                 .retry(Retry::none())
-                .build_with_transport(
+                .with_peer(
                     endpoint
                         .handle(agent.bound_addresses()[0].local_addr)
                         .unwrap(),
@@ -198,9 +198,11 @@ fn transport_pipeline(criterion: &mut Criterion) {
             connected.set_nodelay(true).unwrap();
             accepted.set_nodelay(true).unwrap();
             let agent = Agent::builder()
-                .session(TcpTransport::builder().from_stream(accepted))
+                .listener(async_snmp::ListenerSource::Session(
+                    TcpTransport::builder().from_stream(accepted),
+                ))
                 .community(b"public")
-                .max_message_size(65_507)
+                .max_response_size(65_507)
                 .allow_all_access()
                 .read_handler(
                     prefix.clone(),
@@ -216,7 +218,7 @@ fn transport_pipeline(criterion: &mut Criterion) {
                 .unwrap();
             let client = ClientBuilder::new(Auth::v2c("public"))
                 .retry(Retry::none())
-                .build_with_transport(session.transport())
+                .with_peer(session.transport())
                 .unwrap();
             (agent, session, client)
         });

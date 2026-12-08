@@ -696,18 +696,10 @@ pub enum Error {
 
     /// Agent construction exceeded its single total deadline.
     #[cfg(feature = "agent")]
-    #[error(
-        "Agent construction timed out during {stage:?} after {elapsed:?} for bind {bind_addr} (sink index {sink_index:?}, destination {sink_destination:?})"
-    )]
+    #[error("agent preparation timed out after {elapsed:?} (listener {listener:?})")]
     AgentConstructionTimeout {
-        /// Configured local bind address.
-        bind_addr: SocketAddr,
-        /// Phase active when the absolute construction deadline expired.
-        stage: ConstructionStage,
-        /// Zero-based configured sink index when resolving a notification sink.
-        sink_index: Option<usize>,
-        /// Original notification sink destination, including its port.
-        sink_destination: Option<String>,
+        /// Configured listener index, if preparation stopped at a listener.
+        listener: Option<usize>,
         /// Total elapsed time since environmental construction began.
         elapsed: Duration,
     },

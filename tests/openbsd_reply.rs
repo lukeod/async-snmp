@@ -6,8 +6,8 @@
 
 use async_snmp::{
     Agent, Auth, AuthoritativeEngine, Client, InformAckOutcome, InformAcknowledgementMode,
-    ListenerSource, NotificationAcknowledgement, NotificationReceiver, PduType, Retry, UdpEndpoint,
-    UsmUser, UsmUserEntry, oid,
+    ListenerSource, NotificationAcknowledgement, NotificationRoleConfig, PduType, Retry,
+    UdpEndpoint, UsmUser, UsmUserEntry, oid,
 };
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
@@ -111,11 +111,9 @@ async fn check_replies(local: IpAddr, ack_mode: InformAcknowledgementMode) {
     };
     let listener = match ack_mode {
         InformAcknowledgementMode::Automatic => ListenerSource::udp(wildcard),
-        InformAcknowledgementMode::ApplicationControlled => ListenerSource::Udp(
-            UdpEndpoint::builder()
-                .from_socket(UdpSocket::bind(wildcard).await.unwrap())
-                .max_message_size(1472),
-        ),
+        InformAcknowledgementMode::ApplicationControlled => {
+            ListenerSource::udp_socket(UdpSocket::bind(wildcard).await.unwrap(), 1472, 1472)
+        }
     };
     let engine =
         AuthoritativeEngine::install(b"reply-route-engine".to_vec(), |_| Ok::<_, Infallible>(()))
@@ -126,12 +124,12 @@ async fn check_replies(local: IpAddr, ack_mode: InformAcknowledgementMode) {
         .allow_all_access()
         .authoritative_engine(engine)
         .usm_user(UsmUserEntry::new(UsmUser::new("reader")))
-        .notifications(
-            NotificationReceiver::builder()
+        .shared_port(async_snmp::SharedPort::ManagerAndNotifications(
+            NotificationRoleConfig::new()
                 .community("public")
                 .admit_all_notifications()
                 .acknowledgement_mode(ack_mode),
-        )
+        ))
         .spawn()
         .await
         .unwrap();
@@ -212,9 +210,12 @@ async fn advertised_udp_messages_arrive_intact_on_each_family() {
 
 async fn check_capacity(bind: &str, capacity: usize) {
     use async_snmp::message::CommunityMessage;
-    use async_snmp::{NotificationPdu, Value, VarBind, Version};
-    let listener =
-        ListenerSource::Udp(UdpEndpoint::builder().bind(bind).receive_capacity(capacity));
+    use async_snmp::{NotificationPdu, UdpListenerSource, Value, VarBind, Version};
+    let listener = if capacity == 1472 {
+        ListenerSource::udp(bind)
+    } else {
+        ListenerSource::Udp(UdpListenerSource::bind(bind).receive_capacity(capacity))
+    };
     let mut agent = Agent::builder()
         .listener(listener)
         .authoritative_engine(
@@ -224,11 +225,11 @@ async fn check_capacity(bind: &str, capacity: usize) {
         .usm_user(UsmUserEntry::new(UsmUser::new("reader")))
         .community("public")
         .allow_all_access()
-        .notifications(
-            NotificationReceiver::builder()
+        .shared_port(async_snmp::SharedPort::ManagerAndNotifications(
+            NotificationRoleConfig::new()
                 .community("public")
                 .admit_all_notifications(),
-        )
+        ))
         .spawn()
         .await
         .unwrap();
@@ -304,6 +305,8 @@ fn trap_datagram() -> bytes::Bytes {
 
 #[tokio::test]
 async fn adopted_collector_delivers_a_trap_queued_without_packet_info() {
+    use async_snmp::NotificationReceiver;
+
     let socket = UdpSocket::bind("0.0.0.0:0").await.unwrap();
     #[cfg(target_os = "linux")]
     let options = socket2::SockRef::from(&socket).try_clone().unwrap();
@@ -318,12 +321,8 @@ async fn adopted_collector_delivers_a_trap_queued_without_packet_info() {
         .unwrap();
 
     let prepared = NotificationReceiver::builder()
-        .listener(ListenerSource::Udp(
-            UdpEndpoint::builder()
-                .from_socket(socket)
-                .max_message_size(1472),
-        ))
-        .community("public")
+        .listener(ListenerSource::udp_socket(socket, 1472, 1472))
+        .role(NotificationRoleConfig::new().community("public"))
         .prepare()
         .await
         .unwrap();
@@ -351,6 +350,7 @@ async fn adopted_collector_delivers_a_trap_queued_without_packet_info() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn adopted_collector_retains_the_reply_route_with_truncated_control_data() {
+    use async_snmp::NotificationReceiver;
     use nix::sys::socket::{TimestampingFlag, setsockopt, sockopt};
 
     let socket = UdpSocket::bind("0.0.0.0:0").await.unwrap();
@@ -370,12 +370,8 @@ async fn adopted_collector_retains_the_reply_route_with_truncated_control_data()
         .unwrap();
     let address = SocketAddr::from(([127, 0, 0, 2], socket.local_addr().unwrap().port()));
     let mut receiver = NotificationReceiver::builder()
-        .listener(ListenerSource::Udp(
-            UdpEndpoint::builder()
-                .from_socket(socket)
-                .max_message_size(1472),
-        ))
-        .community("public")
+        .listener(ListenerSource::udp_socket(socket, 1472, 1472))
+        .role(NotificationRoleConfig::new().community("public"))
         .spawn()
         .await
         .unwrap();
@@ -415,9 +411,7 @@ async fn multicast_bound_endpoint_refuses_to_originate_a_trap_from_the_group() {
 
     let group = Ipv4Addr::new(239, 1, 2, 3);
     let socket = UdpSocket::bind((group, 0)).await.unwrap();
-    let endpoint = UdpEndpoint::builder()
-        .from_socket(socket)
-        .max_message_size(1472)
+    let endpoint = async_snmp::UdpEndpointBuilder::from_socket(socket, 1472, 1472)
         .spawn()
         .await
         .unwrap();

@@ -6,19 +6,23 @@
 //! `cargo run --example runtime_transport -- tcp 127.0.0.1:161`
 
 use async_snmp::{
-    Auth, BuiltinTransport, ClientBuilder, RuntimeClient, TcpTransport, UdpEndpoint, oid,
+    Auth, BuiltinTransport, ClientBuilder, ResponseShapePolicy, RuntimeClient, TcpTransport,
+    UdpEndpoint, oid,
 };
 use std::net::SocketAddr;
 use std::time::Duration;
 
 #[tokio::main]
 async fn main() -> async_snmp::Result<()> {
-    let protocol = std::env::args().nth(1).unwrap_or_else(|| "udp".into());
-    let target: SocketAddr = std::env::args()
-        .nth(2)
+    let mut args = std::env::args().skip(1);
+    let protocol = args.next().unwrap_or_else(|| "udp".into());
+    let target: SocketAddr = args
+        .next()
         .unwrap_or_else(|| "127.0.0.1:161".into())
         .parse()
-        .expect("target must be a socket address");
+        .map_err(|error| {
+            async_snmp::Error::Config(format!("invalid target address: {error}").into())
+        })?;
 
     // Configure the selected transport before converting its handle to BuiltinTransport.
     let mut udp_service = None;
@@ -45,12 +49,13 @@ async fn main() -> async_snmp::Result<()> {
         _ => return Err(async_snmp::Error::Config("protocol must be udp or tcp".into()).boxed()),
     };
 
-    let client: RuntimeClient =
-        ClientBuilder::new(Auth::v2c("public")).build_with_transport(transport)?;
-    let response = client.get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)).await?;
-    println!("{response:?}");
+    let client: RuntimeClient = ClientBuilder::new(Auth::v2c("public"))
+        .response_shape_policy(ResponseShapePolicy::Strict)
+        .with_peer(transport)?;
+    let result = client.get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)).await;
     if let Some(service) = udp_service {
         service.shutdown().await?;
     }
+    println!("{}", result?.single().expect("strict singleton GET"));
     Ok(())
 }

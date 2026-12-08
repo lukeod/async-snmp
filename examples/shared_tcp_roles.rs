@@ -1,8 +1,8 @@
 //! Bidirectional commands and notifications on one explicitly shared connection.
 //! Run: cargo run --example shared_tcp_roles --features agent
 use async_snmp::{
-    Agent, Auth, ClientBuilder, ListenerSource, NotificationReceiver, NotificationRequest,
-    NotificationSinkId, SinkStatus, TcpTransport, oid,
+    Agent, Auth, ClientBuilder, ListenerSource, NotificationRequest, NotificationSinkId,
+    TcpTransport, oid,
 };
 
 #[tokio::main]
@@ -11,23 +11,29 @@ async fn main() -> async_snmp::Result<()> {
         .listener(ListenerSource::tcp("127.0.0.1:0"))
         .community(b"public")
         .allow_all_access()
-        .client_exchanges(true)
-        .notifications(NotificationReceiver::builder().community("public"))
+        .shared_port(async_snmp::SharedPort::ManagerAndNotifications(
+            async_snmp::NotificationRoleConfig::new().community("public"),
+        ))
         .spawn()
         .await?;
     let device = Agent::builder()
-        .session(TcpTransport::builder().target(collector.bound_addresses()[0].local_addr))
+        .listener(async_snmp::ListenerSource::Session(
+            TcpTransport::builder().target(collector.bound_addresses()[0].local_addr),
+        ))
         .community(b"public")
         .allow_all_access()
-        .client_exchanges(true)
+        .shared_port(async_snmp::SharedPort::Manager)
         .spawn()
         .await?;
     let mut notifications = collector.take_notifications().unwrap();
-    let originator = device.notification_peer(
-        NotificationSinkId::new("collector").unwrap(),
-        device.tcp_sessions()[0].clone(),
-        async_snmp::NotificationCredentials::v2c("public"),
-    )?;
+    let originator = device
+        .notification_sender()
+        .sink(
+            NotificationSinkId::new("collector").unwrap(),
+            device.tcp_sessions()[0].clone(),
+            async_snmp::NotificationCredentials::v2c("public"),
+        )
+        .build()?;
     let outcome = originator
         .send_inform(NotificationRequest::new(
             oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1),
@@ -35,10 +41,7 @@ async fn main() -> async_snmp::Result<()> {
             vec![],
         ))
         .await;
-    assert!(
-        matches!(outcome.status, SinkStatus::Succeeded),
-        "{outcome:?}"
-    );
+    assert!(outcome.all_succeeded(), "{outcome:?}");
     let event = notifications.recv().await.unwrap();
     let session = collector
         .tcp_sessions()
@@ -46,7 +49,7 @@ async fn main() -> async_snmp::Result<()> {
         .find(|session| Some(session.session_id()) == event.receive_info.session_id())
         .unwrap();
     // This library peer explicitly supports transactions in both directions.
-    let poller = ClientBuilder::new(Auth::v2c("public")).build_with_transport(session)?;
+    let poller = ClientBuilder::new(Auth::v2c("public")).with_peer(session)?;
     println!(
         "Peer engine: {:?}",
         poller

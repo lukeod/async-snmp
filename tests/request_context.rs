@@ -137,7 +137,7 @@ async fn agent_captures_complete_v1_and_v2c_contexts() {
     let capture = Arc::new(ContextCapture::default());
     let cancel = CancellationToken::new();
     let agent = Agent::builder()
-        .bind("127.0.0.1:0")
+        .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
         .community(V1_COMMUNITY)
         .community(V2C_COMMUNITY)
         .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), capture.clone())
@@ -230,7 +230,7 @@ async fn agent_captures_complete_v3_contexts_at_every_security_level() {
         )
         .unwrap();
     let agent = Agent::builder()
-        .bind("127.0.0.1:0")
+        .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
         .authoritative_engine(engine)
         .command_context(CONTEXT_NAME)
         .usm_user(async_snmp::UsmUserEntry::localized(

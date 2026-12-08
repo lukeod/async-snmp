@@ -32,7 +32,7 @@ pub struct NotificationProcessorBuilder {
     security_context: Option<UsmSecurityContext>,
     communities: Vec<Community>,
     varbind_validation: NotificationVarbindValidation,
-    max_message_size: usize,
+    max_response_size: usize,
     decode_config: crate::DecodeConfig,
     admission_policy: Option<Arc<dyn NotificationAdmissionPolicy>>,
 }
@@ -44,7 +44,7 @@ impl Default for NotificationProcessorBuilder {
             security_context: None,
             communities: Vec::new(),
             varbind_validation: NotificationVarbindValidation::default(),
-            max_message_size: crate::MESSAGE_SIZE_MAXIMUM,
+            max_response_size: crate::MESSAGE_SIZE_MAXIMUM,
             decode_config: crate::DecodeConfig::DEFAULT,
             admission_policy: None,
         }
@@ -81,8 +81,8 @@ impl NotificationProcessorBuilder {
 
     /// Bound encoded Responses and Reports independently of input limits.
     /// The default applies only the supplied endpoint and peer limits.
-    pub fn max_message_size(mut self, size: usize) -> Self {
-        self.max_message_size = size;
+    pub fn max_response_size(mut self, size: usize) -> Self {
+        self.max_response_size = size;
         self
     }
 
@@ -120,9 +120,9 @@ impl NotificationProcessorBuilder {
     /// generated for protocol Reports. Durable DES state is needed at response
     /// encoding, not merely to accept or authenticate a DES notification.
     pub fn build(self) -> Result<NotificationProcessor> {
-        if self.max_message_size > crate::MESSAGE_SIZE_MAXIMUM {
+        if self.max_response_size > crate::MESSAGE_SIZE_MAXIMUM {
             return Err(
-                Error::Config("max_message_size exceeds the SNMP size range".into()).boxed(),
+                Error::Config("max_response_size exceeds the SNMP size range".into()).boxed(),
             );
         }
         if self.security_context.is_some() {
@@ -160,7 +160,7 @@ impl NotificationProcessorBuilder {
             security_context,
             self.communities,
             self.varbind_validation,
-            self.max_message_size,
+            self.max_response_size,
             self.decode_config,
             self.admission_policy,
         ))
@@ -185,7 +185,7 @@ pub(super) struct ProcessorInner {
     pub(super) security_context: UsmSecurityContext,
     pub(super) communities: Vec<Community>,
     pub(super) varbind_validation: NotificationVarbindValidation,
-    pub(super) max_message_size: usize,
+    pub(super) max_response_size: usize,
     pub(super) decode_config: crate::DecodeConfig,
     pub(super) admission_policy: Option<Arc<dyn NotificationAdmissionPolicy>>,
 }
@@ -458,7 +458,7 @@ impl InformRequest {
             engine: processor.inner.local_engine.clone(),
             advertised: limits.receive().advertised(),
             send_limit: effective_limit(
-                processor.inner.max_message_size.min(limits.send()),
+                processor.inner.max_response_size.min(limits.send()),
                 peer_limit,
             ),
             info,
@@ -621,7 +621,7 @@ impl NotificationProcessor {
         security_context: UsmSecurityContext,
         communities: Vec<Community>,
         varbind_validation: NotificationVarbindValidation,
-        max_message_size: usize,
+        max_response_size: usize,
         decode_config: crate::DecodeConfig,
         admission_policy: Option<Arc<dyn NotificationAdmissionPolicy>>,
     ) -> Self {
@@ -631,7 +631,7 @@ impl NotificationProcessor {
                 security_context,
                 communities,
                 varbind_validation,
-                max_message_size,
+                max_response_size,
                 decode_config,
                 admission_policy,
             }),
@@ -817,7 +817,7 @@ impl NotificationProcessor {
                                 &self.inner.local_engine,
                                 &inbound,
                                 limits,
-                                self.inner.max_message_size,
+                                self.inner.max_response_size,
                                 info.peer_addr(),
                             )
                             .inspect_err(|_| {
@@ -1011,7 +1011,7 @@ impl NotificationProcessor {
             local_receive_capacity: limits.receive().advertised(),
             accepted_receive_size: limits.receive().accepted(),
             decode_config: self.inner.decode_config,
-            outbound_limit: self.inner.max_message_size.min(limits.send()),
+            outbound_limit: self.inner.max_response_size.min(limits.send()),
             usm_users: None,
             stats: &state.usm_stats,
             mpd: Some(MpdCounters {

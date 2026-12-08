@@ -1218,7 +1218,7 @@ async fn managed_and_custom_processing_count_decode_errors_once() {
         .build()
         .unwrap();
     let prepared = NotificationReceiver::builder()
-        .bind("127.0.0.1:0")
+        .listener(crate::ListenerSource::udp("127.0.0.1:0"))
         .local_engine(local.clone())
         .prepare()
         .await
