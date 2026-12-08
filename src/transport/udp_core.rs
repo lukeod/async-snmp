@@ -186,10 +186,6 @@ impl UdpRegistration {
         self.primary
     }
 
-    pub(crate) fn deadline(&self) -> Instant {
-        self.owner.deadline
-    }
-
     pub(crate) fn timeout_error(&self, target: SocketAddr) -> Box<Error> {
         let now = Instant::now();
         self.owner.note_expired(&self.core.stats);
@@ -300,7 +296,7 @@ impl UdpCore {
 
         let primary = registration.request_id();
         let now = Instant::now();
-        let deadline = registration.deadline();
+        let deadline = registration.response_deadline;
         let aliases = registration.aliases().clone();
         let correlation_window = registration.correlation_window().cloned();
         let correlation_window_id = correlation_window.as_deref().map(CorrelationWindow::id);

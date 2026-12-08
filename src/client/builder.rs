@@ -99,6 +99,13 @@ pub struct TargetClientBuilder {
 }
 
 impl ClientBuilder {
+    /// Accumulate request, retry and cancellation counts for clients built here.
+    #[must_use]
+    pub fn track_attempts(mut self, tracker: super::AttemptTracker) -> Self {
+        self.config.attempt_tracker = Some(tracker);
+        self
+    }
+
     /// Create a client builder.
     ///
     /// # Arguments

@@ -1,6 +1,8 @@
 //! SNMP client implementation.
 
+mod attempts;
 mod auth;
+pub use attempts::{AttemptSnapshot, AttemptTotals, AttemptTracker};
 mod builder;
 mod chunks;
 mod rejection;
@@ -397,6 +399,8 @@ struct ClientInner<T: RequestTransport> {
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct ClientConfig {
+    /// Optional shared accounting for started, completed and cancelled attempts.
+    pub attempt_tracker: Option<AttemptTracker>,
     /// Authentication and corresponding SNMP version (default: V2c "public").
     pub auth: Auth,
     /// Management context for SNMPv3 commands (default: authoritative engine, empty name).
@@ -492,6 +496,7 @@ impl Default for ClientConfig {
     /// See field documentation for all default values.
     fn default() -> Self {
         Self {
+            attempt_tracker: None,
             auth: Auth::default(),
             command_context: Default::default(),
             remote_engine_id_policy: crate::RemoteEngineIdPolicy::Standard,
@@ -609,8 +614,8 @@ impl<T: RequestTransport> Client<T> {
     /// Create a client with the given transport and configuration.
     ///
     /// For most use cases, prefer [`Client::builder()`] for a library-created
-    /// transport or [`ClientBuilder::build_with_transport`] for an existing or
-    /// custom [`RequestTransport`]. Use this lower-level constructor when configuring
+    /// transport or [`ClientBuilder::build_with_transport`] for a prepared manager peer.
+    /// Use this lower-level constructor when configuring
     /// the client directly with [`ClientConfig`].
     ///
     /// # Errors
@@ -814,6 +819,18 @@ impl<T: RequestTransport> Client<T> {
         Ok(exchange_deadline.map_or(attempt, |deadline| deadline.min(attempt)))
     }
 
+    async fn wait_for_retry(
+        &self,
+        delay: Duration,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<bool> {
+        tokio::select! {
+            biased;
+            error = self.inner.transport.closed() => Err(error),
+            retry = retry::wait_for_retry(delay, deadline) => Ok(retry),
+        }
+    }
+
     fn retry_retention_deadline(
         &self,
         attempt_deadline: tokio::time::Instant,
@@ -952,13 +969,21 @@ impl<T: RequestTransport> Client<T> {
                     registration,
                     validate_candidate,
                 );
-                tokio::select! {
-                    biased;
-                    result = exchange => result,
-                    () = tokio::time::sleep_until(attempt_deadline) => {
-                        Err(Error::Timeout(crate::Timeout::new(self.peer_addr(), start.elapsed(), retries)).boxed())
-                    }
-                }
+                attempts::observe_until(
+                    self.inner.config.attempt_tracker.as_ref(),
+                    attempt > 0,
+                    attempt_deadline,
+                    exchange,
+                )
+                .await
+                .unwrap_or_else(|| {
+                    Err(Error::Timeout(crate::Timeout::new(
+                        self.peer_addr(),
+                        start.elapsed(),
+                        retries,
+                    ))
+                    .boxed())
+                })
             };
             match result {
                 Ok(response) => {
@@ -972,7 +997,7 @@ impl<T: RequestTransport> Client<T> {
                         if !delay.is_zero() {
                             tracing::debug!(target: "async_snmp::client", { delay_ms = delay.as_millis() as u64 }, "backing off");
                         }
-                        if !retry::wait_for_retry(delay, exchange_deadline).await {
+                        if !self.wait_for_retry(delay, exchange_deadline).await? {
                             break;
                         }
                     }
@@ -1271,7 +1296,8 @@ impl<T: RequestTransport> Client<T> {
     /// best-effort route lookup. See
     /// [`UdpEndpointBuilder::from_socket`](crate::UdpEndpointBuilder::from_socket)
     /// for source selection on adopted sockets. A supplied `snmpTrapAddress.0`
-    /// is copied as a varbind.
+    /// is copied as a varbind. Caller-owned I/O supplies its verified source
+    /// through [`MessageIo::notification_source_ipv4`](crate::MessageIo::notification_source_ipv4).
     /// Use [`send_v1_trap`](Self::send_v1_trap) for explicit control over v1 fields.
     ///
     /// For V2c/V3 clients: constructs a `TrapV2` PDU with the mandatory sysUpTime.0
@@ -1294,7 +1320,7 @@ impl<T: RequestTransport> Client<T> {
     ) -> Result<()> {
         if self.inner.config.version() == Version::V1 {
             let address =
-                TrapV1Address::Originator(self.inner.transport.notification_source_ipv4());
+                TrapV1Address::Originator(self.inner.transport.notification_source_ipv4()?);
             let trap =
                 TrapV1Notification::from_notification_fields(trap_oid, uptime, varbinds, address)?;
             return self.send_v1_trap(trap).await;
@@ -3846,7 +3872,7 @@ mod tests {
             let registration = crate::transport::RequestRegistration::test_unchecked(
                 registration.request_id(),
                 registration
-                    .deadline()
+                    .response_deadline
                     .saturating_duration_since(tokio::time::Instant::now()),
             );
             crate::transport::request_with_scripted(

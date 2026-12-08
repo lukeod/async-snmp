@@ -43,6 +43,8 @@ pub(crate) mod dispatch;
 mod dispatch_tests;
 pub(crate) mod framing;
 pub(crate) mod ingress;
+mod manager;
+pub use manager::{MessageDriver, MessageIo, MessageManager, MessagePeer};
 #[cfg_attr(not(feature = "agent"), allow(dead_code))]
 pub(crate) mod listener;
 pub(crate) mod network;
@@ -260,8 +262,10 @@ pub struct RequestRegistration {
     pub(crate) classification_security: Option<Arc<ResponseSecurityContext>>,
     /// Request ID (v1/v2c) or msgID (v3).
     request_id: i32,
-    /// Absolute deadline for registration, write, candidate rejection, and response.
-    deadline: tokio::time::Instant,
+    /// Admission and writing must finish by this deadline.
+    send_deadline: tokio::time::Instant,
+    /// Sent SNMPv3 requests may receive candidates during retry backoff.
+    pub(crate) response_deadline: tokio::time::Instant,
     /// Protocol-specific response identity.
     correlation: ResponseCorrelation,
     /// Decode configuration snapshot used by correlation and validation.
@@ -292,7 +296,8 @@ impl RequestRegistration {
     ) -> Self {
         Self {
             request_id,
-            deadline,
+            send_deadline: deadline,
+            response_deadline: deadline,
             correlation: ResponseCorrelation::Community {
                 version: version.into(),
                 community: community.into(),
@@ -311,7 +316,8 @@ impl RequestRegistration {
     pub fn v3(request_id: i32, deadline: tokio::time::Instant) -> Self {
         Self {
             request_id,
-            deadline,
+            send_deadline: deadline,
+            response_deadline: deadline,
             correlation: ResponseCorrelation::V3,
             decode_config: DecodeConfig::DEFAULT,
             aliases: BTreeSet::new(),
@@ -328,7 +334,8 @@ impl RequestRegistration {
             .unwrap_or_else(tokio::time::Instant::now);
         Self {
             request_id,
-            deadline,
+            send_deadline: deadline,
+            response_deadline: deadline,
             correlation: ResponseCorrelation::Unchecked,
             decode_config: DecodeConfig::DEFAULT,
             aliases: BTreeSet::new(),
@@ -412,10 +419,16 @@ impl RequestRegistration {
         self.request_id
     }
 
-    /// Absolute deadline covering registration, write, and response validation.
+    /// Deadline for receiving and validating a response.
     #[must_use]
     pub const fn deadline(&self) -> tokio::time::Instant {
-        self.deadline
+        self.response_deadline
+    }
+
+    pub(crate) fn with_response_deadline(mut self, deadline: tokio::time::Instant) -> Self {
+        debug_assert!(deadline >= self.send_deadline);
+        self.response_deadline = deadline;
+        self
     }
 
     /// Prior transmission IDs accepted for this operation.
@@ -732,6 +745,11 @@ pub trait RequestTransport: Send + Sync {
         T: Send,
         F: FnMut(crate::ReceivedPacket) -> Result<Candidate<T>> + Send;
 
+    /// Wait for closure while the client is between transport operations.
+    fn closed(&self) -> impl Future<Output = Box<Error>> + Send {
+        std::future::pending()
+    }
+
     /// The peer address for this transport.
     fn peer_addr(&self) -> SocketAddr;
 
@@ -743,11 +761,11 @@ pub trait RequestTransport: Send + Sync {
     /// The default uses the bound IPv4 address, including IPv4-mapped IPv6,
     /// and returns `0.0.0.0` when no IPv4 address is available. Transports
     /// with a wildcard bind can override this to select a source for the peer.
-    fn notification_source_ipv4(&self) -> Ipv4Addr {
-        match self.local_addr().ip().to_canonical() {
+    fn notification_source_ipv4(&self) -> Result<Ipv4Addr> {
+        Ok(match self.local_addr().ip().to_canonical() {
             IpAddr::V4(address) => address,
             IpAddr::V6(_) => Ipv4Addr::UNSPECIFIED,
-        }
+        })
     }
 
     /// Allocate the next request ID.
@@ -809,7 +827,8 @@ where
 
     crate::message_size::enforce_outbound_size(data.len(), transport.send_capacity())?;
     let started = tokio::time::Instant::now();
-    let deadline = registration.deadline();
+    let send_deadline = registration.send_deadline;
+    let deadline = registration.response_deadline;
     let timeout = deadline.saturating_duration_since(started);
     let target = transport.peer_addr();
 
@@ -817,7 +836,7 @@ where
 
     // Match the production transports' precedence: an exhausted deadline wins
     // over a ready or malformed candidate and the scripted source is untouched.
-    if tokio::time::Instant::now() >= deadline {
+    if tokio::time::Instant::now() >= send_deadline {
         return Err(timeout_error());
     }
 
@@ -827,7 +846,7 @@ where
     tokio::pin!(candidates);
     tokio::select! {
         biased;
-        () = tokio::time::sleep_until(deadline) => return Err(timeout_error()),
+        () = tokio::time::sleep_until(send_deadline) => return Err(timeout_error()),
         result = transport.send(data) => result?,
     }
 

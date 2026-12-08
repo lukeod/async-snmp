@@ -267,10 +267,9 @@ impl<T: RequestTransport> Client<T> {
                     tokio::select! {
                         biased;
                         () = tokio::time::sleep_until(deadline) => timeout_result(),
-                        result = async {
-                            let _rediscovery_guard = self.inner.discovery_lock.lock().await;
+                        _guard = self.inner.discovery_lock.lock() => {
                             self.discover_engine_state_locked(deadline, &flight.retries, &mut rejections).await
-                        } => result,
+                        }
                     }
                 };
                 let outcome = result.map_err(|error| Arc::from(rejections.attach(error)));
@@ -282,7 +281,12 @@ impl<T: RequestTransport> Client<T> {
                 return participant_result;
             }
 
-            if let Some(outcome) = flight.wait_until(deadline).await? {
+            let outcome = tokio::select! {
+                biased;
+                outcome = flight.wait_until(deadline) => outcome?,
+                error = self.inner.transport.closed() => return Err(error),
+            };
+            if let Some(outcome) = outcome {
                 return self.install_discovery_outcome(outcome);
             }
             if tokio::time::Instant::now() >= deadline {
@@ -481,10 +485,9 @@ impl<T: RequestTransport> Client<T> {
         let result = tokio::select! {
             biased;
             () = tokio::time::sleep_until(deadline) => Err(timeout_error()),
-            result = async {
-                let _guard = self.inner.discovery_lock.lock().await;
+            _guard = self.inner.discovery_lock.lock() => {
                 self.rediscover_engine_locked(deadline, &retries, &mut rejections).await
-            } => result,
+            }
         };
         result.map_err(|error| rejections.attach(error))
     }
@@ -536,7 +539,7 @@ impl<T: RequestTransport> Client<T> {
         rejections: &mut Rejections,
     ) -> Result<DiscoveryResponse> {
         tracing::debug!(target: "async_snmp::client", "performing engine discovery");
-        let start = std::time::Instant::now();
+        let start = tokio::time::Instant::now();
         let exchange_deadline = Some(deadline);
         let retention_deadline = self.inner.config.exchange_timeout.map(|_| deadline);
 
@@ -568,7 +571,8 @@ impl<T: RequestTransport> Client<T> {
                     .min(deadline),
                 None => attempt_deadline,
             };
-            let registration = RequestRegistration::v3(msg_id, registration_deadline)
+            let registration = RequestRegistration::v3(msg_id, attempt_deadline)
+                .with_response_deadline(registration_deadline)
                 .with_classification_usm(
                     match &self.inner.config.auth {
                         crate::Auth::Usm(config) => config.clone(),
@@ -614,11 +618,13 @@ impl<T: RequestTransport> Client<T> {
                         rejections.evaluate(context, result)
                     });
             tokio::pin!(discovery_exchange);
-            let exchange_result = tokio::select! {
-                biased;
-                result = &mut discovery_exchange => Some(result),
-                () = tokio::time::sleep_until(attempt_deadline) => None,
-            };
+            let exchange_result = super::attempts::observe_until(
+                self.inner.config.attempt_tracker.as_ref(),
+                attempt > 0,
+                attempt_deadline,
+                &mut discovery_exchange,
+            )
+            .await;
             let exchange_result = match exchange_result {
                 Some(result) => result,
                 None => {
@@ -651,7 +657,7 @@ impl<T: RequestTransport> Client<T> {
                         if !delay.is_zero() {
                             tracing::debug!(target: "async_snmp::client", { delay_ms = delay.as_millis() as u64 }, "backing off");
                         }
-                        if !super::retry::wait_for_retry(delay, exchange_deadline).await {
+                        if !self.wait_for_retry(delay, exchange_deadline).await? {
                             break 'discovery;
                         }
                     }
@@ -1347,7 +1353,8 @@ impl<T: RequestTransport> Client<T> {
             let starts_correction = correction_used && request_window.is_none();
             let window =
                 V3RequestWindow::select(&mut request_window, &request.authoritative_engine_id);
-            let registration = RequestRegistration::v3(msg_id, registration_deadline)
+            let registration = RequestRegistration::v3(msg_id, attempt_deadline)
+                .with_response_deadline(registration_deadline)
                 .with_classification_usm(
                     match &self.inner.config.auth {
                         crate::Auth::Usm(config) => config.clone(),
@@ -1374,6 +1381,7 @@ impl<T: RequestTransport> Client<T> {
             if starts_correction {
                 rejections.clear();
             }
+            let is_retry = retransmission_delay.is_some();
             if let Some(delay) = retransmission_delay.take() {
                 tracing::debug!(target: "async_snmp::client", { timeout_retries, delay_ms = delay.as_millis() as u64 }, "retransmitting V3 request after timeout");
             }
@@ -1398,11 +1406,13 @@ impl<T: RequestTransport> Client<T> {
                     },
                 );
                 tokio::pin!(request_exchange);
-                let exchange_result = tokio::select! {
-                    biased;
-                    result = &mut request_exchange => Some(result),
-                    () = tokio::time::sleep_until(attempt_deadline) => None,
-                };
+                let exchange_result = super::attempts::observe_until(
+                    self.inner.config.attempt_tracker.as_ref(),
+                    is_retry,
+                    attempt_deadline,
+                    &mut request_exchange,
+                )
+                .await;
                 match exchange_result {
                     Some(result) => result,
                     None => {
@@ -1640,7 +1650,11 @@ impl<T: RequestTransport> Client<T> {
                     // Request PDUs sent during a TimeWindow, so this is a deliberate
                     // interoperability deviation. A fresh msgID still distinguishes
                     // each transmission, and any current-window msgID remains valid.
-                    if !super::retry::wait_for_retry(delay, exchange_deadline).await {
+                    if !self
+                        .wait_for_retry(delay, exchange_deadline)
+                        .await
+                        .map_err(|error| error.with_prior_response_metadata(&exchange_metadata))?
+                    {
                         break;
                     }
                     retransmission_delay = Some(delay);
@@ -4221,6 +4235,7 @@ mod response_validation_tests {
     use crate::client::ClientConfig;
     use crate::message::{MsgFlags, MsgGlobalData, ScopedPdu, SecurityLevel, V3MessageData};
     use crate::oid;
+    use crate::transport::RequestTransport;
     use crate::v3::auth::authenticate_message;
     use crate::v3::{AuthProtocol, EngineState, LocalizedKey};
     use bytes::Bytes;

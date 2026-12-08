@@ -892,6 +892,11 @@ impl TcpTransport {
 }
 
 impl RequestTransport for TcpTransport {
+    async fn closed(&self) -> Box<Error> {
+        self.inner.state.shutdown.cancelled().await;
+        self.inner.state.closed_error()
+    }
+
     async fn send(&self, data: bytes::Bytes) -> Result<()> {
         self.send_with_timeout(data, self.inner.state.options.write_timeout)
             .await
@@ -917,7 +922,7 @@ impl RequestTransport for TcpTransport {
             if let Some(roles) = state.dispatch.lock().unwrap().as_ref() {
                 roles.validate_registration(&registration)?;
             }
-            let deadline = registration.deadline();
+            let deadline = registration.send_deadline;
             let _permit = self
                 .before(deadline, async {
                     state

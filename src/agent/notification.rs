@@ -1128,7 +1128,7 @@ impl super::Agent {
                 version: CommunityVersion::V1,
                 community,
             } => {
-                let address = TrapV1Address::Originator(sink.peer.notification_source_ipv4());
+                let address = TrapV1Address::Originator(sink.peer.notification_source_ipv4()?);
                 let trap = TrapV1Notification::from_notification_fields(
                     &request.trap_oid,
                     request.uptime,

@@ -664,14 +664,14 @@ pub use agent::{
     VacmSecurityModel, View,
 };
 pub use client::{
-    Auth, BulkResponse, Client, ClientBuilder, ClientConfig, DEFAULT_CONSTRUCTION_TIMEOUT,
-    DEFAULT_MAX_OIDS_PER_REQUEST, DEFAULT_MAX_REPETITIONS, DEFAULT_REQUEST_TIMEOUT,
-    DEFAULT_SEND_TIMEOUT, FixedCardinalityChunk, FixedCardinalityChunkError,
-    FixedCardinalityChunkStream, FixedCardinalityOperation, FixedCardinalityResponse, IntoTarget,
-    MAX_RETRIES, OidOrdering, ReceivedResponse, ResponseMetadata, ResponseShapeAnomaly,
-    ResponseShapePolicy, Retry, RetryBuilder, RetryConfigError, Target, TargetClientBuilder,
-    TargetParseError, WalkCollection, WalkError, WalkItem, WalkMetadataStream, WalkMethod,
-    WalkOptions, WalkStream,
+    AttemptSnapshot, AttemptTotals, AttemptTracker, Auth, BulkResponse, Client, ClientBuilder,
+    ClientConfig, DEFAULT_CONSTRUCTION_TIMEOUT, DEFAULT_MAX_OIDS_PER_REQUEST,
+    DEFAULT_MAX_REPETITIONS, DEFAULT_REQUEST_TIMEOUT, DEFAULT_SEND_TIMEOUT, FixedCardinalityChunk,
+    FixedCardinalityChunkError, FixedCardinalityChunkStream, FixedCardinalityOperation,
+    FixedCardinalityResponse, IntoTarget, MAX_RETRIES, OidOrdering, ReceivedResponse,
+    ResponseMetadata, ResponseShapeAnomaly, ResponseShapePolicy, Retry, RetryBuilder,
+    RetryConfigError, Target, TargetClientBuilder, TargetParseError, WalkCollection, WalkError,
+    WalkItem, WalkMetadataStream, WalkMethod, WalkOptions, WalkStream,
 };
 pub use community::Community;
 pub use compatibility::{
@@ -713,12 +713,13 @@ pub use pdu::{
 };
 pub use transport::{
     BoundListener, BuiltinTransport, Candidate, CommunityResponsePolicy, CorrelationRejection,
-    DEFAULT_OBSERVATION_CAPACITY, EndpointId, ListenerSource, MessageDisposition, ObservationEvent,
-    ObservationReceiver, ObservationStats, PreparedTcpSession, PreparedUdpEndpoint,
-    ProcessingInput, ProcessingLimits, ReceivedMessageInfo, ReceivedPacket, ReceptionId,
-    RequestRegistration, RequestTransport, ResponseIdentity, RunningTcpSession, RunningUdpEndpoint,
-    SentMessageInfo, SessionId, TcpControl, TcpListenerSource, TcpOptions, TcpRunner, TcpStatus,
-    TcpTransport, TcpTransportBuilder, TransportKind, TransportObserver, UdpControl, UdpEndpoint,
+    DEFAULT_OBSERVATION_CAPACITY, EndpointId, ListenerSource, MessageDisposition, MessageDriver,
+    MessageIo, MessageManager, MessagePeer, ObservationEvent, ObservationReceiver,
+    ObservationStats, PreparedTcpSession, PreparedUdpEndpoint, ProcessingInput, ProcessingLimits,
+    ReceivedMessageInfo, ReceivedPacket, ReceptionId, RequestRegistration, RequestTransport,
+    ResponseIdentity, RunningTcpSession, RunningUdpEndpoint, SentMessageInfo, SessionId,
+    TcpControl, TcpListenerSource, TcpOptions, TcpRunner, TcpStatus, TcpTransport,
+    TcpTransportBuilder, TransportKind, TransportObserver, UdpControl, UdpEndpoint,
     UdpEndpointBuilder, UdpHandle, UdpRunner, UdpStats, UdpStatus,
 };
 pub use v3::{

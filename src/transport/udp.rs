@@ -68,9 +68,7 @@
 use super::udp_core::UdpCore;
 pub use super::udp_core::UdpStats;
 use super::udp_error::{UdpRecvErrorBackoff, UdpRecvErrorClass, classify_udp_recv_error};
-use super::{
-    Candidate, CorrelationEnvelope, RequestRegistration, RequestTransport, normalize_udp_target,
-};
+use super::{Candidate, RequestRegistration, RequestTransport, normalize_udp_target};
 use crate::error::{Error, Result};
 use crate::message_size::{ReceiveLimits, UDP_RECEIVE_BUFFER_SIZE};
 use crate::udp_responder::UdpResponder;
@@ -489,14 +487,8 @@ impl UdpRunner {
                                 roles.dispatch(message, core.clone(), &mut dispatch_tasks);
                                 continue;
                             }
-                            if let Some(envelope) = CorrelationEnvelope::parse(&data)
-                                && let Some(request_id) = envelope.request_id(&data)
-                            {
-                                core.deliver_parsed(request_id, envelope, data, info);
-                            } else {
+                            if !super::manager::deliver(core, data, info) {
                                 self.observation.disposition(info, super::MessageDisposition::Malformed);
-                                core.note_malformed();
-                                super::trace_missing_correlation_identity(&data, info);
                             }
                         }
                         Err(_) if shutdown.is_cancelled() => break,
@@ -1118,6 +1110,14 @@ impl UdpHandle {
 }
 
 impl RequestTransport for UdpHandle {
+    async fn closed(&self) -> Box<Error> {
+        self.inner.responder.shutdown_token().cancelled().await;
+        Error::Closed {
+            target: self.target,
+        }
+        .boxed()
+    }
+
     async fn send(&self, data: bytes::Bytes) -> Result<()> {
         crate::message_size::enforce_outbound_size(data.len(), self.send_capacity())?;
         let _operation = self.inner.operations.read().await;
@@ -1128,7 +1128,7 @@ impl RequestTransport for UdpHandle {
     async fn request_with<T, F>(
         &self,
         data: bytes::Bytes,
-        mut registration: RequestRegistration,
+        registration: RequestRegistration,
         validate: F,
     ) -> Result<T>
     where
@@ -1143,58 +1143,16 @@ impl RequestTransport for UdpHandle {
             roles.validate_registration(&registration)?;
         }
 
-        // Admission is owned by the registration/window, not this attempt's
-        // future, so retry retention cannot grow the pending map beyond its bound.
-        let admitted_at = tokio::time::Instant::now();
-        let acquire = async {
-            if let Some(window) = registration.correlation_window() {
-                let mut admission = window.udp_admission.lock().await;
-                if let Some(permit) = admission.get(&self.inner.endpoint_id) {
-                    return permit.clone();
-                }
-                let permit = Arc::new(
-                    self.inner
-                        .request_admission
-                        .clone()
-                        .acquire_owned()
-                        .await
-                        .expect("request admission is never closed"),
-                );
-                admission.insert(self.inner.endpoint_id, permit.clone());
-                permit
-            } else {
-                Arc::new(
-                    self.inner
-                        .request_admission
-                        .clone()
-                        .acquire_owned()
-                        .await
-                        .expect("request admission is never closed"),
-                )
-            }
-        };
-        registration.udp_admission = Some(tokio::select! {
-            biased;
-            () = self.inner.responder.shutdown_token().cancelled() => return Err(Error::Closed { target: self.target }.boxed()),
-            () = tokio::time::sleep_until(registration.deadline()) => return Err(Error::Timeout(crate::Timeout::new(self.target, admitted_at.elapsed(), 0)).boxed()),
-            permit = acquire => permit,
-        });
-        let registration =
-            self.inner
-                .core
-                .register(registration, self.target, self.strict_source)?;
-        let deadline = registration.deadline();
-        if tokio::time::Instant::now() >= deadline {
-            return Err(registration.timeout_error(self.target));
+        let registration = super::manager::Exchange {
+            core: &self.inner.core,
+            requests: &self.inner.request_admission,
+            closed: self.inner.responder.shutdown_token(),
+            endpoint: self.inner.endpoint_id,
+            target: self.target,
+            strict: self.strict_source,
         }
-        tokio::select! {
-            biased;
-            () = tokio::time::sleep_until(deadline) => {
-                tracing::debug!(target: "async_snmp::transport::udp", { request_id = registration.request_id(), target = %self.target }, "transport timeout during UDP send");
-                return Err(registration.timeout_error(self.target));
-            }
-            result = self.send_datagram(&data) => result?,
-        }
+        .send_registered(registration, self.send_datagram(&data))
+        .await?;
         self.recv_registered_with(&registration, validate).await
     }
 
@@ -1206,21 +1164,21 @@ impl RequestTransport for UdpHandle {
         self.inner.local_addr
     }
 
-    fn notification_source_ipv4(&self) -> Ipv4Addr {
+    fn notification_source_ipv4(&self) -> Result<Ipv4Addr> {
         match self.inner.local_addr.ip().to_canonical() {
             IpAddr::V4(address) if !address.is_unspecified() && !address.is_multicast() => {
-                return address;
+                return Ok(address);
             }
-            IpAddr::V6(address) if !address.is_unspecified() => return Ipv4Addr::UNSPECIFIED,
+            IpAddr::V6(address) if !address.is_unspecified() => return Ok(Ipv4Addr::UNSPECIFIED),
             _ => {}
         }
         let IpAddr::V4(target) = self.target.ip().to_canonical() else {
-            return Ipv4Addr::UNSPECIFIED;
+            return Ok(Ipv4Addr::UNSPECIFIED);
         };
         if !self.inner.adopted_socket {
-            return udp_route_ipv4(target, self.target.port()).unwrap_or(Ipv4Addr::UNSPECIFIED);
+            return Ok(udp_route_ipv4(target, self.target.port()).unwrap_or(Ipv4Addr::UNSPECIFIED));
         }
-        Ipv4Addr::UNSPECIFIED
+        Ok(Ipv4Addr::UNSPECIFIED)
     }
 
     fn receive_limits(&self) -> ReceiveLimits {
@@ -1346,7 +1304,10 @@ mod tests {
         let bound = service.local_addr();
         assert!(bound.ip().is_unspecified());
         assert_eq!(handle.local_addr(), bound);
-        assert_eq!(handle.notification_source_ipv4(), Ipv4Addr::LOCALHOST);
+        assert_eq!(
+            handle.notification_source_ipv4().unwrap(),
+            Ipv4Addr::LOCALHOST
+        );
         assert_eq!(handle.local_addr(), bound);
     }
 
@@ -1360,7 +1321,10 @@ mod tests {
             .unwrap()
             .into_parts();
         let handle = endpoint.handle("127.0.0.1:162".parse().unwrap()).unwrap();
-        assert_eq!(handle.notification_source_ipv4(), Ipv4Addr::UNSPECIFIED);
+        assert_eq!(
+            handle.notification_source_ipv4().unwrap(),
+            Ipv4Addr::UNSPECIFIED
+        );
     }
 
     #[tokio::test]

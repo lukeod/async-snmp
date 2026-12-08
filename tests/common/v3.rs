@@ -77,7 +77,7 @@ pub struct CapturedV3Request {
 }
 
 impl CapturedV3Request {
-    fn decode(
+    pub fn decode(
         raw: Bytes,
         source: SocketAddr,
         transport_request_id: Option<i32>,

@@ -76,6 +76,13 @@ impl From<TcpTransport> for BuiltinTransport {
 }
 
 impl RequestTransport for BuiltinTransport {
+    async fn closed(&self) -> Box<crate::Error> {
+        match self {
+            Self::Udp(transport) => transport.closed().await,
+            Self::Tcp(transport) => transport.closed().await,
+        }
+    }
+
     async fn send(&self, data: bytes::Bytes) -> Result<()> {
         match self {
             Self::Udp(transport) => transport.send(data).await,
@@ -120,7 +127,7 @@ impl RequestTransport for BuiltinTransport {
         }
     }
 
-    fn notification_source_ipv4(&self) -> Ipv4Addr {
+    fn notification_source_ipv4(&self) -> Result<Ipv4Addr> {
         match self {
             Self::Udp(transport) => transport.notification_source_ipv4(),
             Self::Tcp(transport) => transport.notification_source_ipv4(),
