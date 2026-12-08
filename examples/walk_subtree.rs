@@ -15,7 +15,7 @@
 
 use async_snmp::format::hints;
 use async_snmp::{
-    Auth, Client, OidOrdering, RequestTransport, WalkMethod, WalkOptions, WalkStream, oid,
+    Auth, Client, ManagerPeer, OidOrdering, WalkMethod, WalkOptions, WalkStream, oid,
 };
 use futures::TryStreamExt;
 use std::time::Duration;
@@ -249,9 +249,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-async fn count_bindings(
-    walk: WalkStream<impl RequestTransport + 'static>,
-) -> async_snmp::Result<usize> {
+async fn count_bindings(walk: WalkStream<impl ManagerPeer + 'static>) -> async_snmp::Result<usize> {
     walk.try_fold(0, |count, _| async move { Ok(count + 1) })
         .await
 }

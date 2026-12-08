@@ -10,8 +10,8 @@ use async_snmp::v3::UsmSecurityParams;
 use async_snmp::{
     Agent, AgentStatus, Auth, AuthoritativeEngine, Client, Error, ListenerSource, LocalEngine,
     MessageSize, NotificationReceiver, NotificationRequest, NotificationSinkId, NotificationStatus,
-    NotificationTarget, RequestPdu, Retry, SecurityLevel, TcpListenerSource, TcpOptions,
-    TcpTransport, Value, Version, oid,
+    RequestPdu, Retry, SecurityLevel, TcpListenerSource, TcpOptions, TcpTransport, Value, Version,
+    oid,
 };
 use bytes::Bytes;
 use tokio::net::{TcpListener, UdpSocket};
@@ -56,13 +56,13 @@ async fn independently_prepared_agent_and_receiver_share_engine_counters() {
         .unwrap();
     let engine = LocalEngine::new(authoritative).unwrap();
     let agent = Agent::builder()
-        .bind("127.0.0.1:0")
+        .listener(ListenerSource::udp("127.0.0.1:0"))
         .local_engine(engine.clone())
         .spawn()
         .await
         .unwrap();
     let mut receiver = NotificationReceiver::builder()
-        .bind("127.0.0.1:0")
+        .listener(ListenerSource::udp("127.0.0.1:0"))
         .local_engine(engine.clone())
         .spawn()
         .await
@@ -92,7 +92,7 @@ async fn independently_prepared_agent_and_receiver_share_engine_counters() {
 
 fn tcp_source(capacity: usize) -> ListenerSource {
     let mut options = TcpOptions::default();
-    options.max_message_size = capacity;
+    options.receive_capacity = capacity;
     ListenerSource::Tcp(TcpListenerSource::bind("127.0.0.1:0").session_options(options))
 }
 
@@ -218,30 +218,37 @@ async fn closed_tcp_sink_unregisters_capacity_even_after_inform_exchange() {
         .community("public")
         .allow_all_access()
         .listener(tcp_source(32768))
-        .notification_sink(
-            NotificationSinkId::new("tcp").unwrap(),
-            NotificationTarget::tcp(
-                TcpTransport::builder()
-                    .target(receiver.bound_addresses()[0].local_addr)
-                    .max_message_size(8192),
-            ),
-            async_snmp::NotificationCredentials::v2c("public"),
-        )
-        .inform_retry(Retry::none())
-        .inform_timeout(WAIT)
         .spawn()
         .await
         .unwrap();
-    let session = agent.tcp_sessions().pop().unwrap();
+    let session = TcpTransport::builder()
+        .target(receiver.bound_addresses()[0].local_addr)
+        .receive_capacity(8192)
+        .spawn()
+        .await
+        .unwrap();
+    let sender = agent
+        .notification_sender()
+        .inform_retry(Retry::none())
+        .inform_timeout(WAIT)
+        .build(
+            NotificationSinkId::new("tcp").unwrap(),
+            session.transport(),
+            async_snmp::NotificationCredentials::v2c("public"),
+        )
+        .unwrap();
     let control = agent.control();
-    let inform = agent
+    let inform = sender
         .send_inform(NotificationRequest::new(
             async_snmp::notification::oids::cold_start(),
             0,
             vec![],
         ))
         .await;
-    assert!(inform.all_succeeded(), "{inform:?}");
+    assert!(
+        matches!(inform.status, async_snmp::SinkStatus::Succeeded),
+        "{inform:?}"
+    );
     assert_eq!(engine.receive_capacity().unwrap().as_usize(), 8192);
 
     session.control().shutdown().await;
@@ -281,11 +288,11 @@ async fn receiver_unregisters_configured_session_capacity_on_peer_eof() {
     let mut receiver = NotificationReceiver::builder()
         .local_engine(engine.clone())
         .listener(tcp_source(32768))
-        .session(
+        .listener(async_snmp::ListenerSource::Session(
             TcpTransport::builder()
                 .target(peer.local_addr().unwrap())
-                .max_message_size(8192),
-        )
+                .receive_capacity(8192),
+        ))
         .spawn()
         .await
         .unwrap();
@@ -373,7 +380,7 @@ async fn shared_engine_mib_includes_client_capacity_until_its_last_clone_drops()
         .into_parts();
     let originator = async_snmp::ClientBuilder::new(Auth::usm("trapuser"))
         .local_engine(engine.clone())
-        .build_with_transport(endpoint.handle("127.0.0.1:9".parse().unwrap()).unwrap())
+        .with_peer(endpoint.handle("127.0.0.1:9".parse().unwrap()).unwrap())
         .unwrap();
     assert_eq!(engine.receive_capacity().unwrap().as_usize(), 8192);
     let mib = oid!(1, 3, 6, 1, 6, 3, 10, 2, 1, 4, 0);
@@ -407,7 +414,7 @@ async fn shared_engine_configuration_conflicts_are_rejected() {
     let error = Agent::builder()
         .local_engine(engine.clone())
         .authoritative_engine(authoritative.clone())
-        .bind("not an address")
+        .listener(ListenerSource::udp("not an address"))
         .prepare()
         .await
         .err()
@@ -418,7 +425,7 @@ async fn shared_engine_configuration_conflicts_are_rejected() {
     let error = NotificationReceiver::builder()
         .local_engine(engine)
         .authoritative_engine(authoritative)
-        .bind("not an address")
+        .listener(ListenerSource::udp("not an address"))
         .prepare()
         .await
         .err()

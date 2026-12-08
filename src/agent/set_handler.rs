@@ -281,7 +281,7 @@ mod tests {
                 release_cleanup: Semaphore::new(0),
             });
             let (agent, _runner, _) = Agent::builder()
-                .bind("127.0.0.1:0")
+                .listener(crate::ListenerSource::udp("127.0.0.1:0"))
                 .community("public")
                 .without_builtin_handlers()
                 .allow_all_access()

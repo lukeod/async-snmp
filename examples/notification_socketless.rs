@@ -37,9 +37,10 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 
 use async_snmp::{
-    AuthProtocol, DecodeConfig, EncodedInformResponse, EndpointId, NotificationAdmissionDecision,
-    NotificationProcessResult, NotificationProcessor, ProcessingInput, ProcessingLimits,
-    ReceivedMessageInfo, ReceivedPacket, SecurityLevel, UsmSecurityContext, UsmUser, UsmUserEntry,
+    AuthProtocol, DecodeConfig, EndpointId, NotificationAdmissionDecision,
+    NotificationProcessResult, NotificationProcessor, ProcessedNotification, ProcessingInput,
+    ProcessingLimits, ReceivedMessageInfo, ReceivedPacket, SecurityLevel, UsmSecurityContext,
+    UsmUser, UsmUserEntry,
 };
 use bytes::Bytes;
 use tokio::net::UdpSocket;
@@ -83,7 +84,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let socket = UdpSocket::bind("127.0.0.1:1162").await?;
     let local = socket.local_addr()?;
     let endpoint = EndpointId::new();
-    let limits = ProcessingLimits::UDP;
+    // This ordinary socket keeps the OS defaults for its kernel queues.
+    let limits = ProcessingLimits::new(async_snmp::ReceiveLimits::udp(1472)?, 1472)?;
     let _capacity = engine.register_receive_capacity(limits.receive().advertised());
     let mut buffer = vec![0; limits.receive().accepted()];
     println!(
@@ -108,23 +110,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?;
         // Use the source address to select one context. Admission requires USM authentication.
         let selected = match peer.ip() {
-            IpAddr::V4(ip) if ip == Ipv4Addr::new(127, 0, 0, 2) => Some(&tenant_a),
-            IpAddr::V4(ip) if ip == Ipv4Addr::new(127, 0, 0, 3) => Some(&tenant_b),
+            IpAddr::V4(ip) if ip == Ipv4Addr::new(127, 0, 0, 2) => Some(("tenant-a", &tenant_a)),
+            IpAddr::V4(ip) if ip == Ipv4Addr::new(127, 0, 0, 3) => Some(("tenant-b", &tenant_b)),
             _ => None,
         };
         let mut accepted_one = false;
-        let response = if let Some(processor) = selected {
+        let response = if let Some((tenant, processor)) = selected {
             match processor.process(input) {
-                Ok(NotificationProcessResult::Accepted(accepted)) => {
+                Ok(NotificationProcessResult::Trap(trap)) => {
+                    persist(&log, tenant, *trap).await?;
                     accepted_one = true;
-                    // Dropping inform_response after persistence failure sends nothing.
-                    notification_log::append(log.clone(), format!("{:?}", accepted.notification))
-                        .await?;
-                    accepted
-                        .inform_response
-                        .map(|response| response.encode())
-                        .transpose()?
-                        .and_then(EncodedInformResponse::into_bytes)
+                    None
+                }
+                Ok(NotificationProcessResult::Inform(inform)) => {
+                    persist(&log, tenant, inform.event).await?;
+                    accepted_one = true;
+                    inform.response.encode()?.into_bytes()
                 }
                 Ok(NotificationProcessResult::InformTooBig { response })
                 | Ok(NotificationProcessResult::UnknownPduHandler { report: response }) => {
@@ -163,4 +164,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+async fn persist(
+    log: &std::path::Path,
+    tenant: &str,
+    event: ProcessedNotification,
+) -> std::io::Result<()> {
+    // Include the peer and original datagram length alongside its decoded contents.
+    notification_log::append(
+        log.to_owned(),
+        format!(
+            "{tenant} {:?} {:?} {:?}",
+            event.wire_identity, event.receive_info, event.notification
+        ),
+    )
+    .await
 }

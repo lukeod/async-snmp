@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use async_snmp::message::{CommunityMessage, Message};
 use async_snmp::{
-    Auth, ClientBuilder, Community, CommunityResponsePolicy, CommunityVersion, DecodeConfig,
-    GenericTrap, Notification, Pdu, RequestPdu, RequestRegistration, TrapV1Pdu, Version, oid,
+    Auth, ClientBuilder, Community, DecodeConfig, GenericTrap, Notification, Pdu, RequestPdu,
+    TrapV1Pdu, Version, oid,
 };
 use bytes::Bytes;
 
@@ -128,25 +128,6 @@ fn community_notification_debug_is_redacted_for_every_variant() {
         }
         assert_eq!(notification.trap_oid().unwrap(), trap_oid);
     }
-}
-
-#[test]
-fn request_registration_debug_redacts_identity_but_keeps_correlation_details() {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(19);
-    let registration = RequestRegistration::community(
-        415,
-        deadline,
-        CommunityVersion::V2c,
-        Community::from(SENTINEL),
-        CommunityResponsePolicy::Exact,
-    );
-
-    assert_redacted(&registration);
-    let rendered = format!("{registration:?}");
-    assert!(rendered.contains("415"));
-    assert!(rendered.contains("V2c"));
-    assert_eq!(registration.request_id(), 415);
-    assert_eq!(registration.deadline(), deadline);
 }
 
 #[cfg(feature = "agent")]

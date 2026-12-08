@@ -79,7 +79,7 @@ async fn message_with(pdu: crate::Pdu, config: crate::UsmConfig) -> ReceivedMess
         crate::udp_responder::ReceivedDatagram {
             len: info.received_len(),
             source,
-            destination: None,
+            metadata: Default::default(),
         },
         super::super::ProcessingLimits::UDP,
     )
@@ -186,7 +186,7 @@ async fn classifier_selects_a_clock_only_for_remote_authority() {
         crate::ProcessingInput::new(message.into_packet(), crate::ProcessingLimits::UDP).unwrap();
     assert!(matches!(
         processor.process(input).unwrap(),
-        crate::NotificationProcessResult::Accepted(_)
+        crate::NotificationProcessResult::Trap(_)
     ));
 }
 
@@ -648,7 +648,7 @@ async fn replacement_preserves_colliding_application_pdus_and_rejects_old_client
         let security_context =
             crate::UsmSecurityContext::new([entry(b"prepared-authentication")]).unwrap();
         let roles = DispatchRoles::new(None, None, security_context.clone(), true, 1);
-        let registration = crate::RequestRegistration::v3(
+        let registration = crate::transport::RequestRegistration::v3(
             9,
             tokio::time::Instant::now() + std::time::Duration::from_secs(10),
         )

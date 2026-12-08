@@ -21,8 +21,8 @@
 //! ```
 
 use async_snmp::{
-    Auth, AuthProtocol, Client, ClientBuilder, PrivProtocol, RequestTransport, ResponseShapePolicy,
-    Retry, TcpTransport, UsmConfig, oid,
+    Auth, AuthProtocol, Client, ClientBuilder, PrivProtocol, ResponseShapePolicy, Retry,
+    TcpTransport, UsmConfig, oid,
 };
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -58,16 +58,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let running = TcpTransport::builder().target(target).spawn().await?;
     let transport = running.transport();
     println!(
-        "Local: {}, remote: {}, reliable: {}",
+        "Local: {}, remote: {}",
         transport.local_addr(),
-        transport.peer_addr(),
-        transport.is_reliable()
+        transport.peer_addr()
     );
 
     let client = ClientBuilder::new(Auth::v2c("public"))
         .request_timeout(Duration::from_secs(10))
         .response_shape_policy(ResponseShapePolicy::Strict)
-        .build_with_transport(transport)?;
+        .with_peer(transport)?;
     let name = client.get(&sys_name).await;
     running.shutdown().await?;
     println!(
@@ -79,7 +78,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let transport = TcpTransport::connect_timeout(target, Duration::from_secs(5)).await?;
     let client = ClientBuilder::new(Auth::v2c("public"))
         .request_timeout(Duration::from_secs(10))
-        .build_with_transport(transport)?;
+        .with_peer(transport)?;
     let results = client.walk(oid!(1, 3, 6, 1, 2, 1, 1))?.collect().await?;
     println!("Walk found {} OIDs", results.len());
     for vb in results {

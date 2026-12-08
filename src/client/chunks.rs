@@ -14,6 +14,7 @@ use crate::oid::Oid;
 #[cfg(test)]
 use crate::pdu::Pdu;
 use crate::pdu::{PduType, RequestPdu};
+#[cfg(test)]
 use crate::transport::RequestTransport;
 
 use super::response_shape::{RequestShape, classify};
@@ -74,7 +75,7 @@ type PendingResponse = Pin<Box<dyn Future<Output = Result<DecodedResponse>> + Se
 /// source retains any recovered response metadata not already emitted with a
 /// successful leaf.
 #[must_use = "streams do nothing unless polled"]
-pub struct FixedCardinalityChunkStream<T: RequestTransport> {
+pub struct FixedCardinalityChunkStream<T: crate::ManagerPeer> {
     client: Client<T>,
     oids: Arc<[Oid]>,
     operation: FixedCardinalityOperation,
@@ -87,7 +88,7 @@ pub struct FixedCardinalityChunkStream<T: RequestTransport> {
     done: bool,
 }
 
-impl<T: RequestTransport + 'static> FixedCardinalityChunkStream<T> {
+impl<T: crate::ManagerPeer + 'static> FixedCardinalityChunkStream<T> {
     pub(crate) fn new(
         client: &Client<T>,
         oids: &[Oid],
@@ -213,7 +214,7 @@ impl FixedCardinalityResponse {
     }
 }
 
-impl<T: RequestTransport + 'static> Stream for FixedCardinalityChunkStream<T> {
+impl<T: crate::ManagerPeer + 'static> Stream for FixedCardinalityChunkStream<T> {
     type Item = std::result::Result<FixedCardinalityChunk, FixedCardinalityChunkError>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {

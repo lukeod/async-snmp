@@ -103,16 +103,22 @@ fn v3_scoped(
     .unwrap()
 }
 
-fn accepted(result: NotificationProcessResult) -> async_snmp::ProcessedNotification {
+fn accepted_trap(result: NotificationProcessResult) -> async_snmp::ProcessedNotification {
     match result {
-        NotificationProcessResult::Accepted(notification) => *notification,
+        NotificationProcessResult::Trap(notification) => *notification,
         other => panic!("expected accepted notification, got {other:?}"),
     }
 }
 
-fn ordinary_bytes(event: async_snmp::ProcessedNotification) -> Bytes {
-    let EncodedInformResponse::Response(bytes) = event.inform_response.unwrap().encode().unwrap()
-    else {
+fn accepted_inform(result: NotificationProcessResult) -> async_snmp::ProcessedInform {
+    match result {
+        NotificationProcessResult::Inform(inform) => *inform,
+        other => panic!("expected an Inform, got {other:?}"),
+    }
+}
+
+fn ordinary_bytes(inform: async_snmp::ProcessedInform) -> Bytes {
+    let EncodedInformResponse::Response(bytes) = inform.response.encode().unwrap() else {
         panic!("expected ordinary Inform response");
     };
     bytes
@@ -143,18 +149,17 @@ fn public_processor_build_process_and_encode_require_no_tokio_runtime() {
     .unwrap()
     .encode()
     .unwrap();
-    let event = accepted(
+    let event = accepted_trap(
         processor
             .process(input(v1, ProcessingLimits::UDP, false))
             .unwrap(),
     );
     assert!(matches!(event.notification, Notification::TrapV1 { .. }));
-    assert!(event.inform_response.is_none());
     let v2 = CommunityMessage::v2c("public", trap.into_raw())
         .unwrap()
         .encode()
         .unwrap();
-    let event = accepted(
+    let event = accepted_trap(
         processor
             .process(input(v2, ProcessingLimits::UDP, false))
             .unwrap(),
@@ -166,9 +171,9 @@ fn public_processor_build_process_and_encode_require_no_tokio_runtime() {
         .unwrap();
     let received = input(wire, ProcessingLimits::UDP, false);
     let info = received.info();
-    let event = accepted(processor.process(received).unwrap());
-    assert_eq!(event.receive_info, info);
-    assert_eq!(event.wire_identity.request_id, Some(42));
+    let event = accepted_inform(processor.process(received).unwrap());
+    assert_eq!(event.event.receive_info, info);
+    assert_eq!(event.event.wire_identity.request_id, Some(42));
     let encoded = ordinary_bytes(event);
     assert!(!encoded.is_empty());
 
@@ -186,12 +191,15 @@ fn public_processor_build_process_and_encode_require_no_tokio_runtime() {
         inform(Version::V3, 0).into_raw(),
         true,
     );
-    let event = accepted(
+    let event = accepted_inform(
         processor
             .process(input(wire, ProcessingLimits::UDP, false))
             .unwrap(),
     );
-    assert!(matches!(event.notification, Notification::InformV3 { .. }));
+    assert!(matches!(
+        event.event.notification,
+        Notification::InformV3 { .. }
+    ));
     assert!(!ordinary_bytes(event).is_empty());
     assert!(tokio::runtime::Handle::try_current().is_err());
 }
@@ -303,7 +311,7 @@ fn inform_response_fits_before_delivery_on_udp_and_tcp() {
     }
     assert_eq!(calls.load(Ordering::Relaxed), 2);
     let limits = ProcessingLimits::new(ReceiveLimits::udp(8192).unwrap(), ordinary_len).unwrap();
-    let event = accepted(processor.process(input(wire, limits, false)).unwrap());
+    let event = accepted_inform(processor.process(input(wire, limits, false)).unwrap());
     assert_eq!(ordinary_bytes(event).len(), ordinary_len);
     assert_eq!(calls.load(Ordering::Relaxed), 3);
     let limits =
@@ -314,8 +322,8 @@ fn inform_response_fits_before_delivery_on_udp_and_tcp() {
         .unwrap();
     let received = input(wire, limits, true);
     let info = received.info();
-    let event = accepted(processor.process(received).unwrap());
-    assert_eq!(event.receive_info, info);
+    let event = accepted_inform(processor.process(received).unwrap());
+    assert_eq!(event.event.receive_info, info);
     let bytes = ordinary_bytes(event);
     assert!(bytes.len() > async_snmp::UDP_RECEIVE_BUFFER_SIZE);
     assert_eq!(calls.load(Ordering::Relaxed), 4);
@@ -455,9 +463,8 @@ fn selected_peer_routes_by_pdu_type_when_reportable_flag_disagrees() {
         ProcessingLimits::UDP,
         false,
     );
-    let event = accepted(processor.process(received).unwrap());
+    let event = accepted_trap(processor.process(received).unwrap());
     assert!(matches!(event.notification, Notification::TrapV3 { .. }));
-    assert!(event.inform_response.is_none());
     assert_eq!(local.usm_stats().unknown_engine_ids, 1);
     assert_eq!(local.usm_stats().unknown_usernames, 1);
 }
@@ -562,7 +569,7 @@ fn notification_dispatch_reports_missing_command_scope_and_accepts_wildcard_info
         inform(Version::V3, 0).into_raw(),
         true,
     );
-    let event = accepted(
+    let event = accepted_inform(
         processor
             .process(input(inform, ProcessingLimits::UDP, false))
             .unwrap(),
@@ -616,9 +623,9 @@ async fn managed_notification_listener_sends_missing_handler_reports() {
     let mut receiver = NotificationReceiver::builder()
         .local_engine(local.clone())
         .security_context(context)
-        .admit_all_notifications()
         .listener(ListenerSource::udp("127.0.0.1:0"))
         .listener(ListenerSource::tcp("127.0.0.1:0"))
+        .role(async_snmp::NotificationRoleConfig::new().admit_all_notifications())
         .spawn()
         .await
         .unwrap();
@@ -637,7 +644,7 @@ async fn managed_notification_listener_sends_missing_handler_reports() {
                     .command_context(async_snmp::CommandContext::authoritative("client-scope"))
                     .request_timeout(Duration::from_secs(2))
                     .retry(Retry::none())
-                    .build_with_transport(transport.transport())
+                    .with_peer(transport.transport())
                     .unwrap();
                 client.get(&target).await.unwrap_err()
             } else {
@@ -771,13 +778,13 @@ async fn caller_owned_udp_defers_two_auth_priv_informs_until_persistence() {
             } => {
                 socket.send_to(&report.bytes, peer).await.unwrap();
             }
-            NotificationProcessResult::Accepted(event) => {
-                assert_eq!(event.receive_info, info);
+            NotificationProcessResult::Inform(event) => {
+                assert_eq!(event.event.receive_info, info);
                 assert!(
-                    matches!(&event.notification, Notification::InformV3 { username, security_level: SecurityLevel::AuthPriv, .. }
+                    matches!(&event.event.notification, Notification::InformV3 { username, security_level: SecurityLevel::AuthPriv, .. }
                     if username.as_ref() == USER.as_bytes())
                 );
-                assert_eq!(event.notification.uptime(), Some(tenant as u32 + 1));
+                assert_eq!(event.event.notification.uptime(), Some(tenant as u32 + 1));
                 assert!(pending[tenant].is_none());
                 pending[tenant] = Some(event);
             }
@@ -788,13 +795,13 @@ async fn caller_owned_udp_defers_two_auth_priv_informs_until_persistence() {
     assert!(futures::poll!(&mut send_b).is_pending());
     let mut stored = tempfile::NamedTempFile::new().unwrap();
     for event in pending.iter().flatten() {
-        writeln!(stored, "{:?}", event.notification).unwrap();
+        writeln!(stored, "{:?}", event.event.notification).unwrap();
     }
     stored.as_file().sync_all().unwrap();
 
     for (context, event) in contexts.into_iter().zip(pending.into_iter().flatten()) {
         context.replace_users([]).unwrap();
-        let peer = event.receive_info.peer_addr();
+        let peer = event.event.receive_info.peer_addr();
         let bytes = ordinary_bytes(*event);
         socket.send_to(&bytes, peer).await.unwrap();
     }

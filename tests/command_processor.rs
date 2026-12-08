@@ -503,7 +503,7 @@ async fn named_context_existence_precedes_vacm_and_set_preflight() {
         .local_engine(local.clone())
         .security_context(context)
         .command_context("tenants/known")
-        .max_message_size(250)
+        .max_response_size(250)
         .read_handler(prefix(), Arc::new(Handler(state.clone())))
         .set_handler(Arc::new(Handler(state.clone())))
         .vacm(|vacm| {
@@ -1546,7 +1546,7 @@ async fn two_binding_set_commits_via_both_builders_and_retains_duplicate_positio
 
     let managed_handler = Arc::new(TransactionHandler::new(TransactionMode::Commit));
     let agent = Agent::builder()
-        .bind("127.0.0.1:0")
+        .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
         .community("public")
         .allow_all_access()
         .read_handler(prefix(), managed_handler.clone())
@@ -1679,7 +1679,7 @@ async fn manager_times_out_when_commit_acknowledgement_is_unknown() {
         TransactionMode::LostCommitAcknowledgement,
     ));
     let agent = Agent::builder()
-        .bind("127.0.0.1:0")
+        .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
         .community("public")
         .allow_all_access()
         .read_handler(prefix(), handler.clone())
@@ -1837,7 +1837,7 @@ async fn manager_receives_terminal_failure_for_transaction_wide_rollback() {
 
     let handler = Arc::new(TransactionHandler::new(TransactionMode::DeferredConstraint));
     let agent = Agent::builder()
-        .bind("127.0.0.1:0")
+        .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
         .community("public")
         .allow_all_access()
         .read_handler(prefix(), handler.clone())

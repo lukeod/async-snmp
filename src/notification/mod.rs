@@ -12,10 +12,14 @@
 //! Automatic acknowledgement is the default and occurs before delivery:
 //!
 //! ```rust,no_run
-//! use async_snmp::NotificationReceiver;
+//! use async_snmp::{NotificationReceiver, NotificationRoleConfig};
 //! # async fn example() -> async_snmp::Result<()> {
 //! let (mut receiver, runner) = NotificationReceiver::builder()
-//!     .bind("127.0.0.1:1162").queue_capacity(256).prepare().await?.into_parts();
+//!     .listener(async_snmp::ListenerSource::udp("127.0.0.1:1162"))
+//!     .role(NotificationRoleConfig::new().queue_capacity(256))
+//!     .prepare()
+//!     .await?
+//!     .into_parts();
 //! let control = receiver.control();
 //! let task = tokio::spawn(runner.run());
 //! if let Some(notification) = receiver.recv().await {
@@ -115,7 +119,7 @@
 //! claim.
 //!
 //! ```rust,no_run
-//! use async_snmp::notification::{NotificationAdmissionDecision, NotificationReceiver};
+//! use async_snmp::notification::{NotificationAdmissionDecision, NotificationReceiver, NotificationRoleConfig};
 //! use async_snmp::{AuthProtocol, AuthoritativeEngine, PrivProtocol, SecurityLevel, UsmConfig, UsmUserEntry};
 //! use std::convert::Infallible;
 //!
@@ -132,17 +136,19 @@
 //!         b"privpass123",
 //!     ).unwrap()
 //!     .provision_localized_keys(engine.engine_id().to_vec()).unwrap();
-//! let mut receiver = NotificationReceiver::builder()
-//!     .bind("0.0.0.0:1162")
-//!     .authoritative_engine(engine.clone())
-//!     .usm_user(UsmUserEntry::localized("informuser", keys))
+//! let role = NotificationRoleConfig::new()
 //!     .admission_policy(|notification| {
 //!         if notification.security_level >= Some(SecurityLevel::AuthNoPriv) {
 //!             NotificationAdmissionDecision::Admit
 //!         } else {
 //!             NotificationAdmissionDecision::Reject
 //!         }
-//!     })
+//!     });
+//! let mut receiver = NotificationReceiver::builder()
+//!     .listener(async_snmp::ListenerSource::udp("0.0.0.0:1162"))
+//!     .authoritative_engine(engine.clone())
+//!     .usm_user(UsmUserEntry::localized("informuser", keys))
+//!     .role(role)
 //!     .spawn()
 //!     .await?;
 //! # Ok(())
@@ -151,7 +157,7 @@
 //!
 //! # Shared endpoint client exchanges
 //!
-//! Set [`NotificationReceiverBuilder::client_exchanges`] before preparation to
+//! Set [`NotificationReceiverBuilder::shared_port`] before preparation to
 //! enable follow-up polling or Informs through `receiver.udp_endpoint(id)` and
 //! its per-target handles. The receiver's existing runner owns all reception;
 //! a full event queue does not consume the response-processing allowance.
@@ -160,22 +166,23 @@
 //! notification `max_processing` (default 64) and its
 //! input budget (at most 4 MiB). Delivery retains at most `queue_capacity` decoded
 //! events (default 256). Each pending exchange parks at most 16 candidates.
-//! UDP admits at most 1,024 exchanges including retry retention; waiting for
-//! admission uses the exchange deadline and is cancelled by endpoint shutdown.
+//! Each UDP listener admits up to 1,024 outgoing exchanges by default, including
+//! retries. Set [`UdpListenerSource::max_inflight_requests`](crate::UdpListenerSource::max_inflight_requests)
+//! to change this limit. Waiting for a slot counts against the exchange deadline
+//! and ends when the endpoint shuts down.
 //!
-//! With the agent feature, `AgentBuilder::notifications` attaches this consumer
+//! With the agent feature, `SharedPort::Notifications` attaches this consumer
 //! to the agent's command listeners and configured command sessions. Configure
 //! those sources, the shared engine, users, and client exchange capability on
 //! the agent. Set an explicit notification admission policy when the agent has
 //! USM users or an explicit USM security context. The attached receiver lists the
-//! command listeners and sessions. The agent's endpoint list also includes its
-//! dedicated notification sinks. Closing the attached consumer or shutting down
+//! command listeners and sessions. Closing the attached consumer or shutting down
 //! its control permanently disables notification delivery for that service
 //! instance. Standalone control shutdown stops the endpoint service.
 //!
 //! Configure `.listener(ListenerSource::udp(...))` and
 //! `.listener(ListenerSource::tcp(...))` for multiple sources, or
-//! `.session(TcpTransport::builder().target(peer))` for an explicitly connected
+//! `.listener(ListenerSource::Session(TcpTransport::builder().target(peer)))` for an explicitly connected
 //! session. A supplied `TcpStream` uses the same builder's `from_stream` method.
 //! Explicit sources replace the default UDP bind. `bound_addresses()` identifies
 //! each endpoint; `tcp_sessions()` snapshots exact live sessions without reconnecting.
@@ -206,7 +213,7 @@
 //! together — configuring one does not disable the other:
 //!
 //! ```rust,no_run
-//! use async_snmp::notification::{NotificationAdmissionDecision, NotificationReceiver};
+//! use async_snmp::notification::{NotificationAdmissionDecision, NotificationReceiver, NotificationRoleConfig};
 //! use async_snmp::{AuthProtocol, AuthoritativeEngine, PrivProtocol, SecurityLevel, UsmUser, UsmUserEntry};
 //! use std::convert::Infallible;
 //!
@@ -222,19 +229,21 @@
 //!         PrivProtocol::Aes128,
 //!         b"privpass123",
 //!     ).unwrap();
-//! let mut receiver = NotificationReceiver::builder()
-//!     .bind("0.0.0.0:1162")
-//!     .authoritative_engine(engine)
+//! let role = NotificationRoleConfig::new()
 //!     .communities(["public", "monitor"]) // gates v1/v2c
-//!     .discover_trap_engines(true)
-//!     .usm_user(UsmUserEntry::new(user))
 //!     .admission_policy(|notification| match notification.security_level {
 //!         None => NotificationAdmissionDecision::Admit, // community allowlist matched
 //!         Some(level) if level >= SecurityLevel::AuthNoPriv => {
 //!             NotificationAdmissionDecision::Admit
 //!         }
 //!         Some(_) => NotificationAdmissionDecision::Reject,
-//!     })
+//!     });
+//! let mut receiver = NotificationReceiver::builder()
+//!     .listener(async_snmp::ListenerSource::udp("0.0.0.0:1162"))
+//!     .authoritative_engine(engine)
+//!     .discover_trap_engines(true)
+//!     .usm_user(UsmUserEntry::new(user))
+//!     .role(role)
 //!     .spawn()
 //!     .await?;
 //! # Ok(())
@@ -275,7 +284,7 @@
 //! `sysUpTime.0` supplies uptime. Missing, mistyped or ambiguous uptime yields
 //! `None`. Unconsumed bindings retain their wire order.
 //! [`NotificationVarbindValidation::Strict`] requires the RFC prefix.
-//! Select the policy with [`NotificationReceiverBuilder::varbind_validation`]
+//! Select the policy with [`NotificationRoleConfig::varbind_validation`]
 //! or [`NotificationProcessorBuilder::varbind_validation`]. Admission and delivery
 //! expose [`NotificationPrefixDeviation`]s independently of BER decode anomalies.
 //! An ordinary Inform Response echoes the complete received binding list.
@@ -288,7 +297,7 @@
 //!
 //! # Receiver admission and Inform acknowledgement
 //!
-//! [`NotificationReceiverBuilder::admission_policy`] receives one borrowed
+//! [`NotificationRoleConfig::admission_policy`] receives one borrowed
 //! [`NotificationAdmissionInfo`] after community or USM processing and
 //! notification-prefix validation. The policy can use receive metadata, identity,
 //! security level, scoped context, class, notification OID, uptime and prefix
@@ -309,7 +318,7 @@
 //! and socketless processing expose the payload so the application can inspect and
 //! persist it before encoding the Response.
 //!
-//! [`NotificationReceiverBuilder::admit_all_notifications`] also admits
+//! [`NotificationRoleConfig::admit_all_notifications`] also admits
 //! unverified `noAuthNoPriv` notifications that pass USM. Use an admission policy
 //! that requires at least [`SecurityLevel::AuthNoPriv`] when authenticated
 //! input is required.
@@ -355,7 +364,8 @@ mod processor;
 mod processor_tests;
 pub use processor::{
     EncodedInformResponse, InformResponse, NotificationProcessResult, NotificationProcessor,
-    NotificationProcessorBuilder, NotificationRejection, NotificationReply, ProcessedNotification,
+    NotificationProcessorBuilder, NotificationRejection, NotificationReply, ProcessedInform,
+    ProcessedNotification,
 };
 #[cfg(test)]
 mod lifecycle_tests;
@@ -377,6 +387,7 @@ use std::time::Duration;
 
 use crate::Community;
 use bytes::Bytes;
+#[cfg(test)]
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 
@@ -784,10 +795,7 @@ pub mod oids {
 
 /// Builder for `NotificationReceiver`.
 ///
-/// Configure a standalone listener service or the receive policies for an
-/// agent's attached notification role. A standalone receiver can bind one UDP
-/// socket, take ownership of a supplied socket, or serve an explicit UDP/TCP
-/// listener set.
+/// Configure the endpoints, engine, and notification role for a standalone receiver.
 ///
 /// Combine community filtering for v1/v2c and USM credentials for v3 to
 /// [receive all versions on one port](crate::notification#mixed-versions-on-one-port).
@@ -795,14 +803,10 @@ pub mod oids {
 /// notification admission policy.
 pub struct NotificationReceiverBuilder {
     listeners: Vec<crate::ListenerSource>,
-    network_explicit: bool,
     max_connections: usize,
     tcp_buffered_bytes: usize,
     overload_timeout: Duration,
-    client_exchanges: bool,
-    bind_addr: String,
-    bind_explicit: bool,
-    socket: Option<UdpSocket>,
+    shared_port: bool,
     usm_users: Vec<UsmUserEntry>,
     discover_trap_engines: Option<bool>,
     security_context: Option<crate::UsmSecurityContext>,
@@ -812,12 +816,17 @@ pub struct NotificationReceiverBuilder {
     role: NotificationRoleConfig,
 }
 
-struct NotificationRoleConfig {
+/// Notification filtering, delivery and Inform acknowledgement policies shared by
+/// standalone receivers and agents. Use [`NotificationReceiverBuilder::role`] for
+/// a standalone receiver and `SharedPort::Notifications` for an attached role.
+/// A role inherits its endpoints and USM credentials from the hosting service.
+#[derive(Clone)]
+pub struct NotificationRoleConfig {
     queue_capacity: usize,
     max_processing: usize,
     communities: Vec<Community>,
     varbind_validation: NotificationVarbindValidation,
-    max_message_size: usize,
+    max_response_size: usize,
     decode_config: crate::DecodeConfig,
     admission_policy: Option<Arc<dyn NotificationAdmissionPolicy>>,
     response_send_timeout: Duration,
@@ -826,58 +835,35 @@ struct NotificationRoleConfig {
     pending_inform_timeout: Duration,
 }
 
-impl NotificationRoleConfig {
-    fn validate_acknowledgement(&self) -> Result<()> {
-        if self.max_pending_informs == 0
-            || self.max_pending_informs > tokio::sync::Semaphore::MAX_PERMITS
-        {
-            return Err(Error::Config(
-                "max_pending_informs must be nonzero and representable".into(),
-            )
-            .boxed());
+impl Default for NotificationRoleConfig {
+    fn default() -> Self {
+        Self {
+            queue_capacity: 256,
+            max_processing: 64,
+            communities: Vec::new(),
+            varbind_validation: NotificationVarbindValidation::default(),
+            max_response_size: crate::MAX_UDP_PAYLOAD,
+            decode_config: crate::DecodeConfig::default(),
+            admission_policy: None,
+            response_send_timeout: crate::client::DEFAULT_SEND_TIMEOUT,
+            acknowledgement_mode: InformAcknowledgementMode::Automatic,
+            max_pending_informs: 256,
+            pending_inform_timeout: Duration::from_secs(30),
         }
-        if self.pending_inform_timeout.is_zero() {
-            return Err(Error::Config("pending_inform_timeout must be nonzero".into()).boxed());
-        }
-        crate::transport::checked_deadline(self.pending_inform_timeout, "pending Inform timeout")?;
-        Ok(())
-    }
-
-    fn validate_queue_and_processing(&self) -> Result<()> {
-        if self.queue_capacity == 0
-            || self.queue_capacity > tokio::sync::Semaphore::MAX_PERMITS
-            || self.max_processing == 0
-            || self.max_processing > tokio::sync::Semaphore::MAX_PERMITS
-        {
-            return Err(Error::Config(
-                "notification queue and processing limits must be nonzero and representable".into(),
-            )
-            .boxed());
-        }
-        Ok(())
-    }
-
-    fn validate_response_limits(&self) -> Result<()> {
-        if self.max_message_size > crate::message_size::MESSAGE_SIZE_MAXIMUM {
-            return Err(
-                Error::Config("max_message_size exceeds the SNMP size range".into()).boxed(),
-            );
-        }
-        crate::transport::checked_deadline(
-            self.response_send_timeout,
-            "notification response send timeout",
-        )?;
-        Ok(())
     }
 }
 
-pub(crate) struct ValidatedNotificationRole(NotificationRoleConfig);
+impl NotificationRoleConfig {
+    /// Use automatic acknowledgement and the default notification policies.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
 
-impl NotificationReceiverBuilder {
     /// Choose automatic (default) or application-controlled Inform responses.
     #[must_use]
     pub fn acknowledgement_mode(mut self, mode: InformAcknowledgementMode) -> Self {
-        self.role.acknowledgement_mode = mode;
+        self.acknowledgement_mode = mode;
         self
     }
 
@@ -887,7 +873,7 @@ impl NotificationReceiverBuilder {
     /// without disabling traps or other roles on shared transports.
     #[must_use]
     pub fn max_pending_informs(mut self, limit: usize) -> Self {
-        self.role.max_pending_informs = limit;
+        self.max_pending_informs = limit;
         self
     }
 
@@ -895,136 +881,23 @@ impl NotificationReceiverBuilder {
     /// Expiry releases request/keys and permits even if its token is retained.
     #[must_use]
     pub fn pending_inform_timeout(mut self, timeout: Duration) -> Self {
-        self.role.pending_inform_timeout = timeout;
-        self
-    }
-
-    /// Create a builder with the default settings.
-    ///
-    /// Defaults:
-    /// - Bind address: `0.0.0.0:162` (UDP, standard SNMP trap port)
-    /// - No USM users (v3 notifications rejected until users are added)
-    /// - No authoritative engine (required when adding a USM user)
-    /// - Named identity notification varbind validation
-    /// - No explicit admission policy (required when adding a USM user)
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            listeners: Vec::new(),
-            network_explicit: false,
-            max_connections: 128,
-            tcp_buffered_bytes: 64 * 1024 * 1024,
-            overload_timeout: Duration::from_secs(5),
-            client_exchanges: false,
-            bind_addr: "0.0.0.0:162".to_string(),
-            bind_explicit: false,
-            socket: None,
-            usm_users: Vec::new(),
-            discover_trap_engines: None,
-            security_context: None,
-            local_engine: None,
-            authoritative_engine: None,
-            des_salt_state: None,
-            role: NotificationRoleConfig {
-                queue_capacity: 256,
-                max_processing: 64,
-                communities: Vec::new(),
-                varbind_validation: NotificationVarbindValidation::default(),
-                max_message_size: crate::UDP_RECEIVE_LIMITS.advertised().as_usize(),
-                decode_config: crate::DecodeConfig::default(),
-                admission_policy: None,
-                response_send_timeout: crate::client::DEFAULT_SEND_TIMEOUT,
-                acknowledgement_mode: InformAcknowledgementMode::Automatic,
-                max_pending_informs: 256,
-                pending_inform_timeout: Duration::from_secs(30),
-            },
-        }
-    }
-
-    /// Add a UDP endpoint or TCP listener to a standalone receiver.
-    ///
-    /// Explicit sources replace the default UDP bind. They conflict with
-    /// [`Self::bind`] and [`Self::from_socket`]. Add a supplied socket to a
-    /// listener set with [`ListenerSource::udp_socket`](crate::ListenerSource::udp_socket)
-    /// or [`ListenerSource::tcp_listener`](crate::ListenerSource::tcp_listener).
-    pub fn listener(mut self, source: crate::ListenerSource) -> Self {
-        self.listeners.push(source);
-        self
-    }
-    /// Add an outbound or supplied connected TCP session to a standalone receiver.
-    ///
-    /// This is an explicit source and follows the same configuration rules as
-    /// [`Self::listener`].
-    pub fn session(mut self, source: crate::TcpTransportBuilder) -> Self {
-        self.listeners.push(crate::ListenerSource::Session(source));
-        self
-    }
-    /// Limit simultaneous TCP sessions across all sources (default 128).
-    pub fn max_connections(mut self, limit: usize) -> Self {
-        self.network_explicit = true;
-        self.max_connections = limit;
-        self
-    }
-    /// Set the shared budget for buffered TCP input and queued writes (default 64 MiB).
-    /// The largest configured TCP send capacity is reserved for output, and the
-    /// remainder must accommodate the largest configured TCP inbound partition.
-    /// UDP processing and response candidates use independent dispatch budgets.
-    /// Decoded events are governed by [`Self::queue_capacity`].
-    pub fn max_tcp_buffered_bytes(mut self, limit: usize) -> Self {
-        self.network_explicit = true;
-        self.tcp_buffered_bytes = limit;
-        self
-    }
-    /// Limit intentional inbound-only TCP admission pauses (default 5 seconds).
-    pub fn overload_timeout(mut self, timeout: Duration) -> Self {
-        self.network_explicit = true;
-        self.overload_timeout = timeout;
-        self
-    }
-
-    /// Enable locally initiated exchanges on every configured endpoint/session. UDP responses
-    /// have an independent bounded dispatch allowance from notification delivery.
-    #[must_use]
-    pub fn client_exchanges(mut self, enabled: bool) -> Self {
-        self.client_exchanges = enabled;
-        self
-    }
-
-    /// Bind a standalone receiver to one UDP address.
-    ///
-    /// Default is `0.0.0.0:162` (UDP, standard SNMP trap port).
-    /// Use [`Self::listener`] and [`Self::session`] to configure a listener set.
-    #[must_use]
-    pub fn bind(mut self, addr: impl Into<String>) -> Self {
-        self.bind_addr = addr.into();
-        self.bind_explicit = true;
-        self
-    }
-
-    /// Supply one owned, bound, unconnected UDP socket to a standalone receiver.
-    ///
-    /// Use this when the application binds the socket or sets socket options
-    /// before handing it over. The receiver keeps the socket's binding and
-    /// Tokio runtime registration. Its runner reads and closes the socket.
-    /// This method conflicts with [`Self::bind`], [`Self::listener`], and
-    /// [`Self::session`]. To include a supplied socket in a listener set, use
-    /// [`Self::listener`] with [`ListenerSource::udp_socket`](crate::ListenerSource::udp_socket).
-    pub fn from_socket(mut self, socket: UdpSocket) -> Self {
-        self.socket = Some(socket);
+        self.pending_inform_timeout = timeout;
         self
     }
 
     /// Bound queued and admitted notifications. Default: 256 events. A full UDP
     /// queue drops deliverable notifications before ordinary Inform acknowledgement.
+    #[must_use]
     pub fn queue_capacity(mut self, capacity: usize) -> Self {
-        self.role.queue_capacity = capacity;
+        self.queue_capacity = capacity;
         self
     }
 
     /// Bound concurrent protocol/response work. Default: 64 tasks. UDP overload
     /// drops without blocking the reader; TCP follows its configured-role admission policy.
+    #[must_use]
     pub fn max_processing(mut self, limit: usize) -> Self {
-        self.role.max_processing = limit;
+        self.max_processing = limit;
         self
     }
 
@@ -1039,7 +912,7 @@ impl NotificationReceiverBuilder {
     /// authentication, SNMPv3 engine correlation, or outbound validation.
     #[must_use]
     pub fn varbind_validation(mut self, policy: NotificationVarbindValidation) -> Self {
-        self.role.varbind_validation = policy;
+        self.varbind_validation = policy;
         self
     }
 
@@ -1052,8 +925,8 @@ impl NotificationReceiverBuilder {
     /// alternate both exceed the effective limit, the receiver discards the
     /// Inform and increments [`NotificationReceiver::snmp_silent_drops`].
     #[must_use]
-    pub fn max_message_size(mut self, size: usize) -> Self {
-        self.role.max_message_size = size;
+    pub fn max_response_size(mut self, size: usize) -> Self {
+        self.max_response_size = size;
         self
     }
 
@@ -1063,7 +936,7 @@ impl NotificationReceiverBuilder {
     /// a failed acknowledgement outcome while other processing can continue.
     #[must_use]
     pub fn response_send_timeout(mut self, timeout: Duration) -> Self {
-        self.role.response_send_timeout = timeout;
+        self.response_send_timeout = timeout;
         self
     }
 
@@ -1073,7 +946,7 @@ impl NotificationReceiverBuilder {
     /// V3 decode. The default is [`crate::DecodeConfig::DEFAULT`].
     #[must_use]
     pub fn decode_config(mut self, config: crate::DecodeConfig) -> Self {
-        self.role.decode_config = config;
+        self.decode_config = config;
         self
     }
 
@@ -1102,7 +975,7 @@ impl NotificationReceiverBuilder {
     /// rejects the notification without an Inform Response.
     #[must_use]
     pub fn try_admission_policy(mut self, policy: impl NotificationAdmissionPolicy) -> Self {
-        self.role.admission_policy = Some(Arc::new(policy));
+        self.admission_policy = Some(Arc::new(policy));
         self
     }
 
@@ -1116,76 +989,6 @@ impl NotificationReceiverBuilder {
     #[must_use]
     pub fn admit_all_notifications(self) -> Self {
         self.try_admission_policy(AdmitAllNotifications)
-    }
-
-    /// Enable a managing receiver to authenticate previously unknown remote engines.
-    ///
-    /// This mode permits password or master-key defaults for remote-authoritative
-    /// Traps and uses a bounded engine discovery cache. Authenticated Informs
-    /// always require an exact credential provisioned for the receiver's engine.
-    /// Discovery defaults to disabled for users added with [`Self::usm_user`].
-    /// A shared [`Self::security_context`] supplies its own discovery setting.
-    /// If this method is called, its value must match the context.
-    /// Receivers attached to an agent require discovery to be disabled.
-    pub fn discover_trap_engines(mut self, enabled: bool) -> Self {
-        self.discover_trap_engines = Some(enabled);
-        self
-    }
-
-    /// Add a USM user for V3 processing.
-    ///
-    /// Adding any user requires a persisted [`AuthoritativeEngine`] and an
-    /// explicit [`admission_policy`](Self::admission_policy),
-    /// [`try_admission_policy`](Self::try_admission_policy), or
-    /// [`admit_all_notifications`](Self::admit_all_notifications) before
-    /// [`prepare`](Self::prepare), because this receiver is authoritative for V3
-    /// Inform exchanges. Use final keys bound to the receiver for Informs
-    /// and to the remote authoritative engine for Traps. A managing receiver
-    /// may use password or master key defaults for remote-authoritative Traps
-    /// when [discovery is enabled](Self::discover_trap_engines).
-    /// Distinct engines may share a username. Preparation rejects duplicate
-    /// bindings and validates entries as a [`crate::UsmSecurityContext`].
-    ///
-    /// # Example
-    ///
-    /// ```rust,no_run
-    /// use async_snmp::notification::{NotificationAdmissionDecision, NotificationReceiver};
-    /// use async_snmp::{AuthProtocol, AuthoritativeEngine, PrivProtocol, SecurityLevel, UsmUser, UsmUserEntry};
-    /// use std::convert::Infallible;
-    ///
-    /// # async fn example() -> Result<(), Box<async_snmp::Error>> {
-    /// // Persist the engine ID and boots in durable storage in a deployed application.
-    /// let engine = AuthoritativeEngine::install(b"receiver-engine".to_vec(), |_| {
-    ///     Ok::<(), Infallible>(())
-    /// })?;
-    /// let user = UsmUser::new("trapuser")
-    ///     .auth_priv(
-    ///         AuthProtocol::Sha1,
-    ///         b"authpassword",
-    ///         PrivProtocol::Aes128,
-    ///         b"privpassword",
-    ///     ).unwrap();
-    /// let mut receiver = NotificationReceiver::builder()
-    ///     .bind("0.0.0.0:162")
-    ///     .discover_trap_engines(true)
-    ///     .authoritative_engine(engine)
-    ///     .usm_user(UsmUserEntry::new(user))
-    ///     .admission_policy(|notification| {
-    ///         if notification.security_level >= Some(SecurityLevel::AuthNoPriv) {
-    ///             NotificationAdmissionDecision::Admit
-    ///         } else {
-    ///             NotificationAdmissionDecision::Reject
-    ///         }
-    ///     })
-    ///     .spawn()
-    ///     .await?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    #[must_use]
-    pub fn usm_user(mut self, entry: UsmUserEntry) -> Self {
-        self.usm_users.push(entry);
-        self
     }
 
     /// Restrict accepted v1/v2c notifications to the given community string.
@@ -1207,12 +1010,12 @@ impl NotificationReceiverBuilder {
     /// # Example
     ///
     /// ```rust,no_run
-    /// use async_snmp::notification::NotificationReceiver;
+    /// use async_snmp::{NotificationReceiver, NotificationRoleConfig};
     ///
     /// # async fn example() -> Result<(), Box<async_snmp::Error>> {
     /// let mut receiver = NotificationReceiver::builder()
-    ///     .bind("0.0.0.0:162")
-    ///     .community(b"public")
+    ///     .listener(async_snmp::ListenerSource::udp("0.0.0.0:162"))
+    ///     .role(NotificationRoleConfig::new().community(b"public"))
     ///     .spawn()
     ///     .await?;
     /// # Ok(())
@@ -1220,7 +1023,7 @@ impl NotificationReceiverBuilder {
     /// ```
     #[must_use]
     pub fn community(mut self, community: impl Into<Community>) -> Self {
-        self.role.communities.push(community.into());
+        self.communities.push(community.into());
         self
     }
 
@@ -1232,12 +1035,12 @@ impl NotificationReceiverBuilder {
     /// # Example
     ///
     /// ```rust,no_run
-    /// use async_snmp::notification::NotificationReceiver;
+    /// use async_snmp::{NotificationReceiver, NotificationRoleConfig};
     ///
     /// # async fn example() -> Result<(), Box<async_snmp::Error>> {
     /// let mut receiver = NotificationReceiver::builder()
-    ///     .bind("0.0.0.0:162")
-    ///     .communities(["public", "monitor"])
+    ///     .listener(async_snmp::ListenerSource::udp("0.0.0.0:162"))
+    ///     .role(NotificationRoleConfig::new().communities(["public", "monitor"]))
     ///     .spawn()
     ///     .await?;
     /// # Ok(())
@@ -1250,8 +1053,197 @@ impl NotificationReceiverBuilder {
         C: Into<Community>,
     {
         for c in communities {
-            self.role.communities.push(c.into());
+            self.communities.push(c.into());
         }
+        self
+    }
+
+    pub(crate) fn validate(
+        self,
+        requires_admission_policy: bool,
+    ) -> Result<ValidatedNotificationRole> {
+        if self.max_pending_informs == 0
+            || self.max_pending_informs > tokio::sync::Semaphore::MAX_PERMITS
+        {
+            return Err(Error::Config(
+                "max_pending_informs must be nonzero and representable".into(),
+            )
+            .boxed());
+        }
+        if self.pending_inform_timeout.is_zero() {
+            return Err(Error::Config("pending_inform_timeout must be nonzero".into()).boxed());
+        }
+        crate::transport::checked_deadline(self.pending_inform_timeout, "pending Inform timeout")?;
+        if self.queue_capacity == 0
+            || self.queue_capacity > tokio::sync::Semaphore::MAX_PERMITS
+            || self.max_processing == 0
+            || self.max_processing > tokio::sync::Semaphore::MAX_PERMITS
+        {
+            return Err(Error::Config(
+                "notification queue and processing limits must be nonzero and representable".into(),
+            )
+            .boxed());
+        }
+        if requires_admission_policy && self.admission_policy.is_none() {
+            return Err(Error::Config(
+                "a USM notification role requires an admission policy".into(),
+            )
+            .boxed());
+        }
+        if self.max_response_size > crate::message_size::MESSAGE_SIZE_MAXIMUM {
+            return Err(
+                Error::Config("max_response_size exceeds the SNMP size range".into()).boxed(),
+            );
+        }
+        crate::transport::checked_deadline(
+            self.response_send_timeout,
+            "notification response send timeout",
+        )?;
+        Ok(ValidatedNotificationRole(self))
+    }
+}
+
+pub(crate) struct ValidatedNotificationRole(NotificationRoleConfig);
+
+impl NotificationReceiverBuilder {
+    /// Create a builder with the default settings.
+    ///
+    /// Defaults:
+    /// - Bind address: `0.0.0.0:162` (UDP, standard SNMP trap port)
+    /// - No USM users (v3 notifications rejected until users are added)
+    /// - No authoritative engine (required when adding a USM user)
+    /// - Named identity notification varbind validation
+    /// - No explicit admission policy (required when adding a USM user)
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            listeners: Vec::new(),
+            max_connections: 128,
+            tcp_buffered_bytes: 64 * 1024 * 1024,
+            overload_timeout: Duration::from_secs(5),
+            shared_port: false,
+            usm_users: Vec::new(),
+            discover_trap_engines: None,
+            security_context: None,
+            local_engine: None,
+            authoritative_engine: None,
+            des_salt_state: None,
+            role: NotificationRoleConfig::default(),
+        }
+    }
+
+    /// Set filtering, delivery, and Inform acknowledgement policies for this receiver.
+    #[must_use]
+    pub fn role(mut self, role: NotificationRoleConfig) -> Self {
+        self.role = role;
+        self
+    }
+
+    /// Add a UDP endpoint or TCP listener to a standalone receiver.
+    ///
+    /// The default listener binds UDP on `0.0.0.0:162`. Adding a source replaces
+    /// that default. Use [`crate::ListenerSource::udp_socket`] or
+    /// [`crate::ListenerSource::tcp_listener`] to adopt a configured socket.
+    pub fn listener(mut self, source: crate::ListenerSource) -> Self {
+        self.listeners.push(source);
+        self
+    }
+    /// Limit simultaneous TCP sessions across all sources (default 128).
+    pub fn max_connections(mut self, limit: usize) -> Self {
+        self.max_connections = limit;
+        self
+    }
+    /// Set the shared budget for buffered TCP input and queued writes (default 64 MiB).
+    /// The largest configured TCP send capacity is reserved for output, and the
+    /// remainder must accommodate the largest configured TCP inbound partition.
+    /// UDP processing and response candidates use independent dispatch budgets.
+    /// Decoded events are governed by [`NotificationRoleConfig::queue_capacity`].
+    pub fn max_tcp_buffered_bytes(mut self, limit: usize) -> Self {
+        self.tcp_buffered_bytes = limit;
+        self
+    }
+    /// Limit intentional inbound-only TCP admission pauses (default 5 seconds).
+    pub fn overload_timeout(mut self, timeout: Duration) -> Self {
+        self.overload_timeout = timeout;
+        self
+    }
+
+    /// Enable locally initiated exchanges on every configured endpoint/session. UDP responses
+    /// have an independent bounded dispatch allowance from notification delivery.
+    #[must_use]
+    pub fn shared_port(mut self) -> Self {
+        self.shared_port = true;
+        self
+    }
+
+    /// Enable a managing receiver to authenticate previously unknown remote engines.
+    ///
+    /// This mode permits password or master-key defaults for remote-authoritative
+    /// Traps and uses a bounded engine discovery cache. Authenticated Informs
+    /// always require an exact credential provisioned for the receiver's engine.
+    /// Discovery defaults to disabled for users added with [`Self::usm_user`].
+    /// A shared [`Self::security_context`] supplies its own discovery setting.
+    /// If this method is called, its value must match the context.
+    pub fn discover_trap_engines(mut self, enabled: bool) -> Self {
+        self.discover_trap_engines = Some(enabled);
+        self
+    }
+
+    /// Add a USM user for V3 processing.
+    ///
+    /// Adding any user requires a persisted [`AuthoritativeEngine`] and an
+    /// explicit [`admission_policy`](NotificationRoleConfig::admission_policy),
+    /// [`try_admission_policy`](NotificationRoleConfig::try_admission_policy), or
+    /// [`admit_all_notifications`](NotificationRoleConfig::admit_all_notifications) before
+    /// [`prepare`](Self::prepare), because this receiver is authoritative for V3
+    /// Inform exchanges. Use final keys bound to the receiver for Informs
+    /// and to the remote authoritative engine for Traps. A managing receiver
+    /// may use password or master key defaults for remote-authoritative Traps
+    /// when [discovery is enabled](Self::discover_trap_engines).
+    /// Distinct engines may share a username. Preparation rejects duplicate
+    /// bindings and validates entries as a [`crate::UsmSecurityContext`].
+    ///
+    /// # Example
+    ///
+    /// ```rust,no_run
+    /// use async_snmp::notification::{NotificationAdmissionDecision, NotificationReceiver, NotificationRoleConfig};
+    /// use async_snmp::{AuthProtocol, AuthoritativeEngine, PrivProtocol, SecurityLevel, UsmUser, UsmUserEntry};
+    /// use std::convert::Infallible;
+    ///
+    /// # async fn example() -> Result<(), Box<async_snmp::Error>> {
+    /// // Persist the engine ID and boots in durable storage in a deployed application.
+    /// let engine = AuthoritativeEngine::install(b"receiver-engine".to_vec(), |_| {
+    ///     Ok::<(), Infallible>(())
+    /// })?;
+    /// let user = UsmUser::new("trapuser")
+    ///     .auth_priv(
+    ///         AuthProtocol::Sha1,
+    ///         b"authpassword",
+    ///         PrivProtocol::Aes128,
+    ///         b"privpassword",
+    ///     ).unwrap();
+    /// let role = NotificationRoleConfig::new()
+    ///     .admission_policy(|notification| {
+    ///         if notification.security_level >= Some(SecurityLevel::AuthNoPriv) {
+    ///             NotificationAdmissionDecision::Admit
+    ///         } else {
+    ///             NotificationAdmissionDecision::Reject
+    ///         }
+    ///     });
+    /// let mut receiver = NotificationReceiver::builder()
+    ///     .listener(async_snmp::ListenerSource::udp("0.0.0.0:162"))
+    ///     .discover_trap_engines(true)
+    ///     .authoritative_engine(engine)
+    ///     .usm_user(UsmUserEntry::new(user))
+    ///     .role(role)
+    ///     .spawn()
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn usm_user(mut self, entry: UsmUserEntry) -> Self {
+        self.usm_users.push(entry);
         self
     }
 
@@ -1336,7 +1328,10 @@ impl NotificationReceiverBuilder {
         mut self,
         generate_engine_id: impl FnOnce() -> Result<Bytes>,
     ) -> Result<PreparedNotificationReceiver> {
-        self.role.validate_acknowledgement()?;
+        if self.listeners.is_empty() {
+            self.listeners
+                .push(crate::ListenerSource::udp("0.0.0.0:162"));
+        }
         if self.security_context.is_some() && !self.usm_users.is_empty() {
             return Err(Error::Config(
                 "security_context conflicts with usm_user configuration".into(),
@@ -1367,21 +1362,9 @@ impl NotificationReceiverBuilder {
             }
             None => crate::UsmSecurityContext::new(std::mem::take(&mut self.usm_users))?,
         };
-        self.role.validate_queue_and_processing()?;
-        if self.socket.is_some() && self.bind_explicit {
-            return Err(Error::Config(
-                "supplied notification socket conflicts with bind address".into(),
-            )
-            .boxed());
-        }
-        if security_context_required && self.role.admission_policy.is_none() {
-            return Err(Error::Config(
-                "a notification receiver with USM users requires an admission policy".into(),
-            )
-            .boxed());
-        }
-
-        self.role.validate_response_limits()?;
+        let manual_acknowledgement =
+            self.role.acknowledgement_mode == InformAcknowledgementMode::ApplicationControlled;
+        let role = self.role.validate(security_context_required)?;
 
         if let Some(engine) = &self.local_engine {
             if self.authoritative_engine.is_some() || self.des_salt_state.is_some() {
@@ -1407,10 +1390,7 @@ impl NotificationReceiverBuilder {
             user.priv_protocol()
                 .is_some_and(|protocol| !protocol.is_des_family())
         });
-        if uses_des
-            && self.des_salt_state.is_none()
-            && self.role.acknowledgement_mode == InformAcknowledgementMode::Automatic
-        {
+        if uses_des && self.des_salt_state.is_none() && !manual_acknowledgement {
             return Err(Error::Config(
                 "durable DES sender state is required for DES/3DES notification receiving".into(),
             )
@@ -1432,12 +1412,6 @@ impl NotificationReceiverBuilder {
             false,
         )?;
 
-        if !self.listeners.is_empty() && (self.bind_explicit || self.socket.is_some()) {
-            return Err(Error::Config(
-                "explicit listeners conflict with notification bind/socket configuration".into(),
-            )
-            .boxed());
-        }
         if self.listeners.len() > 32
             || self
                 .listeners
@@ -1455,23 +1429,14 @@ impl NotificationReceiverBuilder {
             return Err(Error::Config("invalid notification network limits".into()).boxed());
         }
         crate::transport::checked_deadline(self.overload_timeout, "notification overload timeout")?;
-        let role = ValidatedNotificationRole(self.role);
         let tcp = crate::transport::TcpServiceSettings {
             budget: Arc::new(crate::transport::framing::BufferBudget::new(
                 self.tcp_buffered_bytes,
             )),
             overload_timeout: self.overload_timeout,
         };
-        let sources = if self.listeners.is_empty() {
-            vec![match self.socket.take() {
-                Some(socket) => crate::ListenerSource::udp_socket(socket),
-                None => crate::ListenerSource::udp(&self.bind_addr),
-            }]
-        } else {
-            std::mem::take(&mut self.listeners)
-        };
-        let mut listeners = Vec::new();
-        for source in sources {
+        let mut listeners = Vec::with_capacity(self.listeners.len());
+        for source in self.listeners {
             listeners.push(source.prepare(tcp.clone()).await?);
         }
         let network = Arc::new(crate::transport::network::NetworkState::new(
@@ -1499,17 +1464,14 @@ impl NotificationReceiverBuilder {
                 self.des_salt_state.take(),
             ),
         };
-        let security_context = security_context.attach(
-            &local_engine,
-            role.0.acknowledgement_mode == InformAcknowledgementMode::ApplicationControlled,
-            true,
-        )?;
+        let security_context =
+            security_context.attach(&local_engine, manual_acknowledgement, true)?;
         let capacity_registration =
             crate::transport::listener::PreparedListener::register_receive_capacities(
                 &mut listeners,
                 &local_engine,
             );
-        let enabled = self.client_exchanges;
+        let enabled = self.shared_port;
         let (receiver, processor, cleanup) = role.prepare(
             local_engine,
             security_context.clone(),
@@ -1517,52 +1479,24 @@ impl NotificationReceiverBuilder {
             listeners.len(),
             capacity_registration,
         );
-        let roles = Arc::new(crate::transport::dispatch::DispatchRoles::new(
-            None,
-            Some(processor.clone()),
-            security_context,
-            enabled,
-            processor.processing_limit(),
-        ));
+        use crate::transport::dispatch::{DispatchRoles, ListenerDispatch};
+        let roles = Arc::new(if enabled {
+            ListenerDispatch::mixed(DispatchRoles::new(
+                None,
+                Some(processor.clone()),
+                security_context,
+                true,
+                processor.processing_limit(),
+            ))
+        } else {
+            ListenerDispatch::notifications(processor.clone())
+        });
         for listener in &mut listeners {
             listener.configure_dispatch(roles.clone());
         }
         let runner = NotificationRunner::from_network(network, listeners, processor, cleanup);
         Ok(PreparedNotificationReceiver { receiver, runner })
     }
-    #[cfg(feature = "agent")]
-    pub(crate) fn validate_attached(self, has_users: bool) -> Result<ValidatedNotificationRole> {
-        self.role.validate_acknowledgement()?;
-        if self.discover_trap_engines == Some(true) {
-            return Err(Error::Config(
-                "discover_trap_engines cannot be enabled on a receiver attached to an agent".into(),
-            )
-            .boxed());
-        }
-        if self.socket.is_some()
-            || self.network_explicit
-            || !self.listeners.is_empty()
-            || self.bind_explicit
-            || self.local_engine.is_some()
-            || self.authoritative_engine.is_some()
-            || self.security_context.is_some()
-            || !self.usm_users.is_empty()
-            || self.des_salt_state.is_some()
-            || self.client_exchanges
-        {
-            return Err(Error::Config("attached notifications inherit the agent endpoint, client capability and prepared USM engine; independent socket, engine, users or client capability conflict".into()).boxed());
-        }
-        self.role.validate_queue_and_processing()?;
-        self.role.validate_response_limits()?;
-        if has_users && self.role.admission_policy.is_none() {
-            return Err(Error::Config(
-                "shared USM notification role requires an explicit admission policy".into(),
-            )
-            .boxed());
-        }
-        Ok(ValidatedNotificationRole(self.role))
-    }
-
     /// Prepare and spawn the same runner on the current runtime.
     pub async fn spawn(self) -> Result<RunningNotificationReceiver> {
         Ok(self.prepare().await?.spawn())
@@ -1820,7 +1754,7 @@ impl Notification {
 /// configure USM credentials and persisted authoritative engine state:
 ///
 /// ```rust,no_run
-/// use async_snmp::notification::{NotificationAdmissionDecision, NotificationReceiver};
+/// use async_snmp::notification::{NotificationAdmissionDecision, NotificationReceiver, NotificationRoleConfig};
 /// use async_snmp::{AuthProtocol, AuthoritativeEngine, SecurityLevel, UsmUser, UsmUserEntry};
 /// use std::convert::Infallible;
 ///
@@ -1831,18 +1765,20 @@ impl Notification {
 /// })?;
 /// let user = UsmUser::new("trapuser")
 ///     .auth(AuthProtocol::Sha1, b"authpassword").unwrap();
-/// let mut receiver = NotificationReceiver::builder()
-///     .bind("0.0.0.0:162")
-///     .authoritative_engine(engine)
-///     .discover_trap_engines(true)
-///     .usm_user(UsmUserEntry::new(user))
+/// let role = NotificationRoleConfig::new()
 ///     .admission_policy(|notification| {
 ///         if notification.security_level >= Some(SecurityLevel::AuthNoPriv) {
 ///             NotificationAdmissionDecision::Admit
 ///         } else {
 ///             NotificationAdmissionDecision::Reject
 ///         }
-///     })
+///     });
+/// let mut receiver = NotificationReceiver::builder()
+///     .listener(async_snmp::ListenerSource::udp("0.0.0.0:162"))
+///     .authoritative_engine(engine)
+///     .discover_trap_engines(true)
+///     .usm_user(UsmUserEntry::new(user))
+///     .role(role)
 ///     .spawn()
 ///     .await?;
 /// # Ok(())
@@ -1888,7 +1824,7 @@ impl ValidatedNotificationRole {
                 security_context,
                 role.communities,
                 role.varbind_validation,
-                role.max_message_size,
+                role.max_response_size,
                 role.decode_config,
                 role.admission_policy,
             ),
@@ -2025,7 +1961,7 @@ impl NotificationReceiver {
     ///
     /// This path configures no community allowlist. Received v1/v2c community
     /// strings and content are therefore cleartext, unverified, and spoofable;
-    /// use [`NotificationReceiverBuilder::community`] to require a configured
+    /// use [`NotificationRoleConfig::community`] to require a configured
     /// community value.
     ///
     /// # Example
@@ -2049,17 +1985,9 @@ impl NotificationReceiver {
     /// created, or the operating system cannot provide randomness for the
     /// receiver's engine ID.
     pub async fn spawn(addr: impl AsRef<str>) -> Result<RunningNotificationReceiver> {
-        Self::builder().bind(addr.as_ref()).spawn().await
-    }
-
-    #[cfg(test)]
-    async fn bind_with_engine_id_generator(
-        addr: impl AsRef<str>,
-        generate_engine_id: impl FnOnce() -> Result<Bytes>,
-    ) -> Result<PreparedNotificationReceiver> {
         Self::builder()
-            .bind(addr.as_ref())
-            .prepare_with_engine_id_generator(generate_engine_id)
+            .listener(crate::ListenerSource::udp(addr))
+            .spawn()
             .await
     }
 
@@ -2180,19 +2108,19 @@ impl NotificationRole {
         &self,
         data: Bytes,
         source: SocketAddr,
-        destination: Option<crate::udp_responder::DestinationMetadata>,
+        metadata: crate::udp_responder::ReceiveMetadata,
     ) -> crate::transport::ReceivedMessage {
         let received = ReceivedDatagram {
             len: data.len(),
             source,
-            destination,
+            metadata,
         };
         let responder = self.inner.udp_responder.clone().expect("UDP test fixture");
         let info = crate::ReceivedMessageInfo::udp(
             self.inner.endpoint_id,
             responder.test_socket(|socket| socket.local_addr().unwrap()),
             source,
-            destination.map(|destination| destination.ip),
+            received.metadata.destination,
             tokio::time::Instant::now(),
             data.len(),
         );
@@ -2257,8 +2185,8 @@ mod tests {
     #[tokio::test]
     async fn invalid_response_send_timeout_precedes_bind() {
         let error = NotificationReceiver::builder()
-            .bind("not a socket address")
-            .response_send_timeout(Duration::MAX)
+            .listener(crate::ListenerSource::udp("not a socket address"))
+            .role(NotificationRoleConfig::new().response_send_timeout(Duration::MAX))
             .spawn()
             .await
             .err()
@@ -2277,8 +2205,8 @@ mod tests {
         let mut targeted = crate::DecodeConfig::STRICT;
         targeted.empty_counter64_as_zero = true;
         let configured = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
-            .decode_config(targeted)
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
+            .role(NotificationRoleConfig::new().decode_config(targeted))
             .spawn()
             .await
             .unwrap();
@@ -2360,7 +2288,6 @@ mod tests {
     #[test]
     fn test_notification_receiver_builder_default() {
         let builder = NotificationReceiverBuilder::new();
-        assert_eq!(builder.bind_addr, "0.0.0.0:162");
         assert!(builder.usm_users.is_empty());
         assert_eq!(
             builder.role.varbind_validation,
@@ -2374,8 +2301,9 @@ mod tests {
 
     #[test]
     fn test_notification_receiver_builder_varbind_validation() {
-        let builder = NotificationReceiverBuilder::new()
-            .varbind_validation(NotificationVarbindValidation::Strict);
+        let builder = NotificationReceiverBuilder::new().role(
+            NotificationRoleConfig::new().varbind_validation(NotificationVarbindValidation::Strict),
+        );
         assert_eq!(
             builder.role.varbind_validation,
             NotificationVarbindValidation::Strict
@@ -2384,14 +2312,14 @@ mod tests {
 
     #[test]
     fn admission_policy_ignored_argument_is_inferred() {
-        let _builder = NotificationReceiverBuilder::new()
+        let _role = NotificationRoleConfig::new()
             .admission_policy(|_| NotificationAdmissionDecision::Admit);
     }
 
     #[tokio::test]
     async fn convenience_bind_matches_default_builder_configuration() {
         let built = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .spawn()
             .await
             .unwrap();
@@ -2420,7 +2348,7 @@ mod tests {
                     .is_empty()
             );
             assert_eq!(
-                protocol.max_message_size,
+                protocol.max_response_size,
                 crate::UDP_RECEIVE_LIMITS.advertised().as_usize()
             );
             assert_eq!(receiver.decode_config(), crate::DecodeConfig::default());
@@ -2462,23 +2390,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bind_errors_precede_engine_id_entropy_for_both_paths() {
-        let bound_error = NotificationReceiver::bind_with_engine_id_generator(
-            "not a socket address",
-            unavailable_engine_id,
-        )
-        .await
-        .err()
-        .expect("invalid convenience bind must fail");
+    async fn listener_errors_precede_engine_id_entropy() {
         let built_error = NotificationReceiver::builder()
-            .bind("not a socket address")
+            .listener(crate::ListenerSource::udp("not a socket address"))
             .prepare_with_engine_id_generator(unavailable_engine_id)
             .await
             .err()
             .expect("invalid builder bind must fail");
-        assert_eq!(bound_error.to_string(), built_error.to_string());
         assert!(matches!(
-            *bound_error,
+            *built_error,
             Error::Config(ref message)
                 if message.as_ref() == "invalid bind address: not a socket address"
         ));
@@ -2490,56 +2410,36 @@ mod tests {
                 .await
                 .unwrap();
         let occupied_addr = occupied.local_addr().unwrap();
-        let bound_error = NotificationReceiver::bind_with_engine_id_generator(
-            occupied_addr.to_string(),
-            unavailable_engine_id,
-        )
-        .await
-        .err()
-        .expect("occupied convenience bind must fail");
         let built_error = NotificationReceiver::builder()
-            .bind(occupied_addr.to_string())
+            .listener(crate::ListenerSource::udp(occupied_addr.to_string()))
             .prepare_with_engine_id_generator(unavailable_engine_id)
             .await
             .err()
             .expect("occupied builder bind must fail");
-        for error in [bound_error, built_error] {
-            assert!(
-                matches!(
-                    *error,
-                    Error::Network { target, ref source }
-                        if target == occupied_addr
-                            && source.kind() == std::io::ErrorKind::AddrInUse
-                ),
-                "unexpected occupied-address error: {error:?}"
-            );
-        }
+        assert!(
+            matches!(
+                *built_error,
+                Error::Network { target, ref source }
+                    if target == occupied_addr
+                        && source.kind() == std::io::ErrorKind::AddrInUse
+            ),
+            "unexpected occupied-address error: {built_error:?}"
+        );
     }
 
     #[tokio::test]
-    async fn engine_id_entropy_failure_releases_socket_for_both_paths() {
+    async fn engine_id_entropy_failure_releases_listener() {
         let reservation = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = reservation.local_addr().unwrap();
         drop(reservation);
 
         let built_error = NotificationReceiver::builder()
-            .bind(addr.to_string())
+            .listener(crate::ListenerSource::udp(addr.to_string()))
             .prepare_with_engine_id_generator(unavailable_engine_id)
             .await
             .err()
             .expect("builder entropy failure must fail");
         assert_eq!(built_error.kind(), crate::ErrorKind::RandomSource);
-        let rebound = UdpSocket::bind(addr).await.unwrap();
-        drop(rebound);
-
-        let bound_error = NotificationReceiver::bind_with_engine_id_generator(
-            addr.to_string(),
-            unavailable_engine_id,
-        )
-        .await
-        .err()
-        .expect("convenience entropy failure must fail");
-        assert_eq!(bound_error.kind(), crate::ErrorKind::RandomSource);
         let _rebound = UdpSocket::bind(addr).await.unwrap();
     }
 
@@ -2548,7 +2448,7 @@ mod tests {
         let configured_engine_id = b"receiver-engine";
         let receiver = NotificationReceiver::builder()
             .discover_trap_engines(true)
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .engine_id(configured_engine_id.to_vec())
             .prepare_with_engine_id_generator(|| panic!("engine ID generator must not be called"))
             .await
@@ -2560,9 +2460,9 @@ mod tests {
     #[tokio::test]
     async fn test_v3_receiver_requires_authoritative_engine_before_bind() {
         let result = NotificationReceiver::builder()
-            .bind("not a socket address")
+            .listener(crate::ListenerSource::udp("not a socket address"))
             .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new("user")))
-            .admit_all_notifications()
+            .role(NotificationRoleConfig::new().admit_all_notifications())
             .spawn()
             .await;
 
@@ -2577,7 +2477,7 @@ mod tests {
     #[tokio::test]
     async fn v3_receiver_requires_explicit_admission_policy_before_bind() {
         let result = NotificationReceiver::builder()
-            .bind("not a socket address")
+            .listener(crate::ListenerSource::udp("not a socket address"))
             .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new("user")))
             .spawn()
             .await;
@@ -2591,9 +2491,9 @@ mod tests {
     #[tokio::test]
     async fn test_invalid_usm_user_is_rejected_before_bind() {
         let result = NotificationReceiver::builder()
-            .bind("not a socket address")
+            .listener(crate::ListenerSource::udp("not a socket address"))
             .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new("")))
-            .admit_all_notifications()
+            .role(NotificationRoleConfig::new().admit_all_notifications())
             .spawn()
             .await;
 
@@ -2610,7 +2510,7 @@ mod tests {
             b"test-receiver-engine".to_vec(),
         );
         let result = NotificationReceiver::builder()
-            .bind("not a socket address")
+            .listener(crate::ListenerSource::udp("not a socket address"))
             .authoritative_engine(engine)
             .spawn()
             .await;
@@ -2649,7 +2549,7 @@ mod tests {
         })
         .unwrap();
         let receiver = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .authoritative_engine(engine)
             .spawn()
             .await
@@ -2695,7 +2595,7 @@ mod tests {
         })
         .unwrap();
         let mut receiver = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .authoritative_engine(engine.clone())
             .usm_user(crate::UsmUserEntry::localized(
                 "informuser",
@@ -2705,7 +2605,7 @@ mod tests {
                     .provision_localized_keys(engine.engine_id().to_vec())
                     .unwrap(),
             ))
-            .admit_all_notifications()
+            .role(NotificationRoleConfig::new().admit_all_notifications())
             .spawn()
             .await
             .unwrap();
@@ -2762,7 +2662,7 @@ mod tests {
         .unwrap();
         let receiver = NotificationReceiver::builder()
             .discover_trap_engines(true)
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .authoritative_engine(engine.clone())
             .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new("informuser")))
             .usm_user(crate::UsmUserEntry::new(
@@ -2770,8 +2670,11 @@ mod tests {
                     .auth(AuthProtocol::Sha1, b"authpass12345678")
                     .unwrap(),
             ))
-            .admit_all_notifications()
-            .acknowledgement_mode(InformAcknowledgementMode::ApplicationControlled)
+            .role(
+                NotificationRoleConfig::new()
+                    .admit_all_notifications()
+                    .acknowledgement_mode(InformAcknowledgementMode::ApplicationControlled),
+            )
             .spawn()
             .await
             .unwrap();
@@ -2828,7 +2731,7 @@ mod tests {
         })
         .unwrap();
         let receiver = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .authoritative_engine(engine)
             .spawn()
             .await
@@ -3254,7 +3157,7 @@ mod tests {
     async fn remote_trap_receiver() -> RunningNotificationReceiver {
         NotificationReceiver::builder()
             .discover_trap_engines(true)
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .engine_id(b"my-receiver-engine".to_vec())
             .engine_boots(1)
             .usm_user(crate::UsmUserEntry::new(
@@ -3262,7 +3165,7 @@ mod tests {
                     .auth(AuthProtocol::Sha1, b"authpass12345678")
                     .unwrap(),
             ))
-            .admit_all_notifications()
+            .role(NotificationRoleConfig::new().admit_all_notifications())
             .spawn()
             .await
             .unwrap()
@@ -3334,7 +3237,7 @@ mod tests {
     async fn receiver_policy_drops_lower_level_trap() {
         let receiver = NotificationReceiver::builder()
             .discover_trap_engines(true)
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .engine_id(b"my-receiver-engine".to_vec())
             .engine_boots(1)
             .usm_user(crate::UsmUserEntry::new(
@@ -3342,15 +3245,17 @@ mod tests {
                     .auth(AuthProtocol::Sha1, b"authpass12345678")
                     .unwrap(),
             ))
-            .admission_policy(|notification: &NotificationAdmissionInfo<'_>| {
-                if notification.username == Some(b"trapuser")
-                    && notification.security_level >= Some(SecurityLevel::AuthNoPriv)
-                {
-                    NotificationAdmissionDecision::Admit
-                } else {
-                    NotificationAdmissionDecision::Reject
-                }
-            })
+            .role(NotificationRoleConfig::new().admission_policy(
+                |notification: &NotificationAdmissionInfo<'_>| {
+                    if notification.username == Some(b"trapuser")
+                        && notification.security_level >= Some(SecurityLevel::AuthNoPriv)
+                    {
+                        NotificationAdmissionDecision::Admit
+                    } else {
+                        NotificationAdmissionDecision::Reject
+                    }
+                },
+            ))
             .spawn()
             .await
             .unwrap();
@@ -3376,11 +3281,11 @@ mod tests {
         )
         .unwrap();
         let receiver = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .engine_id(id.as_bytes().to_vec())
             .engine_boots(1)
             .security_context(context.clone())
-            .admit_all_notifications()
+            .role(NotificationRoleConfig::new().admit_all_notifications())
             .spawn()
             .await
             .unwrap();
@@ -3420,7 +3325,7 @@ mod tests {
             let calls = Arc::new(AtomicU32::new(0));
             let calls_for_policy = Arc::clone(&calls);
             let receiver = NotificationReceiver::builder()
-                .bind("127.0.0.1:0")
+                .listener(crate::ListenerSource::udp("127.0.0.1:0"))
                 .engine_id(engine_id.clone())
                 .engine_boots(1)
                 .usm_user(crate::UsmUserEntry::localized(
@@ -3431,19 +3336,22 @@ mod tests {
                         .provision_localized_keys(engine_id.clone())
                         .unwrap(),
                 ))
-                .admission_policy(move |notification: &NotificationAdmissionInfo<'_>| {
-                    assert_eq!(
-                        notification.security_level,
-                        Some(SecurityLevel::NoAuthNoPriv)
-                    );
-                    calls_for_policy.fetch_add(1, Ordering::Relaxed);
-                    if notification.security_level >= Some(SecurityLevel::AuthNoPriv) {
-                        NotificationAdmissionDecision::Admit
-                    } else {
-                        NotificationAdmissionDecision::Reject
-                    }
-                })
-                .max_message_size(limit)
+                .role(
+                    NotificationRoleConfig::new()
+                        .admission_policy(move |notification: &NotificationAdmissionInfo<'_>| {
+                            assert_eq!(
+                                notification.security_level,
+                                Some(SecurityLevel::NoAuthNoPriv)
+                            );
+                            calls_for_policy.fetch_add(1, Ordering::Relaxed);
+                            if notification.security_level >= Some(SecurityLevel::AuthNoPriv) {
+                                NotificationAdmissionDecision::Admit
+                            } else {
+                                NotificationAdmissionDecision::Reject
+                            }
+                        })
+                        .max_response_size(limit),
+                )
                 .spawn()
                 .await
                 .unwrap();
@@ -3662,7 +3570,7 @@ mod tests {
     #[tokio::test]
     async fn test_v3_inform_outside_time_window_rejected() {
         let receiver = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .engine_id(b"test-engine".to_vec())
             .engine_boots(1)
             .usm_user(crate::UsmUserEntry::localized(
@@ -3673,7 +3581,7 @@ mod tests {
                     .provision_localized_keys("test-engine")
                     .unwrap(),
             ))
-            .admit_all_notifications()
+            .role(NotificationRoleConfig::new().admit_all_notifications())
             .spawn()
             .await
             .unwrap();
@@ -3702,7 +3610,7 @@ mod tests {
     #[tokio::test]
     async fn test_v3_inform_wrong_boots_rejected() {
         let receiver = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .engine_id(b"test-engine".to_vec())
             .engine_boots(1)
             .usm_user(crate::UsmUserEntry::localized(
@@ -3713,7 +3621,7 @@ mod tests {
                     .provision_localized_keys("test-engine")
                     .unwrap(),
             ))
-            .admit_all_notifications()
+            .role(NotificationRoleConfig::new().admit_all_notifications())
             .spawn()
             .await
             .unwrap();
@@ -3742,7 +3650,7 @@ mod tests {
     #[tokio::test]
     async fn test_v3_inform_within_time_window_accepted() {
         let receiver = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .engine_id(b"test-engine".to_vec())
             .engine_boots(1)
             .usm_user(crate::UsmUserEntry::localized(
@@ -3753,7 +3661,7 @@ mod tests {
                     .provision_localized_keys("test-engine")
                     .unwrap(),
             ))
-            .admit_all_notifications()
+            .role(NotificationRoleConfig::new().admit_all_notifications())
             .spawn()
             .await
             .unwrap();
@@ -3858,7 +3766,7 @@ mod tests {
         use crate::value::Value;
 
         let receiver = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .engine_id(b"test-discovery-engine".to_vec())
             .spawn()
             .await
@@ -4008,7 +3916,7 @@ mod tests {
     #[tokio::test]
     async fn test_v3_discovery_non_reportable_ignored() {
         let receiver = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .engine_id(b"test-discovery-engine".to_vec())
             .spawn()
             .await
@@ -4036,7 +3944,7 @@ mod tests {
     #[tokio::test]
     async fn test_v3_inform_under_remote_engine_id_rejected() {
         let receiver = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .engine_id(b"my-receiver-engine".to_vec())
             .engine_boots(1)
             .usm_user(crate::UsmUserEntry::localized(
@@ -4047,7 +3955,7 @@ mod tests {
                     .provision_localized_keys("my-receiver-engine")
                     .unwrap(),
             ))
-            .admit_all_notifications()
+            .role(NotificationRoleConfig::new().admit_all_notifications())
             .spawn()
             .await
             .unwrap();
@@ -4078,7 +3986,7 @@ mod tests {
     #[tokio::test]
     async fn test_v3_inform_under_local_engine_id_accepted() {
         let receiver = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .engine_id(b"my-receiver-engine".to_vec())
             .engine_boots(1)
             .usm_user(crate::UsmUserEntry::localized(
@@ -4089,7 +3997,7 @@ mod tests {
                     .provision_localized_keys("my-receiver-engine")
                     .unwrap(),
             ))
-            .admit_all_notifications()
+            .role(NotificationRoleConfig::new().admit_all_notifications())
             .spawn()
             .await
             .unwrap();
@@ -4125,7 +4033,7 @@ mod tests {
     #[tokio::test]
     async fn test_v3_inform_ack_advertises_local_max_size() {
         let receiver = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .engine_id(b"my-receiver-engine".to_vec())
             .engine_boots(1)
             .usm_user(crate::UsmUserEntry::localized(
@@ -4136,7 +4044,7 @@ mod tests {
                     .provision_localized_keys("my-receiver-engine")
                     .unwrap(),
             ))
-            .admit_all_notifications()
+            .role(NotificationRoleConfig::new().admit_all_notifications())
             .spawn()
             .await
             .unwrap();
@@ -4199,7 +4107,7 @@ mod tests {
         let response_des_state =
             crate::v3::DesSaltState::install(|_| Ok::<(), std::convert::Infallible>(())).unwrap();
         let receiver = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .authoritative_engine(engine.clone())
             .des_salt_state(response_des_state.clone())
             .usm_user(crate::UsmUserEntry::localized(
@@ -4215,7 +4123,7 @@ mod tests {
                     .provision_localized_keys(engine.engine_id().to_vec())
                     .unwrap(),
             ))
-            .admit_all_notifications()
+            .role(NotificationRoleConfig::new().admit_all_notifications())
             .spawn()
             .await
             .unwrap();
@@ -4350,29 +4258,43 @@ mod tests {
                 let policy_engine_id = engine_id.clone();
                 let policy_username = username.clone();
                 let receiver = NotificationReceiver::builder()
-                    .bind("127.0.0.1:0")
+                    .listener(crate::ListenerSource::udp("127.0.0.1:0"))
                     .authoritative_engine(AuthoritativeEngine::for_test(engine_id.clone(), 1))
                     .usm_user(registered_inform_user(config, &engine_id))
-                    .admission_policy(move |notification: &NotificationAdmissionInfo<'_>| {
-                        assert_eq!(notification.version, Version::V3);
-                        assert!(notification.community.is_none());
-                        assert_eq!(notification.username, Some(policy_username.as_ref()));
-                        assert_eq!(notification.security_level, Some(level));
-                        assert_eq!(notification.pdu_class, NotificationPduClass::Inform);
-                        assert_eq!(
-                            notification.context_engine_id,
-                            Some(policy_engine_id.as_ref())
-                        );
-                        assert_eq!(notification.context_name, Some(b"".as_slice()));
-                        assert_eq!(
-                            notification.authoritative_engine_id,
-                            Some(policy_engine_id.as_ref())
-                        );
-                        assert_eq!(notification.trap_oid().unwrap(), oids::cold_start());
-                        policy_calls_for_receiver.fetch_add(1, Ordering::Relaxed);
-                        NotificationAdmissionDecision::Admit
-                    })
-                    .max_message_size(limit)
+                    .role(
+                        NotificationRoleConfig::new()
+                            .admission_policy(
+                                move |notification: &NotificationAdmissionInfo<'_>| {
+                                    assert_eq!(notification.version, Version::V3);
+                                    assert!(notification.community.is_none());
+                                    assert_eq!(
+                                        notification.username,
+                                        Some(policy_username.as_ref())
+                                    );
+                                    assert_eq!(notification.security_level, Some(level));
+                                    assert_eq!(
+                                        notification.pdu_class,
+                                        NotificationPduClass::Inform
+                                    );
+                                    assert_eq!(
+                                        notification.context_engine_id,
+                                        Some(policy_engine_id.as_ref())
+                                    );
+                                    assert_eq!(notification.context_name, Some(b"".as_slice()));
+                                    assert_eq!(
+                                        notification.authoritative_engine_id,
+                                        Some(policy_engine_id.as_ref())
+                                    );
+                                    assert_eq!(
+                                        notification.trap_oid().unwrap(),
+                                        oids::cold_start()
+                                    );
+                                    policy_calls_for_receiver.fetch_add(1, Ordering::Relaxed);
+                                    NotificationAdmissionDecision::Admit
+                                },
+                            )
+                            .max_response_size(limit),
+                    )
                     .spawn()
                     .await
                     .unwrap();
@@ -4448,7 +4370,7 @@ mod tests {
         use crate::v3::UsmSecurityParams;
 
         let receiver = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .engine_id(b"my-receiver-engine".to_vec())
             .engine_boots(7)
             .usm_user(crate::UsmUserEntry::localized(
@@ -4459,7 +4381,7 @@ mod tests {
                     .provision_localized_keys("my-receiver-engine")
                     .unwrap(),
             ))
-            .admit_all_notifications()
+            .role(NotificationRoleConfig::new().admit_all_notifications())
             .spawn()
             .await
             .unwrap();
@@ -4540,7 +4462,7 @@ mod tests {
     #[tokio::test]
     async fn test_builder_generates_engine_id() {
         let receiver = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .spawn()
             .await
             .unwrap();
@@ -4551,7 +4473,7 @@ mod tests {
     #[tokio::test]
     async fn test_builder_custom_engine_id() {
         let receiver = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .engine_id(b"custom-engine".to_vec())
             .spawn()
             .await
@@ -4580,7 +4502,7 @@ mod tests {
         let policy_calls_for_receiver = Arc::clone(&policy_calls);
         let receiver = NotificationReceiver::builder()
             .discover_trap_engines(true)
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .engine_id(b"my-receiver-engine".to_vec())
             .engine_boots(1)
             .usm_user(crate::UsmUserEntry::new(
@@ -4588,10 +4510,12 @@ mod tests {
                     .auth(AuthProtocol::Sha1, b"authpass12345678")
                     .unwrap(),
             ))
-            .admission_policy(move |_: &NotificationAdmissionInfo<'_>| {
-                policy_calls_for_receiver.fetch_add(1, Ordering::Relaxed);
-                NotificationAdmissionDecision::Admit
-            })
+            .role(NotificationRoleConfig::new().admission_policy(
+                move |_: &NotificationAdmissionInfo<'_>| {
+                    policy_calls_for_receiver.fetch_add(1, Ordering::Relaxed);
+                    NotificationAdmissionDecision::Admit
+                },
+            ))
             .spawn()
             .await
             .unwrap();
@@ -4639,10 +4563,10 @@ mod tests {
     #[tokio::test]
     async fn test_v3_trap_user_without_auth_key_increments_counter() {
         let receiver = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .engine_id(b"my-receiver-engine".to_vec())
             .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new("plainuser")))
-            .admit_all_notifications()
+            .role(NotificationRoleConfig::new().admit_all_notifications())
             .spawn()
             .await
             .unwrap();
@@ -4668,7 +4592,7 @@ mod tests {
     #[tokio::test]
     async fn test_v3_inform_time_window_failure_increments_counter() {
         let receiver = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .engine_id(b"test-engine".to_vec())
             .engine_boots(1)
             .usm_user(crate::UsmUserEntry::localized(
@@ -4679,7 +4603,7 @@ mod tests {
                     .provision_localized_keys("test-engine")
                     .unwrap(),
             ))
-            .admit_all_notifications()
+            .role(NotificationRoleConfig::new().admit_all_notifications())
             .spawn()
             .await
             .unwrap();
@@ -4835,7 +4759,7 @@ mod tests {
         let policy_calls = Arc::new(AtomicU32::new(0));
         let policy_calls_for_receiver = Arc::clone(&policy_calls);
         let receiver = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .engine_id(b"my-receiver-engine".to_vec())
             .usm_user(crate::UsmUserEntry::localized(
                 "privuser",
@@ -4850,10 +4774,12 @@ mod tests {
                     .provision_localized_keys("remote-sender-engine")
                     .unwrap(),
             ))
-            .admission_policy(move |_: &NotificationAdmissionInfo<'_>| {
-                policy_calls_for_receiver.fetch_add(1, Ordering::Relaxed);
-                NotificationAdmissionDecision::Admit
-            })
+            .role(NotificationRoleConfig::new().admission_policy(
+                move |_: &NotificationAdmissionInfo<'_>| {
+                    policy_calls_for_receiver.fetch_add(1, Ordering::Relaxed);
+                    NotificationAdmissionDecision::Admit
+                },
+            ))
             .spawn()
             .await
             .unwrap();
@@ -4900,7 +4826,7 @@ mod tests {
         use crate::v3::{LocalizedKey, UsmSecurityParams};
 
         let receiver = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .engine_id(b"test-engine".to_vec())
             .engine_boots(1)
             .usm_user(crate::UsmUserEntry::localized(
@@ -4911,7 +4837,7 @@ mod tests {
                     .provision_localized_keys("test-engine")
                     .unwrap(),
             ))
-            .admit_all_notifications()
+            .role(NotificationRoleConfig::new().admit_all_notifications())
             .spawn()
             .await
             .unwrap();
@@ -4986,7 +4912,7 @@ mod tests {
         use crate::v3::{LocalizedKey, UsmSecurityParams};
 
         let receiver = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .engine_id(b"test-engine".to_vec())
             .engine_boots(MAX_ENGINE_TIME)
             .usm_user(crate::UsmUserEntry::localized(
@@ -4997,7 +4923,7 @@ mod tests {
                     .provision_localized_keys("test-engine")
                     .unwrap(),
             ))
-            .admit_all_notifications()
+            .role(NotificationRoleConfig::new().admit_all_notifications())
             .spawn()
             .await
             .unwrap();
@@ -5057,7 +4983,7 @@ mod tests {
         use crate::v3::UsmSecurityParams;
 
         let receiver = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .engine_id(b"test-engine".to_vec())
             .engine_boots(1)
             .usm_user(crate::UsmUserEntry::localized(
@@ -5068,7 +4994,7 @@ mod tests {
                     .provision_localized_keys("test-engine")
                     .unwrap(),
             ))
-            .admit_all_notifications()
+            .role(NotificationRoleConfig::new().admit_all_notifications())
             .spawn()
             .await
             .unwrap();
@@ -5293,8 +5219,8 @@ mod tests {
     #[tokio::test]
     async fn test_v2c_trap_matching_community_accepted() {
         let receiver = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
-            .community(b"public")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
+            .role(NotificationRoleConfig::new().community(b"public"))
             .spawn()
             .await
             .unwrap();
@@ -5318,11 +5244,13 @@ mod tests {
         let observed = Arc::new(Mutex::new(Vec::new()));
         let policy_observed = observed.clone();
         let mut receiver = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
-            .admission_policy(move |envelope: &NotificationAdmissionInfo<'_>| {
-                policy_observed.lock().unwrap().push(envelope.receive_info);
-                NotificationAdmissionDecision::Admit
-            })
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
+            .role(NotificationRoleConfig::new().admission_policy(
+                move |envelope: &NotificationAdmissionInfo<'_>| {
+                    policy_observed.lock().unwrap().push(envelope.receive_info);
+                    NotificationAdmissionDecision::Admit
+                },
+            ))
             .spawn()
             .await
             .unwrap();
@@ -5385,8 +5313,8 @@ mod tests {
     #[tokio::test]
     async fn strict_receiver_rejects_suffixes_for_v1_and_v2c() {
         let receiver = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
-            .decode_config(crate::DecodeConfig::STRICT)
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
+            .role(NotificationRoleConfig::new().decode_config(crate::DecodeConfig::STRICT))
             .spawn()
             .await
             .unwrap();
@@ -5418,8 +5346,8 @@ mod tests {
         for version in [crate::Version::V1, crate::Version::V2c] {
             for config in [DecodeConfig::DEFAULT, DecodeConfig::STRICT, targeted] {
                 let mut receiver = NotificationReceiver::builder()
-                    .bind("127.0.0.1:0")
-                    .decode_config(config)
+                    .listener(crate::ListenerSource::udp("127.0.0.1:0"))
+                    .role(NotificationRoleConfig::new().decode_config(config))
                     .spawn()
                     .await
                     .unwrap();
@@ -5490,10 +5418,10 @@ mod tests {
             );
             let config = inform_user(level, &username);
             let mut receiver = NotificationReceiver::builder()
-                .bind("127.0.0.1:0")
+                .listener(crate::ListenerSource::udp("127.0.0.1:0"))
                 .authoritative_engine(AuthoritativeEngine::for_test(engine_id.clone(), 1))
                 .usm_user(registered_inform_user(config, &engine_id))
-                .admit_all_notifications()
+                .role(NotificationRoleConfig::new().admit_all_notifications())
                 .spawn()
                 .await
                 .unwrap();
@@ -5542,11 +5470,14 @@ mod tests {
             );
             let config = inform_user(level, &username);
             let receiver = NotificationReceiver::builder()
-                .bind("127.0.0.1:0")
+                .listener(crate::ListenerSource::udp("127.0.0.1:0"))
                 .authoritative_engine(AuthoritativeEngine::for_test(engine_id.clone(), 1))
                 .usm_user(registered_inform_user(config, &engine_id))
-                .admit_all_notifications()
-                .decode_config(crate::DecodeConfig::STRICT)
+                .role(
+                    NotificationRoleConfig::new()
+                        .admit_all_notifications()
+                        .decode_config(crate::DecodeConfig::STRICT),
+                )
                 .spawn()
                 .await
                 .unwrap();
@@ -5562,8 +5493,8 @@ mod tests {
     #[tokio::test]
     async fn test_v2c_trap_wrong_community_dropped() {
         let receiver = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
-            .community(b"public")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
+            .role(NotificationRoleConfig::new().community(b"public"))
             .spawn()
             .await
             .unwrap();
@@ -5597,8 +5528,8 @@ mod tests {
     #[tokio::test]
     async fn test_v1_trap_wrong_community_dropped() {
         let receiver = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
-            .community(b"public")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
+            .role(NotificationRoleConfig::new().community(b"public"))
             .spawn()
             .await
             .unwrap();
@@ -5627,23 +5558,25 @@ mod tests {
     async fn admission_info_normalizes_v1_identity_and_oid() {
         let source: SocketAddr = "127.0.0.1:9999".parse().unwrap();
         let receiver = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
-            .admission_policy(move |notification: &NotificationAdmissionInfo<'_>| {
-                assert_eq!(notification.receive_info.peer_addr(), source);
-                assert_eq!(notification.version, Version::V1);
-                assert_eq!(
-                    notification.community.map(Community::as_bytes),
-                    Some(b"public".as_slice())
-                );
-                assert_eq!(notification.username, None);
-                assert_eq!(notification.security_level, None);
-                assert_eq!(notification.pdu_class, NotificationPduClass::Trap);
-                assert_eq!(notification.context_engine_id, None);
-                assert_eq!(notification.context_name, None);
-                assert_eq!(notification.authoritative_engine_id, None);
-                assert_eq!(notification.trap_oid().unwrap(), oids::cold_start());
-                NotificationAdmissionDecision::Admit
-            })
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
+            .role(NotificationRoleConfig::new().admission_policy(
+                move |notification: &NotificationAdmissionInfo<'_>| {
+                    assert_eq!(notification.receive_info.peer_addr(), source);
+                    assert_eq!(notification.version, Version::V1);
+                    assert_eq!(
+                        notification.community.map(Community::as_bytes),
+                        Some(b"public".as_slice())
+                    );
+                    assert_eq!(notification.username, None);
+                    assert_eq!(notification.security_level, None);
+                    assert_eq!(notification.pdu_class, NotificationPduClass::Trap);
+                    assert_eq!(notification.context_engine_id, None);
+                    assert_eq!(notification.context_name, None);
+                    assert_eq!(notification.authoritative_engine_id, None);
+                    assert_eq!(notification.trap_oid().unwrap(), oids::cold_start());
+                    NotificationAdmissionDecision::Admit
+                },
+            ))
             .spawn()
             .await
             .unwrap();
@@ -5667,12 +5600,15 @@ mod tests {
         let policy_calls = Arc::new(AtomicU32::new(0));
         let policy_calls_for_receiver = Arc::clone(&policy_calls);
         let receiver = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
-            .community(b"public")
-            .admission_policy(move |_: &NotificationAdmissionInfo<'_>| {
-                policy_calls_for_receiver.fetch_add(1, Ordering::Relaxed);
-                NotificationAdmissionDecision::Admit
-            })
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
+            .role(
+                NotificationRoleConfig::new()
+                    .community(b"public")
+                    .admission_policy(move |_: &NotificationAdmissionInfo<'_>| {
+                        policy_calls_for_receiver.fetch_add(1, Ordering::Relaxed);
+                        NotificationAdmissionDecision::Admit
+                    }),
+            )
             .spawn()
             .await
             .unwrap();
@@ -5705,32 +5641,35 @@ mod tests {
             let calls = Arc::new(AtomicU32::new(0));
             let calls_for_policy = Arc::clone(&calls);
             let receiver = NotificationReceiver::builder()
-                .bind("127.0.0.1:0")
-                .community(b"public")
-                .admission_policy(move |notification: &NotificationAdmissionInfo<'_>| {
-                    assert_eq!(notification.receive_info.peer_addr(), source);
-                    assert_eq!(notification.version, Version::V2c);
-                    assert_eq!(
-                        notification.community.map(Community::as_bytes),
-                        Some(b"public".as_slice())
-                    );
-                    assert_eq!(notification.authoritative_engine_id, None);
-                    assert_eq!(notification.username, None);
-                    assert_eq!(notification.security_level, None);
-                    assert_eq!(notification.pdu_class, NotificationPduClass::Inform);
-                    assert_eq!(notification.context_engine_id, None);
-                    assert_eq!(notification.context_name, None);
-                    calls_for_policy.fetch_add(1, Ordering::Relaxed);
-                    if notification
-                        .trap_oid()
-                        .is_ok_and(|oid| oid == oids::cold_start())
-                    {
-                        NotificationAdmissionDecision::Reject
-                    } else {
-                        NotificationAdmissionDecision::Admit
-                    }
-                })
-                .max_message_size(limit)
+                .listener(crate::ListenerSource::udp("127.0.0.1:0"))
+                .role(
+                    NotificationRoleConfig::new()
+                        .community(b"public")
+                        .admission_policy(move |notification: &NotificationAdmissionInfo<'_>| {
+                            assert_eq!(notification.receive_info.peer_addr(), source);
+                            assert_eq!(notification.version, Version::V2c);
+                            assert_eq!(
+                                notification.community.map(Community::as_bytes),
+                                Some(b"public".as_slice())
+                            );
+                            assert_eq!(notification.authoritative_engine_id, None);
+                            assert_eq!(notification.username, None);
+                            assert_eq!(notification.security_level, None);
+                            assert_eq!(notification.pdu_class, NotificationPduClass::Inform);
+                            assert_eq!(notification.context_engine_id, None);
+                            assert_eq!(notification.context_name, None);
+                            calls_for_policy.fetch_add(1, Ordering::Relaxed);
+                            if notification
+                                .trap_oid()
+                                .is_ok_and(|oid| oid == oids::cold_start())
+                            {
+                                NotificationAdmissionDecision::Reject
+                            } else {
+                                NotificationAdmissionDecision::Admit
+                            }
+                        })
+                        .max_response_size(limit),
+                )
                 .spawn()
                 .await
                 .unwrap();
@@ -5756,13 +5695,16 @@ mod tests {
     #[tokio::test]
     async fn admission_policy_error_rejects_inform_without_ack() {
         let receiver = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
-            .max_message_size(1)
-            .try_admission_policy(|_: &NotificationAdmissionInfo<'_>| {
-                Err(NotificationAdmissionError::new(
-                    "policy backend unavailable",
-                ))
-            })
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
+            .role(
+                NotificationRoleConfig::new()
+                    .max_response_size(1)
+                    .try_admission_policy(|_: &NotificationAdmissionInfo<'_>| {
+                        Err(NotificationAdmissionError::new(
+                            "policy backend unavailable",
+                        ))
+                    }),
+            )
             .spawn()
             .await
             .unwrap();
@@ -5792,14 +5734,17 @@ mod tests {
         let calls_for_receiver = Arc::clone(&calls);
         let inform = build_v2c_inform(b"public");
         let mut receiver = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
-            .max_message_size(inform.len() - 1)
-            .admission_policy(move |_: &NotificationAdmissionInfo<'_>| {
-                if calls_for_receiver.fetch_add(1, Ordering::Relaxed) == 0 {
-                    panic!("policy failure");
-                }
-                NotificationAdmissionDecision::Admit
-            })
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
+            .role(
+                NotificationRoleConfig::new()
+                    .max_response_size(inform.len() - 1)
+                    .admission_policy(move |_: &NotificationAdmissionInfo<'_>| {
+                        if calls_for_receiver.fetch_add(1, Ordering::Relaxed) == 0 {
+                            panic!("policy failure");
+                        }
+                        NotificationAdmissionDecision::Admit
+                    }),
+            )
             .spawn()
             .await
             .unwrap();
@@ -5844,8 +5789,8 @@ mod tests {
     #[tokio::test]
     async fn test_v2c_inform_matching_community_acked() {
         let receiver = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
-            .community(b"public")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
+            .role(NotificationRoleConfig::new().community(b"public"))
             .spawn()
             .await
             .unwrap();
@@ -5939,8 +5884,8 @@ mod tests {
     #[tokio::test]
     async fn zero_response_timeout_emits_no_inform_acknowledgement() {
         let receiver = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
-            .response_send_timeout(Duration::ZERO)
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
+            .role(NotificationRoleConfig::new().response_send_timeout(Duration::ZERO))
             .spawn()
             .await
             .unwrap();
@@ -6009,15 +5954,18 @@ mod tests {
         let engine_id = Bytes::from_static(b"local-inform-engine");
         for failure in ["construction", "send", "timeout"] {
             let receiver = NotificationReceiver::builder()
-                .bind("127.0.0.1:0")
+                .listener(crate::ListenerSource::udp("127.0.0.1:0"))
                 .authoritative_engine(AuthoritativeEngine::for_test(engine_id.clone(), 1))
                 .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new("informuser")))
-                .admit_all_notifications()
-                .response_send_timeout(if failure == "timeout" {
-                    Duration::ZERO
-                } else {
-                    Duration::from_secs(1)
-                })
+                .role(
+                    NotificationRoleConfig::new()
+                        .admit_all_notifications()
+                        .response_send_timeout(if failure == "timeout" {
+                            Duration::ZERO
+                        } else {
+                            Duration::from_secs(1)
+                        }),
+                )
                 .spawn()
                 .await
                 .unwrap();
@@ -6080,11 +6028,14 @@ mod tests {
         let foreign_engine = Bytes::from_static(b"foreign-reply-engine");
         let user = Bytes::from_static(b"informuser");
         let receiver = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .authoritative_engine(AuthoritativeEngine::for_test(engine_id.clone(), 1))
             .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new(user.clone())))
-            .admit_all_notifications()
-            .max_message_size(256)
+            .role(
+                NotificationRoleConfig::new()
+                    .admit_all_notifications()
+                    .max_response_size(256),
+            )
             .spawn()
             .await
             .unwrap();
@@ -6158,7 +6109,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push_back(std::io::ErrorKind::BrokenPipe.into());
-            let message = role.test_message(wire.clone(), source, None);
+            let message = role.test_message(wire.clone(), source, Default::default());
             assert!(matches!(
                 role.process(message).await,
                 lifecycle::NotificationDisposition::Rejected
@@ -6219,8 +6170,8 @@ mod tests {
         assert_eq!(incoming.len(), ordinary.len() + 1);
 
         let receiver = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
-            .max_message_size(ordinary.len())
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
+            .role(NotificationRoleConfig::new().max_response_size(ordinary.len()))
             .spawn()
             .await
             .unwrap();
@@ -6256,8 +6207,8 @@ mod tests {
     #[tokio::test]
     async fn oversized_v2c_inform_uses_fitting_toobig_without_counting_drop() {
         let receiver = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
-            .max_message_size(80)
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
+            .role(NotificationRoleConfig::new().max_response_size(80))
             .spawn()
             .await
             .unwrap();
@@ -6292,8 +6243,8 @@ mod tests {
     #[tokio::test]
     async fn inform_counts_only_when_toobig_alternate_cannot_fit() {
         let receiver = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
-            .max_message_size(1)
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
+            .role(NotificationRoleConfig::new().max_response_size(1))
             .spawn()
             .await
             .unwrap();
@@ -6370,9 +6321,22 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     #[tokio::test]
     async fn receive_buffer_reuses_capacity_at_udp_boundaries() {
-        let mut receiver = NotificationReceiver::spawn("127.0.0.1:0").await.unwrap();
+        // Allow a full datagram plus socket metadata in the receive queue while
+        // retaining the default 1472-byte advertisement.
+        let mut receiver = NotificationReceiver::builder()
+            .listener(crate::ListenerSource::Udp(
+                crate::UdpListenerSource::bind("127.0.0.1:0").recv_buffer_size(128 * 1024),
+            ))
+            .spawn()
+            .await
+            .unwrap();
         let destination = receiver.local_addr();
         let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        #[cfg(target_os = "openbsd")]
+        socket2::SockRef::from(&client)
+            .set_send_buffer_size(crate::UDP_RECEIVE_BUFFER_SIZE)
+            .unwrap();
 
         let mut maximum_datagram = build_v2c_trap_with_request_id(b"public", 70).to_vec();
         let message_len = maximum_datagram.len();
@@ -6424,9 +6388,22 @@ mod tests {
     async fn receive_buffer_accepts_maximum_native_ipv6_udp_payload() {
         const IPV6_MAX_UDP_PAYLOAD: usize = 65_527;
 
-        let mut receiver = NotificationReceiver::spawn("[::1]:0").await.unwrap();
+        // Allow a full datagram plus socket metadata in the receive queue while
+        // retaining the default 1472-byte advertisement.
+        let mut receiver = NotificationReceiver::builder()
+            .listener(crate::ListenerSource::Udp(
+                crate::UdpListenerSource::bind("[::1]:0").recv_buffer_size(128 * 1024),
+            ))
+            .spawn()
+            .await
+            .unwrap();
         let destination = receiver.local_addr();
         let client = tokio::net::UdpSocket::bind("[::1]:0").await.unwrap();
+
+        #[cfg(target_os = "openbsd")]
+        socket2::SockRef::from(&client)
+            .set_send_buffer_size(crate::UDP_RECEIVE_BUFFER_SIZE)
+            .unwrap();
 
         let mut maximum_datagram = build_v2c_trap_with_request_id(b"public", 72).to_vec();
         let message_len = maximum_datagram.len();
@@ -6465,18 +6442,19 @@ mod tests {
     #[tokio::test]
     async fn receive_buffer_survives_skipped_datagrams_policy_errors_and_panics() {
         let mut receiver = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
-            .try_admission_policy(
-                |notification: &NotificationAdmissionInfo<'_>| match notification
-                    .community
-                    .map(Community::as_bytes)
-                {
-                    Some(b"reject") => Ok(NotificationAdmissionDecision::Reject),
-                    Some(b"error") => Err(NotificationAdmissionError::new("injected policy error")),
-                    Some(b"panic") => panic!("injected policy panic"),
-                    _ => Ok(NotificationAdmissionDecision::Admit),
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
+            .role(NotificationRoleConfig::new().try_admission_policy(
+                |notification: &NotificationAdmissionInfo<'_>| {
+                    match notification.community.map(Community::as_bytes) {
+                        Some(b"reject") => Ok(NotificationAdmissionDecision::Reject),
+                        Some(b"error") => {
+                            Err(NotificationAdmissionError::new("injected policy error"))
+                        }
+                        Some(b"panic") => panic!("injected policy panic"),
+                        _ => Ok(NotificationAdmissionDecision::Admit),
+                    }
                 },
-            )
+            ))
             .spawn()
             .await
             .unwrap();
@@ -6554,7 +6532,7 @@ mod tests {
     #[tokio::test]
     async fn wildcard_ipv6_report_uses_received_destination_as_source() {
         let mut receiver = NotificationReceiver::builder()
-            .bind("[::]:0")
+            .listener(crate::ListenerSource::udp("[::]:0"))
             .engine_id(b"test-report-source".to_vec())
             .spawn()
             .await
@@ -6592,7 +6570,7 @@ mod tests {
     #[tokio::test]
     async fn wildcard_ipv4_v3_inform_reply_uses_received_destination_as_source() {
         let mut receiver = NotificationReceiver::builder()
-            .bind("0.0.0.0:0")
+            .listener(crate::ListenerSource::udp("0.0.0.0:0"))
             .engine_id(b"wildcard-inform-engine".to_vec())
             .engine_boots(1)
             .usm_user(crate::UsmUserEntry::localized(
@@ -6603,7 +6581,7 @@ mod tests {
                     .provision_localized_keys("wildcard-inform-engine")
                     .unwrap(),
             ))
-            .admit_all_notifications()
+            .role(NotificationRoleConfig::new().admit_all_notifications())
             .spawn()
             .await
             .unwrap();

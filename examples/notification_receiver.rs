@@ -83,24 +83,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .provision_localized_keys(engine.engine_id().to_vec())?;
     let authenticated_receiver = NotificationReceiver::builder()
         .discover_trap_engines(true)
-        .bind("127.0.0.1:1163")
+        .listener(async_snmp::ListenerSource::udp("127.0.0.1:1163"))
         .authoritative_engine(engine)
         .usm_user(UsmUserEntry::new(trap_user))
         .usm_user(UsmUserEntry::localized("readonly", inform_keys))
         // This policy runs after USM processing and notification-prefix
         // validation, before Inform sizing. Keep it bounded and non-blocking.
         // Keyed users can also match at noAuthNoPriv, so require authentication.
-        .admission_policy(|notification: &NotificationAdmissionInfo<'_>| {
-            if notification.security_level >= Some(SecurityLevel::AuthNoPriv)
-                && notification
-                    .trap_oid()
-                    .is_ok_and(|oid| oid.starts_with(&oids::snmp_traps()))
-            {
-                NotificationAdmissionDecision::Admit
-            } else {
-                NotificationAdmissionDecision::Reject
-            }
-        })
+        .role(async_snmp::NotificationRoleConfig::new().admission_policy(
+            |notification: &NotificationAdmissionInfo<'_>| {
+                if notification.security_level >= Some(SecurityLevel::AuthNoPriv)
+                    && notification
+                        .trap_oid()
+                        .is_ok_and(|oid| oid.starts_with(&oids::snmp_traps()))
+                {
+                    NotificationAdmissionDecision::Admit
+                } else {
+                    NotificationAdmissionDecision::Reject
+                }
+            },
+        ))
         .spawn()
         .await?;
 
@@ -121,8 +123,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // acknowledge dropped Inform requests. Comparison is constant-time. The
     // filter does not affect SNMPv3, which USM controls.
     let filtered_receiver = NotificationReceiver::builder()
-        .bind("127.0.0.1:1164")
-        .communities(["public", "monitor"])
+        .listener(async_snmp::ListenerSource::udp("127.0.0.1:1164"))
+        .role(async_snmp::NotificationRoleConfig::new().communities(["public", "monitor"]))
         .spawn()
         .await?;
 

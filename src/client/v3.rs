@@ -11,7 +11,7 @@ use crate::message::{
     combine_staged_v3_anomalies, decode_scoped_pdu,
 };
 use crate::pdu::{Pdu, PduType};
-use crate::transport::{Candidate, CorrelationWindow, RequestRegistration, RequestTransport};
+use crate::transport::{Candidate, CorrelationWindow, RequestRegistration, shared_peer_key};
 use crate::v3::prepared::PreparedV3;
 use crate::v3::{
     DiscoveredEngine, EngineCache, EngineState, ReportStatus, TimelinessPublicationOutcome,
@@ -173,7 +173,7 @@ fn check_and_update_engine_timeliness(
 }
 
 // V3-specific Client implementation
-impl<T: RequestTransport> Client<T> {
+impl<T: crate::ManagerPeer> Client<T> {
     fn verify_provisioned_engine(&self, engine_id: &[u8]) -> Result<()> {
         if self
             .inner
@@ -231,7 +231,7 @@ impl<T: RequestTransport> Client<T> {
 
             // Share a flight only when its participants admit the same discovery Reports.
             let key = DiscoveryKey {
-                target: self.peer_addr(),
+                target: shared_peer_key(self.peer_addr()),
                 remote_engine_id_policy: self.inner.config.remote_engine_id_policy,
                 expected_engine_id: self
                     .inner
@@ -265,10 +265,9 @@ impl<T: RequestTransport> Client<T> {
                     tokio::select! {
                         biased;
                         () = tokio::time::sleep_until(deadline) => timeout_result(),
-                        result = async {
-                            let _rediscovery_guard = self.inner.discovery_lock.lock().await;
+                        _guard = self.inner.discovery_lock.lock() => {
                             self.discover_engine_state_locked(deadline, &flight.retries, &mut rejections).await
-                        } => result,
+                        }
                     }
                 };
                 let outcome = result.map_err(|error| Arc::from(rejections.attach(error)));
@@ -280,7 +279,12 @@ impl<T: RequestTransport> Client<T> {
                 return participant_result;
             }
 
-            if let Some(outcome) = flight.wait_until(deadline).await? {
+            let outcome = tokio::select! {
+                biased;
+                outcome = flight.wait_until(deadline) => outcome?,
+                error = self.inner.transport.closed() => return Err(error),
+            };
+            if let Some(outcome) = outcome {
                 return self.install_discovery_outcome(outcome);
             }
             if tokio::time::Instant::now() >= deadline {
@@ -479,10 +483,9 @@ impl<T: RequestTransport> Client<T> {
         let result = tokio::select! {
             biased;
             () = tokio::time::sleep_until(deadline) => Err(timeout_error()),
-            result = async {
-                let _guard = self.inner.discovery_lock.lock().await;
+            _guard = self.inner.discovery_lock.lock() => {
                 self.rediscover_engine_locked(deadline, &retries, &mut rejections).await
-            } => result,
+            }
         };
         result.map_err(|error| rejections.attach(error))
     }
@@ -534,7 +537,7 @@ impl<T: RequestTransport> Client<T> {
         rejections: &mut Rejections,
     ) -> Result<DiscoveryResponse> {
         tracing::debug!(target: "async_snmp::client", "performing engine discovery");
-        let start = std::time::Instant::now();
+        let start = tokio::time::Instant::now();
         let exchange_deadline = Some(deadline);
         let retention_deadline = self.inner.config.exchange_timeout.map(|_| deadline);
 
@@ -566,7 +569,8 @@ impl<T: RequestTransport> Client<T> {
                     .min(deadline),
                 None => attempt_deadline,
             };
-            let registration = RequestRegistration::v3(msg_id, registration_deadline)
+            let registration = RequestRegistration::v3(msg_id, attempt_deadline)
+                .with_response_deadline(registration_deadline)
                 .with_classification_usm(
                     match &self.inner.config.auth {
                         crate::Auth::Usm(config) => config.clone(),
@@ -612,11 +616,13 @@ impl<T: RequestTransport> Client<T> {
                         rejections.evaluate(context, result)
                     });
             tokio::pin!(discovery_exchange);
-            let exchange_result = tokio::select! {
-                biased;
-                result = &mut discovery_exchange => Some(result),
-                () = tokio::time::sleep_until(attempt_deadline) => None,
-            };
+            let exchange_result = super::attempts::observe_until(
+                self.inner.config.attempt_tracker.as_ref(),
+                attempt > 0,
+                attempt_deadline,
+                &mut discovery_exchange,
+            )
+            .await;
             let exchange_result = match exchange_result {
                 Some(result) => result,
                 None => {
@@ -649,7 +655,7 @@ impl<T: RequestTransport> Client<T> {
                         if !delay.is_zero() {
                             tracing::debug!(target: "async_snmp::client", { delay_ms = delay.as_millis() as u64 }, "backing off");
                         }
-                        if !super::retry::wait_for_retry(delay, exchange_deadline).await {
+                        if !self.wait_for_retry(delay, exchange_deadline).await? {
                             break 'discovery;
                         }
                     }
@@ -1345,7 +1351,8 @@ impl<T: RequestTransport> Client<T> {
             let starts_correction = correction_used && request_window.is_none();
             let window =
                 V3RequestWindow::select(&mut request_window, &request.authoritative_engine_id);
-            let registration = RequestRegistration::v3(msg_id, registration_deadline)
+            let registration = RequestRegistration::v3(msg_id, attempt_deadline)
+                .with_response_deadline(registration_deadline)
                 .with_classification_usm(
                     match &self.inner.config.auth {
                         crate::Auth::Usm(config) => config.clone(),
@@ -1372,6 +1379,7 @@ impl<T: RequestTransport> Client<T> {
             if starts_correction {
                 rejections.clear();
             }
+            let is_retry = retransmission_delay.is_some();
             if let Some(delay) = retransmission_delay.take() {
                 tracing::debug!(target: "async_snmp::client", { timeout_retries, delay_ms = delay.as_millis() as u64 }, "retransmitting V3 request after timeout");
             }
@@ -1396,11 +1404,13 @@ impl<T: RequestTransport> Client<T> {
                     },
                 );
                 tokio::pin!(request_exchange);
-                let exchange_result = tokio::select! {
-                    biased;
-                    result = &mut request_exchange => Some(result),
-                    () = tokio::time::sleep_until(attempt_deadline) => None,
-                };
+                let exchange_result = super::attempts::observe_until(
+                    self.inner.config.attempt_tracker.as_ref(),
+                    is_retry,
+                    attempt_deadline,
+                    &mut request_exchange,
+                )
+                .await;
                 match exchange_result {
                     Some(result) => result,
                     None => {
@@ -1638,7 +1648,11 @@ impl<T: RequestTransport> Client<T> {
                     // Request PDUs sent during a TimeWindow, so this is a deliberate
                     // interoperability deviation. A fresh msgID still distinguishes
                     // each transmission, and any current-window msgID remains valid.
-                    if !super::retry::wait_for_retry(delay, exchange_deadline).await {
+                    if !self
+                        .wait_for_retry(delay, exchange_deadline)
+                        .await
+                        .map_err(|error| error.with_prior_response_metadata(&exchange_metadata))?
+                    {
                         break;
                     }
                     retransmission_delay = Some(delay);
@@ -2162,7 +2176,7 @@ mod tests {
         let build = || {
             let client = crate::ClientBuilder::new(security.clone())
                 .local_engine(local.clone())
-                .build_with_transport(TestTransport::new())
+                .with_peer(TestTransport::new())
                 .unwrap();
             let remote = EngineState::new(Bytes::from_static(b"remote-aes"), 77, 123);
             let keys = security.derive_keys(remote.engine_id()).unwrap();
@@ -2219,7 +2233,7 @@ mod tests {
             .unwrap();
         let client = crate::ClientBuilder::new(security.clone())
             .local_engine(local.clone())
-            .build_with_transport(TestTransport::new())
+            .with_peer(TestTransport::new())
             .unwrap();
         let remote = EngineState::new(Bytes::from_static(b"remote-des"), 77, 123);
         let remote_keys = security.derive_keys(remote.engine_id()).unwrap();
@@ -2320,7 +2334,7 @@ mod tests {
             .unwrap();
         let error = crate::ClientBuilder::new(security)
             .local_engine(local.clone())
-            .build_with_transport(TestTransport::new())
+            .with_peer(TestTransport::new())
             .err()
             .expect("stale local DES epoch must fail client construction");
         assert!(matches!(
@@ -3010,7 +3024,26 @@ mod tests {
 
     #[tokio::test]
     async fn independently_constructed_clients_share_cache_discovery() {
-        let target = SocketAddr::from((Ipv4Addr::LOCALHOST, 161));
+        let target = std::net::SocketAddrV6::new("fe80::1".parse().unwrap(), 161, 17, 3);
+        let mut other_flow = target;
+        other_flow.set_flowinfo(42);
+        let mut other_link = target;
+        other_link.set_scope_id(4);
+        assert_shared_discovery(target.into(), other_flow.into(), other_link.into()).await;
+    }
+
+    #[tokio::test]
+    async fn mapped_and_native_ipv4_clients_share_discovery() {
+        let ip = Ipv4Addr::LOCALHOST;
+        let mapped = SocketAddr::from((ip.to_ipv6_mapped(), 161));
+        assert_shared_discovery(mapped, (ip, 161).into(), (ip, 162).into()).await;
+    }
+
+    async fn assert_shared_discovery(
+        target: SocketAddr,
+        equivalent: SocketAddr,
+        distinct: SocketAddr,
+    ) {
         let cache = Arc::new(EngineCache::new());
         let calls = Arc::new(AtomicUsize::new(0));
         let entered = Arc::new(tokio::sync::Notify::new());
@@ -3030,8 +3063,15 @@ mod tests {
         };
         let first = Client::with_engine_cache(transport.clone(), config.clone(), cache.clone())
             .expect("first client");
-        let second =
-            Client::with_engine_cache(transport, config, cache.clone()).expect("second client");
+        let second = Client::with_engine_cache(
+            GatedDiscoveryTransport {
+                peer: equivalent,
+                ..transport
+            },
+            config,
+            cache.clone(),
+        )
+        .expect("second client");
 
         let leader_entered = entered.notified();
         let leader = tokio::spawn(async move { first.ensure_engine_discovered().await });
@@ -3067,9 +3107,12 @@ mod tests {
         );
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert_eq!(
-            cache.get(&target).unwrap().engine_id().as_ref(),
+            cache.get(&equivalent).unwrap().engine_id().as_ref(),
             b"shared-engine"
         );
+        assert!(cache.get(&distinct).is_none());
+        assert!(cache.remove(&target).is_some());
+        assert!(cache.is_empty());
         assert_eq!(cache.discovery_coordinator.flight_count(), 0);
     }
 
@@ -4190,6 +4233,7 @@ mod response_validation_tests {
     use crate::client::ClientConfig;
     use crate::message::{MsgFlags, MsgGlobalData, ScopedPdu, SecurityLevel, V3MessageData};
     use crate::oid;
+    use crate::transport::RequestTransport;
     use crate::v3::auth::authenticate_message;
     use crate::v3::{AuthProtocol, EngineState, LocalizedKey};
     use bytes::Bytes;
@@ -4880,7 +4924,7 @@ mod response_validation_tests {
     }
 
     /// RFC 3412 Section 6.3: an outgoing request advertises the manager's own
-    /// receive capacity (the transport's `max_message_size`), not the remote
+    /// receive capacity (the transport's `receive_capacity`), not the remote
     /// engine's cached advertised limit.
     #[tokio::test]
     async fn v3_advertises_local_receive_capacity_not_remote() {

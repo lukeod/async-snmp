@@ -4,8 +4,8 @@ use std::convert::Infallible;
 use std::time::Duration;
 
 use async_snmp::{
-    Agent, Auth, AuthoritativeEngine, Client, Error, InformAckOutcome, NotificationReceiver, Retry,
-    UsmSecurityContext, UsmUser, UsmUserEntry, oid,
+    Agent, Auth, AuthoritativeEngine, Client, Error, InformAckOutcome, NotificationReceiver,
+    NotificationRoleConfig, Retry, UsmSecurityContext, UsmUser, UsmUserEntry, oid,
 };
 
 const WAIT: Duration = Duration::from_secs(3);
@@ -21,7 +21,7 @@ fn engine(id: &[u8]) -> AuthoritativeEngine {
 async fn explicit_empty_contexts_require_engine_and_application_policy() {
     let context = UsmSecurityContext::default();
     let error = Agent::builder()
-        .bind("not an address")
+        .listener(async_snmp::ListenerSource::udp("not an address"))
         .security_context(context.clone())
         .allow_all_access()
         .prepare()
@@ -32,7 +32,7 @@ async fn explicit_empty_contexts_require_engine_and_application_policy() {
         matches!(*error, Error::Config(ref message) if message.contains("authoritative engine"))
     );
     let error = Agent::builder()
-        .bind("not an address")
+        .listener(async_snmp::ListenerSource::udp("not an address"))
         .security_context(context.clone())
         .authoritative_engine(engine(b"context-engine"))
         .prepare()
@@ -42,8 +42,21 @@ async fn explicit_empty_contexts_require_engine_and_application_policy() {
     assert!(
         matches!(*error, Error::Config(ref message) if message.contains("vacm() or allow_all_access()"))
     );
+    let error = Agent::builder()
+        .listener(async_snmp::ListenerSource::udp("not an address"))
+        .security_context(context.clone())
+        .authoritative_engine(engine(b"context-engine"))
+        .allow_all_access()
+        .shared_port(async_snmp::SharedPort::ManagerAndNotifications(
+            NotificationRoleConfig::new(),
+        ))
+        .prepare()
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(*error, Error::Config(ref message) if message.contains("admission policy")));
     let error = NotificationReceiver::builder()
-        .bind("not an address")
+        .listener(async_snmp::ListenerSource::udp("not an address"))
         .security_context(context.clone())
         .authoritative_engine(engine(b"context-engine"))
         .prepare()
@@ -52,9 +65,9 @@ async fn explicit_empty_contexts_require_engine_and_application_policy() {
         .unwrap();
     assert!(matches!(*error, Error::Config(ref message) if message.contains("admission policy")));
     let error = NotificationReceiver::builder()
-        .bind("not an address")
+        .listener(async_snmp::ListenerSource::udp("not an address"))
         .security_context(context.clone())
-        .admit_all_notifications()
+        .role(NotificationRoleConfig::new().admit_all_notifications())
         .prepare()
         .await
         .err()
@@ -90,7 +103,7 @@ async fn duplicate_inline_entries_fail_before_binding_on_both_builders() {
     let exact = UsmUserEntry::for_engine("remote-engine", UsmUser::new("user")).unwrap();
     for entry in [default, exact] {
         let error = Agent::builder()
-            .bind("not an address")
+            .listener(async_snmp::ListenerSource::udp("not an address"))
             .authoritative_engine(engine(b"local-engine"))
             .allow_all_access()
             .usm_user(entry.clone())
@@ -104,11 +117,11 @@ async fn duplicate_inline_entries_fail_before_binding_on_both_builders() {
         );
 
         let error = NotificationReceiver::builder()
-            .bind("not an address")
+            .listener(async_snmp::ListenerSource::udp("not an address"))
             .authoritative_engine(engine(b"local-engine"))
-            .admit_all_notifications()
             .usm_user(entry.clone())
             .usm_user(entry)
+            .role(NotificationRoleConfig::new().admit_all_notifications())
             .prepare()
             .await
             .err()
@@ -132,10 +145,10 @@ async fn trap_engine_discovery_follows_shared_context_configuration() {
             NotificationReceiver::builder()
                 .security_context(context.clone())
                 .authoritative_engine(engine(b"discovery-engine"))
-                .admit_all_notifications()
+                .role(NotificationRoleConfig::new().admit_all_notifications())
         };
         for enabled in [None, Some(discovery)] {
-            let mut receiver = builder().bind("127.0.0.1:0");
+            let mut receiver = builder().listener(async_snmp::ListenerSource::udp("127.0.0.1:0"));
             if let Some(enabled) = enabled {
                 receiver = receiver.discover_trap_engines(enabled);
             }
@@ -144,7 +157,7 @@ async fn trap_engine_discovery_follows_shared_context_configuration() {
 
         let error = builder()
             .discover_trap_engines(!discovery)
-            .bind("not an address")
+            .listener(async_snmp::ListenerSource::udp("not an address"))
             .prepare()
             .await
             .err()
@@ -157,34 +170,16 @@ async fn trap_engine_discovery_follows_shared_context_configuration() {
 }
 
 #[tokio::test]
-async fn attached_receiver_requires_trap_engine_discovery_to_be_disabled() {
-    let builder = |enabled| {
-        Agent::builder()
-            .bind("127.0.0.1:0")
-            .community(b"public")
-            .allow_all_access()
-            .notifications(NotificationReceiver::builder().discover_trap_engines(enabled))
-    };
-    let error = builder(true)
-        .prepare()
-        .await
-        .err()
-        .expect("attached discovery must fail");
-    assert!(matches!(
-        *error, Error::Config(ref message) if message.contains("discover_trap_engines")
-    ));
-    drop(builder(false).prepare().await.unwrap());
-}
-
-#[tokio::test]
 async fn replacement_reaches_shared_command_and_notification_roles_without_crypto() {
     let context = UsmSecurityContext::default();
     let mut agent = Agent::builder()
-        .bind("127.0.0.1:0")
+        .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
         .authoritative_engine(engine(b"shared-context-engine"))
         .security_context(context.clone())
         .allow_all_access()
-        .notifications(NotificationReceiver::builder().admit_all_notifications())
+        .shared_port(async_snmp::SharedPort::ManagerAndNotifications(
+            NotificationRoleConfig::new().admit_all_notifications(),
+        ))
         .spawn()
         .await
         .unwrap();
@@ -310,11 +305,11 @@ async fn inline_receivers_select_same_username_for_traps_and_informs_by_engine()
     };
 
     let mut receiver = NotificationReceiver::builder()
-        .bind("127.0.0.1:0")
+        .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
         .authoritative_engine(engine(LOCAL.as_bytes()))
         .usm_user(inform_entry.clone())
         .usm_user(trap_entry.clone())
-        .admit_all_notifications()
+        .role(NotificationRoleConfig::new().admit_all_notifications())
         .spawn()
         .await
         .unwrap();
@@ -332,12 +327,14 @@ async fn inline_receivers_select_same_username_for_traps_and_informs_by_engine()
     receiver.shutdown().await.unwrap();
 
     let mut agent = Agent::builder()
-        .bind("127.0.0.1:0")
+        .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
         .authoritative_engine(engine(LOCAL.as_bytes()))
         .usm_user(trap_entry)
         .usm_user(inform_entry)
         .allow_all_access()
-        .notifications(NotificationReceiver::builder().admit_all_notifications())
+        .shared_port(async_snmp::SharedPort::ManagerAndNotifications(
+            NotificationRoleConfig::new().admit_all_notifications(),
+        ))
         .spawn()
         .await
         .unwrap();
@@ -379,7 +376,7 @@ async fn one_context_selects_overlapping_usernames_by_authoritative_engine() {
     ])
     .unwrap();
     let first = Agent::builder()
-        .bind("127.0.0.1:0")
+        .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
         .authoritative_engine(first)
         .security_context(context.clone())
         .allow_all_access()
@@ -387,7 +384,7 @@ async fn one_context_selects_overlapping_usernames_by_authoritative_engine() {
         .await
         .unwrap();
     let second = Agent::builder()
-        .bind("127.0.0.1:0")
+        .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
         .authoritative_engine(second)
         .security_context(context)
         .allow_all_access()
@@ -425,11 +422,13 @@ async fn one_context_selects_overlapping_usernames_by_authoritative_engine() {
 async fn replacement_can_add_aes_after_empty_context_preparation() {
     let context = UsmSecurityContext::default();
     let mut agent = Agent::builder()
-        .bind("127.0.0.1:0")
+        .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
         .authoritative_engine(engine(b"dynamic-privacy-engine"))
         .security_context(context.clone())
         .allow_all_access()
-        .notifications(NotificationReceiver::builder().admit_all_notifications())
+        .shared_port(async_snmp::SharedPort::ManagerAndNotifications(
+            NotificationRoleConfig::new().admit_all_notifications(),
+        ))
         .spawn()
         .await
         .unwrap();
@@ -507,23 +506,25 @@ async fn inline_des_entries_require_sender_state_only_on_their_local_engine() {
     };
     let agent = |entry| {
         Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
             .authoritative_engine(engine(LOCAL.as_bytes()))
             .usm_user(entry)
             .allow_all_access()
-            .notifications(NotificationReceiver::builder().admit_all_notifications())
+            .shared_port(async_snmp::SharedPort::ManagerAndNotifications(
+                NotificationRoleConfig::new().admit_all_notifications(),
+            ))
     };
     let receiver = |entry| {
         NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
+            .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
             .authoritative_engine(engine(LOCAL.as_bytes()))
             .usm_user(entry)
-            .admit_all_notifications()
+            .role(NotificationRoleConfig::new().admit_all_notifications())
     };
     assert!(agent(entry(REMOTE)).prepare().await.is_ok());
     assert!(receiver(entry(REMOTE)).prepare().await.is_ok());
     let error = agent(entry(LOCAL))
-        .bind("not an address")
+        .listener(async_snmp::ListenerSource::udp("not an address"))
         .prepare()
         .await
         .err()
@@ -532,7 +533,7 @@ async fn inline_des_entries_require_sender_state_only_on_their_local_engine() {
         matches!(*error, Error::Config(ref message) if message.contains("durable DES sender state"))
     );
     let error = receiver(entry(LOCAL))
-        .bind("not an address")
+        .listener(async_snmp::ListenerSource::udp("not an address"))
         .prepare()
         .await
         .err()
@@ -564,19 +565,19 @@ async fn remote_des_enrollment_requires_no_local_sender_and_failed_rotation_is_a
     let original = user(remote, b"authentication-password");
     let context = UsmSecurityContext::new([original]).unwrap();
     let mut receiver = NotificationReceiver::builder()
-        .bind("127.0.0.1:0")
+        .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
         .authoritative_engine(engine(local.as_bytes()))
         .security_context(context.clone())
-        .admit_all_notifications()
+        .role(NotificationRoleConfig::new().admit_all_notifications())
         .spawn()
         .await
         .unwrap();
     assert!(receiver.local_engine().des_salt_state().is_none());
     let mut second_receiver = NotificationReceiver::builder()
-        .bind("127.0.0.1:0")
+        .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
         .authoritative_engine(engine(other_local.as_bytes()))
         .security_context(context.clone())
-        .admit_all_notifications()
+        .role(NotificationRoleConfig::new().admit_all_notifications())
         .spawn()
         .await
         .unwrap();
@@ -634,10 +635,10 @@ async fn remote_des_enrollment_requires_no_local_sender_and_failed_rotation_is_a
 async fn runtime_des_credentials_require_durable_sender_state_before_acknowledgement() {
     let context = UsmSecurityContext::default();
     let mut receiver = NotificationReceiver::builder()
-        .bind("127.0.0.1:0")
+        .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
         .authoritative_engine(engine(b"dynamic-des-receiver"))
         .security_context(context.clone())
-        .admit_all_notifications()
+        .role(NotificationRoleConfig::new().admit_all_notifications())
         .spawn()
         .await
         .unwrap();

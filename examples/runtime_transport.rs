@@ -51,7 +51,7 @@ async fn main() -> async_snmp::Result<()> {
 
     let client: RuntimeClient = ClientBuilder::new(Auth::v2c("public"))
         .response_shape_policy(ResponseShapePolicy::Strict)
-        .build_with_transport(transport)?;
+        .with_peer(transport)?;
     let result = client.get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)).await;
     if let Some(service) = udp_service {
         service.shutdown().await?;

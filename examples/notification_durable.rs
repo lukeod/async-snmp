@@ -28,12 +28,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .nth(1)
             .unwrap_or_else(|| "notifications.log".into()),
     );
-    let mut running = NotificationReceiver::builder()
-        .bind("127.0.0.1:1162")
+    let role = async_snmp::NotificationRoleConfig::new()
         .community("public")
         .acknowledgement_mode(InformAcknowledgementMode::ApplicationControlled)
         .max_pending_informs(256)
-        .pending_inform_timeout(std::time::Duration::from_secs(30))
+        .pending_inform_timeout(std::time::Duration::from_secs(30));
+    let mut running = NotificationReceiver::builder()
+        .listener(async_snmp::ListenerSource::udp("127.0.0.1:1162"))
+        .role(role)
         .spawn()
         .await?;
     println!("Waiting for one v1/v2c notification on 127.0.0.1:1162");

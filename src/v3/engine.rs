@@ -37,6 +37,7 @@ use crate::error::{Error, Result};
 use crate::message_size::MessageSize;
 #[cfg(test)]
 use crate::message_size::UDP_RECEIVE_LIMITS;
+use crate::transport::shared_peer_key;
 
 /// Time window in seconds (RFC 3414 Section 2.2.3).
 pub const TIME_WINDOW: u32 = 150;
@@ -253,7 +254,7 @@ impl DiscoveredEngine {
     ///
     /// Pass the peer's advertised `msgMaxSize` from the decoded message header.
     /// For a manually encoded request, enforce the smaller of that value and
-    /// the local transport's [`send_capacity`](crate::RequestTransport::send_capacity).
+    /// the local transport's send capacity.
     pub fn new(engine_id: impl Into<Bytes>, msg_max_size: MessageSize) -> Result<Self> {
         Ok(Self::from_engine_id(
             RemoteEngineIdPolicy::Standard.admit(engine_id)?,
@@ -662,10 +663,13 @@ pub(crate) enum TimelinessPublicationOutcome {
 /// Thread-safe cache of discovered `SNMPv3` engine state.
 ///
 /// Target addresses map to discovered identities and remote message-size
-/// limits. Authenticated time is keyed separately by authoritative engine ID, so
-/// clients reaching the same engine through multiple targets converge on one
-/// high-water value. Whole-state inserts merge monotonically and cannot replace
-/// a newer trusted tuple with a stale clone.
+/// limits. IPv4 and its mapped IPv6 form share a target entry and discovery
+/// exchange. IPv6 flow information and redundant zones are ignored for target
+/// identity. Scoped peers retain their zones. Authenticated time is keyed
+/// separately by authoritative engine ID, so clients reaching the same engine
+/// through multiple targets converge on one high-water value. Whole-state
+/// inserts merge monotonically and cannot replace a newer trusted tuple with a
+/// stale clone.
 ///
 /// Independently constructed clients that share a cache coalesce ordinary
 /// discovery for the same resolved [`SocketAddr`], [`DecodeConfig`](crate::DecodeConfig),
@@ -884,6 +888,7 @@ impl EngineCache {
     }
 
     fn get_at(&self, target: &SocketAddr, now: Instant) -> Option<EngineState> {
+        let target = &shared_peer_key(*target);
         self.with_inner(|inner| {
             self.expire_target_if_needed(inner, target, now);
             compose_cached_state(inner, target)
@@ -972,6 +977,7 @@ impl EngineCache {
         now: Instant,
         replace_identity: bool,
     ) -> StoreOutcome {
+        let target = shared_peer_key(target);
         self.with_inner(|inner| {
             self.expire_target_if_needed(inner, &target, now);
 
@@ -1056,6 +1062,7 @@ impl EngineCache {
         response_time: u32,
         now: Instant,
     ) -> bool {
+        let target = &shared_peer_key(*target);
         self.with_inner(|inner| {
             let Some(engine_id) = inner
                 .targets
@@ -1121,6 +1128,7 @@ impl EngineCache {
         stage: TimelinessStage,
         now: Instant,
     ) -> TimelinessPublicationOutcome {
+        let target = &shared_peer_key(*target);
         if local_state.engine_id().as_ref() != engine_id {
             return TimelinessPublicationOutcome::IdentityConflict { clock: None };
         }
@@ -1225,6 +1233,7 @@ impl EngineCache {
     /// Remove cached identity for a target. Shared authenticated time remains while
     /// another target still maps to the same authoritative engine.
     pub fn remove(&self, target: &SocketAddr) -> Option<EngineState> {
+        let target = &shared_peer_key(*target);
         self.with_inner(|inner| {
             let state = compose_cached_state(inner, target)?;
             let cached = inner.targets.remove(target)?;

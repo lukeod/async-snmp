@@ -176,6 +176,29 @@ pub enum TransportKind {
     Tcp,
 }
 
+/// Ignore outgoing flow information and redundant IPv6 zones when comparing
+/// peer addresses. Keep zones for link-local, multicast and Winsock site-local peers.
+pub(crate) fn peer_address_identity(mut addr: SocketAddr) -> SocketAddr {
+    if let SocketAddr::V6(v6) = &mut addr {
+        v6.set_flowinfo(0);
+        let ip = v6.ip();
+        let winsock_site = cfg!(windows) && ip.segments()[0] & 0xffc0 == 0xfec0;
+        if !ip.is_unicast_link_local() && !ip.is_multicast() && !winsock_site {
+            v6.set_scope_id(0);
+        }
+    }
+    addr
+}
+
+/// Compare UDP peers and key shared state across native and mapped IPv4
+/// representations. Preserve the port and meaningful IPv6 zones.
+pub(crate) fn shared_peer_key(peer: SocketAddr) -> SocketAddr {
+    match peer.ip().to_canonical() {
+        IpAddr::V4(ip) => SocketAddr::from((ip, peer.port())),
+        IpAddr::V6(_) => peer_address_identity(peer),
+    }
+}
+
 /// Metadata captured when one complete SNMP input is received.
 ///
 /// Length includes the original encoded SNMP message (including USM ciphertext,
@@ -192,6 +215,7 @@ pub struct ReceivedMessageInfo {
     local_addr: SocketAddr,
     peer_addr: SocketAddr,
     datagram_destination: Option<IpAddr>,
+    ingress_interface: Option<std::num::NonZeroU32>,
     session_id: Option<SessionId>,
     received_at: Instant,
     received_len: usize,
@@ -216,6 +240,7 @@ impl ReceivedMessageInfo {
             local_addr,
             peer_addr,
             datagram_destination,
+            ingress_interface: None,
             session_id: None,
             received_at,
             received_len,
@@ -239,6 +264,7 @@ impl ReceivedMessageInfo {
             local_addr,
             peer_addr,
             datagram_destination: None,
+            ingress_interface: None,
             session_id: Some(session_id),
             received_at,
             received_len,
@@ -264,10 +290,32 @@ impl ReceivedMessageInfo {
     pub const fn peer_addr(self) -> SocketAddr {
         self.peer_addr
     }
+    /// Compare a received source with a configured peer using the transport's identity rules.
+    pub(crate) fn peer_matches(self, target: SocketAddr) -> bool {
+        match self.transport {
+            TransportKind::Udp => shared_peer_key(self.peer_addr) == shared_peer_key(target),
+            TransportKind::Tcp => self.peer_addr == target,
+        }
+    }
     /// Actual UDP destination, when supplied by platform receive metadata.
     pub const fn datagram_destination(self) -> Option<IpAddr> {
         self.datagram_destination
     }
+    /// Ingress interface index reported by the receiving UDP socket, when available.
+    pub const fn ingress_interface(self) -> Option<std::num::NonZeroU32> {
+        self.ingress_interface
+    }
+
+    /// Add the ingress interface reported for a UDP datagram. Zero means unknown.
+    /// Stream receptions carry no per-datagram interface.
+    #[must_use]
+    pub fn with_ingress_interface(mut self, index: u32) -> Self {
+        if self.transport == TransportKind::Udp {
+            self.ingress_interface = std::num::NonZeroU32::new(index);
+        }
+        self
+    }
+
     /// TCP connection identity, absent for datagrams.
     pub const fn session_id(self) -> Option<SessionId> {
         self.session_id
@@ -355,7 +403,7 @@ impl ReplyRoute {
     pub(crate) fn peer_addr(&self) -> SocketAddr {
         match &self.kind {
             ReplyKind::Udp { received, .. } => received.source,
-            ReplyKind::Tcp(transport) => super::RequestTransport::peer_addr(transport),
+            ReplyKind::Tcp(transport) => transport.peer_addr(),
         }
     }
 
@@ -380,7 +428,7 @@ impl ReplyRoute {
                 endpoint_id,
                 local_addr,
             } => {
-                let send = responder.send_to(&data, received.source, received.destination);
+                let send = responder.reply_to(&data, *local_addr, *received);
                 let result = tokio::select! { biased;
                     () = tokio::time::sleep_until(deadline) => Err(self.timeout_error(started)),
                     result = send => result,
@@ -453,7 +501,6 @@ impl ReceivedMessage {
         info: ReceivedMessageInfo,
         transport: super::TcpTransport,
     ) -> Self {
-        use super::RequestTransport;
         let limits = ProcessingLimits {
             receive: transport.receive_limits(),
             send: transport.send_capacity(),
@@ -500,6 +547,28 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    #[test]
+    fn peer_address_identity_ignores_redundant_unicast_zones() {
+        for ip in ["::1", "2001:db8::1", "fd00::1", "::ffff:127.0.0.1"] {
+            let peer = std::net::SocketAddrV6::new(ip.parse().unwrap(), 161, 17, 3);
+            let identity = SocketAddr::new((*peer.ip()).into(), peer.port());
+            assert_eq!(peer_address_identity(peer.into()), identity);
+        }
+    }
+
+    #[test]
+    fn peer_address_identity_respects_winsock_site_ids() {
+        for ip in ["fec0::1", "feff::1"] {
+            let peer = |flow, site| {
+                peer_address_identity(
+                    std::net::SocketAddrV6::new(ip.parse().unwrap(), 161, flow, site).into(),
+                )
+            };
+            assert_eq!(peer(17, 3), peer(0, 3));
+            assert_eq!(peer(17, 3) != peer(0, 4), cfg!(windows));
+        }
+    }
+
     #[tokio::test]
     async fn udp_reply_route_preserves_the_complete_input_identity() {
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -516,7 +585,7 @@ mod tests {
                 endpoint,
                 local,
                 received.source,
-                received.destination.map(|destination| destination.ip),
+                received.metadata.destination,
                 Instant::now(),
                 received.len,
             );

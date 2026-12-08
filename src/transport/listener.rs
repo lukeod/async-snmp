@@ -3,7 +3,7 @@ use super::framing::BufferBudget;
 use super::{
     TcpOptions, TcpServiceSettings, TransportKind, UdpEndpoint, UdpEndpointBuilder, UdpRunner,
 };
-use crate::{EndpointId, Error, RequestTransport, Result};
+use crate::{EndpointId, Error, Result};
 use std::net::SocketAddr;
 use tokio::net::{TcpListener, UdpSocket};
 
@@ -31,7 +31,7 @@ pub struct BoundListener {
 /// receiver serves both addresses with one event queue.
 ///
 /// ```rust
-/// use async_snmp::{ListenerSource, NotificationReceiver, TransportKind};
+/// use async_snmp::{ListenerSource, NotificationReceiver, NotificationRoleConfig, TransportKind};
 /// use tokio::net::{TcpListener, UdpSocket};
 ///
 /// #[tokio::main(flavor = "current_thread")]
@@ -42,9 +42,9 @@ pub struct BoundListener {
 ///     let tcp_addr = tcp.local_addr()?;
 ///
 ///     let mut receiver = NotificationReceiver::builder()
-///         .listener(ListenerSource::udp_socket(udp))
+///         .listener(ListenerSource::udp_socket(udp, 1472, 1472))
 ///         .listener(ListenerSource::tcp_listener(tcp))
-///         .community("public")
+///         .role(NotificationRoleConfig::new().community("public"))
 ///         .spawn()
 ///         .await?;
 ///     let addresses = receiver.bound_addresses();
@@ -60,34 +60,26 @@ pub struct BoundListener {
 /// }
 /// ```
 pub enum ListenerSource {
-    Udp(UdpEndpointBuilder),
+    Udp(UdpListenerSource),
     Tcp(TcpListenerSource),
     /// An explicitly connected session, prepared before execution.
     Session(super::TcpTransportBuilder),
 }
 impl ListenerSource {
-    /// Bind UDP without address reuse and with full datagram receive/send capacities.
+    /// Bind a destination-aware UDP listener advertising 1472 bytes.
     pub fn udp(address: impl AsRef<str>) -> Self {
-        Self::Udp(
-            UdpEndpoint::builder()
-                .bind(address)
-                .max_message_size(crate::MAX_UDP_PAYLOAD),
-        )
+        Self::Udp(UdpListenerSource::bind(address))
     }
-    /// Adopt a bound, unconnected Tokio UDP socket with full datagram capacities.
-    ///
-    /// The service becomes the sole reader. The socket keeps its bind address,
-    /// kernel buffer sizes, and original Tokio I/O registration. Keep that runtime
-    /// running. Preparation can enable destination address metadata where the
-    /// platform supports it. Use [`Self::Udp`] with
-    /// [`UdpEndpointBuilder::from_socket`] to set custom SNMP message limits.
-    pub fn udp_socket(socket: UdpSocket) -> Self {
-        Self::Udp(
-            UdpEndpoint::builder()
-                .from_socket(socket)
-                .max_message_size(crate::MAX_UDP_PAYLOAD),
-        )
+
+    /// Adopt a bound UDP socket with explicit advertised receive and send limits.
+    pub fn udp_socket(socket: UdpSocket, receive_capacity: usize, send_capacity: usize) -> Self {
+        Self::Udp(UdpListenerSource::from_socket(
+            socket,
+            receive_capacity,
+            send_capacity,
+        ))
     }
+
     /// Configure a TCP listener with default session limits.
     pub fn tcp(address: impl AsRef<str>) -> Self {
         Self::Tcp(TcpListenerSource::bind(address))
@@ -105,7 +97,7 @@ impl ListenerSource {
     #[cfg(feature = "agent")]
     pub(crate) fn validate_config(&self, budget: &BufferBudget) -> Result<Option<SocketAddr>> {
         match self {
-            Self::Udp(builder) => Ok(builder.validate_config()?.1),
+            Self::Udp(builder) => Ok(builder.endpoint.validate_config()?.1),
             Self::Tcp(source) => {
                 source.validate_config(budget)?;
                 Ok(None)
@@ -121,7 +113,8 @@ impl ListenerSource {
         match self {
             Self::Udp(builder) => {
                 let (endpoint, runner) = builder
-                    .prepare_with_reuse_address(false)
+                    .endpoint
+                    .prepare_socket(super::udp::UdpUse::Listening)
                     .await?
                     .into_parts();
                 let bound = BoundListener {
@@ -191,6 +184,78 @@ impl ListenerSource {
                 })
             }
         }
+    }
+}
+
+/// UDP listener configuration. Reception retains destination metadata for replies.
+pub struct UdpListenerSource {
+    endpoint: UdpEndpointBuilder,
+}
+
+impl UdpListenerSource {
+    /// Bind without address reuse. Advertise 1472 receive bytes and allow outgoing
+    /// datagrams through the IPv4 UDP payload maximum. Decoding tolerates a
+    /// complete larger datagram.
+    pub fn bind(address: impl AsRef<str>) -> Self {
+        Self {
+            endpoint: UdpEndpoint::builder()
+                .bind(address)
+                .send_capacity(crate::MAX_UDP_PAYLOAD),
+        }
+    }
+    /// Take over a bound, unconnected socket on its original Tokio runtime.
+    /// Supply the receive size advertised to v3 peers and the encoded send limit.
+    /// The caller provisions the kernel queues for those capacities, including
+    /// socket metadata. Adoption preserves both queue sizes.
+    pub fn from_socket(socket: UdpSocket, receive_capacity: usize, send_capacity: usize) -> Self {
+        Self {
+            endpoint: UdpEndpointBuilder::from_socket(socket, receive_capacity, send_capacity),
+        }
+    }
+    /// Set the single-message receive capability advertised to SNMPv3 peers.
+    #[must_use]
+    pub fn receive_capacity(mut self, bytes: usize) -> Self {
+        self.endpoint = self.endpoint.receive_capacity(bytes);
+        self
+    }
+    /// Limit the size of an encoded outgoing datagram.
+    #[must_use]
+    pub fn send_capacity(mut self, bytes: usize) -> Self {
+        self.endpoint = self.endpoint.send_capacity(bytes);
+        self
+    }
+    /// Bound concurrent exchanges originated on this shared UDP port (default 1,024).
+    /// Waiting for admission counts toward the request deadline.
+    #[must_use]
+    pub fn max_inflight_requests(mut self, limit: usize) -> Self {
+        self.endpoint = self.endpoint.max_inflight_requests(limit);
+        self
+    }
+    /// Warn when a response candidate comes from an address other than the
+    /// configured peer (enabled by default). Use the peer handle's strict
+    /// source policy to reject off-target responses.
+    #[must_use]
+    pub fn warn_on_source_mismatch(mut self, warn: bool) -> Self {
+        self.endpoint = self.endpoint.warn_on_source_mismatch(warn);
+        self
+    }
+    /// Request a receive queue size for a library-bound socket.
+    #[must_use]
+    pub fn recv_buffer_size(mut self, bytes: usize) -> Self {
+        self.endpoint = self.endpoint.recv_buffer_size(bytes);
+        self
+    }
+    /// Request a send queue size for a library-bound socket.
+    #[must_use]
+    pub fn send_buffer_size(mut self, bytes: usize) -> Self {
+        self.endpoint = self.endpoint.send_buffer_size(bytes);
+        self
+    }
+    /// Observe messages and reply writes for this endpoint.
+    #[must_use]
+    pub fn observer(mut self, observer: super::TransportObserver) -> Self {
+        self.endpoint = self.endpoint.observer(observer);
+        self
     }
 }
 
@@ -289,13 +354,13 @@ pub(crate) enum PreparedListener {
         accept_hook: Option<TcpAcceptHook>,
         options: TcpOptions,
         tcp: TcpServiceSettings,
-        roles: Option<std::sync::Arc<super::dispatch::DispatchRoles>>,
+        roles: Option<std::sync::Arc<super::dispatch::ListenerDispatch>>,
     },
 }
 impl PreparedListener {
     pub(crate) fn configure_dispatch(
         &mut self,
-        dispatch: std::sync::Arc<super::dispatch::DispatchRoles>,
+        dispatch: std::sync::Arc<super::dispatch::ListenerDispatch>,
     ) {
         match self {
             Self::Udp { endpoint, .. } => endpoint.configure_dispatch(dispatch),
@@ -325,7 +390,7 @@ impl PreparedListener {
                     None
                 }
                 Self::Tcp { options, .. } => Some(
-                    crate::ReceiveLimits::tcp(options.max_message_size)
+                    crate::ReceiveLimits::tcp(options.receive_capacity)
                         .expect("validated")
                         .advertised(),
                 ),

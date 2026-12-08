@@ -2,9 +2,8 @@
 use async_snmp::message::CommunityMessage;
 use async_snmp::{
     Agent, Auth, ClientBuilder, ListenerSource, Notification, NotificationPdu,
-    NotificationReceiver, NotificationRequest, NotificationSinkId, NotificationTarget,
-    RequestTransport, Retry, SinkStatus, TcpTransport, TransportKind, UdpEndpoint, Value, VarBind,
-    Version, oid,
+    NotificationReceiver, NotificationRequest, NotificationSinkId, Retry, SinkStatus, TcpTransport,
+    TransportKind, UdpEndpoint, Value, VarBind, Version, oid,
 };
 use std::collections::HashSet;
 use std::net::IpAddr;
@@ -31,42 +30,27 @@ fn engine_oid() -> async_snmp::Oid {
 async fn attached_receiver_exposes_only_sources_that_serve_its_role() {
     let udp_peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let configured_peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let sink_peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut agent = Agent::builder()
         .listener(ListenerSource::udp("127.0.0.1:0"))
         .listener(ListenerSource::tcp("127.0.0.1:0"))
-        .session(TcpTransport::builder().target(configured_peer.local_addr().unwrap()))
-        .notification_sink(
-            id("dedicated-udp"),
-            NotificationTarget::udp(
-                UdpEndpoint::builder().bind("127.0.0.1:0"),
-                udp_peer.local_addr().unwrap().to_string(),
-            ),
-            async_snmp::NotificationCredentials::v2c("public"),
-        )
-        .notification_sink(
-            id("dedicated-tcp"),
-            NotificationTarget::tcp(
-                TcpTransport::builder().target(sink_peer.local_addr().unwrap()),
-            ),
-            async_snmp::NotificationCredentials::v2c("public"),
-        )
-        .notifications(NotificationReceiver::builder())
+        .listener(async_snmp::ListenerSource::Session(
+            TcpTransport::builder().target(configured_peer.local_addr().unwrap()),
+        ))
+        .shared_port(async_snmp::SharedPort::ManagerAndNotifications(
+            async_snmp::NotificationRoleConfig::new(),
+        ))
         .spawn()
         .await
         .unwrap();
     let mut receiver = agent.take_notifications().unwrap();
-    let [udp, tcp, configured, dedicated_udp, dedicated_tcp] = agent.bound_addresses() else {
-        panic!("expected three receiving sources and two dedicated sinks");
+    let [udp, tcp, configured] = agent.bound_addresses() else {
+        panic!("expected three receiving sources");
     };
 
     assert_eq!(receiver.bound_addresses(), &[*udp, *tcp, *configured]);
     assert!(receiver.udp_endpoint(udp.endpoint_id).is_some());
-    assert!(receiver.udp_endpoint(dedicated_udp.endpoint_id).is_none());
-    assert!(agent.udp_endpoint(dedicated_udp.endpoint_id).is_some());
 
     let (mut configured_peer, _) = configured_peer.accept().await.unwrap();
-    let (_sink_connection, _) = sink_peer.accept().await.unwrap();
     let mut accepted_peer = TcpStream::connect(tcp.local_addr).await.unwrap();
     let trap = CommunityMessage::v2c(
         "public",
@@ -102,12 +86,6 @@ async fn attached_receiver_exposes_only_sources_that_serve_its_role() {
         receiver_sessions,
         [tcp.endpoint_id, configured.endpoint_id].into()
     );
-    assert!(
-        agent
-            .tcp_sessions()
-            .iter()
-            .any(|session| session.endpoint_id() == dedicated_tcp.endpoint_id)
-    );
     agent.shutdown().await.unwrap();
 }
 
@@ -116,18 +94,27 @@ async fn shared_wildcard_udp_commands_and_notifications_use_one_port() {
     let mut receiver = NotificationReceiver::spawn("127.0.0.1:0").await.unwrap();
     let target = receiver.bound_addresses()[0].local_addr;
     let agent = Agent::builder()
-        .bind("0.0.0.0:0")
+        .listener(async_snmp::ListenerSource::udp("0.0.0.0:0"))
         .community("public")
         .allow_all_access()
-        .notification_sink(
-            id("shared"),
-            NotificationTarget::shared_udp(0, target.to_string()),
-            async_snmp::NotificationCredentials::v2c("public"),
-        )
-        .inform_retry(Retry::none())
-        .inform_timeout(WAIT)
+        .shared_port(async_snmp::SharedPort::Manager)
         .spawn()
         .await
+        .unwrap();
+
+    let sender = agent
+        .notification_sender()
+        .inform_retry(Retry::none())
+        .inform_timeout(WAIT)
+        .build(
+            id("shared"),
+            agent
+                .udp_endpoint(agent.bound_addresses()[0].endpoint_id)
+                .unwrap()
+                .handle(target)
+                .unwrap(),
+            async_snmp::NotificationCredentials::v2c("public"),
+        )
         .unwrap();
     let port = agent.bound_addresses()[0].local_addr.port();
     let manager_endpoint = UdpEndpoint::builder()
@@ -142,18 +129,18 @@ async fn shared_wildcard_udp_commands_and_notifications_use_one_port() {
     let manager = ClientBuilder::new(Auth::v2c("public"))
         .retry(Retry::none())
         .request_timeout(WAIT)
-        .build_with_transport(peer)
+        .with_peer(peer)
         .unwrap();
     let query = engine_oid();
     let trap = cold();
     let (get, inform, sent) = tokio::join!(
         manager.get(&query),
-        agent.send_inform(NotificationRequest::new(trap.clone(), 1, vec![])),
-        agent.send_trap(NotificationRequest::new(trap.clone(), 2, vec![]))
+        sender.send_inform(NotificationRequest::new(trap.clone(), 1, vec![])),
+        sender.send_trap(NotificationRequest::new(trap.clone(), 2, vec![]))
     );
     get.unwrap();
-    assert!(inform.all_succeeded(), "{inform:?}");
-    assert!(sent.all_succeeded());
+    assert!(matches!(inform.status, SinkStatus::Succeeded), "{inform:?}");
+    assert!(matches!(sent.status, SinkStatus::Succeeded));
     for _ in 0..2 {
         let event = tokio::time::timeout(WAIT, receiver.recv())
             .await
@@ -161,7 +148,7 @@ async fn shared_wildcard_udp_commands_and_notifications_use_one_port() {
             .unwrap();
         assert_eq!(event.receive_info.peer_addr().port(), port);
     }
-    let summary = agent.notification_sinks().next().unwrap();
+    let summary = sender.notification_sink();
     assert_eq!(
         summary.endpoint_id(),
         agent.bound_addresses()[0].endpoint_id
@@ -186,28 +173,21 @@ async fn v1_udp_traps_use_the_sink_source_address_and_port() {
         let mut receiver = NotificationReceiver::spawn(target).await.unwrap();
         let destination = receiver.bound_addresses()[0].local_addr;
         let agent = Agent::builder()
-            .bind("127.0.0.1:0")
-            .notification_sink(
-                id("udp"),
-                NotificationTarget::udp(UdpEndpoint::builder().bind(bind), destination.to_string()),
-                async_snmp::NotificationCredentials::v1("public"),
-            )
+            .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
             .spawn()
             .await
             .unwrap();
-        let summary = agent.notification_sinks().next().unwrap();
-        let source_port = summary.local_addr().port();
-        let peer = agent
-            .notification_peer(
-                id("runtime"),
-                agent
-                    .udp_endpoint(summary.endpoint_id())
-                    .unwrap()
-                    .handle(destination)
-                    .unwrap(),
+        let udp_endpoint = UdpEndpoint::builder().bind(bind).spawn().await.unwrap();
+        let sender = agent
+            .notification_sender()
+            .build(
+                id("udp"),
+                udp_endpoint.handle(destination).unwrap(),
                 async_snmp::NotificationCredentials::v1("public"),
             )
             .unwrap();
+        let summary = sender.notification_sink();
+        let source_port = summary.local_addr().port();
         let expected_header = match destination.ip() {
             IpAddr::V4(addr) => addr.octets(),
             IpAddr::V6(_) => [0; 4],
@@ -217,42 +197,29 @@ async fn v1_udp_traps_use_the_sink_source_address_and_port() {
             async_snmp::notification::oids::snmp_trap_address(),
             Value::IpAddress([192, 0, 2, 1]),
         );
-        for runtime in [false, true] {
-            let outcome = if runtime {
-                peer.send_trap(NotificationRequest::new(
-                    cold(),
-                    0,
-                    vec![trap_address.clone()],
-                ))
-                .await
-            } else {
-                agent
-                    .send_trap(NotificationRequest::new(
-                        cold(),
-                        0,
-                        vec![trap_address.clone()],
-                    ))
-                    .await
-                    .into_sinks()
-                    .remove(0)
-            };
-            assert!(
-                matches!(outcome.status, SinkStatus::Succeeded),
-                "{bind}: {outcome:?}"
-            );
-            let event = tokio::time::timeout(WAIT, receiver.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            let source = event.receive_info.peer_addr();
-            assert_eq!(source.port(), source_port, "{bind} -> {target}");
-            assert_eq!(source.ip(), destination.ip(), "{bind} -> {target}");
-            let Notification::TrapV1 { trap, .. } = event.notification else {
-                panic!("expected an SNMPv1 trap from {bind}");
-            };
-            assert_eq!(trap.agent_addr(), expected_header, "{bind} -> {target}");
-            assert_eq!(trap.varbinds(), std::slice::from_ref(&trap_address));
-        }
+        let outcome = sender
+            .send_trap(NotificationRequest::new(
+                cold(),
+                0,
+                vec![trap_address.clone()],
+            ))
+            .await;
+        assert!(
+            matches!(outcome.status, SinkStatus::Succeeded),
+            "{bind}: {outcome:?}"
+        );
+        let event = tokio::time::timeout(WAIT, receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let source = event.receive_info.peer_addr();
+        assert_eq!(source.port(), source_port, "{bind} -> {target}");
+        assert_eq!(source.ip(), destination.ip(), "{bind} -> {target}");
+        let Notification::TrapV1 { trap, .. } = event.notification else {
+            panic!("expected an SNMPv1 trap from {bind}");
+        };
+        assert_eq!(trap.agent_addr(), expected_header, "{bind} -> {target}");
+        assert_eq!(trap.varbinds(), std::slice::from_ref(&trap_address));
 
         agent.shutdown().await.unwrap();
         receiver.shutdown().await.unwrap();
@@ -260,7 +227,7 @@ async fn v1_udp_traps_use_the_sink_source_address_and_port() {
 }
 
 #[tokio::test]
-async fn dedicated_udp_and_tcp_are_prepared_and_mixed_fanout_preserves_order() {
+async fn prepared_agent_sends_over_dedicated_udp_and_tcp_peers() {
     let mut udp = NotificationReceiver::spawn("127.0.0.1:0").await.unwrap();
     let mut tcp = NotificationReceiver::builder()
         .listener(ListenerSource::tcp("127.0.0.1:0"))
@@ -268,69 +235,81 @@ async fn dedicated_udp_and_tcp_are_prepared_and_mixed_fanout_preserves_order() {
         .await
         .unwrap();
     let prepared = Agent::builder()
-        .bind("127.0.0.1:0")
-        .notification_sink(
-            id("tcp"),
-            NotificationTarget::tcp(
-                TcpTransport::builder()
-                    .target(tcp.bound_addresses()[0].local_addr)
-                    .max_message_size(256 * 1024),
-            ),
-            async_snmp::NotificationCredentials::v2c("public"),
-        )
-        .notification_sink(
-            id("udp"),
-            NotificationTarget::udp(
-                UdpEndpoint::builder()
-                    .bind("127.0.0.1:0")
-                    .max_message_size(4096),
-                udp.bound_addresses()[0].local_addr.to_string(),
-            ),
-            async_snmp::NotificationCredentials::v2c("public"),
-        )
-        .inform_timeout(WAIT)
-        .inform_retry(Retry::none())
+        .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
         .prepare()
         .await
         .unwrap();
+    let tcp_session = TcpTransport::builder()
+        .target(tcp.bound_addresses()[0].local_addr)
+        .receive_capacity(256 * 1024)
+        .spawn()
+        .await
+        .unwrap();
+    let udp_endpoint = UdpEndpoint::builder()
+        .bind("127.0.0.1:0")
+        .receive_capacity(4096)
+        .send_capacity(4096)
+        .spawn()
+        .await
+        .unwrap();
     let (handle, runner, notifications) = prepared.into_parts();
+    let tcp_sender = handle
+        .notification_sender()
+        .inform_timeout(WAIT)
+        .inform_retry(Retry::none())
+        .build(
+            id("tcp"),
+            tcp_session.transport(),
+            async_snmp::NotificationCredentials::v2c("public"),
+        )
+        .unwrap();
+    let udp_sender = handle
+        .notification_sender()
+        .inform_timeout(WAIT)
+        .inform_retry(Retry::none())
+        .build(
+            id("udp"),
+            udp_endpoint
+                .handle(udp.bound_addresses()[0].local_addr)
+                .unwrap(),
+            async_snmp::NotificationCredentials::v2c("public"),
+        )
+        .unwrap();
     assert!(notifications.is_none());
-    let summaries: Vec<_> = handle.notification_sinks().collect();
-    assert_eq!(summaries[0].transport(), TransportKind::Tcp);
-    assert!(summaries[0].session_id().is_some());
+    let tcp_summary = tcp_sender.notification_sink();
+    let udp_summary = udp_sender.notification_sink();
+    assert_eq!(tcp_summary.transport(), TransportKind::Tcp);
+    assert!(tcp_summary.session_id().is_some());
     assert_eq!(
-        summaries[0].receive_limits().advertised().as_usize(),
+        tcp_summary.receive_limits().advertised().as_usize(),
         256 * 1024
     );
-    assert_eq!(summaries[1].receive_limits().advertised().as_usize(), 4096);
+    assert_eq!(udp_summary.receive_limits().advertised().as_usize(), 4096);
     assert_ne!(
-        summaries[1].local_addr(),
+        udp_summary.local_addr(),
         handle.bound_addresses()[0].local_addr
     );
     let task = tokio::spawn(runner.run());
-    for inform in [false, true] {
-        let outcome = if inform {
-            handle
-                .send_inform(NotificationRequest::new(cold(), 1, vec![]))
+    for (sender, receiver) in [(&tcp_sender, &mut tcp), (&udp_sender, &mut udp)] {
+        let summary = sender.notification_sink();
+        for inform in [false, true] {
+            let request = NotificationRequest::new(cold(), 1, vec![]);
+            let outcome = if inform {
+                sender.send_inform(request).await
+            } else {
+                sender.send_trap(request).await
+            };
+            assert!(
+                matches!(outcome.status, SinkStatus::Succeeded),
+                "{outcome:?}"
+            );
+            assert_eq!(&outcome.sink, summary);
+            let received = tokio::time::timeout(WAIT, receiver.recv())
                 .await
-        } else {
-            handle
-                .send_trap(NotificationRequest::new(cold(), 1, vec![]))
-                .await
-        };
-        assert!(outcome.all_succeeded(), "{outcome:?}");
-        assert_eq!(outcome.sinks()[0].sink.id(), &id("tcp"));
-        assert_eq!(outcome.sinks()[1].sink.id(), &id("udp"));
-        let a = tokio::time::timeout(WAIT, tcp.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let b = tokio::time::timeout(WAIT, udp.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(a.receive_info.peer_addr(), summaries[0].local_addr());
-        assert_eq!(b.receive_info.peer_addr(), summaries[1].local_addr());
+                .unwrap()
+                .unwrap();
+            assert_eq!(received.receive_info.peer_addr(), summary.local_addr());
+        }
     }
     handle.cancel();
     task.await.unwrap().unwrap();
@@ -340,8 +319,9 @@ async fn dedicated_udp_and_tcp_are_prepared_and_mixed_fanout_preserves_order() {
 async fn accepted_and_connected_sessions_send_both_directions_and_never_reconnect() {
     let (server, runner, server_events) = Agent::builder()
         .listener(ListenerSource::tcp("127.0.0.1:0"))
-        .client_exchanges(true)
-        .notifications(NotificationReceiver::builder().admit_all_notifications())
+        .shared_port(async_snmp::SharedPort::ManagerAndNotifications(
+            async_snmp::NotificationRoleConfig::new().admit_all_notifications(),
+        ))
         .prepare()
         .await
         .unwrap()
@@ -349,16 +329,20 @@ async fn accepted_and_connected_sessions_send_both_directions_and_never_reconnec
     let mut server_events = server_events.unwrap();
     let server_task = tokio::spawn(runner.run());
     let mut client = Agent::builder()
-        .session(TcpTransport::builder().target(server.bound_addresses()[0].local_addr))
-        .client_exchanges(true)
-        .notifications(NotificationReceiver::builder().admit_all_notifications())
+        .listener(async_snmp::ListenerSource::Session(
+            TcpTransport::builder().target(server.bound_addresses()[0].local_addr),
+        ))
+        .shared_port(async_snmp::SharedPort::ManagerAndNotifications(
+            async_snmp::NotificationRoleConfig::new().admit_all_notifications(),
+        ))
         .spawn()
         .await
         .unwrap();
     let mut client_events = client.take_notifications().unwrap();
     let connected = client.tcp_sessions()[0].clone();
     let outbound = client
-        .notification_peer(
+        .notification_sender()
+        .build(
             id("connected"),
             connected.clone(),
             async_snmp::NotificationCredentials::v2c("public"),
@@ -381,13 +365,17 @@ async fn accepted_and_connected_sessions_send_both_directions_and_never_reconnec
         .find(|p| Some(p.session_id()) == event.receive_info.session_id())
         .unwrap();
     let reverse = server
-        .notification_peer(
+        .notification_sender()
+        .build(
             id("accepted"),
             accepted.clone(),
             async_snmp::NotificationCredentials::v2c("public"),
         )
         .unwrap();
-    assert_eq!(reverse.summary().session_id(), Some(accepted.session_id()));
+    assert_eq!(
+        reverse.notification_sink().session_id(),
+        Some(accepted.session_id())
+    );
     for inform in [false, true] {
         let result = if inform {
             reverse
@@ -440,145 +428,6 @@ async fn accepted_and_connected_sessions_send_both_directions_and_never_reconnec
 }
 
 #[tokio::test]
-async fn dropping_final_handle_stops_shared_sink_root_and_owned_child_drivers() {
-    let sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let prepared = Agent::builder()
-        .bind("127.0.0.1:0")
-        .notification_sink(
-            id("shared"),
-            NotificationTarget::shared_udp(0, sink.local_addr().unwrap().to_string()),
-            async_snmp::NotificationCredentials::v2c("public"),
-        )
-        .notification_sink(
-            id("dedicated"),
-            NotificationTarget::udp(
-                UdpEndpoint::builder().bind("127.0.0.1:0"),
-                sink.local_addr().unwrap().to_string(),
-            ),
-            async_snmp::NotificationCredentials::v2c("public"),
-        )
-        .inform_timeout(Duration::from_millis(20))
-        .inform_retry(Retry::none())
-        .prepare()
-        .await
-        .unwrap();
-    let (agent, runner, _) = prepared.into_parts();
-    let bound = agent.bound_addresses().to_vec();
-    let task = tokio::spawn(runner.run());
-    assert!(
-        !agent
-            .send_inform(NotificationRequest::new(cold(), 0, vec![]))
-            .await
-            .all_succeeded()
-    );
-    drop(agent);
-    tokio::time::timeout(WAIT, task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    for endpoint in bound {
-        UdpSocket::bind(endpoint.local_addr).await.unwrap();
-    }
-}
-
-#[tokio::test]
-async fn unpolled_drop_closes_prepared_children_and_disables_notifications() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let prepared = Agent::builder()
-        .bind("127.0.0.1:0")
-        .notification_sink(
-            id("tcp"),
-            NotificationTarget::tcp(TcpTransport::builder().target(listener.local_addr().unwrap())),
-            async_snmp::NotificationCredentials::v2c("public"),
-        )
-        .notification_sink(
-            id("udp"),
-            NotificationTarget::udp(UdpEndpoint::builder().bind("127.0.0.1:0"), "127.0.0.1:9"),
-            async_snmp::NotificationCredentials::v2c("public"),
-        )
-        .prepare()
-        .await
-        .unwrap();
-    let (agent, runner, _) = prepared.into_parts();
-    let (mut stream, _) = listener.accept().await.unwrap();
-    drop(runner);
-    use tokio::io::AsyncReadExt;
-    assert_eq!(
-        tokio::time::timeout(WAIT, stream.read(&mut [0; 1]))
-            .await
-            .unwrap()
-            .unwrap(),
-        0
-    );
-    assert!(
-        !agent
-            .send_trap(NotificationRequest::new(cold(), 0, vec![]))
-            .await
-            .all_succeeded()
-    );
-    assert!(
-        !agent
-            .send_inform(NotificationRequest::new(cold(), 0, vec![]))
-            .await
-            .all_succeeded()
-    );
-    let bound = agent.bound_addresses().to_vec();
-    drop(agent);
-    for endpoint in bound
-        .into_iter()
-        .filter(|b| b.transport == TransportKind::Udp)
-    {
-        UdpSocket::bind(endpoint.local_addr).await.unwrap();
-    }
-}
-
-#[tokio::test]
-async fn failed_sink_preparation_releases_prior_tcp_and_udp_resources() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let addr = socket.local_addr().unwrap();
-    // Preparation discovers the supplied socket's state after opening the TCP sink.
-    let connected = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    connected.connect(addr).await.unwrap();
-    let failed = Agent::builder()
-        .listener(ListenerSource::udp_socket(socket))
-        .notification_sink(
-            id("tcp"),
-            NotificationTarget::tcp(TcpTransport::builder().target(listener.local_addr().unwrap())),
-            async_snmp::NotificationCredentials::v2c("public"),
-        )
-        .notification_sink(
-            id("invalid"),
-            NotificationTarget::udp(
-                UdpEndpoint::builder().from_socket(connected),
-                addr.to_string(),
-            ),
-            async_snmp::NotificationCredentials::v2c("public"),
-        )
-        .prepare()
-        .await;
-    assert!(matches!(
-        failed.err().as_deref(),
-        Some(async_snmp::Error::Config(message))
-            if message.contains("requires an unconnected socket")
-    ));
-    UdpSocket::bind(addr).await.unwrap();
-    let (mut stream, _) = tokio::time::timeout(WAIT, listener.accept())
-        .await
-        .unwrap()
-        .unwrap();
-    use tokio::io::AsyncReadExt;
-    assert_eq!(
-        tokio::time::timeout(WAIT, stream.read(&mut [0; 1]))
-            .await
-            .unwrap()
-            .unwrap(),
-        0
-    );
-}
-
-#[tokio::test]
 async fn runner_abort_wakes_pending_informs_and_blocks_external_peer_traps() {
     let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let external = UdpEndpoint::builder()
@@ -590,25 +439,30 @@ async fn runner_abort_wakes_pending_informs_and_blocks_external_peer_traps() {
     let peer = external.handle(target.local_addr().unwrap()).unwrap();
     let receive_capacity = peer.receive_limits().advertised();
     let prepared = Agent::builder()
-        .bind("127.0.0.1:0")
-        .notification_sink(
-            id("external"),
-            NotificationTarget::peer(peer),
-            async_snmp::NotificationCredentials::v2c("public"),
-        )
-        .inform_timeout(Duration::from_secs(60))
-        .inform_retry(Retry::none())
+        .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
         .prepare()
         .await
         .unwrap();
+
     let (agent, runner, _) = prepared.into_parts();
+    let sender = agent
+        .notification_sender()
+        .inform_timeout(Duration::from_secs(60))
+        .inform_retry(Retry::none())
+        .build(
+            id("external"),
+            peer,
+            async_snmp::NotificationCredentials::v2c("public"),
+        )
+        .unwrap();
     let engine = agent.local_engine();
     assert_eq!(
         engine.receive_capacity(),
-        Some(async_snmp::UDP_RECEIVE_LIMITS.advertised())
+        Some(async_snmp::MessageSize::new(1472).unwrap())
     );
     let task = tokio::spawn(runner.run());
-    let cloned = agent.clone();
+    let sender = std::sync::Arc::new(sender);
+    let cloned = sender.clone();
     let pending = tokio::spawn(async move {
         cloned
             .send_inform(NotificationRequest::new(cold(), 0, vec![]))
@@ -620,7 +474,7 @@ async fn runner_abort_wakes_pending_informs_and_blocks_external_peer_traps() {
         .unwrap();
     assert_eq!(
         engine.receive_capacity(),
-        Some(async_snmp::UDP_RECEIVE_LIMITS.advertised())
+        Some(async_snmp::MessageSize::new(1472).unwrap())
     );
     let registration = engine.register_receive_capacity(receive_capacity);
     task.abort();
@@ -629,25 +483,27 @@ async fn runner_abort_wakes_pending_informs_and_blocks_external_peer_traps() {
     drop(registration);
     assert_eq!(engine.receive_capacity(), None);
     let result = tokio::time::timeout(WAIT, pending).await.unwrap().unwrap();
-    assert!(!result.all_succeeded());
-    assert!(
-        !agent
-            .send_trap(NotificationRequest::new(cold(), 0, vec![]))
-            .await
-            .all_succeeded()
-    );
+    assert!(matches!(result.status, SinkStatus::Failed(_)));
+    let trap = sender
+        .send_trap(NotificationRequest::new(cold(), 0, vec![]))
+        .await;
+    assert!(matches!(trap.status, SinkStatus::Failed(_)), "{trap:?}");
     assert!(
         tokio::time::timeout(Duration::from_millis(40), target.recv_from(&mut [0; 2048]))
             .await
             .is_err()
     );
     // The externally owned endpoint remains usable after the Agent terminates.
-    external
-        .handle(target.local_addr().unwrap())
-        .unwrap()
-        .send(bytes::Bytes::from_static(b"external"))
-        .await
-        .unwrap();
+    async_snmp::Client::builder(
+        target.local_addr().unwrap(),
+        async_snmp::Auth::v2c("public"),
+    )
+    .build_with(&external)
+    .await
+    .unwrap()
+    .send_trap(&cold(), 0, vec![])
+    .await
+    .unwrap();
     tokio::time::timeout(WAIT, target.recv_from(&mut [0; 32]))
         .await
         .unwrap()
@@ -663,7 +519,7 @@ async fn community_notification_requests_use_originating_context_for_vacm() {
     let mut receiver = NotificationReceiver::spawn("127.0.0.1:0").await.unwrap();
     let destination = receiver.bound_addresses()[0].local_addr;
     let agent = Agent::builder()
-        .bind("127.0.0.1:0")
+        .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
         .vacm(|vacm| {
             vacm.group("notify", SecurityModel::V1, "senders")
                 .group("notify", SecurityModel::V2c, "senders")
@@ -681,64 +537,64 @@ async fn community_notification_requests_use_originating_context_for_vacm() {
                 )
                 .view("events", |view| view.include(oid!(1, 3, 6)))
         })
-        .notification_sink(
-            id("v1"),
-            NotificationTarget::shared_udp(0, destination.to_string()),
-            async_snmp::NotificationCredentials::v1("notify"),
-        )
-        .notification_sink(
-            id("v2c"),
-            NotificationTarget::shared_udp(0, destination.to_string()),
-            async_snmp::NotificationCredentials::v2c("notify"),
-        )
-        .inform_timeout(WAIT)
-        .inform_retry(Retry::none())
+        .shared_port(async_snmp::SharedPort::Manager)
         .spawn()
         .await
         .unwrap();
-    let bound = &agent.bound_addresses()[0];
+
     let peer = agent
-        .notification_peer(
-            id("runtime"),
-            agent
-                .udp_endpoint(bound.endpoint_id)
-                .unwrap()
-                .handle(destination)
-                .unwrap(),
+        .udp_endpoint(agent.bound_addresses()[0].endpoint_id)
+        .unwrap()
+        .handle(destination)
+        .unwrap();
+    let v1 = agent
+        .notification_sender()
+        .build(
+            id("v1"),
+            peer.clone(),
+            async_snmp::NotificationCredentials::v1("notify"),
+        )
+        .unwrap();
+    let v2c = agent
+        .notification_sender()
+        .inform_timeout(WAIT)
+        .inform_retry(Retry::none())
+        .build(
+            id("v2c"),
+            peer,
             async_snmp::NotificationCredentials::v2c("notify"),
         )
         .unwrap();
 
     let default_request = NotificationRequest::new(cold(), 7, vec![]);
-    let denied = agent.send_trap(default_request.clone()).await;
-    assert_eq!(denied.len(), 2);
-    assert!(denied.sinks().iter().all(|sink| matches!(
-        sink.status,
-        SinkStatus::Skipped(SinkSkipReason::NotInNotifyView)
-    )));
+    for sender in [&v1, &v2c] {
+        let denied = sender.send_trap(default_request.clone()).await;
+        assert!(matches!(
+            denied.status,
+            SinkStatus::Skipped(SinkSkipReason::NotInNotifyView)
+        ));
+    }
+    let denied = v2c.send_inform(default_request.clone()).await;
     assert!(matches!(
-        peer.send_inform(default_request.clone()).await.status,
+        denied.status,
         SinkStatus::Skipped(SinkSkipReason::NotInNotifyView)
     ));
 
     let request = default_request.with_context_name(CONTEXT);
-    agent.send_trap_best_effort(request.clone()).await;
-    let informs = agent
-        .send_inform_stream(request.clone())
-        .into_outcome()
-        .await;
+    for sender in [&v1, &v2c] {
+        let trap = sender.send_trap(request.clone()).await;
+        assert!(matches!(trap.status, SinkStatus::Succeeded));
+    }
+    let unsupported = v1.send_inform(request.clone()).await;
     assert!(matches!(
-        informs.sinks()[0].status,
+        unsupported.status,
         SinkStatus::Skipped(SinkSkipReason::InformUnsupportedForV1)
     ));
-    assert!(matches!(informs.sinks()[1].status, SinkStatus::Succeeded));
-    assert!(matches!(
-        peer.send_inform(request).await.status,
-        SinkStatus::Succeeded
-    ));
+    let inform = v2c.send_inform(request).await;
+    assert!(matches!(inform.status, SinkStatus::Succeeded));
 
     let mut counts = [0; 3];
-    for _ in 0..4 {
+    for _ in 0..3 {
         let event = tokio::time::timeout(WAIT, receiver.recv())
             .await
             .unwrap()
@@ -752,7 +608,7 @@ async fn community_notification_requests_use_originating_context_for_vacm() {
             other => panic!("unexpected notification: {other:?}"),
         }
     }
-    assert_eq!(counts, [1, 1, 2]);
+    assert_eq!(counts, [1, 1, 1]);
     agent.shutdown().await.unwrap();
     receiver.shutdown().await.unwrap();
 }
@@ -780,9 +636,8 @@ async fn shared_v3_notifications_keep_trap_and_inform_authority_separate() {
         )
         .unwrap();
     let mut receiver = NotificationReceiver::builder()
-        .bind("127.0.0.1:0")
+        .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
         .authoritative_engine(sink_engine.clone())
-        .admit_all_notifications()
         .security_context(
             async_snmp::UsmSecurityContext::new(
                 [sink_engine.engine_id(), local_engine.engine_id()].map(|id| {
@@ -794,6 +649,7 @@ async fn shared_v3_notifications_keep_trap_and_inform_authority_separate() {
             )
             .unwrap(),
         )
+        .role(async_snmp::NotificationRoleConfig::new().admit_all_notifications())
         .spawn()
         .await
         .unwrap();
@@ -812,9 +668,9 @@ async fn shared_v3_notifications_keep_trap_and_inform_authority_separate() {
         )),
     );
     let agent = Agent::builder()
-        .bind("127.0.0.1:0")
+        .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
         .authoritative_engine(local_engine.clone())
-        .client_exchanges(true)
+        .shared_port(async_snmp::SharedPort::Manager)
         .usm_user(async_snmp::UsmUserEntry::localized(
             "user",
             async_snmp::UsmConfig::new("user")
@@ -851,20 +707,31 @@ async fn shared_v3_notifications_keep_trap_and_inform_authority_separate() {
                 )
                 .view("all", |v| v.include(oid!(1, 3, 6)))
         })
-        .notification_sink(
-            id("community"),
-            NotificationTarget::shared_udp(0, receiver.bound_addresses()[0].local_addr.to_string()),
-            async_snmp::NotificationCredentials::v2c("notifications"),
-        )
-        .notification_sink(
-            id("private"),
-            NotificationTarget::shared_udp(0, receiver.bound_addresses()[0].local_addr.to_string()),
-            credentials.clone(),
-        )
-        .inform_retry(Retry::none())
-        .inform_timeout(WAIT)
+        .shared_port(async_snmp::SharedPort::Manager)
         .spawn()
         .await
+        .unwrap();
+
+    let peer = agent
+        .udp_endpoint(agent.bound_addresses()[0].endpoint_id)
+        .unwrap()
+        .handle(receiver.bound_addresses()[0].local_addr)
+        .unwrap();
+    let community = agent
+        .notification_sender()
+        .inform_timeout(WAIT)
+        .inform_retry(Retry::none())
+        .build(
+            id("community"),
+            peer.clone(),
+            async_snmp::NotificationCredentials::v2c("notifications"),
+        )
+        .unwrap();
+    let usm = agent
+        .notification_sender()
+        .inform_timeout(WAIT)
+        .inform_retry(Retry::none())
+        .build(id("private"), peer, credentials)
         .unwrap();
     let endpoint = UdpEndpoint::builder()
         .bind("127.0.0.1:0")
@@ -874,35 +741,42 @@ async fn shared_v3_notifications_keep_trap_and_inform_authority_separate() {
     let client = ClientBuilder::new(security)
         .retry(Retry::none())
         .request_timeout(WAIT)
-        .build_with_transport(
+        .with_peer(
             endpoint
                 .handle(agent.bound_addresses()[0].local_addr)
                 .unwrap(),
         )
         .unwrap();
     let trap = cold();
-    let denied = agent
-        .send_trap(
-            NotificationRequest::new(trap.clone(), 0, vec![]).with_context_name("other-scope"),
-        )
-        .await;
-    assert_eq!(denied.skipped().count(), 2);
-    assert!(denied.skipped().all(|sink| matches!(
-        sink.status,
-        SinkStatus::Skipped(async_snmp::SinkSkipReason::NotInNotifyView)
-    )));
+    let denied_request =
+        NotificationRequest::new(trap.clone(), 0, vec![]).with_context_name("other-scope");
+    for sender in [&community, &usm] {
+        for result in [
+            sender.send_trap(denied_request.clone()).await,
+            sender.send_inform(denied_request.clone()).await,
+        ] {
+            assert!(matches!(
+                result.status,
+                SinkStatus::Skipped(async_snmp::SinkSkipReason::NotInNotifyView)
+            ));
+        }
+    }
     let query = engine_oid();
-    let (command, informed, trapped) = tokio::join!(
+    let inform = NotificationRequest::new(trap.clone(), 5, vec![]).with_context_name(CONTEXT);
+    let notification = NotificationRequest::new(trap, 6, vec![]).with_context_name(CONTEXT);
+    let (command, community_inform, community_trap, usm_inform, usm_trap) = tokio::join!(
         client.get(&query),
-        agent.send_inform(
-            NotificationRequest::new(trap.clone(), 5, vec![]).with_context_name(CONTEXT)
-        ),
-        agent.send_trap(
-            NotificationRequest::new(trap.clone(), 6, vec![]).with_context_name(CONTEXT)
-        )
+        community.send_inform(inform.clone()),
+        community.send_trap(notification.clone()),
+        usm.send_inform(inform),
+        usm.send_trap(notification),
     );
-    assert!(informed.all_succeeded(), "{informed:?}");
-    assert!(trapped.all_succeeded(), "{trapped:?}");
+    for outcome in [community_inform, community_trap, usm_inform, usm_trap] {
+        assert!(
+            matches!(outcome.status, SinkStatus::Succeeded),
+            "{outcome:?}"
+        );
+    }
     assert_eq!(
         command.unwrap().varbinds[0].value,
         async_snmp::Value::OctetString(agent.engine_id().to_vec().into())
@@ -963,119 +837,48 @@ async fn shared_v3_notifications_keep_trap_and_inform_authority_separate() {
         }
     }
     assert!(saw_trap && saw_inform && saw_community_trap && saw_community_inform);
-    let listener = &agent.bound_addresses()[0];
-    let peer = agent
-        .notification_peer(
-            id("runtime"),
-            agent
-                .udp_endpoint(listener.endpoint_id)
-                .unwrap()
-                .handle(receiver.bound_addresses()[0].local_addr)
-                .unwrap(),
-            credentials,
-        )
-        .unwrap();
-    for inform in [false, true] {
-        let denied = if inform {
-            peer.send_inform(
-                NotificationRequest::new(trap.clone(), 0, vec![]).with_context_name("other-scope"),
-            )
-            .await
-        } else {
-            peer.send_trap(
-                NotificationRequest::new(trap.clone(), 0, vec![]).with_context_name("other-scope"),
-            )
-            .await
-        };
-        assert!(matches!(
-            denied.status,
-            SinkStatus::Skipped(async_snmp::SinkSkipReason::NotInNotifyView)
-        ));
-
-        let allowed = if inform {
-            peer.send_inform(
-                NotificationRequest::new(trap.clone(), 0, vec![]).with_context_name(CONTEXT),
-            )
-            .await
-        } else {
-            peer.send_trap(
-                NotificationRequest::new(trap.clone(), 0, vec![]).with_context_name(CONTEXT),
-            )
-            .await
-        };
-        assert!(
-            matches!(allowed.status, SinkStatus::Succeeded),
-            "{allowed:?}"
-        );
-        let event = tokio::time::timeout(WAIT, receiver.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let (context_engine_id, context_name) = match event.notification {
-            Notification::InformV3 {
-                context_engine_id,
-                context_name,
-                ..
-            } if inform => (context_engine_id, context_name),
-            Notification::TrapV3 {
-                context_engine_id,
-                context_name,
-                ..
-            } if !inform => (context_engine_id, context_name),
-            other => panic!("unexpected notification: {other:?}"),
-        };
-        assert_eq!(context_engine_id.as_ref(), agent.engine_id());
-        assert_eq!(context_name.as_ref(), CONTEXT.as_bytes());
-        let expected_authority = if inform {
-            sink_engine.engine_id()
-        } else {
-            agent.engine_id()
-        };
-        assert_eq!(
-            event
-                .wire_identity
-                .v3
-                .unwrap()
-                .authoritative_engine_id
-                .as_ref(),
-            expected_authority
-        );
-    }
     agent.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn selected_udp_retransmissions_keep_port_and_stream_cancellation_stops_retries() {
+async fn selected_udp_retransmissions_keep_port_and_cancellation_stops_retries() {
     let (observer, _events) = async_snmp::TransportObserver::channel(16).unwrap();
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let agent = Agent::builder()
         .listener(ListenerSource::Udp(
-            UdpEndpoint::builder()
-                .bind("127.0.0.1:0")
-                .observer(observer.clone()),
+            async_snmp::UdpListenerSource::bind("127.0.0.1:0").observer(observer.clone()),
         ))
-        .notification_sink(
-            id("retry"),
-            NotificationTarget::shared_udp(0, socket.local_addr().unwrap().to_string()),
-            async_snmp::NotificationCredentials::v2c("public"),
-        )
-        .inform_timeout(Duration::from_millis(100))
-        .inform_retry(Retry::fixed(10, Duration::from_millis(10)).unwrap())
+        .shared_port(async_snmp::SharedPort::Manager)
         .spawn()
         .await
         .unwrap();
+
+    let sender = agent
+        .notification_sender()
+        .inform_timeout(Duration::from_millis(100))
+        .inform_retry(Retry::fixed(10, Duration::from_millis(10)).unwrap())
+        .build(
+            id("retry"),
+            agent
+                .udp_endpoint(agent.bound_addresses()[0].endpoint_id)
+                .unwrap()
+                .handle(socket.local_addr().unwrap())
+                .unwrap(),
+            async_snmp::NotificationCredentials::v2c("public"),
+        )
+        .unwrap();
     let trap = cold();
-    let mut stream = agent.send_inform_stream(NotificationRequest::new(trap.clone(), 0, vec![]));
+    let mut pending = Box::pin(sender.send_inform(NotificationRequest::new(trap, 0, vec![])));
     let mut buffer = [0; 2048];
     for _ in 0..2 {
         tokio::select! {
-            result = stream.next() => panic!("retry completed early: {result:?}"),
+            result = &mut pending => panic!("retry completed early: {result:?}"),
             received = tokio::time::timeout(WAIT, socket.recv_from(&mut buffer)) => {
                 assert_eq!(received.unwrap().unwrap().1, agent.bound_addresses()[0].local_addr);
             }
         }
     }
-    drop(stream);
+    drop(pending);
     assert!(
         tokio::time::timeout(Duration::from_millis(180), socket.recv_from(&mut buffer))
             .await
@@ -1094,28 +897,29 @@ async fn selected_udp_retransmissions_keep_port_and_stream_cancellation_stops_re
 async fn selected_peer_send_capacity_is_applied_to_traps() {
     let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let agent = Agent::builder()
-        .bind("127.0.0.1:0")
-        .notification_sink(
-            id("limited"),
-            NotificationTarget::udp(
-                UdpEndpoint::builder().bind("127.0.0.1:0").send_capacity(16),
-                target.local_addr().unwrap().to_string(),
-            ),
-            async_snmp::NotificationCredentials::v2c("public"),
-        )
+        .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
         .spawn()
         .await
         .unwrap();
-    assert_eq!(
-        agent.notification_sinks().next().unwrap().send_capacity(),
-        16
-    );
-    assert!(
-        !agent
-            .send_trap(NotificationRequest::new(cold(), 0, vec![]))
-            .await
-            .all_succeeded()
-    );
+    let udp_endpoint = UdpEndpoint::builder()
+        .bind("127.0.0.1:0")
+        .send_capacity(16)
+        .spawn()
+        .await
+        .unwrap();
+    let sender = agent
+        .notification_sender()
+        .build(
+            id("limited"),
+            udp_endpoint.handle(target.local_addr().unwrap()).unwrap(),
+            async_snmp::NotificationCredentials::v2c("public"),
+        )
+        .unwrap();
+    assert_eq!(sender.notification_sink().send_capacity(), 16);
+    let trap = sender
+        .send_trap(NotificationRequest::new(cold(), 0, vec![]))
+        .await;
+    assert!(matches!(trap.status, SinkStatus::Failed(_)), "{trap:?}");
     assert!(
         tokio::time::timeout(Duration::from_millis(30), target.recv_from(&mut [0; 2048]))
             .await
@@ -1125,85 +929,33 @@ async fn selected_peer_send_capacity_is_applied_to_traps() {
 }
 
 #[tokio::test]
-async fn shared_sink_resolves_using_selected_listener_family_and_rejects_tcp_indices() {
-    let mut receiver = NotificationReceiver::spawn("[::]:0").await.unwrap();
-    let agent = Agent::builder()
-        .listener(ListenerSource::udp("127.0.0.1:0"))
-        .listener(ListenerSource::udp("[::]:0"))
-        .notification_sink(
-            id("ipv6"),
-            NotificationTarget::shared_udp(
-                1,
-                format!(
-                    "localhost:{}",
-                    receiver.bound_addresses()[0].local_addr.port()
-                ),
-            ),
-            async_snmp::NotificationCredentials::v2c("public"),
-        )
-        .inform_timeout(WAIT)
-        .inform_retry(Retry::none())
-        .spawn()
-        .await
-        .unwrap();
-    let summary = agent.notification_sinks().next().unwrap();
-    assert!(summary.dest().is_ipv6());
-    assert_eq!(
-        summary.endpoint_id(),
-        agent.bound_addresses()[1].endpoint_id
-    );
-    assert!(
-        agent
-            .send_inform(NotificationRequest::new(cold(), 0, vec![]))
-            .await
-            .all_succeeded()
-    );
-    let event = tokio::time::timeout(WAIT, receiver.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        event.receive_info.peer_addr().port(),
-        summary.local_addr().port()
-    );
-    agent.shutdown().await.unwrap();
-    assert!(
-        Agent::builder()
-            .listener(ListenerSource::tcp("127.0.0.1:0"))
-            .notification_sink(
-                id("wrong-kind"),
-                NotificationTarget::shared_udp(0, "127.0.0.1:9"),
-                async_snmp::NotificationCredentials::v2c("public")
-            )
-            .prepare()
-            .await
-            .is_err()
-    );
-}
-
-#[tokio::test]
 async fn tcp_traps_and_informs_exceed_udp_capacity() {
     let mut receiver = NotificationReceiver::builder()
         .listener(ListenerSource::tcp("127.0.0.1:0"))
-        .max_message_size(256 * 1024)
+        .role(async_snmp::NotificationRoleConfig::new().max_response_size(256 * 1024))
         .spawn()
         .await
         .unwrap();
     let agent = Agent::builder()
-        .bind("127.0.0.1:0")
-        .notification_sink(
-            id("large"),
-            NotificationTarget::tcp(
-                TcpTransport::builder()
-                    .target(receiver.bound_addresses()[0].local_addr)
-                    .max_message_size(256 * 1024),
-            ),
-            async_snmp::NotificationCredentials::v2c("public"),
-        )
-        .inform_timeout(WAIT)
-        .inform_retry(Retry::none())
+        .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
         .spawn()
         .await
+        .unwrap();
+    let tcp_session = TcpTransport::builder()
+        .target(receiver.bound_addresses()[0].local_addr)
+        .receive_capacity(256 * 1024)
+        .spawn()
+        .await
+        .unwrap();
+    let sender = agent
+        .notification_sender()
+        .inform_timeout(WAIT)
+        .inform_retry(Retry::none())
+        .build(
+            id("large"),
+            tcp_session.transport(),
+            async_snmp::NotificationCredentials::v2c("public"),
+        )
         .unwrap();
     let payload = async_snmp::VarBind::new(
         oid!(1, 3, 6, 1, 4, 1, 99999, 1, 0),
@@ -1211,15 +963,15 @@ async fn tcp_traps_and_informs_exceed_udp_capacity() {
     );
     for inform in [false, true] {
         let result = if inform {
-            agent
+            sender
                 .send_inform(NotificationRequest::new(cold(), 0, vec![payload.clone()]))
                 .await
         } else {
-            agent
+            sender
                 .send_trap(NotificationRequest::new(cold(), 0, vec![payload.clone()]))
                 .await
         };
-        assert!(result.all_succeeded(), "{result:?}");
+        assert!(matches!(result.status, SinkStatus::Succeeded), "{result:?}");
         let event = tokio::time::timeout(WAIT, receiver.recv())
             .await
             .unwrap()
@@ -1237,34 +989,43 @@ async fn large_octet_strings_are_allowed_for_v1_trap_originators_over_tcp() {
         .await
         .unwrap();
     let destination = receiver.bound_addresses()[0].local_addr;
-    let route = || NotificationTarget::tcp(TcpTransport::builder().target(destination));
-    let agent = Agent::builder()
-        .bind("127.0.0.1:0")
-        .notification_sink(
-            id("v1"),
-            route(),
-            async_snmp::NotificationCredentials::v1("public"),
-        )
-        .notification_sink(
-            id("v2c"),
-            route(),
-            async_snmp::NotificationCredentials::v2c("public"),
-        )
+    let route = TcpTransport::builder()
+        .target(destination)
         .spawn()
         .await
+        .unwrap();
+    let agent = Agent::builder()
+        .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
+        .spawn()
+        .await
+        .unwrap();
+
+    let v1 = agent
+        .notification_sender()
+        .build(
+            id("v1"),
+            route.transport(),
+            async_snmp::NotificationCredentials::v1("public"),
+        )
+        .unwrap();
+    let v2c = agent
+        .notification_sender()
+        .build(
+            id("v2c"),
+            route.transport(),
+            async_snmp::NotificationCredentials::v2c("public"),
+        )
         .unwrap();
     let varbinds = vec![VarBind::new(
         oid!(1, 3, 6, 1, 4, 1, 99999, 1, 0),
         Value::OctetString(vec![42; 65_536].into()),
     )];
-    let outcome = agent
-        .send_trap(NotificationRequest::new(cold(), 0, varbinds.clone()))
-        .await;
-    assert!(matches!(outcome.sinks()[0].status, SinkStatus::Succeeded));
-    assert!(
-        matches!(&outcome.sinks()[1].status, SinkStatus::Failed(error)
-        if matches!(**error, async_snmp::Error::InvalidMessage(_)))
-    );
+    let request = NotificationRequest::new(cold(), 0, varbinds.clone());
+    let v1_outcome = v1.send_trap(request.clone()).await;
+    let v2c_outcome = v2c.send_trap(request).await;
+    assert!(matches!(v1_outcome.status, SinkStatus::Succeeded));
+    assert!(matches!(&v2c_outcome.status, SinkStatus::Failed(error)
+        if matches!(**error, async_snmp::Error::InvalidMessage(_))));
 
     let client = ClientBuilder::new(Auth::v1("public"))
         .target(destination)
@@ -1288,4 +1049,32 @@ async fn large_octet_strings_are_allowed_for_v1_trap_originators_over_tcp() {
     }
     agent.shutdown().await.unwrap();
     receiver.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_sender_connection_leaves_commands_available() {
+    let refused = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = refused.local_addr().unwrap();
+    drop(refused);
+    let agent = Agent::builder()
+        .listener(ListenerSource::udp("127.0.0.1:0"))
+        .community("public")
+        .allow_all_access()
+        .spawn()
+        .await
+        .unwrap();
+    assert!(
+        TcpTransport::builder()
+            .target(address)
+            .prepare()
+            .await
+            .is_err()
+    );
+    let poller =
+        async_snmp::Client::builder(agent.bound_addresses()[0].local_addr, Auth::v2c("public"))
+            .connect()
+            .await
+            .unwrap();
+    poller.get(&engine_oid()).await.unwrap();
+    agent.shutdown().await.unwrap();
 }

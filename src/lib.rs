@@ -6,17 +6,19 @@
 //!
 //! An asynchronous SNMP library built on Tokio.
 //!
-//! To upgrade from v0.18, see the [v0.19 migration guide].
-//!
-//! [v0.19 migration guide]: https://github.com/lukeod/async-snmp/blob/v0.19.0/docs/migrations/0.19.md
-//!
 //! ## Application and I/O layers
 //!
-//! Use [`Client`] with built-in transports or a custom [`RequestTransport`] for
-//! exchanges. Managed command agents (`agent` feature) and
-//! [`NotificationReceiver`] listeners use explicit preparation and owned runners:
-//! `prepare` binds/connects and validates without spawning background tasks;
-//! drive `run` or explicitly use `spawn`/`spawn_on`.
+//! A [`Client`] can poll with a dedicated socket or share one [`UdpEndpoint`]
+//! across many targets. Pollers use peer-only reception. With application-owned
+//! I/O, implement [`MessageIo`] and drive a [`MessageManager`] reader. The
+//! library registers requests, validates responses, and owns exchange deadlines.
+//!
+//! Managed command agents (`agent` feature) and [`NotificationReceiver`] listeners
+//! support supervised runners. Call `prepare` and drive `runner.run()`, or use
+//! `spawn` / `spawn_on`. Unicast replies use the receiving UDP socket and the
+//! addressed local IP when available, or the receiving TCP session. Opt into
+//! a shared command port with `AgentBuilder::shared_port`.
+//! A `NotificationSender` can use that port or independently prepared peers.
 //!
 //! [`NotificationProcessor`] accepts complete [`ProcessingInput`] messages
 //! synchronously, without runtime, sockets or tasks. Its [`InformResponse`] is
@@ -70,8 +72,8 @@
 //! construction timeout is one deadline covering name resolution and built-in
 //! transport creation. For a preconfigured transport, use
 //! [`ClientBuilder::new`] with authentication and client policy only, then call
-//! [`ClientBuilder::build_with_transport`], which accepts any type implementing
-//! [`RequestTransport`]; transport construction and its deadline remain
+//! [`ClientBuilder::with_peer`] with a prepared built-in or [`MessageManager`]
+//! peer. Transport construction and its deadline remain
 //! application-owned. A preconstructed shared [`UdpEndpoint`] is a socket
 //! owner rather than a per-target transport, so pair it with a target through
 //! [`TargetClientBuilder::build_with`] to derive a [`UdpHandle`].
@@ -515,7 +517,7 @@
 //! | UDP source correlation | off-target replies accepted with a warning | [`TargetClientBuilder::strict_source`] drops off-target datagrams while leaving the request pending; drops increment [`UdpStats::discarded_datagrams`]. Permissive source handling supports multihomed agents but weakens peer identity. TCP remains bound to its connected peer. |
 //! | [`CommunityResponsePolicy`] | `Exact` | V1/v2c response communities match byte-for-byte. Rewrite policies emit warnings when used; accepting rewrites from any source weakens spoof resistance, especially with permissive UDP source handling. |
 //! | [`ClientBuilder::allow_unauthenticated_v3_time_correction`] | off | Allows one correlated, packet-local correction from an unauthenticated time-window Report. The tuple is never trusted globally, but an injector can choose one packet's time fields. Use strict UDP source correlation where possible; tracing records protocol correction. |
-//! | Request, send, and construction timeouts | 5 seconds each | [`ClientBuilder::request_timeout`] and [`ClientBuilder::send_timeout`] configure client I/O. [`TargetClientBuilder::construction_timeout`] uses one absolute deadline across resolution and built-in transport creation. `AgentBuilder::construction_timeout` spans bind, every configured sink lookup, and Agent setup when the `agent` feature is enabled. Preconfigured transports and [`ClientBuilder::build_with_transport`] leave construction deadlines to the application. |
+//! | Request, send, and construction timeouts | 5 seconds each | [`ClientBuilder::request_timeout`] and [`ClientBuilder::send_timeout`] configure client I/O. [`TargetClientBuilder::construction_timeout`] uses one absolute deadline across resolution and built-in transport creation. `AgentBuilder::construction_timeout` covers agent preparation when the `agent` feature is enabled. The application prepares each notification sink separately. [`ClientBuilder::with_peer`] takes an already prepared peer. |
 //!
 //! [`UdpStats`] exposes UDP `correlated_datagrams`, `expired_registrations`,
 //! `discarded_datagrams`, and `malformed_datagrams` counters for endpoint
@@ -620,6 +622,9 @@
 #[cfg(feature = "agent")]
 pub mod agent;
 pub mod ber;
+#[cfg(test)]
+extern crate self as async_snmp;
+
 pub mod client;
 mod community;
 pub mod compatibility;
@@ -657,19 +662,19 @@ pub mod mib_support;
 pub use agent::{
     Agent, AgentBuilder, AgentControl, AgentRunner, AgentShutdownPolicy, AgentStatus, BuiltinMib,
     CommandControl, CommandProcessor, CommandProcessorBuilder, CommandResponse,
-    DuplicateVacmAccessEntry, NotificationCredentials, NotificationOutcome, NotificationPeer,
-    NotificationRequest, NotificationSendStream, NotificationSinkId, NotificationSinkIdError,
-    NotificationSinkSummary, NotificationTarget, NotificationUsm, PreparedAgent, RunningAgent,
-    SinkOutcome, SinkSkipReason, SinkStatus, VacmAccessIndex, VacmBuilder, VacmConfig,
-    VacmSecurityModel, View,
+    DuplicateVacmAccessEntry, NotificationCredentials, NotificationRequest, NotificationSender,
+    NotificationSenderBuilder, NotificationSinkId, NotificationSinkIdError,
+    NotificationSinkSummary, NotificationUsm, PreparedAgent, RunningAgent, SharedPort, SinkOutcome,
+    SinkSkipReason, SinkStatus, VacmAccessIndex, VacmBuilder, VacmConfig, VacmSecurityModel, View,
 };
 pub use client::{
-    Auth, BulkResponse, Client, ClientBuilder, ClientConfig, DEFAULT_CONSTRUCTION_TIMEOUT,
-    DEFAULT_MAX_OIDS_PER_REQUEST, DEFAULT_MAX_REPETITIONS, DEFAULT_REQUEST_TIMEOUT,
-    DEFAULT_SEND_TIMEOUT, FixedCardinalityChunk, FixedCardinalityChunkError,
-    FixedCardinalityChunkStream, FixedCardinalityOperation, FixedCardinalityResponse, MAX_RETRIES,
-    OidOrdering, ReceivedResponse, ResponseMetadata, ResponseShapeAnomaly, ResponseShapePolicy,
-    Retry, RetryBuilder, RetryConfigError, Target, TargetClientBuilder, WalkCollection, WalkError,
+    AttemptSnapshot, AttemptTotals, AttemptTracker, Auth, BulkResponse, Client, ClientBuilder,
+    ClientConfig, DEFAULT_CONSTRUCTION_TIMEOUT, DEFAULT_MAX_OIDS_PER_REQUEST,
+    DEFAULT_MAX_REPETITIONS, DEFAULT_REQUEST_TIMEOUT, DEFAULT_SEND_TIMEOUT, FixedCardinalityChunk,
+    FixedCardinalityChunkError, FixedCardinalityChunkStream, FixedCardinalityOperation,
+    FixedCardinalityResponse, IntoTarget, MAX_RETRIES, OidOrdering, ReceivedResponse,
+    ResponseMetadata, ResponseShapeAnomaly, ResponseShapePolicy, Retry, RetryBuilder,
+    RetryConfigError, Target, TargetClientBuilder, TargetParseError, WalkCollection, WalkError,
     WalkItem, WalkMetadataStream, WalkMethod, WalkOptions, WalkStream,
 };
 pub use community::Community;
@@ -699,10 +704,11 @@ pub use notification::{
     NotificationAdmissionResult, NotificationBindings, NotificationControl, NotificationPduClass,
     NotificationPrefixDeviation, NotificationPrefixRejection, NotificationProcessResult,
     NotificationProcessor, NotificationProcessorBuilder, NotificationReceiver,
-    NotificationReceiverBuilder, NotificationRejection, NotificationReply, NotificationRunner,
-    NotificationStatus, NotificationVarbindValidation, NotificationWireIdentity, PendingInformAck,
-    PreparedNotificationReceiver, ProcessedNotification, ReceivedNotification,
-    RunningNotificationReceiver, V3NotificationWireIdentity, validate_notification_varbinds,
+    NotificationReceiverBuilder, NotificationRejection, NotificationReply, NotificationRoleConfig,
+    NotificationRunner, NotificationStatus, NotificationVarbindValidation,
+    NotificationWireIdentity, PendingInformAck, PreparedNotificationReceiver, ProcessedInform,
+    ProcessedNotification, ReceivedNotification, RunningNotificationReceiver,
+    V3NotificationWireIdentity, validate_notification_varbinds,
 };
 pub use oid::Oid;
 pub use pdu::{
@@ -711,14 +717,14 @@ pub use pdu::{
     TrapV1Pdu,
 };
 pub use transport::{
-    BoundListener, BuiltinTransport, Candidate, CommunityResponsePolicy, CorrelationRejection,
-    DEFAULT_OBSERVATION_CAPACITY, EndpointId, ListenerSource, MessageDisposition, ObservationEvent,
-    ObservationReceiver, ObservationStats, PreparedTcpSession, PreparedUdpEndpoint,
-    ProcessingInput, ProcessingLimits, ReceivedMessageInfo, ReceivedPacket, ReceptionId,
-    RequestRegistration, RequestTransport, ResponseIdentity, RunningTcpSession, RunningUdpEndpoint,
+    BoundListener, BuiltinTransport, CommunityResponsePolicy, CorrelationRejection,
+    DEFAULT_OBSERVATION_CAPACITY, EndpointId, ListenerSource, ManagerPeer, MessageDisposition,
+    MessageDriver, MessageIo, MessageManager, MessagePeer, ObservationEvent, ObservationReceiver,
+    ObservationStats, PreparedTcpSession, PreparedUdpEndpoint, ProcessingInput, ProcessingLimits,
+    ReceivedMessageInfo, ReceivedPacket, ReceptionId, RunningTcpSession, RunningUdpEndpoint,
     SentMessageInfo, SessionId, TcpControl, TcpListenerSource, TcpOptions, TcpRunner, TcpStatus,
     TcpTransport, TcpTransportBuilder, TransportKind, TransportObserver, UdpControl, UdpEndpoint,
-    UdpEndpointBuilder, UdpHandle, UdpRunner, UdpStats, UdpStatus,
+    UdpEndpointBuilder, UdpHandle, UdpListenerSource, UdpRunner, UdpStats, UdpStatus,
 };
 pub use v3::{
     AuthProtocol, AuthoritativeEngine, AuthoritativeEnginePersistenceError,
@@ -747,5 +753,5 @@ pub type TcpClient = Client<TcpTransport>;
 /// Type alias for a client whose built-in transport is selected at runtime.
 ///
 /// Configure a [`UdpHandle`] or [`TcpTransport`] before converting it to
-/// [`BuiltinTransport`] and passing it to [`ClientBuilder::build_with_transport`].
+/// [`BuiltinTransport`] and passing it to [`ClientBuilder::with_peer`].
 pub type RuntimeClient = Client<BuiltinTransport>;

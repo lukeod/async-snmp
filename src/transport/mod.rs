@@ -11,8 +11,8 @@
 //! | Configure a managed agent or receiver to listen on a local address | Use [`ListenerSource::udp`] for datagrams or [`ListenerSource::tcp`] to accept TCP connections. Add multiple sources to serve both protocols or bind multiple addresses. |
 //! | Hand a bound socket to a managed agent or receiver | Use [`ListenerSource::udp_socket`] for a UDP socket or [`ListenerSource::tcp_listener`] for an acceptor. The service drives reception. |
 //! | Control TCP socket setup before connecting | Pass a configured socket to [`TcpTransportBuilder::from_socket`] and set the target. Use [`TcpTransportBuilder::from_stream`] if the application has already connected or accepted the stream. |
-//! | Choose UDP or TCP from runtime configuration | Configure the transport, convert its handle to [`BuiltinTransport`], and pass it to [`ClientBuilder::build_with_transport`](crate::ClientBuilder::build_with_transport) to get one client type. |
-//! | Use application-specific client I/O | Implement [`RequestTransport`] and pass it to [`ClientBuilder::build_with_transport`](crate::ClientBuilder::build_with_transport). The implementation owns the target, I/O, and response correlation. |
+//! | Choose UDP or TCP from runtime configuration | Configure the transport, convert its handle to [`BuiltinTransport`], and pass it to [`ClientBuilder::with_peer`](crate::ClientBuilder::with_peer) to get one client type. |
+//! | Use application-specific client I/O | Implement [`MessageIo`], run the reader from [`MessageManager`], and attach its peer with [`ClientBuilder::with_peer`](crate::ClientBuilder::with_peer). The manager correlates responses and owns request deadlines. |
 //!
 //! Use separate UDP endpoints when clients need different source ports or
 //! independent shutdown and failure handling.
@@ -23,12 +23,11 @@
 //! and UDP headers to avoid fragmentation. [`UdpEndpointBuilder::send_capacity`]
 //! caps encoded outgoing messages. [`UdpEndpointBuilder::receive_capacity`]
 //! sets the size advertised to SNMPv3 peers, while the library still accepts
-//! datagrams up to its full UDP receive limit. [`UdpEndpointBuilder::max_message_size`]
-//! sets both the advertisement and send cap. Tune the kernel socket queues with
+//! datagrams up to its full UDP receive limit. Tune the kernel socket queues with
 //! [`UdpEndpointBuilder::recv_buffer_size`] and [`UdpEndpointBuilder::send_buffer_size`].
 //! Increase the receive queue if bursts cause kernel drops.
 //!
-//! For TCP, [`TcpTransportBuilder::max_message_size`] caps incoming BER frames
+//! For TCP, [`TcpTransportBuilder::receive_capacity`] caps incoming BER frames
 //! and sets the advertised receive size. [`TcpTransportBuilder::send_capacity`]
 //! caps outgoing messages. Set [`TcpOptions::max_buffered_bytes`] to at least
 //! the sum of the two limits. The budget reserves the send capacity for writes.
@@ -43,12 +42,14 @@ pub(crate) mod dispatch;
 mod dispatch_tests;
 pub(crate) mod framing;
 pub(crate) mod ingress;
+mod manager;
+pub use manager::{MessageDriver, MessageIo, MessageManager, MessagePeer};
 #[cfg_attr(not(feature = "agent"), allow(dead_code))]
 pub(crate) mod listener;
 pub(crate) mod network;
 #[cfg(all(test, feature = "agent"))]
 mod shared_tcp_tests;
-pub use listener::{BoundListener, ListenerSource, TcpListenerSource};
+pub use listener::{BoundListener, ListenerSource, TcpListenerSource, UdpListenerSource};
 pub(crate) mod observation;
 pub use observation::{
     DEFAULT_OBSERVATION_CAPACITY, MessageDisposition, ObservationEvent, ObservationReceiver,
@@ -58,6 +59,8 @@ mod received;
 pub use received::*;
 mod tcp;
 mod udp;
+#[cfg(target_os = "openbsd")]
+mod udp_buffer;
 mod udp_core;
 pub(crate) mod udp_error;
 
@@ -215,51 +218,17 @@ pub(crate) enum ResponseCorrelation {
     Unchecked,
 }
 
-/// Correlation metadata for an in-flight request.
-///
-/// Construct registrations with [`Self::community`] or [`Self::v3`]. Identity,
-/// community, and deadline metadata is read-only after construction; aliases
-/// are normalized and bounded by [`Self::with_aliases`].
-///
-/// ```compile_fail
-/// use async_snmp::RequestRegistration;
-/// use tokio::time::{Duration, Instant};
-///
-/// let mut registration = RequestRegistration::v3(7, Instant::now() + Duration::from_secs(1));
-/// registration.request_id = 8;
-/// ```
-///
-/// Protocol-specific correlation details are intentionally internal rather
-/// than a separately constructible public enum:
-///
-/// ```compile_fail
-/// use async_snmp::transport::ResponseCorrelation;
-/// ```
-///
-/// Community registrations accept only [`CommunityVersion`], so an SNMPv3
-/// registration cannot be constructed through the community API:
-///
-/// ```compile_fail
-/// use async_snmp::{CommunityResponsePolicy, RequestRegistration, Version};
-/// use bytes::Bytes;
-/// use tokio::time::{Duration, Instant};
-///
-/// RequestRegistration::community(
-///     7,
-///     Instant::now() + Duration::from_secs(1),
-///     Version::V3,
-///     Bytes::from_static(b"public"),
-///     CommunityResponsePolicy::Exact,
-/// );
-/// ```
+/// Response identity, timeout and retry-window membership for an in-flight request.
 #[derive(Debug, Clone)]
-pub struct RequestRegistration {
+pub(crate) struct RequestRegistration {
     udp_admission: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     pub(crate) classification_security: Option<Arc<ResponseSecurityContext>>,
     /// Request ID (v1/v2c) or msgID (v3).
     request_id: i32,
-    /// Absolute deadline for registration, write, candidate rejection, and response.
-    deadline: tokio::time::Instant,
+    /// Admission and sending must finish before this attempt expires.
+    send_deadline: tokio::time::Instant,
+    /// A sent SNMPv3 request can keep receiving candidates during retry backoff.
+    pub(crate) response_deadline: tokio::time::Instant,
     /// Protocol-specific response identity.
     correlation: ResponseCorrelation,
     /// Decode configuration snapshot used by correlation and validation.
@@ -290,7 +259,8 @@ impl RequestRegistration {
     ) -> Self {
         Self {
             request_id,
-            deadline,
+            send_deadline: deadline,
+            response_deadline: deadline,
             correlation: ResponseCorrelation::Community {
                 version: version.into(),
                 community: community.into(),
@@ -309,7 +279,8 @@ impl RequestRegistration {
     pub fn v3(request_id: i32, deadline: tokio::time::Instant) -> Self {
         Self {
             request_id,
-            deadline,
+            send_deadline: deadline,
+            response_deadline: deadline,
             correlation: ResponseCorrelation::V3,
             decode_config: DecodeConfig::DEFAULT,
             aliases: BTreeSet::new(),
@@ -326,7 +297,8 @@ impl RequestRegistration {
             .unwrap_or_else(tokio::time::Instant::now);
         Self {
             request_id,
-            deadline,
+            send_deadline: deadline,
+            response_deadline: deadline,
             correlation: ResponseCorrelation::Unchecked,
             decode_config: DecodeConfig::DEFAULT,
             aliases: BTreeSet::new(),
@@ -398,22 +370,16 @@ impl RequestRegistration {
         self.correlation_window = None;
     }
 
-    /// Decode configuration used by correlation and full validation.
-    #[must_use]
-    pub const fn decode_config(&self) -> DecodeConfig {
-        self.decode_config
-    }
-
     /// Primary request ID (v1/v2c) or message ID (v3).
     #[must_use]
     pub const fn request_id(&self) -> i32 {
         self.request_id
     }
 
-    /// Absolute deadline covering registration, write, and response validation.
-    #[must_use]
-    pub const fn deadline(&self) -> tokio::time::Instant {
-        self.deadline
+    pub(crate) fn with_response_deadline(mut self, deadline: tokio::time::Instant) -> Self {
+        debug_assert!(deadline >= self.send_deadline);
+        self.response_deadline = deadline;
+        self
     }
 
     /// Prior transmission IDs accepted for this operation.
@@ -426,36 +392,33 @@ impl RequestRegistration {
     ///
     /// This checks the outer request ID (or SNMPv3 `msgID`) against the primary
     /// ID and aliases, verifies the registered protocol version, and applies
-    /// the configured community response policy. `source_is_target` must report
-    /// whether the packet source equals the transport's configured target.
+    /// the configured community response policy. The packet's receive metadata
+    /// supplies its transport and source. UDP treats native and mapped IPv4
+    /// addresses as the same peer, compares ports and scoped IPv6 zones, and
+    /// ignores IPv6 flow information. TCP compares its connected peer address.
     ///
     /// A matching identity is only a candidate. Callers must still decode and
     /// validate the response PDU and, for SNMPv3, perform the required security
     /// and scoped-PDU checks before accepting it.
     #[must_use]
-    pub fn evaluate_response_identity(
+    #[cfg(test)]
+    fn evaluate_response_identity(&self, data: &[u8], matches: bool) -> ResponseIdentity {
+        self.evaluate_with_envelope(data, None, matches)
+    }
+
+    fn evaluate_with_envelope(
         &self,
         data: &[u8],
+        envelope: Option<CorrelationEnvelope>,
         source_is_target: bool,
     ) -> ResponseIdentity {
         #[cfg(test)]
-        if matches!(self.correlation, ResponseCorrelation::Unchecked) {
+        if envelope.is_none() && matches!(self.correlation, ResponseCorrelation::Unchecked) {
             return ResponseIdentity::Match;
         }
-
-        let Some(envelope) = CorrelationEnvelope::parse(data) else {
+        let Some(envelope) = envelope.or_else(|| CorrelationEnvelope::parse(data)) else {
             return ResponseIdentity::Reject(CorrelationRejection::MalformedEnvelope);
         };
-
-        self.evaluate_parsed_response_identity(data, envelope, source_is_target)
-    }
-
-    fn evaluate_parsed_response_identity(
-        &self,
-        data: &[u8],
-        envelope: CorrelationEnvelope,
-        source_is_target: bool,
-    ) -> ResponseIdentity {
         if !self.decode_config.trailing_bytes && envelope.content_end != data.len() {
             return ResponseIdentity::Reject(CorrelationRejection::TrailingBytes);
         }
@@ -472,7 +435,7 @@ impl RequestRegistration {
 
 /// Result of evaluating immutable transport-level response identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ResponseIdentity {
+pub(crate) enum ResponseIdentity {
     /// The registered outer ID, version, and community matched exactly.
     Match,
     /// The outer ID and version matched, and the community rewrite policy
@@ -618,171 +581,21 @@ static_assertions::assert_not_impl_any!(
 
 /// Result of validating a correlated response candidate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Candidate<T> {
+pub(crate) enum Candidate<T> {
     /// Accept this candidate and complete the exchange.
     Accept(T),
     /// Ignore this candidate and continue waiting under the original deadline.
     Reject,
 }
 
-/// Client-side transport abstraction.
-///
-/// All transports implement this trait uniformly. For shared transports,
-/// handles (not the pool itself) implement RequestTransport. A response that fails the
-/// registered correlation metadata or the caller's validator must be ignored
-/// without consuming the pending request or extending its deadline.
-///
-/// `request_with` is required from every implementation, including implementations
-/// compiled as part of this crate's unit tests:
-///
-/// ```compile_fail,E0046
-/// use async_snmp::{ReceiveLimits, RequestTransport, Result};
-/// use std::net::{Ipv4Addr, SocketAddr};
-///
-/// struct IncompleteTransport;
-///
-/// impl RequestTransport for IncompleteTransport {
-///     async fn send(&self, _data: bytes::Bytes) -> Result<()> { Ok(()) }
-///
-///     fn peer_addr(&self) -> SocketAddr {
-///         SocketAddr::from((Ipv4Addr::LOCALHOST, 161))
-///     }
-///
-///     fn local_addr(&self) -> SocketAddr {
-///         SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
-///     }
-///
-///     fn is_reliable(&self) -> bool { true }
-///     fn receive_limits(&self) -> ReceiveLimits { ReceiveLimits::tcp(8192).unwrap() }
-///     fn send_capacity(&self) -> usize { usize::MAX }
-/// }
-/// ```
-pub trait RequestTransport: Send + Sync {
-    /// Send owned encoded data to the target.
-    ///
-    /// Ownership lets queued stream writers retain the encoded allocation without
-    /// copying it. Clone [`Bytes`] when retaining a request for another attempt.
-    /// Implementations that return a finite [`send_capacity`](Self::send_capacity)
-    /// must reject larger data with
-    /// [`Error::OutboundMessageTooLarge`]
-    /// before performing transport I/O. This applies to direct `send` calls;
-    /// [`request_with`](Self::request_with) implementations must enforce the
-    /// same check for request/response exchanges.
-    fn send(&self, data: bytes::Bytes) -> impl Future<Output = Result<()>> + Send;
+mod exchange;
+pub(crate) use exchange::RequestTransport;
 
-    /// Send data under one total timeout.
-    ///
-    /// The timeout starts when this future is first polled and includes any
-    /// transport-internal queueing as well as the actual write. The default
-    /// implementation applies a deadline around [`send`](Self::send). Stream transports may
-    /// override this to distinguish expiry before stream I/O from expiry after
-    /// a partially completed write.
-    fn send_with_timeout(
-        &self,
-        data: bytes::Bytes,
-        timeout: Duration,
-    ) -> impl Future<Output = Result<()>> + Send {
-        async move {
-            crate::message_size::enforce_outbound_size(data.len(), self.send_capacity())?;
-            checked_deadline(timeout, "transport send timeout")?;
-            let deadline = tokio::time::Instant::now()
-                .checked_add(timeout)
-                .ok_or_else(|| {
-                    Error::Config(
-                        "transport send timeout exceeds the representable deadline".into(),
-                    )
-                    .boxed()
-                })?;
-            if tokio::time::Instant::now() >= deadline {
-                return Err(
-                    Error::Timeout(crate::Timeout::new(self.peer_addr(), timeout, 0)).boxed(),
-                );
-            }
-            tokio::time::timeout_at(deadline, self.send(data))
-                .await
-                .map_err(|_| {
-                    Error::Timeout(crate::Timeout::new(self.peer_addr(), timeout, 0)).boxed()
-                })?
-        }
-    }
-
-    /// Send owned encoded request data and wait until the validator accepts a response.
-    ///
-    /// This is the required complete request/response extension hook. The
-    /// implementation must install the primary identity and every alias before
-    /// sending, use [`RequestRegistration::deadline`] across queueing, write,
-    /// candidate rejection, and response wait, and remove all registration
-    /// state on every completion or cancellation path. Identity-correlated
-    /// candidates must pass through `validate` as a [`ReceivedPacket`] retaining
-    /// their original bytes and receive metadata; `packet.info().received_len()`
-    /// must equal `packet.bytes().len()`. Capture the timestamp
-    /// at complete-message receipt, before correlation or validation. Construct
-    /// receive metadata once per input and preserve its reception identity when
-    /// passing the same candidate through different processing stages. Custom
-    /// transports construct [`ReceivedMessageInfo`] and wrap the original bytes
-    /// with [`ReceivedPacket::new`], without internal reply capabilities.
-    /// Validators may use [`ReceivedPacket::into_parts`] to take both values.
-    /// Rejection continues under the
-    /// same deadline. Reliable transports must retain independent framing
-    /// ownership when a caller is cancelled. A started write must finish its
-    /// frame under its existing deadline or make the connection unusable.
-    fn request_with<T, F>(
-        &self,
-        data: bytes::Bytes,
-        registration: RequestRegistration,
-        validate: F,
-    ) -> impl Future<Output = Result<T>> + Send
-    where
-        T: Send,
-        F: FnMut(crate::ReceivedPacket) -> Result<Candidate<T>> + Send;
-
-    /// The peer address for this transport.
-    fn peer_addr(&self) -> SocketAddr;
-
-    /// Local bind address.
-    fn local_addr(&self) -> SocketAddr;
-
-    /// IPv4 address to put in an originated SNMPv1 Trap header.
-    ///
-    /// The default uses the bound IPv4 address, including IPv4-mapped IPv6,
-    /// and returns `0.0.0.0` when no IPv4 address is available. Transports
-    /// with a wildcard bind can override this to select a source for the peer.
-    fn notification_source_ipv4(&self) -> Ipv4Addr {
-        match self.local_addr().ip().to_canonical() {
-            IpAddr::V4(address) => address,
-            IpAddr::V6(_) => Ipv4Addr::UNSPECIFIED,
-        }
-    }
-
-    /// Allocate the next request ID.
-    ///
-    /// Default uses the global allocator for process-wide uniqueness.
-    fn alloc_request_id(&self) -> i32 {
-        alloc_request_id()
-    }
-
-    /// Whether this is a reliable transport (TCP/TLS).
-    ///
-    /// When true, Client skips retries (transport guarantees delivery or failure).
-    /// When false (UDP/DTLS), Client retries on timeout.
-    fn is_reliable(&self) -> bool;
-
-    /// Validated local receive limits for this transport.
-    ///
-    /// The advertised value is wire-valid for SNMPv3. The accepted value is
-    /// the hard total-input bound and may be slightly larger for bounded UDP
-    /// receive-side tolerance.
-    fn receive_limits(&self) -> ReceiveLimits;
-
-    /// Maximum exact encoded message size that this transport sends.
-    ///
-    /// This is independent of [`receive_limits`](Self::receive_limits), whose
-    /// advertised value describes what the local endpoint can receive. Use
-    /// `usize::MAX` if the transport has no smaller outbound limit. Implementors
-    /// with a finite limit must enforce it in direct [`send`](Self::send) calls and in
-    /// [`request_with`](Self::request_with) before starting receive-side work.
-    fn send_capacity(&self) -> usize;
-}
+/// A peer prepared by a built-in transport or by a complete-message manager.
+/// Use this bound when writing operations generic over a client's transport.
+#[allow(private_bounds)] // The manager owns correlation for every public peer.
+pub trait ManagerPeer: exchange::RequestTransport {}
+impl<T: exchange::RequestTransport> ManagerPeer for T {}
 
 /// Adapt a unit-test double's scripted response stream to the full
 /// [`RequestTransport::request_with`] contract.
@@ -813,7 +626,8 @@ where
 
     crate::message_size::enforce_outbound_size(data.len(), transport.send_capacity())?;
     let started = tokio::time::Instant::now();
-    let deadline = registration.deadline();
+    let send_deadline = registration.send_deadline;
+    let deadline = registration.response_deadline;
     let timeout = deadline.saturating_duration_since(started);
     let target = transport.peer_addr();
 
@@ -821,7 +635,7 @@ where
 
     // Match the production transports' precedence: an exhausted deadline wins
     // over a ready or malformed candidate and the scripted source is untouched.
-    if tokio::time::Instant::now() >= deadline {
+    if tokio::time::Instant::now() >= send_deadline {
         return Err(timeout_error());
     }
 
@@ -831,7 +645,7 @@ where
     tokio::pin!(candidates);
     tokio::select! {
         biased;
-        () = tokio::time::sleep_until(deadline) => return Err(timeout_error()),
+        () = tokio::time::sleep_until(send_deadline) => return Err(timeout_error()),
         result = transport.send(data) => result?,
     }
 
@@ -889,26 +703,46 @@ mod cfg_test_transport_contract {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/common/transport_contract.rs"
-    ));
+    #[derive(Clone, Copy)]
+    struct ContractTransport;
 
-    #[test]
-    fn transport_trait_surface_is_not_conditionally_compiled() {
-        let source = include_str!("mod.rs").replace("\r\n", "\n");
-        let (_, trait_and_after) = source
-            .split_once("pub trait RequestTransport: Send + Sync {")
-            .expect("RequestTransport trait declaration");
-        let (trait_body, _) = trait_and_after
-            .split_once("\n}\n\n/// Adapt a unit-test double")
-            .expect("end of RequestTransport trait");
+    impl RequestTransport for ContractTransport {
+        async fn send(&self, _data: bytes::Bytes) -> Result<()> {
+            Ok(())
+        }
 
-        assert_eq!(trait_body.matches("fn request_with").count(), 1);
-        assert!(!trait_body.contains("fn recv("));
-        assert!(!trait_body.contains("fn recv_with"));
-        assert!(!trait_body.contains("fn request("));
-        assert!(!trait_body.contains("#[cfg("));
+        async fn request_with<T, F>(
+            &self,
+            _data: bytes::Bytes,
+            _registration: RequestRegistration,
+            _validate: F,
+        ) -> Result<T>
+        where
+            T: Send,
+            F: FnMut(ReceivedPacket) -> Result<Candidate<T>> + Send,
+        {
+            Err(Error::Config("compile-contract transport has no response".into()).boxed())
+        }
+
+        fn peer_addr(&self) -> SocketAddr {
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 161))
+        }
+
+        fn local_addr(&self) -> SocketAddr {
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
+        }
+
+        fn is_reliable(&self) -> bool {
+            true
+        }
+
+        fn receive_limits(&self) -> ReceiveLimits {
+            UDP_RECEIVE_LIMITS
+        }
+
+        fn send_capacity(&self) -> usize {
+            usize::MAX
+        }
     }
 
     fn target() -> SocketAddr {
@@ -1227,16 +1061,33 @@ pub(crate) fn checked_deadline(timeout: Duration, description: &str) -> Result<I
     })
 }
 
-/// Normalize a UDP target to the address family selected by a local bind.
-///
-/// IPv6 binds retain IPv6 targets and map IPv4 targets into the dual-stack
-/// address space. IPv4 binds retain IPv4 targets, convert mapped IPv6 targets
-/// back to IPv4, and reject native IPv6 targets.
+/// Select a peer address compatible with the socket's bind address and IPv6 mode.
 pub(crate) fn normalize_udp_target(
     local_addr: SocketAddr,
+    ipv6_only: bool,
     target: SocketAddr,
 ) -> Result<SocketAddr> {
+    if let SocketAddr::V6(local) = local_addr {
+        let ipv4_target = target.ip().to_canonical().is_ipv4();
+        let local_ip = local.ip();
+        if (ipv6_only && ipv4_target)
+            || (!local_ip.is_unspecified() && local_ip.to_ipv4_mapped().is_some() != ipv4_target)
+        {
+            return Err(Error::Config(
+                format!("UDP target {target} is incompatible with IPv6 socket {local_addr}").into(),
+            )
+            .boxed());
+        }
+    }
     match (local_addr, target) {
+        (SocketAddr::V6(local), SocketAddr::V6(mut target))
+            if local.ip().is_unicast_link_local()
+                && target.ip().is_unicast_link_local()
+                && target.scope_id() == 0 =>
+        {
+            target.set_scope_id(local.scope_id());
+            Ok(SocketAddr::V6(target))
+        }
         (SocketAddr::V6(_), SocketAddr::V4(target)) => Ok(SocketAddr::new(
             target.ip().to_ipv6_mapped().into(),
             target.port(),

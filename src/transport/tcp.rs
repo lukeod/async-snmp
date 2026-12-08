@@ -51,7 +51,7 @@ pub(crate) struct TcpSessionSettings {
 #[non_exhaustive]
 pub struct TcpOptions {
     /// Maximum complete incoming frame and advertised receive size; default 10 MiB.
-    pub max_message_size: usize,
+    pub receive_capacity: usize,
     /// Maximum exact outgoing message size; default 10 MiB.
     pub send_capacity: usize,
     /// Concurrent locally initiated exchanges; default 64. Waiting consumes the
@@ -64,7 +64,7 @@ pub struct TcpOptions {
     /// Aggregate buffered inbound/outbound bytes, including parked and validating
     /// candidates; default 32 MiB. Accepted caller-owned results are excluded.
     /// Reserves `send_capacity` for outgoing messages; the remainder is inbound.
-    /// Must accommodate `max_message_size + send_capacity`.
+    /// Must accommodate `receive_capacity + send_capacity`.
     pub max_buffered_bytes: usize,
     /// Complete a started BER header within this duration; default 5 seconds.
     pub header_timeout: Duration,
@@ -77,7 +77,7 @@ pub struct TcpOptions {
 impl Default for TcpOptions {
     fn default() -> Self {
         Self {
-            max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
+            receive_capacity: DEFAULT_MAX_MESSAGE_SIZE,
             send_capacity: DEFAULT_MAX_MESSAGE_SIZE,
             max_in_flight: 64,
             max_application_in_flight: 16,
@@ -91,7 +91,7 @@ impl Default for TcpOptions {
 }
 impl TcpOptions {
     pub(crate) fn validate(&self) -> Result<ReceiveLimits> {
-        let limits = ReceiveLimits::tcp(self.max_message_size)
+        let limits = ReceiveLimits::tcp(self.receive_capacity)
             .map_err(|error| Error::Config(error.to_string().into()).boxed())?;
         if self.max_application_in_flight == 0
             || self.max_application_in_flight > Semaphore::MAX_PERMITS
@@ -108,7 +108,7 @@ impl TcpOptions {
         if self.max_buffered_bytes > u32::MAX as usize
             || self.max_buffered_bytes > Semaphore::MAX_PERMITS
             || self
-                .max_message_size
+                .receive_capacity
                 .checked_add(self.send_capacity)
                 .is_none_or(|sum| self.max_buffered_bytes < sum)
         {
@@ -209,7 +209,7 @@ impl TcpTransportBuilder {
     /// async fn send_inform(stream: TcpStream) -> async_snmp::Result<()> {
     ///     let session = TcpTransport::builder().from_stream(stream).spawn().await?;
     ///     let client = ClientBuilder::new(Auth::v2c("public"))
-    ///         .build_with_transport(session.transport())?;
+    ///         .with_peer(session.transport())?;
     ///     let cold_start = oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1);
     ///     client.send_inform(&cold_start, 0, vec![]).await?;
     ///     session.shutdown().await
@@ -246,8 +246,8 @@ impl TcpTransportBuilder {
     }
     /// Set complete incoming frame size and SNMPv3 receive advertisement.
     #[must_use]
-    pub fn max_message_size(mut self, size: usize) -> Self {
-        self.options.max_message_size = size;
+    pub fn receive_capacity(mut self, size: usize) -> Self {
+        self.options.receive_capacity = size;
         self
     }
     /// Set exact outgoing message capacity.
@@ -341,9 +341,10 @@ impl TcpTransportBuilder {
                 if Instant::now() >= deadline {
                     return Err(construction_timeout(target, started));
                 }
-                tokio::time::timeout_at(deadline, connect)
-                    .await
-                    .map_err(|_| construction_timeout(target, started))??
+                match tokio::time::timeout_at(deadline, connect).await {
+                    Ok(result) if Instant::now() < deadline => result?,
+                    _ => return Err(construction_timeout(target, started)),
+                }
             } else {
                 connect.await?
             }
@@ -445,7 +446,7 @@ struct TcpTransportInner {
 }
 struct SessionState {
     observation: super::observation::Observation,
-    dispatch: Mutex<Option<Arc<super::dispatch::DispatchRoles>>>,
+    dispatch: Mutex<Option<Arc<super::dispatch::ListenerDispatch>>>,
     endpoint_id: crate::EndpointId,
     session_id: crate::SessionId,
     target: SocketAddr,
@@ -740,6 +741,31 @@ impl TcpControl {
 }
 
 impl TcpTransport {
+    #[cfg(feature = "agent")]
+    pub(super) fn closed_token(&self) -> CancellationToken {
+        self.inner.state.complete.clone()
+    }
+
+    /// Address of the prepared peer.
+    pub fn peer_addr(&self) -> SocketAddr {
+        RequestTransport::peer_addr(self)
+    }
+
+    /// Bound local address of this peer's endpoint.
+    pub fn local_addr(&self) -> SocketAddr {
+        RequestTransport::local_addr(self)
+    }
+
+    /// Advertised and accepted input sizes for this peer.
+    pub fn receive_limits(&self) -> ReceiveLimits {
+        RequestTransport::receive_limits(self)
+    }
+
+    /// Exact encoded-send limit for this peer.
+    pub fn send_capacity(&self) -> usize {
+        RequestTransport::send_capacity(self)
+    }
+
     pub(crate) fn observation(&self) -> &super::observation::Observation {
         &self.inner.state.observation
     }
@@ -747,7 +773,7 @@ impl TcpTransport {
         self.service_lease = Some(lease);
         self
     }
-    pub(crate) fn configure_dispatch(&self, roles: Arc<super::dispatch::DispatchRoles>) {
+    pub(crate) fn configure_dispatch(&self, roles: Arc<super::dispatch::ListenerDispatch>) {
         *self.inner.state.dispatch.lock().unwrap() = Some(roles);
     }
     /// Configure a session from an outbound target or an owned stream.
@@ -892,6 +918,11 @@ impl TcpTransport {
 }
 
 impl RequestTransport for TcpTransport {
+    async fn closed(&self) -> Box<Error> {
+        self.inner.state.shutdown.cancelled().await;
+        self.inner.state.closed_error()
+    }
+
     async fn send(&self, data: bytes::Bytes) -> Result<()> {
         self.send_with_timeout(data, self.inner.state.options.write_timeout)
             .await
@@ -917,7 +948,7 @@ impl RequestTransport for TcpTransport {
             if let Some(roles) = state.dispatch.lock().unwrap().as_ref() {
                 roles.validate_registration(&registration)?;
             }
-            let deadline = registration.deadline();
+            let deadline = registration.send_deadline;
             let _permit = self
                 .before(deadline, async {
                     state

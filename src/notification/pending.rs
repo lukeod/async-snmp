@@ -477,12 +477,17 @@ mod tests {
         Bytes::from_owner(TrackedInput { wire, dropped })
     }
 
-    fn manual() -> NotificationReceiverBuilder {
-        NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
+    fn manual(timeout: Duration) -> crate::NotificationRoleConfig {
+        crate::NotificationRoleConfig::new()
             .acknowledgement_mode(InformAcknowledgementMode::ApplicationControlled)
             .max_pending_informs(1)
-            .pending_inform_timeout(Duration::from_secs(1))
+            .pending_inform_timeout(timeout)
+    }
+
+    fn receiver(role: crate::NotificationRoleConfig) -> NotificationReceiverBuilder {
+        NotificationReceiver::builder()
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
+            .role(role)
     }
 
     async fn admitted(
@@ -520,13 +525,16 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = listener.local_addr().unwrap();
         let builder = NotificationReceiver::builder()
-            .acknowledgement_mode(InformAcknowledgementMode::ApplicationControlled)
-            .pending_inform_timeout(ack_timeout)
-            .response_send_timeout(ack_timeout)
-            .session(
+            .listener(crate::ListenerSource::Session(
                 crate::TcpTransport::builder()
                     .target(target)
                     .write_timeout(write_timeout),
+            ))
+            .role(
+                crate::NotificationRoleConfig::new()
+                    .acknowledgement_mode(InformAcknowledgementMode::ApplicationControlled)
+                    .pending_inform_timeout(ack_timeout)
+                    .response_send_timeout(ack_timeout),
             );
         let (receiver, peer) = tokio::join!(builder.spawn(), listener.accept());
         let mut receiver = receiver.unwrap();
@@ -582,7 +590,11 @@ mod tests {
     async fn expiry_releases_actual_request_storage_and_permit_with_token_or_unpolled_future_held()
     {
         for hold_future in [false, true] {
-            let (receiver, _runner) = manual().prepare().await.unwrap().into_parts();
+            let (receiver, _runner) = receiver(manual(Duration::from_secs(1)))
+                .prepare()
+                .await
+                .unwrap()
+                .into_parts();
             let role = receiver.processor();
             let root = CancellationToken::new();
             let worker = tokio::spawn(role.clone().run_pending(root.clone()));
@@ -629,7 +641,11 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_unpolled_runner_synchronously_releases_pending_request_storage() {
-        let (receiver, runner) = manual().prepare().await.unwrap().into_parts();
+        let (receiver, runner) = receiver(manual(Duration::from_secs(1)))
+            .prepare()
+            .await
+            .unwrap()
+            .into_parts();
         let dropped = Arc::new(AtomicBool::new(false));
         let pending = admitted(
             &receiver,
@@ -649,7 +665,11 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn submitted_completion_expires_even_when_its_wait_future_is_never_polled_again() {
-        let (receiver, _runner) = manual().prepare().await.unwrap().into_parts();
+        let (receiver, _runner) = receiver(manual(Duration::from_secs(1)))
+            .prepare()
+            .await
+            .unwrap()
+            .into_parts();
         let role = receiver.processor();
         *role.inner.response_send_gate.lock().unwrap() = Some(Arc::new(Semaphore::new(0)));
         let root = CancellationToken::new();
@@ -679,8 +699,7 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_completion_waiter_does_not_abandon_supervised_send() {
-        let (receiver, _runner) = manual()
-            .pending_inform_timeout(Duration::from_secs(3))
+        let (receiver, _runner) = receiver(manual(Duration::from_secs(3)))
             .prepare()
             .await
             .unwrap()
@@ -715,7 +734,11 @@ mod tests {
 
     #[tokio::test]
     async fn already_cancelled_root_does_not_start_submitted_completion() {
-        let (receiver, _runner) = manual().prepare().await.unwrap().into_parts();
+        let (receiver, _runner) = receiver(manual(Duration::from_secs(1)))
+            .prepare()
+            .await
+            .unwrap()
+            .into_parts();
         let role = receiver.processor();
         let pending = admitted(
             &receiver,
@@ -738,10 +761,15 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_racing_with_pending_reservation_is_disabled_without_overload() {
-        let (receiver, _runner) = manual().prepare().await.unwrap().into_parts();
+        let (receiver, _runner) = receiver(manual(Duration::from_secs(1)))
+            .prepare()
+            .await
+            .unwrap()
+            .into_parts();
         let role = receiver.processor();
         let data = inform(Arc::new(AtomicBool::new(false)));
-        let message = role.test_message(data, "127.0.0.1:9999".parse().unwrap(), None);
+        let message =
+            role.test_message(data, "127.0.0.1:9999".parse().unwrap(), Default::default());
         let mut work = role.prepare(message).unwrap();
         assert!(work.admission.reserve(&role.inner.delivery));
         role.inner.pending.shutdown();
@@ -754,7 +782,11 @@ mod tests {
 
     #[tokio::test]
     async fn control_shutdown_drains_started_completion_without_polling_its_waiter() {
-        let (receiver, runner) = manual().prepare().await.unwrap().into_parts();
+        let (receiver, runner) = receiver(manual(Duration::from_secs(1)))
+            .prepare()
+            .await
+            .unwrap()
+            .into_parts();
         let role = receiver.processor();
         *role.inner.response_send_gate.lock().unwrap() = Some(Arc::new(Semaphore::new(0)));
         let task = tokio::spawn(runner.run());
@@ -781,7 +813,11 @@ mod tests {
 
     #[tokio::test]
     async fn aborting_running_service_releases_payload_while_token_is_held() {
-        let (receiver, runner) = manual().prepare().await.unwrap().into_parts();
+        let (receiver, runner) = receiver(manual(Duration::from_secs(1)))
+            .prepare()
+            .await
+            .unwrap()
+            .into_parts();
         let dropped = Arc::new(AtomicBool::new(false));
         let token = admitted(
             &receiver,
@@ -819,6 +855,7 @@ mod tests {
         )
         .unwrap()
         .into_raw();
+        let advertised = crate::MessageSize::new(8192).unwrap();
         let wire = crate::v3::encode::encode_v3_message(
             &pdu,
             17,
@@ -831,14 +868,22 @@ mod tests {
             None,
             None,
             true,
-            crate::UDP_RECEIVE_LIMITS.advertised(),
+            advertised,
         )
         .unwrap();
         // At time 127 the ordinary response differs in the PDU tag, flags and
         // digest, all of which retain their encoded widths.
         let limit = wire.len();
-        let mut receiver = manual()
-            .pending_inform_timeout(Duration::from_secs(3))
+        let mut receiver = NotificationReceiver::builder()
+            .listener(crate::ListenerSource::Udp(
+                crate::UdpListenerSource::bind("127.0.0.1:0")
+                    .receive_capacity(advertised.as_usize()),
+            ))
+            .role(
+                manual(Duration::from_secs(3))
+                    .admit_all_notifications()
+                    .max_response_size(limit),
+            )
             .authoritative_engine(engine.clone())
             .usm_user(crate::UsmUserEntry::localized(
                 "user",
@@ -848,8 +893,6 @@ mod tests {
                     .provision_localized_keys(engine.engine_id().to_vec())
                     .unwrap(),
             ))
-            .admit_all_notifications()
-            .max_message_size(limit)
             .spawn()
             .await
             .unwrap();

@@ -1,933 +1,486 @@
-use std::collections::VecDeque;
-use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+//! Complete-message I/O with real client registration, discovery and response validation.
+#[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
+#[path = "common/v3.rs"]
+#[allow(dead_code)]
+mod v3;
 
-use async_snmp::DecodeConfig;
-use async_snmp::{
-    Auth, Candidate, Client, ClientConfig, CommunityResponsePolicy, CommunityVersion,
-    CorrelationRejection, Error, Oid, RequestRegistration, RequestTransport, ResponseIdentity,
-    Retry,
-};
+#[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
+use async_snmp::{AttemptTracker, Value, VarBind};
+use async_snmp::{Auth, ClientBuilder, MessageIo, MessageManager, ProcessingLimits, Retry, oid};
 use bytes::Bytes;
-use tokio::sync::oneshot;
+use std::{net::SocketAddr, time::Duration};
+use tokio::sync::{Mutex, mpsc};
+#[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
+use v3::{CapturedV3Request, TestV3Engine, V3ReplyBuilder};
 
-fn deadline_after(timeout: Duration) -> tokio::time::Instant {
-    tokio::time::Instant::now() + timeout
+struct ChannelIo {
+    outbound: mpsc::Sender<(SocketAddr, Bytes)>,
+    inbound: Mutex<mpsc::Receiver<(Bytes, SocketAddr)>>,
+    blocked_peer: Option<SocketAddr>,
 }
-
-#[derive(Clone)]
-struct ExternalTransport {
-    inner: Arc<ExternalTransportInner>,
-}
-
-struct ExternalTransportInner {
-    endpoint_id: async_snmp::EndpointId,
-    peer: SocketAddr,
-    local: SocketAddr,
-    replies: Mutex<VecDeque<(Bytes, SocketAddr)>>,
-    deadlines_armed: AtomicUsize,
-    identity_rejections: AtomicUsize,
-    validator_calls: AtomicUsize,
-}
-
-impl ExternalTransport {
-    fn new(peer: SocketAddr, replies: Vec<(Bytes, SocketAddr)>) -> Self {
-        Self {
-            inner: Arc::new(ExternalTransportInner {
-                endpoint_id: async_snmp::EndpointId::new(),
-                peer,
-                local: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-                replies: Mutex::new(replies.into()),
-                deadlines_armed: AtomicUsize::new(0),
-                identity_rejections: AtomicUsize::new(0),
-                validator_calls: AtomicUsize::new(0),
-            }),
-        }
-    }
-
-    fn check_send_capacity(&self, size: usize) -> async_snmp::Result<()> {
-        let limit = self.send_capacity();
-        if size > limit {
-            return Err(Error::OutboundMessageTooLarge { size, limit }.boxed());
+impl MessageIo for ChannelIo {
+    async fn send(&self, peer: SocketAddr, bytes: Bytes) -> async_snmp::Result<()> {
+        self.outbound
+            .send((peer, bytes))
+            .await
+            .expect("test wire stays open");
+        if self.blocked_peer == Some(peer) {
+            std::future::pending::<()>().await;
         }
         Ok(())
     }
-}
-
-impl RequestTransport for ExternalTransport {
-    async fn send(&self, data: bytes::Bytes) -> async_snmp::Result<()> {
-        self.check_send_capacity(data.len())
-    }
-
-    async fn request_with<T, F>(
-        &self,
-        data: bytes::Bytes,
-        registration: RequestRegistration,
-        mut validate: F,
-    ) -> async_snmp::Result<T>
-    where
-        T: Send,
-        F: FnMut(async_snmp::ReceivedPacket) -> async_snmp::Result<Candidate<T>> + Send,
-    {
-        self.check_send_capacity(data.len())?;
-        self.inner.deadlines_armed.fetch_add(1, Ordering::Relaxed);
-        let started = tokio::time::Instant::now();
-        let deadline = registration.deadline();
-        tokio::time::timeout_at(deadline, self.send(data))
+    async fn receive(&self) -> async_snmp::Result<(Bytes, SocketAddr)> {
+        Ok(self
+            .inbound
+            .lock()
             .await
-            .map_err(|_| {
-                Error::Timeout(async_snmp::Timeout::new(
-                    self.inner.peer,
-                    started.elapsed(),
-                    0,
-                ))
-                .boxed()
-            })??;
-
-        loop {
-            if tokio::time::Instant::now() >= deadline {
-                return Err(Error::Timeout(async_snmp::Timeout::new(
-                    self.inner.peer,
-                    started.elapsed(),
-                    0,
-                ))
-                .boxed());
-            }
-
-            let Some((data, source)) = self.inner.replies.lock().unwrap().pop_front() else {
-                return Err(Error::Timeout(async_snmp::Timeout::new(
-                    self.inner.peer,
-                    started.elapsed(),
-                    0,
-                ))
-                .boxed());
-            };
-            if data.len() > self.receive_limits().accepted() {
-                continue;
-            }
-            if matches!(
-                registration.evaluate_response_identity(&data, source == self.inner.peer),
-                ResponseIdentity::Reject(_)
-            ) {
-                self.inner
-                    .identity_rejections
-                    .fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-
-            self.inner.validator_calls.fetch_add(1, Ordering::Relaxed);
-            let info = async_snmp::ReceivedMessageInfo::udp(
-                self.inner.endpoint_id,
-                self.local_addr(),
-                source,
-                None,
-                tokio::time::Instant::now(),
-                data.len(),
-            );
-            match validate(async_snmp::ReceivedPacket::new(data, info))? {
-                Candidate::Accept(value) => return Ok(value),
-                Candidate::Reject => continue,
-            }
-        }
-    }
-
-    fn peer_addr(&self) -> SocketAddr {
-        self.inner.peer
-    }
-
-    fn local_addr(&self) -> SocketAddr {
-        self.inner.local
-    }
-
-    fn is_reliable(&self) -> bool {
-        true
-    }
-
-    fn receive_limits(&self) -> async_snmp::ReceiveLimits {
-        async_snmp::UDP_RECEIVE_LIMITS
-    }
-
-    fn send_capacity(&self) -> usize {
-        async_snmp::MAX_UDP_PAYLOAD
-    }
-}
-
-#[derive(Clone)]
-struct ImmediateResponseTransport {
-    inner: Arc<ImmediateResponseTransportInner>,
-}
-
-struct ImmediateResponseTransportInner {
-    endpoint_id: async_snmp::EndpointId,
-    peer: SocketAddr,
-    local: SocketAddr,
-    response: Bytes,
-    pending: Mutex<Option<oneshot::Sender<(Bytes, SocketAddr)>>>,
-    unmatched_responses: AtomicUsize,
-}
-
-struct ImmediateResponseRegistration {
-    inner: Arc<ImmediateResponseTransportInner>,
-}
-
-impl Drop for ImmediateResponseRegistration {
-    fn drop(&mut self) {
-        self.inner.pending.lock().unwrap().take();
-    }
-}
-
-impl ImmediateResponseTransport {
-    fn new(peer: SocketAddr, response: Bytes) -> Self {
-        Self {
-            inner: Arc::new(ImmediateResponseTransportInner {
-                endpoint_id: async_snmp::EndpointId::new(),
-                peer,
-                local: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-                response,
-                pending: Mutex::new(None),
-                unmatched_responses: AtomicUsize::new(0),
-            }),
-        }
-    }
-}
-
-impl RequestTransport for ImmediateResponseTransport {
-    async fn send(&self, _data: bytes::Bytes) -> async_snmp::Result<()> {
-        let Some(pending) = self.inner.pending.lock().unwrap().take() else {
-            self.inner
-                .unmatched_responses
-                .fetch_add(1, Ordering::Relaxed);
-            return Ok(());
-        };
-        pending
-            .send((self.inner.response.clone(), self.inner.peer))
-            .map_err(|_| Error::Config("custom transport registration closed".into()).boxed())
-    }
-
-    async fn request_with<T, F>(
-        &self,
-        data: bytes::Bytes,
-        registration: RequestRegistration,
-        mut validate: F,
-    ) -> async_snmp::Result<T>
-    where
-        T: Send,
-        F: FnMut(async_snmp::ReceivedPacket) -> async_snmp::Result<Candidate<T>> + Send,
-    {
-        let (sender, receiver) = oneshot::channel();
-        assert!(self.inner.pending.lock().unwrap().replace(sender).is_none());
-        let _registration = ImmediateResponseRegistration {
-            inner: Arc::clone(&self.inner),
-        };
-        let started = tokio::time::Instant::now();
-        let deadline = registration.deadline();
-        tokio::time::timeout_at(deadline, self.send(data))
+            .recv()
             .await
-            .map_err(|_| {
-                Error::Timeout(async_snmp::Timeout::new(
-                    self.inner.peer,
-                    started.elapsed(),
-                    0,
-                ))
-                .boxed()
-            })??;
-        let (data, source) = tokio::time::timeout_at(deadline, receiver)
+            .expect("test wire stays open"))
+    }
+}
+#[tokio::test]
+async fn v1_trap_does_not_infer_an_originator_from_the_adapter_bind() {
+    for bind in ["239.1.2.3:162", "127.255.255.255:162"] {
+        let mut endpoint = TestEndpoint::new(bind.parse().unwrap());
+        let peer = endpoint
+            .manager
+            .peer("127.0.0.1:1162".parse().unwrap())
+            .unwrap();
+        let client = ClientBuilder::new(Auth::v1("public"))
+            .with_peer(peer)
+            .unwrap();
+        let error = client
+            .send_trap(&async_snmp::notification::oids::cold_start(), 0, vec![])
             .await
-            .map_err(|_| {
-                Error::Timeout(async_snmp::Timeout::new(
-                    self.inner.peer,
-                    started.elapsed(),
-                    0,
-                ))
-                .boxed()
-            })?
-            .map_err(|_| Error::Config("custom transport response closed".into()).boxed())?;
-
-        assert!(!matches!(
-            registration.evaluate_response_identity(&data, source == self.inner.peer),
-            ResponseIdentity::Reject(_)
+            .unwrap_err();
+        assert_eq!(error.kind(), async_snmp::ErrorKind::Config);
+        assert!(matches!(
+            endpoint.requests.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
         ));
-        let info = async_snmp::ReceivedMessageInfo::udp(
-            self.inner.endpoint_id,
-            self.local_addr(),
-            source,
-            None,
-            tokio::time::Instant::now(),
-            data.len(),
-        );
-        match validate(async_snmp::ReceivedPacket::new(data, info))? {
-            Candidate::Accept(value) => Ok(value),
-            Candidate::Reject => Err(Error::MalformedResponse {
-                target: self.inner.peer,
-            }
-            .boxed()),
-        }
     }
-
-    fn peer_addr(&self) -> SocketAddr {
-        self.inner.peer
-    }
-
-    fn local_addr(&self) -> SocketAddr {
-        self.inner.local
-    }
-
-    fn is_reliable(&self) -> bool {
-        true
-    }
-
-    fn receive_limits(&self) -> async_snmp::ReceiveLimits {
-        async_snmp::UDP_RECEIVE_LIMITS
-    }
-
-    fn send_capacity(&self) -> usize {
-        usize::MAX
-    }
-}
-
-fn v2c_response(request_id: u8, community: &[u8]) -> Bytes {
-    let pdu = [
-        0xa2, 0x0b, 0x02, 0x01, request_id, 0x02, 0x01, 0x00, 0x02, 0x01, 0x00, 0x30, 0x00,
-    ];
-    let outer_len = 3 + 2 + community.len() + pdu.len();
-    assert!(outer_len < 128);
-    assert!(community.len() < 128);
-
-    let mut packet = Vec::with_capacity(outer_len + 2);
-    packet.extend_from_slice(&[0x30, outer_len as u8, 0x02, 0x01, 0x01]);
-    packet.extend_from_slice(&[0x04, community.len() as u8]);
-    packet.extend_from_slice(community);
-    packet.extend_from_slice(&pdu);
-    Bytes::from(packet)
-}
-
-fn v3_identity(msg_id: u8) -> Bytes {
-    Bytes::from(vec![
-        0x30, 0x08, 0x02, 0x01, 0x03, 0x30, 0x03, 0x02, 0x01, msg_id,
-    ])
 }
 
 #[tokio::test]
-async fn complete_exchange_registers_before_an_immediate_response() {
-    let peer = SocketAddr::from((Ipv4Addr::LOCALHOST, 161));
-    let response = v2c_response(6, b"public");
-    let transport = ImmediateResponseTransport::new(peer, response.clone());
-    let registration = RequestRegistration::community(
-        6,
-        deadline_after(Duration::from_millis(50)),
-        CommunityVersion::V2c,
-        Bytes::from_static(b"public"),
-        CommunityResponsePolicy::Exact,
-    );
-
-    let received = transport
-        .request_with(
-            bytes::Bytes::from_static(b"request"),
-            registration,
-            |packet| {
-                let (data, source) = packet.into_parts();
-                Ok(Candidate::Accept((data, source)))
-            },
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(received.0, response);
-    assert_eq!(received.1.peer_addr(), peer);
-    assert_eq!(received.1.received_len(), response.len());
-    assert_eq!(received.1.endpoint_id(), transport.inner.endpoint_id);
-    assert_eq!(
-        transport.inner.unmatched_responses.load(Ordering::Relaxed),
-        0
-    );
-    assert_eq!(
-        transport.send_capacity(),
-        usize::MAX,
-        "existing custom transports remain effectively unbounded by default"
-    );
-}
-
-#[derive(Clone)]
-struct ReadyReceiveTransport {
-    sends: Arc<AtomicUsize>,
-    error: bool,
-}
-
-impl RequestTransport for ReadyReceiveTransport {
-    async fn send(&self, _data: bytes::Bytes) -> async_snmp::Result<()> {
-        self.sends.fetch_add(1, Ordering::Relaxed);
-        Ok(())
+async fn v1_trap_encodes_the_originator_selected_by_the_adapter() {
+    use std::net::Ipv4Addr;
+    struct TrapIo {
+        peer: SocketAddr,
+        source: Ipv4Addr,
+        wire: mpsc::Sender<Bytes>,
     }
-
-    async fn request_with<T, F>(
-        &self,
-        _data: bytes::Bytes,
-        _registration: RequestRegistration,
-        _validate: F,
-    ) -> async_snmp::Result<T>
-    where
-        T: Send,
-        F: FnMut(async_snmp::ReceivedPacket) -> async_snmp::Result<Candidate<T>> + Send,
-    {
-        if self.error {
-            Err(Error::Config("immediate receive error".into()).boxed())
-        } else {
+    impl MessageIo for TrapIo {
+        fn notification_source_ipv4(&self, peer: SocketAddr) -> async_snmp::Result<Ipv4Addr> {
+            assert_eq!(peer, self.peer);
+            Ok(self.source)
+        }
+        async fn send(&self, peer: SocketAddr, bytes: Bytes) -> async_snmp::Result<()> {
+            assert_eq!(peer, self.peer);
+            self.wire.send(bytes).await.unwrap();
+            Ok(())
+        }
+        async fn receive(&self) -> async_snmp::Result<(Bytes, SocketAddr)> {
             std::future::pending().await
         }
     }
+    let target = "127.0.0.1:1162".parse().unwrap();
+    let local = "239.1.2.3:162".parse().unwrap();
+    let source = Ipv4Addr::new(192, 0, 2, 1);
+    let (wire, mut frames) = mpsc::channel(1);
+    let (manager, _driver) = MessageManager::datagrams(
+        TrapIo {
+            peer: target,
+            source,
+            wire,
+        },
+        local,
+        ProcessingLimits::UDP,
+        1,
+    )
+    .unwrap();
+    let client = ClientBuilder::new(Auth::v1("public"))
+        .with_peer(manager.peer(target).unwrap())
+        .unwrap();
+    client
+        .send_trap(&async_snmp::notification::oids::cold_start(), 0, vec![])
+        .await
+        .unwrap();
+    let message = async_snmp::message::CommunityMessage::decode(
+        frames.try_recv().unwrap(),
+        async_snmp::DecodeConfig::STRICT,
+    )
+    .unwrap()
+    .value;
+    assert_eq!(
+        message.pdu().trap_v1().unwrap().agent_addr(),
+        source.octets()
+    );
+}
 
-    fn peer_addr(&self) -> SocketAddr {
-        SocketAddr::from((Ipv4Addr::LOCALHOST, 161))
-    }
+#[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
+#[tokio::test]
+async fn concurrent_v3_exchanges_retain_registration_across_rejection_and_cancellation() {
+    let local = "127.0.0.1:1161".parse().unwrap();
+    let blocked = "127.0.0.2:161".parse().unwrap();
+    let active = "127.0.0.3:161".parse().unwrap();
+    let (output, mut outbound) = mpsc::channel(4);
+    let (inbound, input) = mpsc::channel(4);
+    let (manager, reader) = MessageManager::datagrams(
+        ChannelIo {
+            outbound: output,
+            inbound: Mutex::new(input),
+            blocked_peer: Some(blocked),
+        },
+        local,
+        ProcessingLimits::UDP,
+        2,
+    )
+    .unwrap();
+    let tracker = AttemptTracker::default();
+    let keys = async_snmp::MasterKeys::new(async_snmp::AuthProtocol::Sha256, b"testauthentication")
+        .unwrap()
+        .with_privacy(async_snmp::PrivProtocol::Aes128, b"testprivacy")
+        .unwrap();
+    let credentials = async_snmp::UsmConfig::new("user")
+        .with_master_keys(keys)
+        .unwrap();
+    let builder = ClientBuilder::new(credentials.clone())
+        .track_attempts(tracker.clone())
+        .request_timeout(Duration::from_secs(5))
+        .retry(Retry::none());
+    let first = builder
+        .clone()
+        .with_peer(manager.peer(blocked).unwrap())
+        .unwrap();
+    let other = builder
+        .with_peer(manager.peer(active).unwrap().strict_source(true))
+        .unwrap();
+    let reader = tokio::spawn(reader.run());
+    let cancelled = tokio::spawn(async move { first.get(&oid!(1, 3, 6, 1, 2, 1, 1, 3, 0)).await });
+    assert_eq!(outbound.recv().await.unwrap().0, blocked);
+    let query = tokio::spawn(async move { other.get(&oid!(1, 3, 6, 1, 2, 1, 1, 3, 0)).await });
+    let (peer, bytes) = outbound.recv().await.unwrap();
+    assert_eq!(peer, active);
+    let engine =
+        TestV3Engine::new(Bytes::from_static(b"\x80\x00\x7e\xd9\x05test")).user(credentials);
+    let probe = CapturedV3Request::decode(bytes, local, None, &engine).unwrap();
+    let report = V3ReplyBuilder::report_to(
+        &probe,
+        &engine,
+        async_snmp::v3::report_oids::unknown_engine_ids(),
+        1,
+    )
+    .build()
+    .unwrap();
+    inbound.send((report.clone(), blocked)).await.unwrap();
+    inbound.send((report, active)).await.unwrap();
+    let (peer, bytes) = outbound.recv().await.unwrap();
+    assert_eq!(peer, active);
+    cancelled.abort();
+    assert!(cancelled.await.unwrap_err().is_cancelled());
+    let request = CapturedV3Request::decode(bytes, local, None, &engine).unwrap();
+    assert_eq!(request.authentication_valid, Some(true));
+    assert_eq!(
+        request.global_data.msg_flags().security_level,
+        async_snmp::SecurityLevel::AuthPriv
+    );
+    let bad = V3ReplyBuilder::response_to(&request, &engine)
+        .request_id(0)
+        .build()
+        .unwrap();
+    let good = V3ReplyBuilder::response_to(&request, &engine)
+        .varbinds(vec![VarBind::new(
+            oid!(1, 3, 6, 1, 2, 1, 1, 3, 0),
+            Value::TimeTicks(5),
+        )])
+        .build()
+        .unwrap();
+    inbound.send((bad, active)).await.unwrap();
+    inbound.send((good, active)).await.unwrap();
+    let response = query.await.unwrap().unwrap();
+    assert_eq!(response.single().unwrap().value, Value::TimeTicks(5));
+    let counts = tracker.snapshot();
+    assert_eq!(counts.requests.cancelled, 1);
+    assert_eq!(counts.requests.completed, 2);
+    manager.close();
+    reader.await.unwrap().unwrap();
+}
 
-    fn local_addr(&self) -> SocketAddr {
-        SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
-    }
+#[tokio::test(start_paused = true)]
+async fn rejected_datagrams_retain_the_original_deadline() {
+    let local = "127.0.0.1:1161".parse().unwrap();
+    let peer = "127.0.0.3:161".parse().unwrap();
+    let (output, mut outbound) = mpsc::channel(2);
+    let (inbound, input) = mpsc::channel(2);
+    let (manager, driver) = MessageManager::datagrams(
+        ChannelIo {
+            outbound: output,
+            inbound: Mutex::new(input),
+            blocked_peer: None,
+        },
+        local,
+        ProcessingLimits::UDP,
+        1,
+    )
+    .unwrap();
+    let client = ClientBuilder::new(Auth::v2c("public"))
+        .retry(Retry::none())
+        .request_timeout(Duration::from_secs(5))
+        .with_peer(manager.peer(peer).unwrap().strict_source(true))
+        .unwrap();
+    let reader = tokio::spawn(driver.run());
+    let started = tokio::time::Instant::now();
+    let task = tokio::spawn(async move { client.get(&oid!(1, 3, 6)).await });
+    let (_, sent) = outbound.recv().await.unwrap();
+    tokio::time::advance(Duration::from_secs(4)).await;
+    inbound.send((sent, local)).await.unwrap();
+    assert!(task.await.unwrap().unwrap_err().kind() == async_snmp::ErrorKind::Timeout);
+    assert_eq!(started.elapsed(), Duration::from_secs(5));
+    manager.close();
+    reader.await.unwrap().unwrap();
+}
 
-    fn is_reliable(&self) -> bool {
-        true
-    }
+#[tokio::test]
+async fn last_peer_drop_releases_the_supervised_reader() {
+    let local = "127.0.0.1:11161".parse().unwrap();
+    let (outbound, _requests) = mpsc::channel(1);
+    let (_wire, inbound) = mpsc::channel(1);
+    let (manager, driver) = MessageManager::datagrams(
+        ChannelIo {
+            outbound,
+            inbound: Mutex::new(inbound),
+            blocked_peer: None,
+        },
+        local,
+        ProcessingLimits::UDP,
+        1,
+    )
+    .unwrap();
+    let peer = manager.peer(local).unwrap();
+    drop(manager);
+    let reader = tokio::spawn(driver.run());
+    tokio::task::yield_now().await;
+    assert!(!reader.is_finished());
+    drop(peer);
+    tokio::time::timeout(Duration::from_secs(1), reader)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
 
-    fn receive_limits(&self) -> async_snmp::ReceiveLimits {
-        async_snmp::UDP_RECEIVE_LIMITS
-    }
+struct TestEndpoint {
+    manager: MessageManager<ChannelIo>,
+    driver: async_snmp::MessageDriver<ChannelIo>,
+    requests: mpsc::Receiver<(SocketAddr, Bytes)>,
+    replies: mpsc::Sender<(Bytes, SocketAddr)>,
+}
 
-    fn send_capacity(&self) -> usize {
-        usize::MAX
+impl TestEndpoint {
+    fn new(local: SocketAddr) -> Self {
+        let (outbound, requests) = mpsc::channel(1);
+        let (replies, inbound) = mpsc::channel(1);
+        let (manager, driver) = MessageManager::datagrams(
+            ChannelIo {
+                outbound,
+                inbound: Mutex::new(inbound),
+                blocked_peer: None,
+            },
+            local,
+            ProcessingLimits::UDP,
+            1,
+        )
+        .unwrap();
+        Self {
+            manager,
+            driver,
+            requests,
+            replies,
+        }
     }
 }
 
 #[tokio::test]
-async fn complete_exchange_can_return_local_error_without_sending() {
-    let sends = Arc::new(AtomicUsize::new(0));
-    let transport = ReadyReceiveTransport {
-        sends: sends.clone(),
-        error: true,
-    };
+async fn closing_reader_releases_adapter_with_idle_client() {
+    let local = "127.0.0.1:11161".parse().unwrap();
+    let endpoint = TestEndpoint::new(local);
+    let client = ClientBuilder::new(Auth::v2c("public"))
+        .with_peer(endpoint.manager.peer(local).unwrap())
+        .unwrap();
 
-    let error = transport
-        .request_with(
-            bytes::Bytes::from_static(b"request"),
-            RequestRegistration::v3(1, deadline_after(Duration::from_secs(1))),
-            |packet| Ok(Candidate::Accept(packet.into_parts())),
-        )
-        .await
-        .unwrap_err();
-
-    assert!(matches!(*error, Error::Config(_)));
-    assert_eq!(sends.load(Ordering::Relaxed), 0);
-}
-
-#[derive(Clone, Copy)]
-struct SlowExchangeTransport;
-
-impl RequestTransport for SlowExchangeTransport {
-    async fn send(&self, _data: bytes::Bytes) -> async_snmp::Result<()> {
-        tokio::time::sleep(Duration::from_secs(4)).await;
-        Ok(())
-    }
-
-    async fn request_with<T, F>(
-        &self,
-        data: bytes::Bytes,
-        registration: RequestRegistration,
-        _validate: F,
-    ) -> async_snmp::Result<T>
-    where
-        T: Send,
-        F: FnMut(async_snmp::ReceivedPacket) -> async_snmp::Result<Candidate<T>> + Send,
-    {
-        let started = tokio::time::Instant::now();
-        tokio::time::timeout_at(registration.deadline(), async {
-            self.send(data).await?;
-            std::future::pending::<async_snmp::Result<T>>().await
-        })
-        .await
-        .unwrap_or_else(|_| {
-            Err(Error::Timeout(async_snmp::Timeout::new(
-                self.peer_addr(),
-                started.elapsed(),
-                0,
-            ))
-            .boxed())
-        })
-    }
-
-    fn peer_addr(&self) -> SocketAddr {
-        SocketAddr::from((Ipv4Addr::LOCALHOST, 161))
-    }
-
-    fn local_addr(&self) -> SocketAddr {
-        SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
-    }
-
-    fn is_reliable(&self) -> bool {
-        true
-    }
-
-    fn receive_limits(&self) -> async_snmp::ReceiveLimits {
-        async_snmp::UDP_RECEIVE_LIMITS
-    }
-
-    fn send_capacity(&self) -> usize {
-        usize::MAX
-    }
+    endpoint.manager.close();
+    endpoint.driver.run().await.unwrap();
+    assert!(
+        endpoint.replies.is_closed(),
+        "the adapter owns the receiver"
+    );
+    assert_eq!(
+        client.get(&oid!(1, 3, 6)).await.unwrap_err().kind(),
+        async_snmp::ErrorKind::Closed
+    );
 }
 
 #[tokio::test(start_paused = true)]
-async fn complete_exchange_deadline_includes_send_and_receive() {
-    let request = SlowExchangeTransport.request_with(
-        bytes::Bytes::from_static(b"request"),
-        RequestRegistration::v3(1, deadline_after(Duration::from_secs(5))),
-        |packet| Ok(Candidate::Accept(packet.into_parts())),
-    );
+async fn manager_close_wakes_request_between_transmissions() {
+    let local = "127.0.0.1:11161".parse().unwrap();
+    let mut endpoint = TestEndpoint::new(local);
+    let reader = tokio::spawn(endpoint.driver.run());
+    let client = ClientBuilder::new(Auth::v2c("public"))
+        .request_timeout(Duration::from_secs(1))
+        .retry(Retry::fixed(1, Duration::from_secs(60)).unwrap())
+        .with_peer(endpoint.manager.peer(local).unwrap())
+        .unwrap();
+    let oid = oid!(1, 3, 6);
+    let request = client.get(&oid);
     tokio::pin!(request);
     assert!(futures::poll!(request.as_mut()).is_pending());
-
-    tokio::time::advance(Duration::from_secs(4)).await;
-    assert!(futures::poll!(request.as_mut()).is_pending());
+    endpoint.requests.try_recv().unwrap();
     tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(futures::poll!(request.as_mut()).is_pending());
 
-    let error = request.await.unwrap_err();
-    assert!(matches!(
-        *error,
-        Error::Timeout(timeout) if timeout.retries() == 0 && timeout.elapsed() == Duration::from_secs(5)
-    ));
-}
-
-#[derive(Clone)]
-struct FiniteCapacityTransport {
-    receive_starts: Arc<AtomicUsize>,
-    sends: Arc<AtomicUsize>,
-}
-
-impl RequestTransport for FiniteCapacityTransport {
-    async fn send(&self, data: bytes::Bytes) -> async_snmp::Result<()> {
-        if data.len() > self.send_capacity() {
-            return Err(Error::OutboundMessageTooLarge {
-                size: data.len(),
-                limit: self.send_capacity(),
-            }
-            .boxed());
-        }
-        self.sends.fetch_add(1, Ordering::Relaxed);
-        Ok(())
-    }
-
-    async fn request_with<T, F>(
-        &self,
-        data: bytes::Bytes,
-        _registration: RequestRegistration,
-        _validate: F,
-    ) -> async_snmp::Result<T>
-    where
-        T: Send,
-        F: FnMut(async_snmp::ReceivedPacket) -> async_snmp::Result<Candidate<T>> + Send,
-    {
-        if data.len() > self.send_capacity() {
-            return Err(Error::OutboundMessageTooLarge {
-                size: data.len(),
-                limit: self.send_capacity(),
-            }
-            .boxed());
-        }
-        self.receive_starts.fetch_add(1, Ordering::Relaxed);
-        self.send(data).await?;
-        Err(Error::Config("receive started".into()).boxed())
-    }
-
-    fn peer_addr(&self) -> SocketAddr {
-        SocketAddr::from((Ipv4Addr::LOCALHOST, 161))
-    }
-
-    fn local_addr(&self) -> SocketAddr {
-        SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
-    }
-
-    fn is_reliable(&self) -> bool {
-        true
-    }
-
-    fn send_capacity(&self) -> usize {
-        4
-    }
-
-    fn receive_limits(&self) -> async_snmp::ReceiveLimits {
-        async_snmp::UDP_RECEIVE_LIMITS
-    }
-}
-
-#[tokio::test]
-async fn complete_exchange_rejects_capacity_before_receive_setup() {
-    let transport = FiniteCapacityTransport {
-        receive_starts: Arc::new(AtomicUsize::new(0)),
-        sends: Arc::new(AtomicUsize::new(0)),
-    };
-    let registration = RequestRegistration::v3(1, deadline_after(Duration::from_secs(1)));
-
-    let error = transport
-        .request_with(
-            bytes::Bytes::from_static(b"12345"),
-            registration,
-            |packet| {
-                let (data, source) = packet.into_parts();
-                Ok(Candidate::Accept((data, source)))
-            },
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        *error,
-        Error::OutboundMessageTooLarge { size: 5, limit: 4 }
-    ));
-    assert_eq!(transport.receive_starts.load(Ordering::Relaxed), 0);
-    assert_eq!(transport.sends.load(Ordering::Relaxed), 0);
-}
-
-#[derive(Clone, Copy)]
-struct PendingSendTransport;
-
-impl RequestTransport for PendingSendTransport {
-    async fn send(&self, _data: bytes::Bytes) -> async_snmp::Result<()> {
-        std::future::pending().await
-    }
-
-    async fn request_with<T, F>(
-        &self,
-        _data: bytes::Bytes,
-        _registration: RequestRegistration,
-        _validate: F,
-    ) -> async_snmp::Result<T>
-    where
-        T: Send,
-        F: FnMut(async_snmp::ReceivedPacket) -> async_snmp::Result<Candidate<T>> + Send,
-    {
-        panic!("receive is unused by the standalone-send test")
-    }
-
-    fn peer_addr(&self) -> SocketAddr {
-        SocketAddr::from((Ipv4Addr::LOCALHOST, 161))
-    }
-
-    fn local_addr(&self) -> SocketAddr {
-        SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
-    }
-
-    fn is_reliable(&self) -> bool {
-        true
-    }
-
-    fn receive_limits(&self) -> async_snmp::ReceiveLimits {
-        async_snmp::UDP_RECEIVE_LIMITS
-    }
-
-    fn send_capacity(&self) -> usize {
-        usize::MAX
-    }
+    endpoint.manager.close();
+    reader.await.unwrap().unwrap();
+    let closed_at = tokio::time::Instant::now();
+    assert_eq!(
+        request.await.unwrap_err().kind(),
+        async_snmp::ErrorKind::Closed
+    );
+    assert_eq!(closed_at.elapsed(), Duration::ZERO);
+    assert!(endpoint.requests.try_recv().is_err());
 }
 
 #[tokio::test(start_paused = true)]
-async fn custom_transport_inherits_bounded_standalone_send() {
-    let mut send = Box::pin(PendingSendTransport.send_with_timeout(
-        bytes::Bytes::from_static(b"notification"),
-        Duration::from_secs(5),
-    ));
-    assert!(futures::poll!(send.as_mut()).is_pending());
+async fn closing_discovery_waiter_leaves_other_managers_exchange_pending() {
+    let target = "127.0.0.1:161".parse().unwrap();
+    let mut leader = TestEndpoint::new("127.0.0.1:10001".parse().unwrap());
+    let mut waiter = TestEndpoint::new("127.0.0.1:10002".parse().unwrap());
+    let builder = ClientBuilder::new(async_snmp::UsmConfig::new("monitor"))
+        .engine_cache(std::sync::Arc::new(async_snmp::EngineCache::new()));
+    let first = builder
+        .clone()
+        .with_peer(leader.manager.peer(target).unwrap())
+        .unwrap();
+    let second = builder
+        .with_peer(waiter.manager.peer(target).unwrap())
+        .unwrap();
 
-    tokio::time::advance(Duration::from_secs(5)).await;
-    let error = send.await.unwrap_err();
-    assert!(matches!(
-        *error,
-        Error::Timeout(timeout) if timeout.retries() == 0 && timeout.elapsed() == Duration::from_secs(5)
-    ));
-}
-
-#[tokio::test]
-async fn zero_standalone_send_timeout_is_immediate() {
-    let error = PendingSendTransport
-        .send_with_timeout(bytes::Bytes::from_static(b"notification"), Duration::ZERO)
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        *error,
-        Error::Timeout(timeout) if timeout.retries() == 0 && timeout.elapsed().is_zero()
-    ));
-}
-
-#[tokio::test]
-async fn unrepresentable_standalone_send_timeout_is_rejected() {
-    let error = PendingSendTransport
-        .send_with_timeout(bytes::Bytes::from_static(b"notification"), Duration::MAX)
-        .await
-        .unwrap_err();
-    assert!(matches!(*error, Error::Config(_)));
-}
-
-#[tokio::test]
-async fn custom_transport_enforces_identity_policies_and_keeps_one_deadline() {
-    let peer = SocketAddr::from((Ipv4Addr::LOCALHOST, 161));
-    let other = SocketAddr::from(([127, 0, 0, 2], 161));
-    let timeout = Duration::from_secs(1);
-
-    let exact = ExternalTransport::new(
-        peer,
-        vec![
-            (v2c_response(7, b"rewritten"), peer),
-            (v2c_response(7, b"public"), other),
-            (v2c_response(7, b"public"), peer),
-        ],
+    let oid = oid!(1, 3, 6);
+    let probe = first.get(&oid);
+    let waiting = second.get(&oid);
+    tokio::pin!(probe, waiting);
+    assert!(futures::poll!(probe.as_mut()).is_pending());
+    leader.requests.try_recv().unwrap();
+    assert!(futures::poll!(waiting.as_mut()).is_pending());
+    assert!(waiter.requests.try_recv().is_err());
+    waiter.manager.close();
+    let closed_at = tokio::time::Instant::now();
+    assert_eq!(
+        waiting.await.unwrap_err().kind(),
+        async_snmp::ErrorKind::Closed
     );
-    let registration = RequestRegistration::community(
-        7,
-        deadline_after(timeout),
-        CommunityVersion::V2c,
-        Bytes::from_static(b"public"),
-        CommunityResponsePolicy::Exact,
+    assert_eq!(closed_at.elapsed(), Duration::ZERO);
+    assert!(futures::poll!(probe.as_mut()).is_pending());
+}
+
+#[tokio::test(start_paused = true)]
+async fn v3_discovery_admission_expires_before_backoff() {
+    let target = "127.0.0.1:161".parse().unwrap();
+    let mut endpoint = TestEndpoint::new("127.0.0.1:1161".parse().unwrap());
+    let peer = endpoint.manager.peer(target).unwrap();
+    let occupying_client = ClientBuilder::new(Auth::v2c("public"))
+        .with_peer(peer.clone())
+        .unwrap();
+    let oid = oid!(1, 3, 6);
+    let mut occupying = Box::pin(occupying_client.get(&oid));
+    assert!(futures::poll!(occupying.as_mut()).is_pending());
+    endpoint.requests.try_recv().unwrap();
+
+    let tracker = async_snmp::AttemptTracker::default();
+    let client = ClientBuilder::new(async_snmp::UsmConfig::new("monitor"))
+        .request_timeout(Duration::from_secs(1))
+        .retry(Retry::fixed(1, Duration::from_secs(4)).unwrap())
+        .track_attempts(tracker.clone())
+        .with_peer(peer)
+        .unwrap();
+    let discovery = client.rediscover_engine();
+    tokio::pin!(discovery);
+    assert!(futures::poll!(discovery.as_mut()).is_pending());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(futures::poll!(discovery.as_mut()).is_pending());
+    drop(occupying);
+    assert!(futures::poll!(discovery.as_mut()).is_pending());
+    assert!(
+        endpoint.requests.try_recv().is_err(),
+        "expired discovery sent during backoff"
     );
-    let mut candidates = 0;
-    let accepted = exact
-        .request_with(
-            bytes::Bytes::from_static(b"request"),
-            registration,
-            |packet| {
-                let (_, source) = packet.into_parts();
-                candidates += 1;
-                if candidates == 1 {
-                    Ok(Candidate::Reject)
-                } else {
-                    Ok(Candidate::Accept(source))
-                }
-            },
+    tokio::time::advance(Duration::from_secs(4)).await;
+    assert!(futures::poll!(discovery.as_mut()).is_pending());
+    endpoint.requests.try_recv().expect("discovery retry sent");
+    assert_eq!(
+        discovery.await.unwrap_err().kind(),
+        async_snmp::ErrorKind::Timeout
+    );
+    assert_two_timed_out_attempts(&tracker);
+}
+
+#[tokio::test(start_paused = true)]
+async fn v3_command_write_expires_before_backoff() {
+    let target = "127.0.0.1:161".parse().unwrap();
+    let mut endpoint = TestEndpoint::new("127.0.0.1:1161".parse().unwrap());
+    let peer = endpoint.manager.peer(target).unwrap();
+    let oid = oid!(1, 3, 6);
+    let other = ClientBuilder::new(Auth::v2c("public"))
+        .with_peer(peer.clone())
+        .unwrap();
+    // Leave the outgoing channel full so the first V3 send must wait.
+    other.send_trap(&oid, 0, vec![]).await.unwrap();
+
+    let cache = async_snmp::EngineCache::new();
+    cache
+        .insert_discovered(
+            target,
+            async_snmp::DiscoveredEngine::new(
+                Bytes::from_static(b"engine"),
+                async_snmp::MessageSize::new(1472).unwrap(),
+            )
+            .unwrap(),
         )
-        .await
         .unwrap();
-    assert_eq!(accepted.peer_addr(), peer);
-    assert_eq!(candidates, 2);
-    assert_eq!(exact.inner.deadlines_armed.load(Ordering::Relaxed), 1);
-    assert_eq!(exact.inner.identity_rejections.load(Ordering::Relaxed), 1);
-    assert_eq!(exact.inner.validator_calls.load(Ordering::Relaxed), 2);
-
-    let target_only = ExternalTransport::new(
-        peer,
-        vec![
-            (v2c_response(8, b"rewritten"), other),
-            (v2c_response(8, b"rewritten"), peer),
-        ],
+    let tracker = async_snmp::AttemptTracker::default();
+    let client = ClientBuilder::new(async_snmp::UsmConfig::new("monitor"))
+        .engine_cache(std::sync::Arc::new(cache))
+        .request_timeout(Duration::from_secs(1))
+        .retry(Retry::fixed(1, Duration::from_secs(4)).unwrap())
+        .track_attempts(tracker.clone())
+        .with_peer(peer)
+        .unwrap();
+    let get = client.get(&oid);
+    tokio::pin!(get);
+    assert!(futures::poll!(get.as_mut()).is_pending());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(futures::poll!(get.as_mut()).is_pending());
+    endpoint.requests.try_recv().expect("queued Trap");
+    assert!(futures::poll!(get.as_mut()).is_pending());
+    assert!(
+        endpoint.requests.try_recv().is_err(),
+        "expired GET sent during backoff"
     );
-    let accepted = target_only
-        .request_with(
-            bytes::Bytes::from_static(b"request"),
-            RequestRegistration::community(
-                8,
-                deadline_after(timeout),
-                CommunityVersion::V2c,
-                Bytes::from_static(b"public"),
-                CommunityResponsePolicy::AllowMismatchFromTarget,
-            ),
-            |packet| Ok(Candidate::Accept(packet.into_parts())),
-        )
-        .await
-        .unwrap();
-    assert_eq!(accepted.1.peer_addr(), peer);
+    tokio::time::advance(Duration::from_secs(4)).await;
+    assert!(futures::poll!(get.as_mut()).is_pending());
+    endpoint.requests.try_recv().expect("GET retry sent");
     assert_eq!(
-        target_only
-            .inner
-            .identity_rejections
-            .load(Ordering::Relaxed),
-        1
+        get.await.unwrap_err().kind(),
+        async_snmp::ErrorKind::Timeout
     );
-
-    let any_source = ExternalTransport::new(peer, vec![(v2c_response(9, b"rewritten"), other)]);
-    let accepted = any_source
-        .request_with(
-            bytes::Bytes::from_static(b"request"),
-            RequestRegistration::community(
-                9,
-                deadline_after(timeout),
-                CommunityVersion::V2c,
-                Bytes::from_static(b"public"),
-                CommunityResponsePolicy::AllowMismatchFromAnySource,
-            ),
-            |packet| Ok(Candidate::Accept(packet.into_parts())),
-        )
-        .await
-        .unwrap();
-    assert_eq!(accepted.1.peer_addr(), other);
-    assert_eq!(
-        any_source.inner.identity_rejections.load(Ordering::Relaxed),
-        0
-    );
+    assert_two_timed_out_attempts(&tracker);
 }
 
-#[test]
-fn response_identity_covers_protocols_ids_and_malformed_envelopes() {
-    let v3 = RequestRegistration::v3(11, deadline_after(Duration::from_secs(1)))
-        .with_aliases([10])
-        .unwrap();
-
-    // Identity matching intentionally stops before security/scoped-PDU checks:
-    // this minimal but correctly nested outer identity remains a candidate.
-    assert_eq!(
-        v3.evaluate_response_identity(&v3_identity(11), true),
-        ResponseIdentity::Match
-    );
-    assert_eq!(
-        v3.evaluate_response_identity(&v3_identity(10), false),
-        ResponseIdentity::Match
-    );
-    assert_eq!(
-        v3.evaluate_response_identity(&v3_identity(12), true),
-        ResponseIdentity::Reject(CorrelationRejection::IdentifierMismatch)
-    );
-    assert_eq!(
-        v3.evaluate_response_identity(&v2c_response(11, b"public"), true),
-        ResponseIdentity::Reject(CorrelationRejection::VersionMismatch)
-    );
-
-    // The apparent msgID is outside the zero-length msgGlobalData SEQUENCE.
-    let malformed_v3 = [0x30, 0x08, 0x02, 0x01, 0x03, 0x30, 0x00, 0x02, 0x01, 0x0b];
-    assert_eq!(
-        v3.evaluate_response_identity(&malformed_v3, true),
-        ResponseIdentity::Reject(CorrelationRejection::MissingIdentifier)
-    );
-
-    let v2c = RequestRegistration::community(
-        7,
-        deadline_after(Duration::from_secs(1)),
-        CommunityVersion::V2c,
-        Bytes::from_static(b"public"),
-        CommunityResponsePolicy::Exact,
-    )
-    .with_aliases([6])
-    .unwrap();
-    assert_eq!(
-        v2c.evaluate_response_identity(&v2c_response(7, b"public"), false),
-        ResponseIdentity::Match
-    );
-    assert_eq!(
-        v2c.evaluate_response_identity(&v2c_response(6, b"public"), true),
-        ResponseIdentity::Match
-    );
-    assert_eq!(
-        v2c.evaluate_response_identity(&v2c_response(8, b"public"), true),
-        ResponseIdentity::Reject(CorrelationRejection::IdentifierMismatch)
-    );
-
-    let mut v1_packet = v2c_response(7, b"public").to_vec();
-    v1_packet[4] = 0;
-    assert_eq!(
-        v2c.evaluate_response_identity(&v1_packet, true),
-        ResponseIdentity::Reject(CorrelationRejection::VersionMismatch)
-    );
-    let v1 = RequestRegistration::community(
-        7,
-        deadline_after(Duration::from_secs(1)),
-        CommunityVersion::V1,
-        Bytes::from_static(b"public"),
-        CommunityResponsePolicy::Exact,
-    );
-    assert_eq!(
-        v1.evaluate_response_identity(&v1_packet, true),
-        ResponseIdentity::Match
-    );
-
-    // The apparent request-id is outside the zero-length PDU.
-    let malformed_v2c = [
-        0x30, 0x10, 0x02, 0x01, 0x01, 0x04, 0x06, b'p', b'u', b'b', b'l', b'i', b'c', 0xa2, 0x00,
-        0x02, 0x01, 0x07,
-    ];
-    assert_eq!(
-        v2c.evaluate_response_identity(&malformed_v2c, true),
-        ResponseIdentity::Reject(CorrelationRejection::MissingIdentifier)
-    );
-
-    // Shallow correlation strips redundant sign octets before inspecting the
-    // numeric width. Full decoding decides whether the padding is acceptable.
-    let padded_id = [
-        0x30, 0x14, 0x02, 0x01, 0x01, 0x04, 0x06, b'p', b'u', b'b', b'l', b'i', b'c', 0xa2, 0x07,
-        0x02, 0x05, 0x00, 0x00, 0x00, 0x00, 0x07,
-    ];
-    assert_eq!(
-        v2c.evaluate_response_identity(&padded_id, true),
-        ResponseIdentity::Match
-    );
-
-    // A genuine over-width value must not wrap to a matching ID.
-    let mut overlong_id = padded_id;
-    overlong_id[17] = 1;
-    assert_eq!(
-        v2c.evaluate_response_identity(&overlong_id, true),
-        ResponseIdentity::Reject(CorrelationRejection::MissingIdentifier)
-    );
-}
-
-#[derive(Clone)]
-struct RegistrationPolicyProbe {
-    policies: Arc<Mutex<Vec<DecodeConfig>>>,
-}
-
-impl RequestTransport for RegistrationPolicyProbe {
-    async fn send(&self, _data: bytes::Bytes) -> async_snmp::Result<()> {
-        Ok(())
+fn assert_two_timed_out_attempts(tracker: &async_snmp::AttemptTracker) {
+    let counts = tracker.snapshot();
+    for group in [counts.requests, counts.timeout_retries] {
+        assert_eq!(group.started, 1);
+        assert_eq!(group.completed, 1);
+        assert_eq!(group.cancelled, 0);
     }
-
-    async fn request_with<T, F>(
-        &self,
-        _data: bytes::Bytes,
-        registration: RequestRegistration,
-        _validate: F,
-    ) -> async_snmp::Result<T>
-    where
-        T: Send,
-        F: FnMut(async_snmp::ReceivedPacket) -> async_snmp::Result<Candidate<T>> + Send,
-    {
-        self.policies
-            .lock()
-            .unwrap()
-            .push(registration.decode_config());
-        Err(Error::Config("policy captured".into()).boxed())
-    }
-
-    fn peer_addr(&self) -> SocketAddr {
-        SocketAddr::from((Ipv4Addr::LOCALHOST, 161))
-    }
-
-    fn local_addr(&self) -> SocketAddr {
-        SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
-    }
-
-    fn is_reliable(&self) -> bool {
-        true
-    }
-
-    fn receive_limits(&self) -> async_snmp::ReceiveLimits {
-        async_snmp::UDP_RECEIVE_LIMITS
-    }
-
-    fn send_capacity(&self) -> usize {
-        usize::MAX
-    }
-}
-
-#[tokio::test]
-async fn custom_transport_observes_client_decode_config_in_registration() {
-    let policies = Arc::new(Mutex::new(Vec::new()));
-    let transport = RegistrationPolicyProbe {
-        policies: Arc::clone(&policies),
-    };
-    let mut config = ClientConfig::default();
-    config.auth = Auth::v2c("public");
-    config.decode_config = DecodeConfig::STRICT;
-    config.retry = Retry::none();
-    let client = Client::new(transport, config).unwrap();
-
-    let error = client
-        .get(&Oid::from_slice(&[1, 3, 6, 1, 2, 1, 1, 1, 0]))
-        .await
-        .unwrap_err();
-
-    assert!(matches!(*error, Error::Config(ref message) if message.as_ref() == "policy captured"));
-    assert_eq!(*policies.lock().unwrap(), vec![DecodeConfig::STRICT]);
 }

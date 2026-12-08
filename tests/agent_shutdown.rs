@@ -173,7 +173,7 @@ async fn mutation_drain_finishes_while_shutdown_waits_for_dispatched_get() {
 #[tokio::test]
 async fn mutation_drain_waits_for_unstarted_runner_to_be_dropped() {
     let (agent, runner, _) = Agent::builder()
-        .bind("127.0.0.1:0")
+        .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
         .prepare()
         .await
         .unwrap()
@@ -275,7 +275,9 @@ async fn attached_role_finishes_while_agent_drains_blocked_set() {
             release_commit: release.clone(),
             committed: committed.clone(),
         }))
-        .notifications(async_snmp::NotificationReceiver::builder())
+        .shared_port(async_snmp::SharedPort::Notifications(
+            async_snmp::NotificationRoleConfig::new(),
+        ))
         .spawn()
         .await
         .unwrap();

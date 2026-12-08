@@ -153,7 +153,6 @@ mod v3_batch {
     use super::*;
     use async_snmp::{
         Agent, AuthoritativeEngine, Error, FixedCardinalityOperation, ListenerSource, RunningAgent,
-        UdpEndpoint,
     };
 
     const RECEIVE_CAPACITY: usize = 484;
@@ -165,8 +164,7 @@ mod v3_batch {
         .unwrap();
         Agent::builder()
             .listener(ListenerSource::Udp(
-                UdpEndpoint::builder()
-                    .bind("127.0.0.1:0")
+                async_snmp::UdpListenerSource::bind("127.0.0.1:0")
                     .receive_capacity(RECEIVE_CAPACITY),
             ))
             .authoritative_engine(engine)
@@ -326,7 +324,7 @@ async fn tcp_history_counts_one_frame_despite_segmentation_and_adjacent_rejectio
     let client = async_snmp::ClientBuilder::new(Auth::v2c("public"))
         .request_timeout(Duration::from_secs(2))
         .retry(Retry::none())
-        .build_with_transport(transport)
+        .with_peer(transport)
         .unwrap();
     let result = client.get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)).await.unwrap();
     drop(client);

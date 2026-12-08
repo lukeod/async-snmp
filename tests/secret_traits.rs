@@ -4,7 +4,7 @@ use std::hash::Hash;
 
 use async_snmp::{
     Auth, AuthProtocol, Community, CommunityResponsePolicy, CommunityVersion, PrivProtocol,
-    RequestRegistration, SecurityLevel, UsmConfig, UsmUser,
+    SecurityLevel, UsmConfig, UsmUser,
 };
 use static_assertions::{assert_impl_all, assert_not_impl_any};
 
@@ -12,7 +12,6 @@ assert_not_impl_any!(Community: PartialEq, Eq, PartialOrd, Ord, Hash);
 assert_not_impl_any!(Auth: PartialEq, Eq, PartialOrd, Ord, Hash);
 assert_not_impl_any!(UsmConfig: PartialEq, Eq, PartialOrd, Ord, Hash);
 assert_not_impl_any!(UsmUser: PartialEq, Eq, PartialOrd, Ord, Hash);
-assert_not_impl_any!(RequestRegistration: PartialEq, Eq, PartialOrd, Ord, Hash);
 
 #[cfg(feature = "agent")]
 static_assertions::assert_not_impl_any!(async_snmp::SecurityName: PartialEq, Eq, PartialOrd, Ord, Hash);

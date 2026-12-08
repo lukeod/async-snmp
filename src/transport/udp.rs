@@ -25,7 +25,7 @@
 //! [`TargetClientBuilder::build_with`](crate::TargetClientBuilder::build_with)
 //! instead accepts a preconstructed `UdpEndpoint` socket owner and derives a
 //! per-target `UdpHandle`; it is distinct from target-free
-//! [`ClientBuilder::build_with_transport`](crate::ClientBuilder::build_with_transport),
+//! [`ClientBuilder::with_peer`](crate::ClientBuilder::with_peer),
 //! which accepts an arbitrary type that already implements `RequestTransport`. The
 //! demultiplexing logic is the same in both UDP cases; sharing avoids
 //! duplicating the socket and recv task.
@@ -68,15 +68,13 @@
 use super::udp_core::UdpCore;
 pub use super::udp_core::UdpStats;
 use super::udp_error::{UdpRecvErrorBackoff, UdpRecvErrorClass, classify_udp_recv_error};
-use super::{
-    Candidate, CorrelationEnvelope, RequestRegistration, RequestTransport, normalize_udp_target,
-};
+use super::{Candidate, RequestRegistration, RequestTransport, normalize_udp_target};
 use crate::error::{Error, Result};
 use crate::message_size::{ReceiveLimits, UDP_RECEIVE_BUFFER_SIZE};
 use crate::udp_responder::UdpResponder;
 use crate::util::bind_udp_socket;
 use bytes::Bytes;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::UdpSocket;
@@ -136,7 +134,7 @@ struct UdpEndpointInner {
     recv_task: tokio::sync::Mutex<Option<JoinHandle<Result<()>>>>,
     status: Arc<Mutex<UdpStatus>>,
     ipv6_only: bool,
-    dispatch: Arc<std::sync::OnceLock<Arc<super::dispatch::DispatchRoles>>>,
+    dispatch: Arc<std::sync::OnceLock<Arc<super::dispatch::ListenerDispatch>>>,
     #[cfg(test)]
     receive_errors: Arc<std::sync::Mutex<std::collections::VecDeque<std::io::Error>>>,
     #[cfg(test)]
@@ -225,7 +223,7 @@ impl UdpEndpoint {
         self._service_lease = Some(lease);
         self
     }
-    pub(crate) fn configure_dispatch(&self, roles: Arc<super::dispatch::DispatchRoles>) {
+    pub(crate) fn configure_dispatch(&self, roles: Arc<super::dispatch::ListenerDispatch>) {
         assert!(
             self.inner.dispatch.set(roles).is_ok(),
             "endpoint roles configured once during preparation"
@@ -250,7 +248,7 @@ impl UdpEndpoint {
 
     /// Create a handle for a specific target.
     ///
-    /// Handles implement [`RequestTransport`] and can be used with [`Client`](crate::Client).
+    /// Pass the handle to [`ClientBuilder::with_peer`](crate::ClientBuilder::with_peer).
     ///
     /// When the transport is bound to an IPv6 socket and the target is IPv4,
     /// the target is automatically mapped to an IPv4-mapped IPv6 address
@@ -262,12 +260,7 @@ impl UdpEndpoint {
     /// Returns [`Error::Config`] when an IPv4 socket is paired with a native
     /// IPv6 target, or an IPv6-only socket is paired with an IPv4/mapped target.
     pub fn handle(&self, target: SocketAddr) -> Result<UdpHandle> {
-        let target = normalize_udp_target(self.inner.local_addr, target)?;
-        if self.inner.ipv6_only && target.ip().to_canonical().is_ipv4() {
-            return Err(
-                Error::Config("IPv6-only UDP socket cannot address an IPv4 target".into()).boxed(),
-            );
-        }
+        let target = normalize_udp_target(self.inner.local_addr, self.inner.ipv6_only, target)?;
         Ok(UdpHandle {
             _service_lease: self._service_lease.clone(),
             inner: self.inner.clone(),
@@ -361,7 +354,7 @@ pub struct UdpRunner {
     local_addr: SocketAddr,
     receive_limits: ReceiveLimits,
     cleanup: UdpRecvTaskCleanup,
-    dispatch: Arc<std::sync::OnceLock<Arc<super::dispatch::DispatchRoles>>>,
+    dispatch: Arc<std::sync::OnceLock<Arc<super::dispatch::ListenerDispatch>>>,
     send_capacity: usize,
     #[cfg(test)]
     receive_attempts: Option<Arc<std::sync::atomic::AtomicU32>>,
@@ -481,7 +474,7 @@ impl UdpRunner {
                         Ok(received) => {
                             let len = received.len;
                             let source = received.source;
-                            let info = crate::ReceivedMessageInfo::udp(endpoint_id, local_addr, source, received.destination.map(|d| d.ip), tokio::time::Instant::now(), len);
+                            let info = crate::ReceivedMessageInfo::udp(endpoint_id, local_addr, source, received.metadata.destination, tokio::time::Instant::now(), len).with_ingress_interface(received.metadata.interface_index);
                             self.observation.received(info);
                             recv_error_backoff.reset();
                             if len > receive_limits.advertised().as_usize() {
@@ -494,14 +487,8 @@ impl UdpRunner {
                                 roles.dispatch(message, core.clone(), &mut dispatch_tasks);
                                 continue;
                             }
-                            if let Some(envelope) = CorrelationEnvelope::parse(&data)
-                                && let Some(request_id) = envelope.request_id(&data)
-                            {
-                                core.deliver_parsed(request_id, envelope, data, info);
-                            } else {
+                            if !super::manager::deliver(core, data, info) {
                                 self.observation.disposition(info, super::MessageDisposition::Malformed);
-                                core.note_malformed();
-                                super::trace_missing_correlation_identity(&data, info);
                             }
                         }
                         Err(_) if shutdown.is_cancelled() => break,
@@ -590,16 +577,17 @@ impl RunningUdpEndpoint {
     }
 }
 
-struct PreboundUdpSocket {
-    socket: UdpSocket,
-    adopted: bool,
+#[derive(Clone, Copy)]
+pub(super) enum UdpUse {
+    Polling,
+    Listening,
 }
 
 /// Builder for [`UdpEndpoint`].
 pub struct UdpEndpointBuilder {
     observation: super::observation::Observation,
     bind_addr: Option<String>,
-    socket: Option<PreboundUdpSocket>,
+    socket: Option<UdpSocket>,
     config: UdpEndpointConfig,
     recv_buffer_size: Option<usize>,
     send_buffer_size: Option<usize>,
@@ -648,15 +636,16 @@ impl UdpEndpointBuilder {
     /// Use an existing socket for socket activation or to configure the socket
     /// before handoff. For an inherited `std::net::UdpSocket`, enable nonblocking
     /// mode and call [`UdpSocket::from_std`] inside the Tokio I/O runtime.
-    /// Set the local address and kernel buffer sizes before handoff. Preparation
+    /// Size the kernel queues for the declared capacities before handoff, including
+    /// any socket metadata the kernel stores with the datagram. Preparation
     /// rejects builder bind and kernel buffer options for a supplied socket and
-    /// can enable destination address metadata where the platform supports it.
+    /// uses peer-only reception for polling.
     ///
-    /// Originated SNMPv1 Traps use the bound IPv4 address. For wildcard and
-    /// multicast binds, Linux and Android use an explicit IPv4 multicast source
-    /// address when sending to a multicast destination. Other wildcard and
-    /// multicast cases use `0.0.0.0` because socket-specific routing can select
-    /// a different address from the ordinary route.
+    /// High-level SNMPv1 Traps use a verified concrete IPv4 bind for the
+    /// `agent-addr` field. If the bind cannot be verified as a local unicast
+    /// address, sending the Trap returns an error. A wildcard bind uses
+    /// `0.0.0.0` for this field because the supplied socket may have its own
+    /// routing policy.
     ///
     /// Give the endpoint runner exclusive access to incoming datagrams after
     /// handoff. Keep the socket's original Tokio I/O runtime running, including
@@ -671,7 +660,7 @@ impl UdpEndpointBuilder {
     /// Inform to verify that the endpoint uses the supplied socket.
     ///
     /// ```rust
-    /// use async_snmp::{Auth, Client, NotificationReceiver, UdpEndpoint, oid};
+    /// use async_snmp::{Auth, Client, NotificationReceiver, NotificationRoleConfig, ListenerSource, oid};
     /// use std::net::UdpSocket as StdUdpSocket;
     /// use std::time::Duration;
     /// use tokio::{net::UdpSocket, runtime::Handle};
@@ -679,8 +668,8 @@ impl UdpEndpointBuilder {
     /// #[tokio::main(flavor = "current_thread")]
     /// async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ///     let mut receiver = NotificationReceiver::builder()
-    ///         .bind("127.0.0.1:0")
-    ///         .community("public")
+    ///         .listener(ListenerSource::udp("127.0.0.1:0"))
+    ///         .role(NotificationRoleConfig::new().community("public"))
     ///         .spawn()
     ///         .await?;
     ///     let destination = receiver.bound_addresses()[0].local_addr;
@@ -692,8 +681,7 @@ impl UdpEndpointBuilder {
     ///         let _entered = runtime.enter();
     ///         UdpSocket::from_std(socket)?
     ///     };
-    ///     let (endpoint, runner) = UdpEndpoint::builder()
-    ///         .from_socket(socket)
+    ///     let (endpoint, runner) = async_snmp::UdpEndpointBuilder::from_socket(socket, 1472, 1472)
     ///         .prepare()
     ///         .await?
     ///         .into_parts();
@@ -717,32 +705,12 @@ impl UdpEndpointBuilder {
     /// }
     /// ```
     #[must_use]
-    pub fn from_socket(mut self, socket: UdpSocket) -> Self {
-        self.socket = Some(PreboundUdpSocket {
-            socket,
-            adopted: true,
-        });
-        self
-    }
-
-    #[cfg(feature = "agent")]
-    pub(crate) fn with_library_bound_socket(mut self, socket: UdpSocket) -> Self {
-        self.socket = Some(PreboundUdpSocket {
-            socket,
-            adopted: false,
-        });
-        self
-    }
-
-    /// Set both local receive advertisement and outbound send capacity.
-    ///
-    /// The default for both is 1472 bytes. Prefer [`receive_capacity`](Self::receive_capacity)
-    /// and [`send_capacity`](Self::send_capacity) when the two limits differ.
-    #[must_use]
-    pub fn max_message_size(mut self, size: usize) -> Self {
-        self.config.local_receive_capacity = size;
-        self.config.send_capacity = size;
-        self
+    pub fn from_socket(socket: UdpSocket, receive_capacity: usize, send_capacity: usize) -> Self {
+        let mut builder = Self::new()
+            .receive_capacity(receive_capacity)
+            .send_capacity(send_capacity);
+        builder.socket = Some(socket);
+        builder
     }
 
     /// Set the local receive capacity advertised as SNMPv3 `msgMaxSize`.
@@ -847,23 +815,20 @@ impl UdpEndpointBuilder {
     /// can be packaged without an entered runtime. Binding a new socket requires
     /// an entered Tokio runtime and preserves that runtime's I/O registration.
     pub async fn prepare(self) -> Result<PreparedUdpEndpoint> {
-        self.prepare_with_reuse_address(true).await
+        self.prepare_socket(UdpUse::Polling).await
     }
 
-    pub(crate) async fn prepare_with_reuse_address(
-        self,
-        reuse_address: bool,
-    ) -> Result<PreparedUdpEndpoint> {
+    pub(super) async fn prepare_socket(self, usage: UdpUse) -> Result<PreparedUdpEndpoint> {
         let (receive_limits, bind_addr) = self.validate_config()?;
         let (socket, adopted_socket) = match self.socket {
-            Some(PreboundUdpSocket { socket, adopted }) => {
+            Some(socket) => {
                 if socket.peer_addr().is_ok() {
                     return Err(Error::Config(
                         "shared UDP endpoint requires an unconnected socket".into(),
                     )
                     .boxed());
                 }
-                (socket, adopted)
+                (socket, true)
             }
             None => {
                 let bind_addr = bind_addr.expect("validated UDP bind address");
@@ -871,7 +836,7 @@ impl UdpEndpointBuilder {
                     bind_addr,
                     self.recv_buffer_size,
                     self.send_buffer_size,
-                    reuse_address,
+                    matches!(usage, UdpUse::Polling),
                 )
                 .await
                 .map_err(|source| Error::Network {
@@ -911,8 +876,21 @@ impl UdpEndpointBuilder {
 
         tracing::debug!(target: "async_snmp::transport", { snmp.local_addr = %local_addr }, "UDP transport bound");
 
-        let responder =
-            Arc::new(UdpResponder::new(socket).with_observation(self.observation.clone()));
+        #[cfg(target_os = "openbsd")]
+        if !adopted_socket {
+            super::udp_buffer::prepare_owned(
+                &socket,
+                local_addr,
+                receive_limits.advertised().as_usize(),
+                self.config.send_capacity,
+                usage,
+            )?;
+        }
+        let socket = match usage {
+            UdpUse::Polling => UdpResponder::peer_only(socket),
+            UdpUse::Listening => UdpResponder::new(socket),
+        };
+        let responder = Arc::new(socket.with_observation(self.observation.clone()));
         let shutdown_guard = responder.shutdown_token().clone().drop_guard();
         let shutdown_complete = CancellationToken::new();
         let inner = Arc::new(UdpEndpointInner {
@@ -1059,7 +1037,7 @@ impl Default for UdpEndpointBuilder {
 
 /// Handle to a UDP transport for a specific target.
 ///
-/// Implements [`RequestTransport`] and can be used with [`Client`](crate::Client).
+/// Attach this handle with [`ClientBuilder::with_peer`](crate::ClientBuilder::with_peer).
 /// Cheap to clone (Arc + `SocketAddr`).
 ///
 /// Handles expose endpoint observation but not lifecycle authority:
@@ -1081,6 +1059,31 @@ pub struct UdpHandle {
 }
 
 impl UdpHandle {
+    #[cfg(feature = "agent")]
+    pub(super) fn closed_token(&self) -> CancellationToken {
+        self.inner.shutdown_complete.clone()
+    }
+
+    /// Address of the prepared peer.
+    pub fn peer_addr(&self) -> SocketAddr {
+        RequestTransport::peer_addr(self)
+    }
+
+    /// Bound local address of this peer's endpoint.
+    pub fn local_addr(&self) -> SocketAddr {
+        RequestTransport::local_addr(self)
+    }
+
+    /// Advertised and accepted input sizes for this peer.
+    pub fn receive_limits(&self) -> ReceiveLimits {
+        RequestTransport::receive_limits(self)
+    }
+
+    /// Exact encoded-send limit for this peer.
+    pub fn send_capacity(&self) -> usize {
+        RequestTransport::send_capacity(self)
+    }
+
     /// Identity of the owning UDP endpoint.
     pub fn endpoint_id(&self) -> crate::EndpointId {
         self.inner.endpoint_id
@@ -1110,6 +1113,14 @@ impl UdpHandle {
 }
 
 impl RequestTransport for UdpHandle {
+    async fn closed(&self) -> Box<Error> {
+        self.inner.responder.shutdown_token().cancelled().await;
+        Error::Closed {
+            target: self.target,
+        }
+        .boxed()
+    }
+
     async fn send(&self, data: bytes::Bytes) -> Result<()> {
         crate::message_size::enforce_outbound_size(data.len(), self.send_capacity())?;
         let _operation = self.inner.operations.read().await;
@@ -1120,7 +1131,7 @@ impl RequestTransport for UdpHandle {
     async fn request_with<T, F>(
         &self,
         data: bytes::Bytes,
-        mut registration: RequestRegistration,
+        registration: RequestRegistration,
         validate: F,
     ) -> Result<T>
     where
@@ -1135,58 +1146,16 @@ impl RequestTransport for UdpHandle {
             roles.validate_registration(&registration)?;
         }
 
-        // Admission is owned by the registration/window, not this attempt's
-        // future, so retry retention cannot grow the pending map beyond its bound.
-        let admitted_at = tokio::time::Instant::now();
-        let acquire = async {
-            if let Some(window) = registration.correlation_window() {
-                let mut admission = window.udp_admission.lock().await;
-                if let Some(permit) = admission.get(&self.inner.endpoint_id) {
-                    return permit.clone();
-                }
-                let permit = Arc::new(
-                    self.inner
-                        .request_admission
-                        .clone()
-                        .acquire_owned()
-                        .await
-                        .expect("request admission is never closed"),
-                );
-                admission.insert(self.inner.endpoint_id, permit.clone());
-                permit
-            } else {
-                Arc::new(
-                    self.inner
-                        .request_admission
-                        .clone()
-                        .acquire_owned()
-                        .await
-                        .expect("request admission is never closed"),
-                )
-            }
-        };
-        registration.udp_admission = Some(tokio::select! {
-            biased;
-            () = self.inner.responder.shutdown_token().cancelled() => return Err(Error::Closed { target: self.target }.boxed()),
-            () = tokio::time::sleep_until(registration.deadline()) => return Err(Error::Timeout(crate::Timeout::new(self.target, admitted_at.elapsed(), 0)).boxed()),
-            permit = acquire => permit,
-        });
-        let registration =
-            self.inner
-                .core
-                .register(registration, self.target, self.strict_source)?;
-        let deadline = registration.deadline();
-        if tokio::time::Instant::now() >= deadline {
-            return Err(registration.timeout_error(self.target));
+        let registration = super::manager::Exchange {
+            core: &self.inner.core,
+            requests: &self.inner.request_admission,
+            closed: self.inner.responder.shutdown_token(),
+            endpoint: self.inner.endpoint_id,
+            target: self.target,
+            strict: self.strict_source,
         }
-        tokio::select! {
-            biased;
-            () = tokio::time::sleep_until(deadline) => {
-                tracing::debug!(target: "async_snmp::transport::udp", { request_id = registration.request_id(), target = %self.target }, "transport timeout during UDP send");
-                return Err(registration.timeout_error(self.target));
-            }
-            result = self.send_datagram(&data) => result?,
-        }
+        .send_registered(registration, self.send_datagram(&data))
+        .await?;
         self.recv_registered_with(&registration, validate).await
     }
 
@@ -1198,29 +1167,24 @@ impl RequestTransport for UdpHandle {
         self.inner.local_addr
     }
 
-    fn notification_source_ipv4(&self) -> Ipv4Addr {
+    fn notification_source_ipv4(&self) -> Result<Ipv4Addr> {
         match self.inner.local_addr.ip().to_canonical() {
-            IpAddr::V4(address) if !address.is_unspecified() && !address.is_multicast() => {
-                return address;
+            IpAddr::V4(address) if !address.is_unspecified() => {
+                verify_trap_originator(address).map_err(|source| Error::Network {
+                    target: self.target,
+                    source,
+                })?;
+                return Ok(address);
             }
-            IpAddr::V6(address) if !address.is_unspecified() => return Ipv4Addr::UNSPECIFIED,
+            IpAddr::V6(address) if !address.is_unspecified() => return Ok(Ipv4Addr::UNSPECIFIED),
             _ => {}
         }
-        let IpAddr::V4(target) = self.target.ip().to_canonical() else {
-            return Ipv4Addr::UNSPECIFIED;
-        };
-        if !self.inner.adopted_socket {
-            return udp_route_ipv4(target, self.target.port()).unwrap_or(Ipv4Addr::UNSPECIFIED);
+        if let IpAddr::V4(target) = self.target.ip().to_canonical()
+            && !self.inner.adopted_socket
+        {
+            return Ok(udp_route_ipv4(target, self.target.port()).unwrap_or(Ipv4Addr::UNSPECIFIED));
         }
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        if target.is_multicast() {
-            return self
-                .inner
-                .responder
-                .ipv4_multicast_source()
-                .unwrap_or(Ipv4Addr::UNSPECIFIED);
-        }
-        Ipv4Addr::UNSPECIFIED
+        Ok(Ipv4Addr::UNSPECIFIED)
     }
 
     fn receive_limits(&self) -> ReceiveLimits {
@@ -1233,18 +1197,6 @@ impl RequestTransport for UdpHandle {
 
     fn is_reliable(&self) -> bool {
         false
-    }
-}
-
-fn udp_route_ipv4(target: Ipv4Addr, port: u16) -> Option<Ipv4Addr> {
-    // Probe the ordinary route without sending a datagram or changing the
-    // originator endpoint's peer, source port, or socket configuration.
-    let probe = StdUdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
-    let _ = probe.set_broadcast(true);
-    probe.connect((target, port)).ok()?;
-    match probe.local_addr().ok()?.ip() {
-        IpAddr::V4(address) => Some(address),
-        IpAddr::V6(_) => None,
     }
 }
 
@@ -1271,7 +1223,7 @@ impl UdpHandle {
         }
         self.inner
             .responder
-            .send_to(data, self.target, None)
+            .send_to(data, self.inner.local_addr, self.target)
             .await?;
         self.inner.observation.sent(super::SentMessageInfo {
             endpoint_id: self.inner.endpoint_id,
@@ -1313,7 +1265,7 @@ impl UdpHandle {
             .wait_for_response_with(registration, self.target, |packet| {
                 let info = packet.info();
                 let source = info.peer_addr();
-                if self.inner.config.warn_on_source_mismatch && source != self.target {
+                if self.inner.config.warn_on_source_mismatch && !info.peer_matches(self.target) {
                     let (request_id, message_id) = super::diagnostic_ids(packet.bytes());
                     tracing::warn!(target: "async_snmp::transport", { request_id, message_id, target = %self.target, peer = %source, transport = ?info.transport() }, "response source address mismatch");
                 }
@@ -1329,25 +1281,51 @@ impl UdpHandle {
     }
 }
 
+// This probe selects the address to encode in an SNMPv1 PDU. It leaves
+// the endpoint's socket, source port and peer unchanged.
+fn udp_route_ipv4(target: Ipv4Addr, port: u16) -> Option<Ipv4Addr> {
+    let probe = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    probe.connect((target, port)).ok()?;
+    match probe.local_addr().ok()?.ip() {
+        IpAddr::V4(address) => Some(address),
+        IpAddr::V6(_) => None,
+    }
+}
+
+fn verify_trap_originator(address: Ipv4Addr) -> std::io::Result<()> {
+    let unavailable = || {
+        std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "no verified unicast IPv4 Trap originator address",
+        )
+    };
+    if address.is_multicast() || address.is_broadcast() {
+        return Err(unavailable());
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        // IP_MULTICAST_IF validates an address against the local unicast
+        // routing table, including implicit 127/8 aliases. UDP bind alone
+        // also accepts directed broadcast addresses.
+        let probe = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)?;
+        probe.set_multicast_if_v4(&address)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        // A route back to a local unicast IP can select that IP as its source.
+        // A directed broadcast is never the ordinary source of such a route.
+        if udp_route_ipv4(address, 161) == Some(address) {
+            Ok(())
+        } else {
+            Err(unavailable())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Auth, Client, Retry, oid};
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn adopted_multicast_bind_without_explicit_source_leaves_trap_source_unspecified() {
-        let multicast = Ipv4Addr::new(239, 255, 63, 19);
-        let sender = UdpSocket::bind((multicast, 0)).await.unwrap();
-        let (endpoint, _runner) = UdpEndpoint::builder()
-            .from_socket(sender)
-            .prepare()
-            .await
-            .unwrap()
-            .into_parts();
-        let handle = endpoint.handle(SocketAddr::from((multicast, 162))).unwrap();
-        assert_eq!(handle.notification_source_ipv4(), Ipv4Addr::UNSPECIFIED);
-    }
 
     #[tokio::test]
     async fn notification_route_selection_preserves_the_wildcard_bind_address() {
@@ -1361,77 +1339,74 @@ mod tests {
         let bound = service.local_addr();
         assert!(bound.ip().is_unspecified());
         assert_eq!(handle.local_addr(), bound);
-        assert_eq!(handle.notification_source_ipv4(), Ipv4Addr::LOCALHOST);
+        assert_eq!(
+            handle.notification_source_ipv4().unwrap(),
+            Ipv4Addr::LOCALHOST
+        );
         assert_eq!(handle.local_addr(), bound);
     }
 
     #[tokio::test]
     async fn adopted_wildcard_socket_leaves_an_unknown_trap_source_unspecified() {
         let sender = UdpSocket::bind("0.0.0.0:0").await.unwrap();
-        let (endpoint, _runner) = UdpEndpoint::builder()
-            .from_socket(sender)
+        let (endpoint, _runner) = crate::UdpEndpointBuilder::from_socket(sender, 1472, 1472)
             .prepare()
             .await
             .unwrap()
             .into_parts();
         let handle = endpoint.handle("127.0.0.1:162".parse().unwrap()).unwrap();
-        assert_eq!(handle.notification_source_ipv4(), Ipv4Addr::UNSPECIFIED);
+        assert_eq!(
+            handle.notification_source_ipv4().unwrap(),
+            Ipv4Addr::UNSPECIFIED
+        );
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn v1_trap_uses_the_adopted_sockets_multicast_source_address() {
-        let multicast = Ipv4Addr::new(239, 255, 63, 19);
-        let receiver = UdpSocket::bind("0.0.0.0:0").await.unwrap();
-        receiver
-            .join_multicast_v4(multicast, Ipv4Addr::LOCALHOST)
-            .unwrap();
-        let target = SocketAddr::from((multicast, receiver.local_addr().unwrap().port()));
-
-        // A loopback alias makes the test independent of the ordinary route.
-        let source_ip = Ipv4Addr::new(127, 0, 0, 2);
-        for bind_address in [Ipv4Addr::UNSPECIFIED, multicast] {
-            let sender = UdpSocket::bind((bind_address, 0)).await.unwrap();
-            let source_port = sender.local_addr().unwrap().port();
-            socket2::SockRef::from(&sender)
-                .set_multicast_if_v4(&source_ip)
-                .unwrap();
-            let service = UdpEndpoint::builder()
-                .from_socket(sender)
+    async fn v1_trap_distinguishes_a_directed_broadcast_bind_from_a_loopback_alias() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for address in [
+            Ipv4Addr::new(127, 255, 255, 255),
+            Ipv4Addr::new(127, 0, 0, 2),
+        ] {
+            let socket = UdpSocket::bind((address, 0)).await.unwrap();
+            let endpoint = crate::UdpEndpointBuilder::from_socket(socket, 1472, 1472)
                 .spawn()
                 .await
                 .unwrap();
-            let unicast = service
-                .handle(SocketAddr::from((Ipv4Addr::LOCALHOST, target.port())))
-                .unwrap();
-            assert_eq!(unicast.notification_source_ipv4(), Ipv4Addr::UNSPECIFIED);
-            let client = Client::builder(target, Auth::v1("public"))
-                .build_with(&service.endpoint())
+            let client = Client::builder(receiver.local_addr().unwrap(), Auth::v1("public"))
+                .build_with(&endpoint)
                 .await
                 .unwrap();
-            client
-                .send_trap(&crate::notification::oids::cold_start(), 0, Vec::new())
-                .await
-                .unwrap();
-
-            let mut wire = [0; 512];
-            let (len, source) =
-                tokio::time::timeout(Duration::from_secs(2), receiver.recv_from(&mut wire))
-                    .await
-                    .unwrap()
-                    .unwrap();
-            assert_eq!(source, SocketAddr::from((source_ip, source_port)));
-            let trap = crate::message::CommunityMessage::decode(
-                Bytes::copy_from_slice(&wire[..len]),
-                crate::DecodeConfig::STRICT,
-            )
-            .unwrap()
-            .value;
-            assert_eq!(
-                trap.pdu().trap_v1().unwrap().agent_addr(),
-                source_ip.octets()
-            );
-            service.shutdown().await.unwrap();
+            let sent = client
+                .send_trap(&crate::notification::oids::cold_start(), 0, vec![])
+                .await;
+            let mut buffer = [0; 512];
+            if address == Ipv4Addr::new(127, 255, 255, 255) {
+                assert!(
+                    matches!(*sent.unwrap_err(), Error::Network { source, .. } if source.kind() == std::io::ErrorKind::AddrNotAvailable)
+                );
+                assert_eq!(
+                    receiver.try_recv_from(&mut buffer).unwrap_err().kind(),
+                    std::io::ErrorKind::WouldBlock
+                );
+            } else {
+                sent.unwrap();
+                let (n, peer) =
+                    tokio::time::timeout(Duration::from_secs(1), receiver.recv_from(&mut buffer))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(peer.ip(), IpAddr::V4(address));
+                let trap = crate::message::CommunityMessage::decode(
+                    Bytes::copy_from_slice(&buffer[..n]),
+                    crate::DecodeConfig::STRICT,
+                )
+                .unwrap()
+                .value;
+                assert_eq!(trap.pdu().trap_v1().unwrap().agent_addr(), address.octets());
+            }
+            endpoint.shutdown().await.unwrap();
         }
     }
 
@@ -1585,9 +1560,10 @@ mod tests {
             .build()
             .unwrap();
         let socket = origin.block_on(UdpSocket::bind("127.0.0.1:0")).unwrap();
-        let prepared =
-            futures::executor::block_on(UdpEndpoint::builder().from_socket(socket).prepare())
-                .unwrap();
+        let prepared = futures::executor::block_on(
+            crate::UdpEndpointBuilder::from_socket(socket, 1472, 1472).prepare(),
+        )
+        .unwrap();
         drop(origin);
         let execution = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1795,8 +1771,7 @@ mod tests {
         socket.set_ttl(37).unwrap();
         socket.set_broadcast(true).unwrap();
         let bound = socket.local_addr().unwrap();
-        let (endpoint, runner) = UdpEndpoint::builder()
-            .from_socket(socket)
+        let (endpoint, runner) = crate::UdpEndpointBuilder::from_socket(socket, 1472, 1472)
             .prepare()
             .await
             .unwrap()
@@ -1809,7 +1784,7 @@ mod tests {
         drop(runner);
         for option in 0..3 {
             let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let builder = UdpEndpoint::builder().from_socket(socket);
+            let builder = crate::UdpEndpointBuilder::from_socket(socket, 1472, 1472);
             let builder = match option {
                 0 => builder.bind("127.0.0.1:0"),
                 1 => builder.recv_buffer_size(4096),
@@ -1823,8 +1798,7 @@ mod tests {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         socket.connect("127.0.0.1:161").await.unwrap();
         assert!(matches!(
-            *UdpEndpoint::builder()
-                .from_socket(socket)
+            *crate::UdpEndpointBuilder::from_socket(socket, 1472, 1472)
                 .prepare()
                 .await
                 .err()
@@ -1843,8 +1817,7 @@ mod tests {
         .unwrap();
         socket.set_nonblocking(true).unwrap();
         let socket = UdpSocket::from_std(socket.into()).unwrap();
-        let error = UdpEndpoint::builder()
-            .from_socket(socket)
+        let error = crate::UdpEndpointBuilder::from_socket(socket, 1472, 1472)
             .prepare()
             .await
             .err()
@@ -1867,8 +1840,7 @@ mod tests {
             .bind(&"[::]:0".parse::<SocketAddr>().unwrap().into())
             .unwrap();
         let socket = UdpSocket::from_std(socket.into()).unwrap();
-        let (endpoint, _runner) = UdpEndpoint::builder()
-            .from_socket(socket)
+        let (endpoint, _runner) = crate::UdpEndpointBuilder::from_socket(socket, 1472, 1472)
             .prepare()
             .await
             .unwrap()
@@ -1891,9 +1863,10 @@ mod tests {
             .unwrap();
         let socket = origin.block_on(UdpSocket::bind("127.0.0.1:0")).unwrap();
         // Packaging a registered socket requires no entered runtime.
-        let prepared =
-            futures::executor::block_on(UdpEndpoint::builder().from_socket(socket).prepare())
-                .unwrap();
+        let prepared = futures::executor::block_on(
+            crate::UdpEndpointBuilder::from_socket(socket, 1472, 1472).prepare(),
+        )
+        .unwrap();
         let execution = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1916,12 +1889,23 @@ mod tests {
         });
     }
 
+    #[cfg(not(target_os = "openbsd"))]
     #[tokio::test]
-    async fn ipv6_transport_maps_ipv4_target() {
+    async fn dual_stack_transport_maps_ipv4_target() {
         let transport = UdpEndpoint::spawn("[::]:0").await.unwrap();
         let handle = transport.handle("127.0.0.1:161".parse().unwrap()).unwrap();
         let mapped: SocketAddr = "[::ffff:127.0.0.1]:161".parse().unwrap();
         assert_eq!(handle.peer_addr(), mapped);
+    }
+
+    #[cfg(target_os = "openbsd")]
+    #[tokio::test]
+    async fn owned_ipv6_socket_rejects_ipv4_targets_on_openbsd() {
+        let transport = UdpEndpoint::spawn("[::]:0").await.unwrap();
+        for target in ["127.0.0.1:161", "[::ffff:127.0.0.1]:161"] {
+            let error = transport.handle(target.parse().unwrap()).err().unwrap();
+            assert!(matches!(*error, Error::Config(_)));
+        }
     }
 
     #[tokio::test]
@@ -1972,7 +1956,8 @@ mod tests {
     #[tokio::test]
     async fn max_message_size_custom() {
         let transport = UdpEndpoint::builder()
-            .max_message_size(8192)
+            .receive_capacity(8192)
+            .send_capacity(8192)
             .spawn()
             .await
             .unwrap();
@@ -2025,7 +2010,8 @@ mod tests {
         for size in [0usize, 483, crate::MAX_UDP_PAYLOAD + 1, usize::MAX] {
             let error = UdpEndpoint::builder()
                 .bind("not a socket address")
-                .max_message_size(size)
+                .receive_capacity(size)
+                .send_capacity(size)
                 .spawn()
                 .await
                 .err()

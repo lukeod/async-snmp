@@ -3,8 +3,8 @@
 
 use async_snmp::{
     Agent, Auth, AuthoritativeEngine, Client, ClientBuilder, ListenerSource, MessageDisposition,
-    NotificationReceiver, NotificationRequest, NotificationSinkId, NotificationTarget,
-    ObservationEvent, Retry, TcpListenerSource, TcpTransport, TransportObserver, UdpEndpoint, oid,
+    NotificationReceiver, NotificationRequest, NotificationSinkId, ObservationEvent, Retry,
+    TcpListenerSource, TcpTransport, TransportObserver, UdpEndpoint, oid,
 };
 use std::{convert::Infallible, time::Duration};
 use tokio::io::AsyncWriteExt;
@@ -31,9 +31,7 @@ async fn full_or_dropped_observer_does_not_backpressure_shared_udp() {
         .community("public")
         .allow_all_access()
         .listener(ListenerSource::Udp(
-            UdpEndpoint::builder()
-                .bind("127.0.0.1:0")
-                .observer(observer.clone()),
+            async_snmp::UdpListenerSource::bind("127.0.0.1:0").observer(observer.clone()),
         ))
         .spawn()
         .await
@@ -73,21 +71,31 @@ async fn shared_udp_observes_commands_sink_sends_and_inform_acknowledgements_onc
         .community("public")
         .allow_all_access()
         .listener(ListenerSource::Udp(
-            UdpEndpoint::builder()
-                .bind("0.0.0.0:0")
-                .max_message_size(4096)
+            async_snmp::UdpListenerSource::bind("0.0.0.0:0")
+                .receive_capacity(4096)
+                .send_capacity(4096)
                 .observer(observer.clone()),
         ))
-        .notifications(NotificationReceiver::builder())
-        .notification_sink(
-            NotificationSinkId::new("remote").unwrap(),
-            NotificationTarget::shared_udp(0, remote.bound_addresses()[0].local_addr.to_string()),
-            async_snmp::NotificationCredentials::v2c("public"),
-        )
-        .inform_retry(Retry::none())
-        .inform_timeout(WAIT)
+        .shared_port(async_snmp::SharedPort::ManagerAndNotifications(
+            async_snmp::NotificationRoleConfig::new(),
+        ))
         .spawn()
         .await
+        .unwrap();
+
+    let sender = agent
+        .notification_sender()
+        .inform_retry(Retry::none())
+        .inform_timeout(WAIT)
+        .build(
+            NotificationSinkId::new("remote").unwrap(),
+            agent
+                .udp_endpoint(agent.bound_addresses()[0].endpoint_id)
+                .unwrap()
+                .handle(remote.bound_addresses()[0].local_addr)
+                .unwrap(),
+            async_snmp::NotificationCredentials::v2c("public"),
+        )
         .unwrap();
     let bound = agent.bound_addresses()[0];
     let mut notifications = agent.take_notifications().unwrap();
@@ -104,13 +112,13 @@ async fn shared_udp_observes_commands_sink_sends_and_inform_acknowledgements_onc
     let (get, incoming, inform, sent) = tokio::join!(
         client.get(&q),
         client.send_inform(&trap, 1, vec![]),
-        agent.send_inform(NotificationRequest::new(trap.clone(), 2, vec![])),
-        agent.send_trap(NotificationRequest::new(trap.clone(), 3, vec![]))
+        sender.send_inform(NotificationRequest::new(trap.clone(), 2, vec![])),
+        sender.send_trap(NotificationRequest::new(trap.clone(), 3, vec![]))
     );
     get.unwrap();
     incoming.unwrap();
-    assert!(inform.all_succeeded());
-    assert!(sent.all_succeeded());
+    assert!(matches!(inform.status, async_snmp::SinkStatus::Succeeded));
+    assert!(matches!(sent.status, async_snmp::SinkStatus::Succeeded));
     let notification = tokio::time::timeout(WAIT, notifications.recv())
         .await
         .unwrap()
@@ -188,7 +196,7 @@ async fn accepted_and_outbound_tcp_sessions_keep_distinct_observation_identity()
     let client = ClientBuilder::new(Auth::v2c("public"))
         .retry(Retry::none())
         .request_timeout(WAIT)
-        .build_with_transport(running.transport())
+        .with_peer(running.transport())
         .unwrap();
     let response = client.get(&query()).await.unwrap();
     let stats = observer.stats();
@@ -227,7 +235,7 @@ async fn incomplete_and_oversized_tcp_input_counts_only_successful_socket_reads(
         let (prepared, accepted) = tokio::join!(
             TcpTransport::builder()
                 .target(listener.local_addr().unwrap())
-                .max_message_size(484)
+                .receive_capacity(484)
                 .observer(observer.clone())
                 .prepare(),
             listener.accept()
@@ -260,7 +268,7 @@ async fn shared_discovery_provenance_does_not_duplicate_physical_receipts() {
         AuthoritativeEngine::install(b"observed-engine".to_vec(), |_| Ok::<_, Infallible>(()))
             .unwrap();
     let agent = Agent::builder()
-        .bind("127.0.0.1:0")
+        .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
         .authoritative_engine(engine)
         .allow_all_access()
         .usm_user(async_snmp::UsmUserEntry::new(async_snmp::UsmUser::new(
@@ -312,11 +320,12 @@ async fn rejected_and_disabled_notification_inputs_remain_observable() {
     let (observer, mut events) = TransportObserver::channel(32).unwrap();
     let mut receiver = NotificationReceiver::builder()
         .listener(ListenerSource::Udp(
-            UdpEndpoint::builder()
-                .bind("127.0.0.1:0")
-                .observer(observer.clone()),
+            async_snmp::UdpListenerSource::bind("127.0.0.1:0").observer(observer.clone()),
         ))
-        .admission_policy(|_| async_snmp::NotificationAdmissionDecision::Reject)
+        .role(
+            async_snmp::NotificationRoleConfig::new()
+                .admission_policy(|_| async_snmp::NotificationAdmissionDecision::Reject),
+        )
         .spawn()
         .await
         .unwrap();
@@ -397,12 +406,10 @@ async fn malformed_udp_input_is_counted_before_correlation() {
 async fn delivery_overload_is_a_disposition_without_extra_message_accounting() {
     let (observer, mut events) = TransportObserver::channel(32).unwrap();
     let mut receiver = NotificationReceiver::builder()
-        .queue_capacity(1)
         .listener(ListenerSource::Udp(
-            UdpEndpoint::builder()
-                .bind("127.0.0.1:0")
-                .observer(observer.clone()),
+            async_snmp::UdpListenerSource::bind("127.0.0.1:0").observer(observer.clone()),
         ))
+        .role(async_snmp::NotificationRoleConfig::new().queue_capacity(1))
         .spawn()
         .await
         .unwrap();

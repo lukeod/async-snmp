@@ -13,7 +13,7 @@ pub struct CommandProcessorBuilder {
     handlers: Vec<RegisteredHandler>,
     set_handler: Option<Arc<dyn crate::SetHandler>>,
     authorization: AgentAuthorization,
-    max_message_size: usize,
+    max_response_size: usize,
     decode_config: crate::DecodeConfig,
     max_concurrent_requests: usize,
     request_deadline: Option<Duration>,
@@ -30,7 +30,7 @@ impl Default for CommandProcessorBuilder {
             handlers: Vec::new(),
             set_handler: None,
             authorization: AgentAuthorization::Unset,
-            max_message_size: crate::MESSAGE_SIZE_MAXIMUM,
+            max_response_size: crate::MESSAGE_SIZE_MAXIMUM,
             decode_config: crate::DecodeConfig::DEFAULT,
             max_concurrent_requests: 64,
             request_deadline: None,
@@ -105,8 +105,8 @@ impl CommandProcessorBuilder {
     }
 
     /// Local encoded-response policy; input and peer limits still apply.
-    pub fn max_message_size(mut self, size: usize) -> Self {
-        self.max_message_size = size;
+    pub fn max_response_size(mut self, size: usize) -> Self {
+        self.max_response_size = size;
         self
     }
 
@@ -157,9 +157,9 @@ impl CommandProcessorBuilder {
             !self.communities.is_empty() || has_security_context,
         )?;
         validate_read_registrations(&self.handlers, &self.disabled_builtins)?;
-        if self.max_message_size > crate::MESSAGE_SIZE_MAXIMUM {
+        if self.max_response_size > crate::MESSAGE_SIZE_MAXIMUM {
             return Err(
-                Error::Config("max_message_size exceeds the SNMP size range".into()).boxed(),
+                Error::Config("max_response_size exceeds the SNMP size range".into()).boxed(),
             );
         }
         if self.max_concurrent_requests == 0
@@ -203,19 +203,15 @@ impl CommandProcessorBuilder {
             set_handler: self.set_handler,
             command_contexts: self.command_contexts,
             authorization: self.authorization,
-            max_message_size: self.max_message_size,
+            max_message_size: self.max_response_size,
             decode_config: self.decode_config,
             concurrency_limit: Arc::new(Semaphore::new(self.max_concurrent_requests)),
             command_stop: CancellationToken::new(),
             cancel: CancellationToken::new(),
             request_deadline: self.request_deadline,
             disabled_builtins: self.disabled_builtins,
-            trap_send_timeout: crate::client::DEFAULT_SEND_TIMEOUT,
-            inform_timeout: crate::client::DEFAULT_REQUEST_TIMEOUT,
-            inform_retry: crate::Retry::default(),
             response_send_timeout: crate::client::DEFAULT_SEND_TIMEOUT,
             shutdown_policy: AgentShutdownPolicy::Drain,
-            notification_fanout_limit: 32,
         })?;
         let lease = Arc::new(ApplicationLease {
             inner: inner.clone(),
@@ -593,12 +589,8 @@ pub(super) struct ApplicationConfig {
     pub cancel: CancellationToken,
     pub request_deadline: Option<Duration>,
     pub disabled_builtins: HashSet<BuiltinMib>,
-    pub trap_send_timeout: Duration,
-    pub inform_timeout: Duration,
-    pub inform_retry: crate::Retry,
     pub response_send_timeout: Duration,
     pub shutdown_policy: AgentShutdownPolicy,
-    pub notification_fanout_limit: usize,
 }
 
 const BUILTIN_MIBS: [BuiltinMib; 3] = [
@@ -722,10 +714,6 @@ pub(super) fn prepare_application(mut config: ApplicationConfig) -> Result<Arc<A
         concurrency_limit: config.concurrency_limit,
         authorization: config.authorization,
         cancel: config.cancel,
-        trap_send_timeout: config.trap_send_timeout,
-        inform_timeout: config.inform_timeout,
-        inform_retry: config.inform_retry,
-        notification_id: std::sync::atomic::AtomicI32::new(1),
         run_active: AtomicBool::new(false),
         run_orphaned: AtomicBool::new(false),
         active_request_tasks: AtomicUsize::new(0),
@@ -734,7 +722,6 @@ pub(super) fn prepare_application(mut config: ApplicationConfig) -> Result<Arc<A
         response_send_timeout: config.response_send_timeout,
         request_deadline: config.request_deadline,
         shutdown_policy: config.shutdown_policy,
-        notification_fanout_limit: config.notification_fanout_limit,
         #[cfg(test)]
         response_send_gate: std::sync::Mutex::new(None),
         #[cfg(test)]

@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::error::Error as _;
 use std::fmt::{Display, Formatter};
 use std::net::SocketAddr;
@@ -6,20 +5,19 @@ use std::time::Duration;
 
 use async_snmp::message::Message;
 use async_snmp::transport::TcpOptions;
-#[cfg(feature = "agent")]
-use async_snmp::{
-    Agent, AgentBuilder, BoxFuture, GetNextResult, GetResult, NotificationSendStream,
-    NotificationSinkId, NotificationSinkIdError, NotificationSinkSummary, SetFailure, SetHandler,
-    SetRequest, SetResult, SetValidationError, oid,
-};
 use async_snmp::{
     Auth, AuthoritativeEngine, AuthoritativeEnginePersistenceError,
-    AuthoritativeEnginePersistenceOperation, Client, ClientConfig, CommunityVersion,
-    ConstructionStage, DEFAULT_CONSTRUCTION_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, DEFAULT_SEND_TIMEOUT,
-    DecodeConfig, DecodeError, DecodeErrorKind, DecodeErrorOrigin, Error, ErrorIndex, ErrorKind,
-    ErrorStatus, GetBulkPdu, Oid, Pdu, PduBody, RequestPdu, RequestRegistration, ResponsePdu,
-    StandardPduType, Target, UdpControl, UdpEndpoint, UdpHandle, UdpStats, Value, ValueKind,
-    VarBind, Version, WalkAbortReason,
+    AuthoritativeEnginePersistenceOperation, Client, ClientConfig, ConstructionStage,
+    DEFAULT_CONSTRUCTION_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, DEFAULT_SEND_TIMEOUT, DecodeConfig,
+    DecodeError, DecodeErrorKind, DecodeErrorOrigin, Error, ErrorIndex, ErrorKind, ErrorStatus,
+    GetBulkPdu, Oid, Pdu, PduBody, RequestPdu, ResponsePdu, StandardPduType, UdpControl,
+    UdpEndpoint, UdpHandle, UdpStats, Value, ValueKind, VarBind, Version, WalkAbortReason,
+};
+#[cfg(feature = "agent")]
+use async_snmp::{
+    BoxFuture, GetNextResult, GetResult, NotificationSinkId, NotificationSinkIdError,
+    NotificationSinkSummary, SetFailure, SetHandler, SetRequest, SetResult, SetValidationError,
+    oid,
 };
 use bytes::Bytes;
 
@@ -47,11 +45,12 @@ fn notification_admission_policy_surface_is_public() {
         },
     );
 
-    let _infallible =
-        NotificationReceiver::builder().admission_policy(|_: &NotificationAdmissionInfo<'_>| {
-            NotificationAdmissionDecision::Reject
-        });
-    let _fallible = NotificationReceiver::builder().try_admission_policy(
+    let _infallible = NotificationReceiver::builder().role(
+        async_snmp::NotificationRoleConfig::new().admission_policy(
+            |_: &NotificationAdmissionInfo<'_>| NotificationAdmissionDecision::Reject,
+        ),
+    );
+    let _fallible = async_snmp::NotificationRoleConfig::new().try_admission_policy(
         |_: &NotificationAdmissionInfo<'_>| -> NotificationAdmissionResult {
             Ok(NotificationAdmissionDecision::Reject)
         },
@@ -127,8 +126,8 @@ fn extensible_configs_support_default_plus_field_mutation() {
     assert!(config.clamp_bounded_strings);
 
     let mut tcp = TcpOptions::default();
-    tcp.max_message_size = 4096;
-    assert_eq!(tcp.max_message_size, 4096);
+    tcp.receive_capacity = 4096;
+    assert_eq!(tcp.receive_capacity, 4096);
 }
 
 #[test]
@@ -138,8 +137,6 @@ fn timeout_apis_are_separate_and_public() {
         .send_timeout(Duration::from_secs(3))
         .construction_timeout(Duration::from_secs(3));
     let _tcp_builder = async_snmp::TcpTransport::builder().connect_timeout(Duration::from_secs(4));
-    #[cfg(feature = "agent")]
-    let _agent_builder = async_snmp::Agent::builder().trap_send_timeout(Duration::from_secs(4));
 
     assert_eq!(DEFAULT_REQUEST_TIMEOUT, Duration::from_secs(5));
     assert_eq!(DEFAULT_SEND_TIMEOUT, Duration::from_secs(5));
@@ -147,7 +144,7 @@ fn timeout_apis_are_separate_and_public() {
     assert_eq!(DEFAULT_CONSTRUCTION_TIMEOUT, Duration::from_secs(5));
 
     let error = Error::ConstructionTimeout {
-        target: Target::from("unresolved.example"),
+        target: "unresolved.example:161".parse().unwrap(),
         stage: ConstructionStage::Resolve,
         elapsed: Duration::from_secs(5),
     };
@@ -373,24 +370,6 @@ fn decode_errors_are_public_structured_and_peer_free_for_standalone_input() {
     assert!(!error.to_string().contains("0.0.0.0:0"));
 }
 
-#[test]
-fn request_registration_exposes_read_only_normalized_metadata() {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    let registration = RequestRegistration::community(
-        42,
-        deadline,
-        CommunityVersion::V2c,
-        Bytes::from_static(b"public"),
-        async_snmp::CommunityResponsePolicy::Exact,
-    )
-    .with_aliases([40, 41, 42, 40])
-    .unwrap();
-
-    assert_eq!(registration.request_id(), 42);
-    assert_eq!(registration.deadline(), deadline);
-    assert_eq!(registration.aliases(), &BTreeSet::from([40, 41]));
-}
-
 #[tokio::test]
 async fn udp_handle_construction_is_publicly_fallible() {
     let transport = UdpEndpoint::spawn("127.0.0.1:0").await.unwrap();
@@ -410,7 +389,8 @@ fn intentional_compatibility_surface_remains_available() {
 #[cfg(feature = "agent")]
 #[test]
 fn agent_clock_surface_is_coherent_and_fallible() {
-    let _: fn(&Agent) -> async_snmp::Result<(u32, u32)> = Agent::engine_boots_time;
+    let _: fn(&async_snmp::agent::Agent) -> async_snmp::Result<(u32, u32)> =
+        async_snmp::agent::Agent::engine_boots_time;
 }
 
 #[test]
@@ -745,12 +725,5 @@ fn notification_sink_identity_types_are_public() {
     let ordered = BTreeMap::from([(non_utf8.clone(), 2), (one.clone(), 1)]);
     assert_eq!(ordered.keys().next(), Some(&non_utf8));
 
-    let builder: AgentBuilder = Agent::builder().notification_sink(
-        from_str,
-        async_snmp::NotificationTarget::shared_udp(0, "127.0.0.1:162"),
-        async_snmp::NotificationCredentials::v2c("public"),
-    );
-    drop(builder);
     let _: Option<NotificationSinkSummary> = None;
-    let _: Option<NotificationSendStream<'static>> = None;
 }

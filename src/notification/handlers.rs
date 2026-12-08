@@ -42,23 +42,26 @@ impl NotificationRole {
                 target: info.peer_addr(),
             }
             .boxed()),
-            NotificationProcessResult::Accepted(event) => {
-                if !admission.reserve_delivery(&self.inner, event.inform_response.is_some()) {
+            NotificationProcessResult::Trap(event) => {
+                if !admission.reserve_delivery(&self.inner, false) {
+                    return Ok(None);
+                }
+                Ok(Some(ReceivedNotification::trap(
+                    event.notification,
+                    event.receive_info,
+                    event.wire_identity,
+                )))
+            }
+            NotificationProcessResult::Inform(inform) => {
+                if !admission.reserve_delivery(&self.inner, true) {
                     return Ok(None);
                 }
                 let ProcessedNotification {
                     notification,
                     receive_info,
                     wire_identity,
-                    inform_response,
-                } = *event;
-                let Some(response) = inform_response else {
-                    return Ok(Some(ReceivedNotification::trap(
-                        notification,
-                        receive_info,
-                        wire_identity,
-                    )));
-                };
+                } = inform.event;
+                let response = inform.response;
                 if self.inner.acknowledgement_mode
                     == InformAcknowledgementMode::ApplicationControlled
                 {
@@ -176,7 +179,7 @@ impl NotificationRole {
         data: bytes::Bytes,
         source: std::net::SocketAddr,
     ) -> Result<Option<ReceivedNotification>> {
-        self.parse_and_respond(self.test_message(data, source, None))
+        self.parse_and_respond(self.test_message(data, source, Default::default()))
             .await
     }
 
@@ -186,7 +189,7 @@ impl NotificationRole {
         data: bytes::Bytes,
         source: std::net::SocketAddr,
     ) -> Result<Option<ReceivedNotification>> {
-        self.handle_v2c_at(data, source, None).await
+        self.handle_v2c_at(data, source, Default::default()).await
     }
 
     #[cfg(test)]
@@ -194,9 +197,9 @@ impl NotificationRole {
         &self,
         data: bytes::Bytes,
         source: std::net::SocketAddr,
-        destination: Option<crate::udp_responder::DestinationMetadata>,
+        metadata: crate::udp_responder::ReceiveMetadata,
     ) -> Result<Option<ReceivedNotification>> {
-        self.parse_and_respond(self.test_message(data, source, destination))
+        self.parse_and_respond(self.test_message(data, source, metadata))
             .await
     }
 
@@ -206,7 +209,7 @@ impl NotificationRole {
         data: bytes::Bytes,
         source: std::net::SocketAddr,
     ) -> Result<Option<ReceivedNotification>> {
-        self.handle_v3_at(data, source, None).await
+        self.handle_v3_at(data, source, Default::default()).await
     }
 
     #[cfg(test)]
@@ -214,9 +217,9 @@ impl NotificationRole {
         &self,
         data: bytes::Bytes,
         source: std::net::SocketAddr,
-        destination: Option<crate::udp_responder::DestinationMetadata>,
+        metadata: crate::udp_responder::ReceiveMetadata,
     ) -> Result<Option<ReceivedNotification>> {
-        self.parse_and_respond(self.test_message(data, source, destination))
+        self.parse_and_respond(self.test_message(data, source, metadata))
             .await
     }
 }

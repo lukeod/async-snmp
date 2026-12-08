@@ -1,22 +1,28 @@
 //! SNMP client implementation.
 
+mod attempts;
 mod auth;
+pub use attempts::{AttemptSnapshot, AttemptTotals, AttemptTracker};
 mod builder;
 mod chunks;
 mod rejection;
 mod response_shape;
 mod retry;
+mod target;
 mod v3;
+#[cfg(test)]
+mod v3_peer_tests;
 mod walk;
 
 pub use auth::Auth;
-pub use builder::{ClientBuilder, DEFAULT_CONSTRUCTION_TIMEOUT, Target, TargetClientBuilder};
+pub use builder::{ClientBuilder, DEFAULT_CONSTRUCTION_TIMEOUT, TargetClientBuilder};
 pub use chunks::{FixedCardinalityChunk, FixedCardinalityChunkError, FixedCardinalityChunkStream};
 pub use response_shape::{
     BulkResponse, FixedCardinalityOperation, FixedCardinalityResponse, ReceivedResponse,
     ResponseMetadata, ResponseShapeAnomaly, ResponseShapePolicy,
 };
 pub use retry::{MAX_RETRIES, Retry, RetryBuilder, RetryConfigError};
+pub use target::{IntoTarget, Target, TargetParseError};
 
 // New unified entry point
 impl Client<UdpHandle> {
@@ -57,7 +63,7 @@ impl Client<UdpHandle> {
     ///     client.shutdown().await;
     /// }
     /// ```
-    pub fn builder(target: impl Into<Target>, auth: impl Into<Auth>) -> TargetClientBuilder {
+    pub fn builder(target: impl IntoTarget, auth: impl Into<Auth>) -> TargetClientBuilder {
         ClientBuilder::new(auth).target(target)
     }
 
@@ -78,7 +84,9 @@ use crate::pdu::{
     ErrorIndex, GetBulkPdu, NotificationPdu, Pdu, PduType, RequestPdu, TrapV1Address,
     TrapV1Notification,
 };
-use crate::transport::{RequestTransport, UdpHandle, UdpStats};
+#[cfg(test)]
+use crate::transport::RequestTransport;
+use crate::transport::{UdpHandle, UdpStats};
 use crate::v3::{
     DerivedKeys, DesSaltState, EngineCache, EngineState, PrivProtocol, SaltCounter, UsmConfig,
 };
@@ -124,7 +132,7 @@ pub const DEFAULT_MAX_REPETITIONS: u32 = 25;
 /// SNMP client.
 ///
 /// Generic over transport type, with `UdpHandle` as default.
-pub struct Client<T: RequestTransport = UdpHandle> {
+pub struct Client<T: crate::ManagerPeer = UdpHandle> {
     inner: Arc<ClientInner<T>>,
 }
 
@@ -199,7 +207,7 @@ fn inform_echo_mismatch(request: &[VarBind], response: &[VarBind]) -> Option<Inf
     None
 }
 
-impl<T: RequestTransport> Clone for Client<T> {
+impl<T: crate::ManagerPeer> Clone for Client<T> {
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
@@ -356,7 +364,7 @@ impl ClientEngine {
     }
 }
 
-struct ClientInner<T: RequestTransport> {
+struct ClientInner<T: crate::ManagerPeer> {
     transport: T,
     config: ClientConfig,
     /// Coherent V3 identity, trusted time, and identity-localized keys.
@@ -395,6 +403,8 @@ struct ClientInner<T: RequestTransport> {
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct ClientConfig {
+    /// Optional shared accounting for started, completed and cancelled attempts.
+    pub attempt_tracker: Option<AttemptTracker>,
     /// Authentication and corresponding SNMP version (default: V2c "public").
     pub auth: Auth,
     /// Management context for SNMPv3 commands (default: authoritative engine, empty name).
@@ -490,6 +500,7 @@ impl Default for ClientConfig {
     /// See field documentation for all default values.
     fn default() -> Self {
         Self {
+            attempt_tracker: None,
             auth: Auth::default(),
             command_context: Default::default(),
             remote_engine_id_policy: crate::RemoteEngineIdPolicy::Standard,
@@ -603,12 +614,12 @@ impl ClientConfig {
     }
 }
 
-impl<T: RequestTransport> Client<T> {
+impl<T: crate::ManagerPeer> Client<T> {
     /// Create a client with the given transport and configuration.
     ///
     /// For most use cases, prefer [`Client::builder()`] for a library-created
-    /// transport or [`ClientBuilder::build_with_transport`] for an existing or
-    /// custom [`RequestTransport`]. Use this lower-level constructor when configuring
+    /// transport or [`ClientBuilder::with_peer`] for a prepared manager peer.
+    /// Use this lower-level constructor when configuring
     /// the client directly with [`ClientConfig`].
     ///
     /// # Errors
@@ -812,6 +823,18 @@ impl<T: RequestTransport> Client<T> {
         Ok(exchange_deadline.map_or(attempt, |deadline| deadline.min(attempt)))
     }
 
+    async fn wait_for_retry(
+        &self,
+        delay: Duration,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<bool> {
+        tokio::select! {
+            biased;
+            error = self.inner.transport.closed() => Err(error),
+            retry = retry::wait_for_retry(delay, deadline) => Ok(retry),
+        }
+    }
+
     fn retry_retention_deadline(
         &self,
         attempt_deadline: tokio::time::Instant,
@@ -919,7 +942,7 @@ impl<T: RequestTransport> Client<T> {
                             let accepted = match self.inner.config.community_response_policy {
                                 crate::transport::CommunityResponsePolicy::Exact => false,
                                 crate::transport::CommunityResponsePolicy::AllowMismatchFromTarget => {
-                                    source == self.peer_addr()
+                                    info.peer_matches(self.peer_addr())
                                 }
                                 crate::transport::CommunityResponsePolicy::AllowMismatchFromAnySource => true,
                             };
@@ -950,13 +973,21 @@ impl<T: RequestTransport> Client<T> {
                     registration,
                     validate_candidate,
                 );
-                tokio::select! {
-                    biased;
-                    result = exchange => result,
-                    () = tokio::time::sleep_until(attempt_deadline) => {
-                        Err(Error::Timeout(crate::Timeout::new(self.peer_addr(), start.elapsed(), retries)).boxed())
-                    }
-                }
+                attempts::observe_until(
+                    self.inner.config.attempt_tracker.as_ref(),
+                    attempt > 0,
+                    attempt_deadline,
+                    exchange,
+                )
+                .await
+                .unwrap_or_else(|| {
+                    Err(Error::Timeout(crate::Timeout::new(
+                        self.peer_addr(),
+                        start.elapsed(),
+                        retries,
+                    ))
+                    .boxed())
+                })
             };
             match result {
                 Ok(response) => {
@@ -970,7 +1001,7 @@ impl<T: RequestTransport> Client<T> {
                         if !delay.is_zero() {
                             tracing::debug!(target: "async_snmp::client", { delay_ms = delay.as_millis() as u64 }, "backing off");
                         }
-                        if !retry::wait_for_retry(delay, exchange_deadline).await {
+                        if !self.wait_for_retry(delay, exchange_deadline).await? {
                             break;
                         }
                     }
@@ -1264,12 +1295,14 @@ impl<T: RequestTransport> Client<T> {
     ///
     /// For V1 clients: constructs a `TrapV1` PDU. The `trap_oid` is reverse-mapped
     /// to v1 `generic_trap/specific_trap/enterprise` fields per RFC 3584 Section 3.2.
-    /// The transport selects the local IPv4 address for `agent_addr` or uses
-    /// `0.0.0.0` if unavailable. Library-bound wildcard UDP sockets perform a
-    /// best-effort route lookup. See
+    /// The transport selects the local IPv4 address for `agent_addr`. A
+    /// concrete IPv4 UDP bind must be verifiable as a local unicast address.
+    /// Library-bound wildcard UDP sockets look up the route and use `0.0.0.0`
+    /// when the ordinary local address is unknown. See
     /// [`UdpEndpointBuilder::from_socket`](crate::UdpEndpointBuilder::from_socket)
     /// for source selection on adopted sockets. A supplied `snmpTrapAddress.0`
-    /// is copied as a varbind.
+    /// is copied as a varbind. Caller-owned I/O supplies its verified source
+    /// through [`MessageIo::notification_source_ipv4`](crate::MessageIo::notification_source_ipv4).
     /// Use [`send_v1_trap`](Self::send_v1_trap) for explicit control over v1 fields.
     ///
     /// For V2c/V3 clients: constructs a `TrapV2` PDU with the mandatory sysUpTime.0
@@ -1292,7 +1325,7 @@ impl<T: RequestTransport> Client<T> {
     ) -> Result<()> {
         if self.inner.config.version() == Version::V1 {
             let address =
-                TrapV1Address::Originator(self.inner.transport.notification_source_ipv4());
+                TrapV1Address::Originator(self.inner.transport.notification_source_ipv4()?);
             let trap =
                 TrapV1Notification::from_notification_fields(trap_oid, uptime, varbinds, address)?;
             return self.send_v1_trap(trap).await;
@@ -2797,7 +2830,7 @@ mod tests {
 
     #[test]
     fn client_config_validation() {
-        fn assert_config_error<T: RequestTransport>(result: Result<Client<T>>) {
+        fn assert_config_error<T: crate::ManagerPeer>(result: Result<Client<T>>) {
             match result {
                 Err(error) => assert!(matches!(*error, Error::Config(_))),
                 Ok(_) => panic!("invalid client configuration was accepted"),
@@ -3844,7 +3877,7 @@ mod tests {
             let registration = crate::transport::RequestRegistration::test_unchecked(
                 registration.request_id(),
                 registration
-                    .deadline()
+                    .response_deadline
                     .saturating_duration_since(tokio::time::Instant::now()),
             );
             crate::transport::request_with_scripted(

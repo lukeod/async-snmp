@@ -186,10 +186,6 @@ impl UdpRegistration {
         self.primary
     }
 
-    pub(crate) fn deadline(&self) -> Instant {
-        self.owner.deadline
-    }
-
     pub(crate) fn timeout_error(&self, target: SocketAddr) -> Box<Error> {
         let now = Instant::now();
         self.owner.note_expired(&self.core.stats);
@@ -300,7 +296,7 @@ impl UdpCore {
 
         let primary = registration.request_id();
         let now = Instant::now();
-        let deadline = registration.deadline();
+        let deadline = registration.response_deadline;
         let aliases = registration.aliases().clone();
         let correlation_window = registration.correlation_window().cloned();
         let correlation_window_id = correlation_window.as_deref().map(CorrelationWindow::id);
@@ -723,7 +719,7 @@ impl UdpCore {
                 return Delivery::Unmatched;
             }
 
-            let source_is_target = slot.target_source == source;
+            let source_is_target = info.peer_matches(slot.target_source);
             if checked_identity.is_none() && slot.strict_source && !source_is_target {
                 // Leave the slot and original deadline intact.
                 drop(pending);
@@ -733,20 +729,9 @@ impl UdpCore {
                 return Delivery::Rejected(CorrelationRejection::SourceMismatch);
             }
             let identity = checked_identity.unwrap_or_else(|| {
-                envelope.map_or_else(
-                    || {
-                        slot.owner
-                            .registration
-                            .evaluate_response_identity(&data, source_is_target)
-                    },
-                    |envelope| {
-                        slot.owner.registration.evaluate_parsed_response_identity(
-                            &data,
-                            envelope,
-                            source_is_target,
-                        )
-                    },
-                )
+                slot.owner
+                    .registration
+                    .evaluate_with_envelope(&data, envelope, source_is_target)
             });
             if let ResponseIdentity::Reject(reason) = identity {
                 drop(pending);
@@ -759,7 +744,7 @@ impl UdpCore {
                 && slot
                     .responses
                     .iter()
-                    .any(|parked| parked.info.peer_addr() == source && parked.data == data))
+                    .any(|parked| parked.info.peer_matches(source) && parked.data == data))
                 || slot.responses.len() >= MAX_PARKED_CANDIDATES
             {
                 // Ignore exact duplicates and bound per-exchange memory if
@@ -837,14 +822,14 @@ impl UdpCore {
         if slot.owner.deadline <= Instant::now() {
             return Ok(None);
         }
-        if slot.strict_source && slot.target_source != source {
+        let source_is_target = info.peer_matches(slot.target_source);
+        if slot.strict_source && !source_is_target {
             return Err(CorrelationRejection::SourceMismatch);
         }
-        let identity = slot.owner.registration.evaluate_parsed_response_identity(
-            data,
-            envelope,
-            slot.target_source == source,
-        );
+        let identity =
+            slot.owner
+                .registration
+                .evaluate_with_envelope(data, Some(envelope), source_is_target);
         if let ResponseIdentity::Reject(reason) = identity {
             return Err(reason);
         }
@@ -1207,6 +1192,44 @@ mod tests {
                 attempt < MAX_PARKED_CANDIDATES
             );
         }
+    }
+
+    #[test]
+    fn strict_ipv6_candidate_matches_peer_scope_and_port_across_flows() {
+        let core = Arc::new(UdpCore::new());
+        let peer = |port, flow, scope| {
+            SocketAddr::V6(std::net::SocketAddrV6::new(
+                "fe80::1".parse().unwrap(),
+                port,
+                flow,
+                scope,
+            ))
+        };
+        let _registration = core
+            .register(
+                RequestRegistration::community(
+                    30,
+                    deadline_after(Duration::from_secs(5)),
+                    crate::CommunityVersion::V2c,
+                    "public",
+                    CommunityResponsePolicy::AllowMismatchFromTarget,
+                ),
+                peer(161, 17, 3),
+                true,
+            )
+            .unwrap();
+        let wire = community_packet(30, b"rewritten");
+        let envelope = CorrelationEnvelope::parse(&wire).unwrap();
+        for source in [peer(161, 0, 4), peer(162, 0, 3)] {
+            let packet = received_packet(wire.clone(), source);
+            assert!(matches!(
+                core.candidate_registration(30, &wire, envelope, packet.info()),
+                Err(CorrelationRejection::SourceMismatch)
+            ));
+        }
+        let packet = received_packet(wire, peer(161, 0, 3));
+        let token = lookup_candidate(&core, &packet);
+        assert!(deliver_candidate(&core, token, packet));
     }
 
     #[test]

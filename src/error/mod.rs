@@ -450,7 +450,7 @@ pub enum BulkResponseShapeAnomaly {
     },
 }
 
-/// Asynchronous phase active when bounded client or Agent construction timed out.
+/// Phase active when bounded client construction timed out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ConstructionStage {
@@ -475,7 +475,7 @@ pub enum ErrorKind {
     Network,
     /// Request, send or acknowledgement timeout.
     Timeout,
-    /// Bounded client-construction timeout.
+    /// Client or agent construction timed out.
     ConstructionTimeout,
     /// Closed transport or acknowledgement capability.
     Closed,
@@ -683,7 +683,7 @@ pub enum Error {
     #[error("{0}")]
     Timeout(Timeout),
 
-    /// Client or Agent construction exceeded its single total deadline.
+    /// Client construction exceeded its single total deadline.
     #[error("construction timed out during {stage:?} after {elapsed:?} for {target}")]
     ConstructionTimeout {
         /// Original builder target, retained even when it is unresolved.
@@ -696,18 +696,8 @@ pub enum Error {
 
     /// Agent construction exceeded its single total deadline.
     #[cfg(feature = "agent")]
-    #[error(
-        "Agent construction timed out during {stage:?} after {elapsed:?} for bind {bind_addr} (sink index {sink_index:?}, destination {sink_destination:?})"
-    )]
+    #[error("agent preparation timed out after {elapsed:?}")]
     AgentConstructionTimeout {
-        /// Configured local bind address.
-        bind_addr: SocketAddr,
-        /// Phase active when the absolute construction deadline expired.
-        stage: ConstructionStage,
-        /// Zero-based configured sink index when resolving a notification sink.
-        sink_index: Option<usize>,
-        /// Original notification sink destination, including its port.
-        sink_destination: Option<String>,
         /// Total elapsed time since environmental construction began.
         elapsed: Duration,
     },
@@ -1276,7 +1266,7 @@ mod tests {
             ),
             (
                 Error::ConstructionTimeout {
-                    target: crate::client::Target::from("unresolved.example"),
+                    target: "unresolved.example:161".parse().unwrap(),
                     stage: ConstructionStage::Connect,
                     elapsed: Duration::from_secs(2),
                 },

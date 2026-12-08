@@ -41,7 +41,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .request_timeout(Duration::from_secs(1))
         .retry(Retry::none())
         .response_shape_policy(ResponseShapePolicy::Strict)
-        .build_with_transport(endpoint.handle(peer)?)?;
+        .with_peer(endpoint.handle(peer)?)?;
 
     let result = client.get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)).await;
     let shutdown = endpoint.shutdown().await;

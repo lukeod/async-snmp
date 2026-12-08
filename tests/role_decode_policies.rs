@@ -1,110 +1,75 @@
 use std::collections::VecDeque;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use async_snmp::{
-    Auth, BoundedStringKind, Candidate, ClientBuilder, DecodeAnomaly, DecodeConfig, Error,
-    Notification, NotificationReceiver, Oid, RequestRegistration, RequestTransport, Retry, Value,
+    Auth, BoundedStringKind, ClientBuilder, DecodeAnomaly, DecodeConfig, FixedCardinalityResponse,
+    MessageIo, MessageManager, Notification, NotificationReceiver, Oid, ProcessingLimits, Retry,
+    Value,
 };
 use bytes::Bytes;
 use tokio::net::UdpSocket;
+use tokio::sync::Notify;
 
-#[derive(Clone)]
-struct CommunityPolicyTransport {
-    replies: Arc<Mutex<VecDeque<Bytes>>>,
-    reply_values: Arc<Vec<Vec<u8>>>,
+struct CommunityPolicyIo {
+    replies: Mutex<VecDeque<(Bytes, SocketAddr)>>,
+    ready: Notify,
+    values: Vec<Vec<u8>>,
 }
 
-impl CommunityPolicyTransport {
-    fn with_values(reply_values: Vec<Vec<u8>>) -> Self {
-        Self {
-            replies: Arc::new(Mutex::new(VecDeque::new())),
-            reply_values: Arc::new(reply_values),
-        }
-    }
-}
-
-impl RequestTransport for CommunityPolicyTransport {
-    async fn send(&self, data: bytes::Bytes) -> async_snmp::Result<()> {
-        let request = async_snmp::message::CommunityMessage::decode(
-            Bytes::copy_from_slice(&data),
-            DecodeConfig::default(),
-        )?
-        .value;
+impl MessageIo for CommunityPolicyIo {
+    async fn send(&self, peer: SocketAddr, data: Bytes) -> async_snmp::Result<()> {
+        let request =
+            async_snmp::message::CommunityMessage::decode(data, DecodeConfig::DEFAULT)?.value;
         let request_id = request.pdu().standard().unwrap().request_id();
-        let version = request.version();
-        let community = request.community();
         let mut replies = self.replies.lock().unwrap();
-        for value in self.reply_values.iter() {
-            replies.push_back(raw_community_response(
-                version,
-                community.as_bytes(),
+        for value in &self.values {
+            let response = raw_community_response(
+                request.version(),
+                request.community().as_bytes(),
                 request_id,
                 value,
-            ));
+            );
+            replies.push_back((response, peer));
         }
+        self.ready.notify_one();
         Ok(())
     }
 
-    async fn request_with<T, F>(
-        &self,
-        request: bytes::Bytes,
-        registration: RequestRegistration,
-        mut validate: F,
-    ) -> async_snmp::Result<T>
-    where
-        T: Send,
-        F: FnMut(async_snmp::ReceivedPacket) -> async_snmp::Result<Candidate<T>> + Send,
-    {
-        let peer = self.peer_addr();
-        let started = tokio::time::Instant::now();
-        self.send(request).await?;
+    async fn receive(&self) -> async_snmp::Result<(Bytes, SocketAddr)> {
         loop {
-            let Some(data) = self.replies.lock().unwrap().pop_front() else {
-                return Err(
-                    Error::Timeout(async_snmp::Timeout::new(peer, started.elapsed(), 0)).boxed(),
-                );
-            };
-            if matches!(
-                registration.evaluate_response_identity(&data, true),
-                async_snmp::ResponseIdentity::Reject(_)
-            ) {
-                continue;
+            if let Some(reply) = self.replies.lock().unwrap().pop_front() {
+                return Ok(reply);
             }
-            let info = async_snmp::ReceivedMessageInfo::udp(
-                async_snmp::EndpointId::new(),
-                self.local_addr(),
-                peer,
-                None,
-                tokio::time::Instant::now(),
-                data.len(),
-            );
-            if let Candidate::Accept(value) = validate(async_snmp::ReceivedPacket::new(data, info))?
-            {
-                return Ok(value);
-            }
+            self.ready.notified().await;
         }
     }
+}
 
-    fn peer_addr(&self) -> SocketAddr {
-        SocketAddr::from((Ipv4Addr::LOCALHOST, 161))
-    }
-
-    fn local_addr(&self) -> SocketAddr {
-        SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
-    }
-
-    fn is_reliable(&self) -> bool {
-        true
-    }
-
-    fn receive_limits(&self) -> async_snmp::ReceiveLimits {
-        async_snmp::UDP_RECEIVE_LIMITS
-    }
-
-    fn send_capacity(&self) -> usize {
-        usize::MAX
-    }
+async fn get_with_replies(
+    oid: &Oid,
+    auth: Auth,
+    config: DecodeConfig,
+    values: Vec<Vec<u8>>,
+) -> async_snmp::Result<FixedCardinalityResponse> {
+    let io = CommunityPolicyIo {
+        replies: Mutex::default(),
+        ready: Notify::new(),
+        values,
+    };
+    let local = SocketAddr::from((Ipv4Addr::LOCALHOST, 9000));
+    let remote = SocketAddr::from((Ipv4Addr::LOCALHOST, 161));
+    let (manager, driver) = MessageManager::datagrams(io, local, ProcessingLimits::UDP, 1)?;
+    let client = ClientBuilder::new(auth)
+        .decode_config(config)
+        .retry(Retry::none())
+        .request_timeout(std::time::Duration::from_secs(1))
+        .with_peer(manager.peer(remote)?)?;
+    let reader = tokio::spawn(driver.run());
+    let response = client.get(oid).await;
+    manager.close();
+    reader.await.unwrap()?;
+    response
 }
 
 fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
@@ -183,18 +148,19 @@ async fn community_clients_reject_numeric_overflow_under_all_policies() {
     targeted.redundant_integer_sign_octets = true;
     for auth in [Auth::v1("public"), Auth::v2c("public")] {
         for config in [DecodeConfig::DEFAULT, DecodeConfig::STRICT, targeted] {
-            let transport = CommunityPolicyTransport::with_values(vec![
-                tlv(0x02, &[1, 0, 0, 0, 9]),
-                tlv(0x41, &[1, 0, 0, 0, 0]),
-                tlv(0x02, &[0, 11]),
-                tlv(0x02, &[23]),
-            ]);
-            let client = ClientBuilder::new(auth.clone())
-                .decode_config(config)
-                .retry(Retry::none())
-                .build_with_transport(transport)
-                .unwrap();
-            let response = client.get(&oid).await.unwrap();
+            let response = get_with_replies(
+                &oid,
+                auth.clone(),
+                config,
+                vec![
+                    tlv(0x02, &[1, 0, 0, 0, 9]),
+                    tlv(0x41, &[1, 0, 0, 0, 0]),
+                    tlv(0x02, &[0, 11]),
+                    tlv(0x02, &[23]),
+                ],
+            )
+            .await
+            .unwrap();
             if config.redundant_integer_sign_octets {
                 assert_eq!(response.varbinds[0].value, Value::Integer(11));
                 assert_eq!(
@@ -222,24 +188,23 @@ async fn community_client_applies_only_targeted_bounded_string_clamping() {
     let mut targeted = DecodeConfig::STRICT;
     targeted.clamp_bounded_strings = true;
 
-    let rejects_unselected = ClientBuilder::new(Auth::v2c("public"))
-        .decode_config(targeted)
-        .retry(Retry::none())
-        .build_with_transport(CommunityPolicyTransport::with_values(vec![tlv(
-            0x02,
-            &[0, 9],
-        )]))
-        .unwrap();
-    assert!(rejects_unselected.get(&oid).await.is_err());
+    let rejected = get_with_replies(
+        &oid,
+        Auth::v2c("public"),
+        targeted,
+        vec![tlv(0x02, &[0, 9])],
+    )
+    .await;
+    assert!(rejected.is_err());
 
-    let accepts_selected = ClientBuilder::new(Auth::v2c("public"))
-        .decode_config(targeted)
-        .retry(Retry::none())
-        .build_with_transport(CommunityPolicyTransport::with_values(vec![vec![
-            0x04, 3, b'a', b'b',
-        ]]))
-        .unwrap();
-    let response = accepts_selected.get(&oid).await.unwrap();
+    let response = get_with_replies(
+        &oid,
+        Auth::v2c("public"),
+        targeted,
+        vec![vec![0x04, 3, b'a', b'b']],
+    )
+    .await
+    .unwrap();
     assert_eq!(
         response.varbinds[0].value,
         Value::OctetString(Bytes::from_static(b"ab"))
@@ -263,8 +228,8 @@ async fn notification_receiver_applies_only_targeted_empty_oid_normalization() {
     let mut targeted = DecodeConfig::STRICT;
     targeted.empty_object_identifier = true;
     let mut receiver = NotificationReceiver::builder()
-        .bind("127.0.0.1:0")
-        .decode_config(targeted)
+        .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
+        .role(async_snmp::NotificationRoleConfig::new().decode_config(targeted))
         .spawn()
         .await
         .unwrap();

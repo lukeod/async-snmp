@@ -15,6 +15,7 @@ use crate::compatibility::ExceptionKind;
 use crate::error::{BulkResponseShapeAnomaly, Error, Result, WalkAbortReason};
 use crate::oid::Oid;
 use crate::pdu::Pdu;
+#[cfg(test)]
 use crate::transport::RequestTransport;
 use crate::value::Value;
 use crate::varbind::VarBind;
@@ -218,7 +219,7 @@ fn retain_response_metadata(history: Option<&mut ResponseMetadata>, metadata: &R
 }
 
 /// Private GETNEXT walk state machine.
-struct GetNextDriver<T: RequestTransport> {
+struct GetNextDriver<T: crate::ManagerPeer> {
     client: Client<T>,
     subtree: WalkSubtree,
     current_oid: Oid,
@@ -231,7 +232,7 @@ struct GetNextDriver<T: RequestTransport> {
         Option<Pin<Box<dyn std::future::Future<Output = Result<FixedCardinalityResponse>> + Send>>>,
 }
 
-impl<T: RequestTransport> GetNextDriver<T> {
+impl<T: crate::ManagerPeer> GetNextDriver<T> {
     pub(crate) fn new(
         client: Client<T>,
         oid: Oid,
@@ -263,7 +264,7 @@ impl<T: RequestTransport> GetNextDriver<T> {
     }
 }
 
-impl<T: RequestTransport + 'static> GetNextDriver<T> {
+impl<T: crate::ManagerPeer + 'static> GetNextDriver<T> {
     fn poll_next(
         &mut self,
         cx: &mut Context<'_>,
@@ -367,7 +368,7 @@ impl<T: RequestTransport + 'static> GetNextDriver<T> {
 }
 
 /// Private GETBULK walk state machine.
-struct GetBulkDriver<T: RequestTransport> {
+struct GetBulkDriver<T: crate::ManagerPeer> {
     client: Client<T>,
     subtree: WalkSubtree,
     current_oid: Oid,
@@ -385,7 +386,7 @@ struct GetBulkDriver<T: RequestTransport> {
     pending: Option<Pin<Box<dyn std::future::Future<Output = Result<BulkResponse>> + Send>>>,
 }
 
-impl<T: RequestTransport> GetBulkDriver<T> {
+impl<T: crate::ManagerPeer> GetBulkDriver<T> {
     fn new(
         client: Client<T>,
         oid: Oid,
@@ -490,7 +491,7 @@ impl<T: RequestTransport> GetBulkDriver<T> {
     }
 }
 
-impl<T: RequestTransport + 'static> GetBulkDriver<T> {
+impl<T: crate::ManagerPeer + 'static> GetBulkDriver<T> {
     fn finish(&mut self) -> ResponseMetadata {
         self.done = true;
         self.buffer.clear();
@@ -622,12 +623,12 @@ impl<T: RequestTransport + 'static> GetBulkDriver<T> {
     }
 }
 
-enum WalkDriver<T: RequestTransport> {
+enum WalkDriver<T: crate::ManagerPeer> {
     GetNext(GetNextDriver<T>),
     GetBulk(GetBulkDriver<T>),
 }
 
-impl<T: RequestTransport + 'static> WalkDriver<T> {
+impl<T: crate::ManagerPeer + 'static> WalkDriver<T> {
     fn poll_next(
         &mut self,
         cx: &mut Context<'_>,
@@ -659,11 +660,11 @@ impl<T: RequestTransport + 'static> WalkDriver<T> {
 /// }
 /// ```
 #[must_use = "streams do nothing unless polled"]
-pub struct WalkStream<T: RequestTransport> {
+pub struct WalkStream<T: crate::ManagerPeer> {
     driver: WalkDriver<T>,
 }
 
-impl<T: RequestTransport> WalkStream<T> {
+impl<T: crate::ManagerPeer> WalkStream<T> {
     /// Create a walk stream using the configured method and SNMP version.
     pub(crate) fn new(
         client: Client<T>,
@@ -692,7 +693,7 @@ impl<T: RequestTransport> WalkStream<T> {
     }
 }
 
-impl<T: RequestTransport + 'static> WalkStream<T> {
+impl<T: crate::ManagerPeer + 'static> WalkStream<T> {
     /// Returns the next variable binding, or `None` when the walk is complete.
     pub async fn next(&mut self) -> Option<Result<VarBind>> {
         std::future::poll_fn(|cx| Pin::new(&mut *self).poll_next(cx)).await
@@ -711,7 +712,7 @@ impl<T: RequestTransport + 'static> WalkStream<T> {
     }
 }
 
-impl<T: RequestTransport + 'static> Stream for WalkStream<T> {
+impl<T: crate::ManagerPeer + 'static> Stream for WalkStream<T> {
     type Item = Result<VarBind>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -731,12 +732,12 @@ impl<T: RequestTransport + 'static> Stream for WalkStream<T> {
 /// accepted terminal responses that yield no binding. The history grows with
 /// the number of accepted responses.
 #[must_use = "streams do nothing unless polled"]
-pub struct WalkMetadataStream<T: RequestTransport> {
+pub struct WalkMetadataStream<T: crate::ManagerPeer> {
     driver: WalkDriver<T>,
     metadata: ResponseMetadata,
 }
 
-impl<T: RequestTransport> WalkMetadataStream<T> {
+impl<T: crate::ManagerPeer> WalkMetadataStream<T> {
     pub(crate) fn new(inner: WalkStream<T>) -> Self {
         Self {
             driver: inner.driver,
@@ -750,7 +751,7 @@ impl<T: RequestTransport> WalkMetadataStream<T> {
     }
 }
 
-impl<T: RequestTransport + 'static> WalkMetadataStream<T> {
+impl<T: crate::ManagerPeer + 'static> WalkMetadataStream<T> {
     pub async fn next(&mut self) -> Option<std::result::Result<WalkItem, WalkError>> {
         std::future::poll_fn(|cx| Pin::new(&mut *self).poll_next(cx)).await
     }
@@ -767,7 +768,7 @@ impl<T: RequestTransport + 'static> WalkMetadataStream<T> {
     }
 }
 
-impl<T: RequestTransport + 'static> Stream for WalkMetadataStream<T> {
+impl<T: crate::ManagerPeer + 'static> Stream for WalkMetadataStream<T> {
     type Item = std::result::Result<WalkItem, WalkError>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -1118,8 +1119,8 @@ mod tests {
 
     #[test]
     fn explicit_constructors_share_the_two_public_stream_types() {
-        fn plain<T: RequestTransport>(_: Result<WalkStream<T>>) {}
-        fn metadata<T: RequestTransport>(_: Result<WalkMetadataStream<T>>) {}
+        fn plain<T: crate::ManagerPeer>(_: Result<WalkStream<T>>) {}
+        fn metadata<T: crate::ManagerPeer>(_: Result<WalkMetadataStream<T>>) {}
 
         let (client, requests) = empty_walk_client(None);
         let base = oid!(1, 3, 6, 1);

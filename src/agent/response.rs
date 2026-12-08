@@ -288,7 +288,7 @@ mod tests {
 
     async fn test_agent_with_boots(engine_boots: u32) -> PreparedAgent {
         Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .engine_boots(engine_boots)
             .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(DummyHandler))
@@ -352,7 +352,7 @@ mod tests {
         let des_state =
             crate::v3::DesSaltState::install(|_| Ok::<(), std::convert::Infallible>(())).unwrap();
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .authoritative_engine(engine.clone())
             .des_salt_state(des_state.clone())
             .usm_user(crate::UsmUserEntry::localized(
@@ -408,7 +408,7 @@ mod tests {
         let engine_id = Bytes::from_static(b"bulk-des-engine");
         let des_state = DesSaltState::with_last_salt_for_test(1, u32::MAX - 1);
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .authoritative_engine(crate::v3::AuthoritativeEngine::for_test(
                 engine_id.clone(),
                 1,
@@ -612,9 +612,12 @@ mod tests {
     #[tokio::test]
     async fn test_response_advertises_local_max_size() {
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::Udp(
+                crate::UdpListenerSource::bind("127.0.0.1:0")
+                    .receive_capacity(crate::MAX_UDP_PAYLOAD),
+            ))
             .community(b"public")
-            .max_message_size(1400)
+            .max_response_size(1400)
             .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(DummyHandler))
             .allow_all_access()
             .prepare()

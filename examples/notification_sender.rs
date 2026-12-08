@@ -3,19 +3,17 @@
 //! Run `cargo run --example notification_sender --features agent`.
 //! The example starts a local receiver and sends traps and Informs using both APIs.
 //!
-//! - Configure agent notification sinks to send to several destinations from
-//!   a service that also handles SNMP commands. The example shares the agent's
-//!   command socket. `NotificationTarget` also supports a dedicated UDP
-//!   endpoint, a TCP connection, or an existing peer.
+//! - Prepare a notification sender on the agent’s command socket, sharing its engine
+//!   identity and notify views. A sender can also use independently prepared UDP or TCP peers.
 //! - Create a `Client` per destination for standalone senders such as
 //!   `snmptrap` and `snmpinform`.
 
 use async_snmp::notification::{NotificationAdmissionDecision, oids};
 use async_snmp::{
     Agent, Auth, AuthProtocol, AuthoritativeEngine, Client, LocalEngine, NotificationCredentials,
-    NotificationReceiver, NotificationRequest, NotificationSinkId, NotificationTarget,
-    NotificationUsm, PrivProtocol, ScopedContext, SecurityLevel, SinkOutcome, SinkStatus,
-    UsmConfig, UsmUserEntry, Value, VarBind, oid,
+    NotificationReceiver, NotificationRequest, NotificationSinkId, NotificationUsm, PrivProtocol,
+    ScopedContext, SecurityLevel, SinkOutcome, SinkStatus, UsmConfig, UsmUserEntry, Value, VarBind,
+    oid,
 };
 use std::time::Duration;
 
@@ -34,18 +32,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let trap_keys = credentials.provision_localized_keys(originator.engine_id().to_vec())?;
     let inform_keys = credentials.provision_localized_keys(collector.engine_id().to_vec())?;
     let mut receiver = NotificationReceiver::builder()
-        .bind("127.0.0.1:0")
+        .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
         .local_engine(collector)
-        .community("public")
         .usm_user(UsmUserEntry::localized("v3user", trap_keys.clone()))
         .usm_user(UsmUserEntry::localized("v3user", inform_keys.clone()))
-        .admission_policy(|notification| match notification.security_level {
-            None => NotificationAdmissionDecision::Admit,
-            Some(level) if level >= SecurityLevel::AuthNoPriv => {
-                NotificationAdmissionDecision::Admit
-            }
-            Some(_) => NotificationAdmissionDecision::Reject,
-        })
+        .role(
+            async_snmp::NotificationRoleConfig::new()
+                .community("public")
+                .admission_policy(|notification| match notification.security_level {
+                    None => NotificationAdmissionDecision::Admit,
+                    Some(level) if level >= SecurityLevel::AuthNoPriv => {
+                        NotificationAdmissionDecision::Admit
+                    }
+                    Some(_) => NotificationAdmissionDecision::Reject,
+                }),
+        )
         .spawn()
         .await?;
     let destination = receiver.bound_addresses()[0].local_addr;
@@ -53,32 +54,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // An agent can send traps and Informs from its command socket.
     let agent = Agent::builder()
-        .bind("127.0.0.1:0")
+        .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
         .local_engine(originator.clone())
         .community("public")
-        .notification_sink(
-            NotificationSinkId::new("local-receiver")?,
-            NotificationTarget::shared_udp(0, destination.to_string()),
-            NotificationCredentials::v3(
-                Some(NotificationUsm::localized("v3user", trap_keys)),
-                Some(NotificationUsm::localized("v3user", inform_keys)),
-            ),
-        )
         .allow_all_access()
+        .shared_port(async_snmp::SharedPort::Manager)
         .spawn()
         .await?;
-    let outcome = agent
+
+    let sender = agent.notification_sender().build(
+        NotificationSinkId::new("local-receiver")?,
+        agent
+            .udp_endpoint(agent.bound_addresses()[0].endpoint_id)
+            .unwrap()
+            .handle(destination)?,
+        NotificationCredentials::v3(
+            Some(NotificationUsm::localized("v3user", trap_keys)),
+            Some(NotificationUsm::localized("v3user", inform_keys)),
+        ),
+    )?;
+    let outcome = sender
         .send_trap(NotificationRequest::new(oids::cold_start(), 100, vec![]))
         .await;
-    for sink in outcome.into_sinks() {
-        check_delivery("agent coldStart trap", sink)?;
-    }
+    check_delivery("agent coldStart trap", outcome)?;
     let warm_start = NotificationRequest::new(oids::warm_start(), 200, vec![]);
-    let mut completions = agent.send_inform_stream(warm_start);
-    while let Some(sink) = completions.next().await {
-        check_delivery("agent warmStart Inform", sink)?;
-    }
-    drop(completions);
+    check_delivery(
+        "agent warmStart Inform",
+        sender.send_inform(warm_start).await,
+    )?;
 
     // Standalone clients send directly to one destination. The example models
     // the same interface going down and coming back up.

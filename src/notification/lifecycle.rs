@@ -277,7 +277,7 @@ impl NotificationReceiver {
     /// Return the UDP endpoint with the matching ID in this role's bound addresses.
     ///
     /// To initiate requests on a standalone receiver's endpoint, configure
-    /// [`client_exchanges(true)`](NotificationReceiverBuilder::client_exchanges)
+    /// [`shared_port()`](NotificationReceiverBuilder::shared_port)
     /// during preparation. An attached receiver uses the selected agent
     /// endpoint's exchange capability.
     pub fn udp_endpoint(&self, id: crate::EndpointId) -> Option<crate::UdpEndpoint> {
@@ -689,7 +689,10 @@ impl NotificationRole {
         };
         // Reports and Inform tooBig replies terminate before event delivery.
         if let Ok((outcome, _)) = &work.result
-            && matches!(outcome, NotificationProcessResult::Accepted(_))
+            && matches!(
+                outcome,
+                NotificationProcessResult::Trap(_) | NotificationProcessResult::Inform(_)
+            )
         {
             let Some(admission) = self.reserve_tcp(fail_fast).await? else {
                 work.observation

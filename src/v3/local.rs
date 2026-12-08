@@ -86,6 +86,12 @@ pub(crate) struct LocalEngineInner {
 }
 
 struct RegisteredCapacity {
+    // A sender can stop using an independently owned peer before either handle drops.
+    #[cfg(feature = "agent")]
+    sender_lifetime: Option<(
+        tokio_util::sync::CancellationToken,
+        tokio_util::sync::CancellationToken,
+    )>,
     advertised: MessageSize,
     #[cfg(feature = "agent")]
     endpoint: bool,
@@ -394,13 +400,16 @@ impl LocalEngine {
     /// cleanup. Returns `None` while no registrations remain. Per-message v3
     /// advertisement uses the receiving endpoint's own capacity.
     pub fn receive_capacity(&self) -> Option<MessageSize> {
-        self.inner
-            .capacities
-            .lock()
-            .unwrap()
-            .values()
-            .map(|entry| entry.advertised)
-            .min()
+        let capacities = self.inner.capacities.lock().unwrap();
+        let live = capacities.values();
+        #[cfg(feature = "agent")]
+        let live = live.filter(|entry| {
+            entry
+                .sender_lifetime
+                .as_ref()
+                .is_none_or(|(sender, endpoint)| !sender.is_cancelled() && !endpoint.is_cancelled())
+        });
+        live.map(|entry| entry.advertised).min()
     }
 
     #[cfg(feature = "agent")]
@@ -428,6 +437,30 @@ impl LocalEngine {
                 advertised: capacity,
                 #[cfg(feature = "agent")]
                 endpoint: true,
+                #[cfg(feature = "agent")]
+                sender_lifetime: None,
+            },
+        );
+        ReceiveCapacityRegistration {
+            engine: self.clone(),
+            id,
+        }
+    }
+
+    #[cfg(feature = "agent")]
+    pub(crate) fn register_sender_capacity(
+        &self,
+        capacity: MessageSize,
+        sender: tokio_util::sync::CancellationToken,
+        endpoint: tokio_util::sync::CancellationToken,
+    ) -> ReceiveCapacityRegistration {
+        let id = self.inner.next_capacity.fetch_add(1, Ordering::Relaxed);
+        self.inner.capacities.lock().unwrap().insert(
+            id,
+            RegisteredCapacity {
+                advertised: capacity,
+                endpoint: false,
+                sender_lifetime: Some((sender, endpoint)),
             },
         );
         ReceiveCapacityRegistration {
@@ -461,6 +494,7 @@ impl LocalEngine {
             RegisteredCapacity {
                 advertised: capacity,
                 endpoint: false,
+                sender_lifetime: None,
             },
         );
         Ok(ReceiveCapacityRegistration {

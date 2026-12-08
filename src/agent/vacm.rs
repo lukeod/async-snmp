@@ -138,11 +138,11 @@
 //! ```rust,no_run
 //! use async_snmp::agent::Agent;
 //! use async_snmp::handler::SecurityModel;
-//! use async_snmp::{SecurityLevel, oid};
+//! use async_snmp::{ListenerSource, SecurityLevel, oid};
 //!
 //! # async fn example() -> Result<(), Box<async_snmp::Error>> {
 //! let agent = Agent::builder()
-//!     .bind("0.0.0.0:1161")
+//!     .listener(ListenerSource::udp("0.0.0.0:1161"))
 //!     .community(b"public")
 //!     .community(b"private")
 //!     .vacm(|v| v

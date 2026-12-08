@@ -31,7 +31,8 @@ async fn serve(processor: CommandProcessor) -> Result<(), Box<dyn std::error::Er
     let socket = UdpSocket::bind("127.0.0.1:1161").await?;
     let local = socket.local_addr()?;
     let endpoint = EndpointId::new();
-    let limits = ProcessingLimits::UDP;
+    // This ordinary socket keeps the OS defaults for its kernel queues.
+    let limits = ProcessingLimits::new(async_snmp::ReceiveLimits::udp(1472)?, 1472)?;
     let capacity: ReceiveCapacityRegistration = processor
         .local_engine()
         .register_receive_capacity(limits.receive().advertised());

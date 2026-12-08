@@ -254,7 +254,7 @@ fn print_stats(stats: &BenchmarkStats) {
     );
 }
 
-async fn run_benchmark<T: async_snmp::RequestTransport + 'static>(
+async fn run_benchmark<T: async_snmp::ManagerPeer + 'static>(
     clients: &[Client<T>],
     concurrency_per_client: usize,
 ) -> BenchmarkStats {

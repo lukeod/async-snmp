@@ -726,7 +726,7 @@ mod tests {
 
     async fn community_test_agent(callbacks: Arc<CallbackCounts>) -> PreparedAgent {
         Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), callbacks.clone())
             .set_handler(callbacks)
@@ -742,7 +742,7 @@ mod tests {
         for version in [Version::V1, Version::V2c] {
             let callbacks = Arc::new(CallbackCounts::default());
             let (strict, _runner, _) = Agent::builder()
-                .bind("127.0.0.1:0")
+                .listener(crate::ListenerSource::udp("127.0.0.1:0"))
                 .community(b"public")
                 .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), callbacks.clone())
                 .set_handler(callbacks)
@@ -788,7 +788,7 @@ mod tests {
             for config in [DecodeConfig::DEFAULT, DecodeConfig::STRICT, targeted] {
                 let callbacks = Arc::new(CallbackCounts::default());
                 let (agent, _runner, _) = Agent::builder()
-                    .bind("127.0.0.1:0")
+                    .listener(crate::ListenerSource::udp("127.0.0.1:0"))
                     .community(b"public")
                     .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), callbacks.clone())
                     .set_handler(callbacks.clone())
@@ -868,7 +868,7 @@ mod tests {
         callbacks: Arc<CallbackCounts>,
     ) -> PreparedAgent {
         let builder = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), callbacks.clone())
             .set_handler(callbacks);
@@ -1078,7 +1078,7 @@ mod tests {
     async fn agent_keeps_mpd_failures_out_of_asn_parse_errors() {
         let engine_id = b"\x80\x00\x00\x00\x01mpdstats".to_vec();
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .engine_id(engine_id.clone())
             .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new("noauthuser")))
             .allow_all_access()
@@ -1172,11 +1172,11 @@ mod tests {
 
     async fn getbulk_call_path_agent(max_message_size: usize) -> PreparedAgent {
         Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .engine_id(BULK_ENGINE_ID.to_vec())
             .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new("bulkuser")))
-            .max_message_size(max_message_size)
+            .max_response_size(max_message_size)
             .read_handler(
                 oid!(1, 3, 6, 1, 4, 1, 99999),
                 Arc::new(CallbackCounts::default()),
@@ -1494,7 +1494,7 @@ mod tests {
     async fn strict_v3_agent_rejects_message_suffix() {
         let engine_id = b"\x80\x00\x00\x00\x01strictagt".to_vec();
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .engine_id(engine_id.clone())
             .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new("noauthuser")))
             .allow_all_access()
@@ -1519,7 +1519,7 @@ mod tests {
         let engine_id = b"\x80\x00\x00\x00\x01contexta".to_vec();
         let callbacks = Arc::new(CallbackCounts::default());
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .engine_id(engine_id.clone())
             .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new("noauthuser")))
             .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), callbacks.clone())
@@ -1556,7 +1556,7 @@ mod tests {
     async fn test_v3_mismatched_context_engine_id_reports_unknown_pdu_handler() {
         let engine_id = b"\x80\x00\x00\x00\x01agenteng".to_vec();
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .engine_id(engine_id.clone())
             .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new("noauthuser")))
             .allow_all_access()
@@ -1595,7 +1595,7 @@ mod tests {
     async fn test_v3_matching_context_engine_id_dispatched() {
         let engine_id = b"\x80\x00\x00\x00\x01agenteng".to_vec();
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .engine_id(engine_id.clone())
             .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new("noauthuser")))
             .allow_all_access()
@@ -1629,7 +1629,7 @@ mod tests {
         let engine_id = b"\x80\x00\x00\x00\x01agenteng".to_vec();
         let callbacks = Arc::new(CallbackCounts::default());
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .engine_id(engine_id.clone())
             .usm_user(crate::UsmUserEntry::localized(
                 "keyed-user",
@@ -1674,7 +1674,7 @@ mod tests {
         let engine_id = b"\x80\x00\x00\x00\x01agenteng".to_vec();
         let callbacks = Arc::new(CallbackCounts::default());
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .engine_id(engine_id.clone())
             .usm_user(crate::UsmUserEntry::localized(
                 "keyed-user",
@@ -1734,7 +1734,7 @@ mod tests {
     #[tokio::test]
     async fn discovery_failure_precedes_agent_authorization() {
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .engine_id(b"\x80\x00\x00\x00\x01agenteng".to_vec())
             .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new("user")))
             .vacm(|vacm| vacm)
@@ -1835,13 +1835,13 @@ mod tests {
             ] {
                 let callbacks = Arc::new(CallbackCounts::default());
                 let (agent, _runner, _) = Agent::builder()
-                    .bind("127.0.0.1:0")
+                    .listener(crate::ListenerSource::udp("127.0.0.1:0"))
                     .community(b"public")
                     .engine_id(engine_id.to_vec())
                     .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new(
                         username.clone(),
                     )))
-                    .max_message_size(limit)
+                    .max_response_size(limit)
                     .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), callbacks.clone())
                     .set_handler(callbacks.clone())
                     .without_builtin_handlers()
@@ -2021,7 +2021,7 @@ mod tests {
                 fail_commit: false,
             });
             let (agent, _runner, _) = Agent::builder()
-                .bind("127.0.0.1:0")
+                .listener(crate::ListenerSource::udp("127.0.0.1:0"))
                 .engine_id(engine_id.to_vec())
                 .engine_boots(boots)
                 .des_salt_state(DesSaltState::with_last_salt_for_test(boots, last_salt))
@@ -2033,7 +2033,7 @@ mod tests {
                         .provision_localized_keys(engine_id.clone())
                         .unwrap(),
                 ))
-                .max_message_size(local_limit)
+                .max_response_size(local_limit)
                 .set_handler(handler.clone())
                 .without_builtin_handlers()
                 .allow_all_access()
@@ -2211,12 +2211,12 @@ mod tests {
                 fail_commit,
             });
             let (agent, _runner, _) = Agent::builder()
-                .bind("127.0.0.1:0")
+                .listener(crate::ListenerSource::udp("127.0.0.1:0"))
                 .engine_id(engine_id.to_vec())
                 .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new(
                     username.clone(),
                 )))
-                .max_message_size(limit)
+                .max_response_size(limit)
                 .set_handler(handler.clone())
                 .without_builtin_handlers()
                 .allow_all_access()
@@ -2549,7 +2549,7 @@ mod tests {
         let (local, handler, users, set) = authenticated_set_before_boots_latch();
         let (log, _guard) = crate::util::capture_traces();
         let agent = crate::Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .local_engine(local.clone())
             .security_context(users)
             .set_handler(handler.clone())
@@ -2776,7 +2776,7 @@ mod tests {
     async fn test_v3_empty_context_engine_id_reports_unknown_pdu_handler() {
         let engine_id = b"\x80\x00\x00\x00\x01agenteng".to_vec();
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .engine_id(engine_id.clone())
             .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new("noauthuser")))
             .allow_all_access()
@@ -2820,7 +2820,7 @@ mod tests {
     async fn test_v3_authnopriv_for_noauth_user_reported_before_latched_boots() {
         let engine_id = b"\x80\x00\x00\x00\x01agenteng".to_vec();
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .engine_id(engine_id.clone())
             .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new("noauthuser")))
             .allow_all_access()
@@ -2864,7 +2864,7 @@ mod tests {
 
         let engine_id = b"\x80\x00\x00\x00\x01agenteng".to_vec();
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .engine_id(engine_id.clone())
             .usm_user(crate::UsmUserEntry::localized(
                 "trapuser",
@@ -2915,7 +2915,7 @@ mod tests {
 
         let engine_id = b"\x80\x00\x00\x00\x01agenteng".to_vec();
         let (agent, _runner, _) = Agent::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .engine_id(engine_id.clone())
             .usm_user(crate::UsmUserEntry::localized(
                 "trapuser",

@@ -54,7 +54,9 @@ async fn attached_shutdown_drains_automatic_ack_and_preserves_terminal_status() 
     let mut agent = crate::Agent::builder()
         .listener(crate::ListenerSource::udp("127.0.0.1:0"))
         .listener(crate::ListenerSource::Tcp(tcp))
-        .notifications(NotificationReceiver::builder())
+        .shared_port(crate::SharedPort::ManagerAndNotifications(
+            crate::NotificationRoleConfig::new(),
+        ))
         .spawn()
         .await
         .unwrap();
@@ -102,8 +104,10 @@ async fn attached_shutdown_drains_automatic_ack_and_preserves_terminal_status() 
 async fn attached_shutdown_before_start_completes_when_runner_is_driven_or_dropped() {
     for drive in [true, false] {
         let (agent, runner, receiver) = crate::Agent::builder()
-            .bind("127.0.0.1:0")
-            .notifications(NotificationReceiver::builder())
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
+            .shared_port(crate::SharedPort::ManagerAndNotifications(
+                crate::NotificationRoleConfig::new(),
+            ))
             .prepare()
             .await
             .unwrap()
@@ -155,12 +159,15 @@ async fn unpolled_consumer_acknowledges_and_full_queue_blocks_the_next_ack() {
     let accepted = Arc::new(AtomicUsize::new(0));
     let calls = accepted.clone();
     let mut receiver = NotificationReceiver::builder()
-        .bind("127.0.0.1:0")
-        .queue_capacity(1)
-        .admission_policy(move |_| {
-            calls.fetch_add(1, Ordering::Relaxed);
-            NotificationAdmissionDecision::Admit
-        })
+        .listener(crate::ListenerSource::udp("127.0.0.1:0"))
+        .role(
+            crate::NotificationRoleConfig::new()
+                .queue_capacity(1)
+                .admission_policy(move |_| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    NotificationAdmissionDecision::Admit
+                }),
+        )
         .spawn()
         .await
         .unwrap();
@@ -241,7 +248,7 @@ async fn cancellation_of_recv_leaves_admission_and_event_available() {
 #[tokio::test]
 async fn consumer_drop_disables_acceptance_without_stopping_retained_control() {
     let (receiver, runner) = NotificationReceiver::builder()
-        .bind("127.0.0.1:0")
+        .listener(crate::ListenerSource::udp("127.0.0.1:0"))
         .prepare()
         .await
         .unwrap()
@@ -266,8 +273,8 @@ async fn consumer_drop_disables_acceptance_without_stopping_retained_control() {
 #[tokio::test]
 async fn graceful_shutdown_drains_admitted_ack_without_waiting_for_consumption() {
     let (mut receiver, runner) = NotificationReceiver::builder()
-        .bind("127.0.0.1:0")
-        .response_send_timeout(Duration::from_millis(40))
+        .listener(crate::ListenerSource::udp("127.0.0.1:0"))
+        .role(crate::NotificationRoleConfig::new().response_send_timeout(Duration::from_millis(40)))
         .prepare()
         .await
         .unwrap()
@@ -331,9 +338,12 @@ async fn running_shutdown_releases_udp_port_with_queued_inform() {
 #[tokio::test]
 async fn protocol_work_limit_drops_without_blocking_reader() {
     let mut receiver = NotificationReceiver::builder()
-        .bind("127.0.0.1:0")
-        .max_processing(1)
-        .queue_capacity(2)
+        .listener(crate::ListenerSource::udp("127.0.0.1:0"))
+        .role(
+            crate::NotificationRoleConfig::new()
+                .max_processing(1)
+                .queue_capacity(2),
+        )
         .spawn()
         .await
         .unwrap();
@@ -372,15 +382,13 @@ async fn shared_udp_overload_uses_active_role_attribution() {
     let (observer, mut events) = TransportObserver::channel(16).unwrap();
     let mut agent = crate::Agent::builder()
         .listener(crate::ListenerSource::Udp(
-            crate::UdpEndpoint::builder()
-                .bind("127.0.0.1:0")
-                .observer(observer),
+            crate::UdpListenerSource::bind("127.0.0.1:0").observer(observer),
         ))
-        .notifications(
-            NotificationReceiver::builder()
+        .shared_port(crate::SharedPort::ManagerAndNotifications(
+            crate::NotificationRoleConfig::new()
                 .max_processing(1)
                 .response_send_timeout(Duration::from_secs(5)),
-        )
+        ))
         .spawn()
         .await
         .unwrap();
@@ -437,18 +445,20 @@ async fn tcp_notification_admission_overload_is_counted_once() {
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpStream;
 
-    for client_exchanges in [false, true] {
+    for shared_port in [false, true] {
         let (observer, mut events) = TransportObserver::channel(16).unwrap();
-        let mut receiver = NotificationReceiver::builder()
+        let builder = NotificationReceiver::builder()
             .listener(crate::ListenerSource::Tcp(
                 crate::TcpListenerSource::bind("127.0.0.1:0").observer(observer),
             ))
-            .queue_capacity(1)
-            .client_exchanges(client_exchanges)
             .overload_timeout(Duration::from_millis(20))
-            .spawn()
-            .await
-            .unwrap();
+            .role(crate::NotificationRoleConfig::new().queue_capacity(1));
+        let builder = if shared_port {
+            builder.shared_port()
+        } else {
+            builder
+        };
+        let mut receiver = builder.spawn().await.unwrap();
         let mut peer = TcpStream::connect(receiver.bound_addresses()[0].local_addr)
             .await
             .unwrap();
@@ -470,7 +480,7 @@ async fn tcp_notification_admission_overload_is_counted_once() {
             .await
             .unwrap()
             .unwrap_err();
-        let reason = if client_exchanges {
+        let reason = if shared_port {
             "TCP notification delivery overload"
         } else {
             "admission overload deadline"
@@ -484,7 +494,7 @@ async fn tcp_notification_admission_overload_is_counted_once() {
 #[tokio::test]
 async fn slow_ack_does_not_hold_up_other_notifications() {
     let mut receiver = NotificationReceiver::builder()
-        .bind("127.0.0.1:0")
+        .listener(crate::ListenerSource::udp("127.0.0.1:0"))
         .spawn()
         .await
         .unwrap();
@@ -515,7 +525,7 @@ async fn slow_ack_does_not_hold_up_other_notifications() {
 async fn unpolled_drop_and_task_abort_close_event_stream() {
     for future in [false, true] {
         let (mut receiver, runner) = NotificationReceiver::builder()
-            .bind("127.0.0.1:0")
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .prepare()
             .await
             .unwrap()
@@ -542,7 +552,7 @@ async fn unpolled_drop_and_task_abort_close_event_stream() {
 #[tokio::test]
 async fn shutdown_before_start_needs_runner_drop_and_final_handle_drop_cancels_driver() {
     let (mut receiver, runner) = NotificationReceiver::builder()
-        .bind("127.0.0.1:0")
+        .listener(crate::ListenerSource::udp("127.0.0.1:0"))
         .prepare()
         .await
         .unwrap()
@@ -556,7 +566,7 @@ async fn shutdown_before_start_needs_runner_drop_and_final_handle_drop_cancels_d
     drop(runner);
     assert!(receiver.recv().await.is_none());
     let (receiver, runner) = NotificationReceiver::builder()
-        .bind("127.0.0.1:0")
+        .listener(crate::ListenerSource::udp("127.0.0.1:0"))
         .prepare()
         .await
         .unwrap()
@@ -603,13 +613,26 @@ async fn transient_receive_recovers_and_fatal_receive_closes_after_queued_events
     assert!(receiver.recv().await.is_none());
 }
 
+#[cfg(target_os = "openbsd")]
+fn set_full_datagram_queues(socket: &UdpSocket) {
+    let socket = socket2::SockRef::from(socket);
+    socket.set_recv_buffer_size(128 * 1024).unwrap();
+    socket.set_send_buffer_size(128 * 1024).unwrap();
+}
+
 #[tokio::test]
-async fn supplied_socket_preserves_options_and_rejects_conflicts_and_unbound_sockets() {
+async fn supplied_listener_preserves_options_and_requires_bound_unconnected_sockets() {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    #[cfg(target_os = "openbsd")]
+    set_full_datagram_queues(&socket);
     socket.set_ttl(29).unwrap();
     let local = socket.local_addr().unwrap();
     let (receiver, runner) = NotificationReceiver::builder()
-        .from_socket(socket)
+        .listener(crate::ListenerSource::udp_socket(
+            socket,
+            crate::MAX_UDP_PAYLOAD,
+            crate::MAX_UDP_PAYLOAD,
+        ))
         .prepare()
         .await
         .unwrap()
@@ -626,19 +649,14 @@ async fn supplied_socket_preserves_options_and_rejects_conflicts_and_unbound_soc
     );
     drop(runner);
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    assert!(
-        NotificationReceiver::builder()
-            .from_socket(socket)
-            .bind("127.0.0.1:0")
-            .prepare()
-            .await
-            .is_err()
-    );
-    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     socket.connect("127.0.0.1:161").await.unwrap();
     assert!(
         NotificationReceiver::builder()
-            .from_socket(socket)
+            .listener(crate::ListenerSource::udp_socket(
+                socket,
+                crate::MAX_UDP_PAYLOAD,
+                crate::MAX_UDP_PAYLOAD
+            ))
             .prepare()
             .await
             .is_err()
@@ -648,14 +666,20 @@ async fn supplied_socket_preserves_options_and_rejects_conflicts_and_unbound_soc
     let socket = UdpSocket::from_std(socket.into()).unwrap();
     assert!(
         NotificationReceiver::builder()
-            .from_socket(socket)
+            .listener(crate::ListenerSource::udp_socket(
+                socket,
+                crate::MAX_UDP_PAYLOAD,
+                crate::MAX_UDP_PAYLOAD
+            ))
             .prepare()
             .await
             .is_err()
     );
     for builder in [
-        NotificationReceiver::builder().queue_capacity(0),
-        NotificationReceiver::builder().max_processing(0),
+        NotificationReceiver::builder()
+            .role(crate::NotificationRoleConfig::new().queue_capacity(0)),
+        NotificationReceiver::builder()
+            .role(crate::NotificationRoleConfig::new().max_processing(0)),
     ] {
         assert!(builder.prepare().await.is_err());
     }
@@ -669,9 +693,15 @@ fn supplied_socket_prepares_outside_runtime_then_runs_on_second_runtime() {
         .build()
         .unwrap();
     let socket = original.block_on(UdpSocket::bind("127.0.0.1:0")).unwrap();
+    #[cfg(target_os = "openbsd")]
+    set_full_datagram_queues(&socket);
     let prepared = futures::executor::block_on(
         NotificationReceiver::builder()
-            .from_socket(socket)
+            .listener(crate::ListenerSource::udp_socket(
+                socket,
+                crate::MAX_UDP_PAYLOAD,
+                crate::MAX_UDP_PAYLOAD,
+            ))
             .prepare(),
     )
     .unwrap();
@@ -715,7 +745,7 @@ async fn persistence_degradation_withholds_local_acceptance_and_recovers_without
     .unwrap();
     let mut receiver = NotificationReceiver::builder()
         .discover_trap_engines(true)
-        .bind("127.0.0.1:0")
+        .listener(crate::ListenerSource::udp("127.0.0.1:0"))
         .authoritative_engine(engine.clone())
         .usm_user(crate::UsmUserEntry::localized(
             "informuser",
@@ -730,7 +760,7 @@ async fn persistence_degradation_withholds_local_acceptance_and_recovers_without
                 .auth(crate::AuthProtocol::Sha1, b"authpass12345678")
                 .unwrap(),
         ))
-        .admit_all_notifications()
+        .role(crate::NotificationRoleConfig::new().admit_all_notifications())
         .spawn()
         .await
         .unwrap();
@@ -817,12 +847,15 @@ async fn colliding_informs_blocked_in_ack_leave_response_allowance_available() {
         Candidate, CommunityResponsePolicy, RequestRegistration, RequestTransport,
     };
     let mut receiver = NotificationReceiver::builder()
-        .bind("127.0.0.1:0")
+        .listener(crate::ListenerSource::udp("127.0.0.1:0"))
         .max_tcp_buffered_bytes(1)
-        .client_exchanges(true)
-        .queue_capacity(64)
-        .max_processing(64)
-        .response_send_timeout(Duration::from_secs(10))
+        .shared_port()
+        .role(
+            crate::NotificationRoleConfig::new()
+                .queue_capacity(64)
+                .max_processing(64)
+                .response_send_timeout(Duration::from_secs(10)),
+        )
         .spawn()
         .await
         .unwrap();
@@ -918,7 +951,7 @@ async fn tcp_shutdown_drains_reserved_acknowledgement_and_abort_terminates_route
     for abort in [false, true] {
         let (mut receiver, runner) = NotificationReceiver::builder()
             .listener(ListenerSource::tcp("127.0.0.1:0"))
-            .queue_capacity(1)
+            .role(crate::NotificationRoleConfig::new().queue_capacity(1))
             .prepare()
             .await
             .unwrap()
