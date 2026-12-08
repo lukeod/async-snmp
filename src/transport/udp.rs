@@ -636,7 +636,8 @@ impl UdpEndpointBuilder {
     /// Use an existing socket for socket activation or to configure the socket
     /// before handoff. For an inherited `std::net::UdpSocket`, enable nonblocking
     /// mode and call [`UdpSocket::from_std`] inside the Tokio I/O runtime.
-    /// Set the local address and kernel buffer sizes before handoff. Preparation
+    /// Size the kernel queues for the declared capacities before handoff, including
+    /// any socket metadata the kernel stores with the datagram. Preparation
     /// rejects builder bind and kernel buffer options for a supplied socket and
     /// uses peer-only reception for polling.
     ///
@@ -876,14 +877,15 @@ impl UdpEndpointBuilder {
         tracing::debug!(target: "async_snmp::transport", { snmp.local_addr = %local_addr }, "UDP transport bound");
 
         #[cfg(target_os = "openbsd")]
-        super::udp_buffer::prepare(
-            &socket,
-            local_addr,
-            adopted_socket,
-            receive_limits.advertised().as_usize(),
-            self.config.send_capacity,
-            usage,
-        )?;
+        if !adopted_socket {
+            super::udp_buffer::prepare_owned(
+                &socket,
+                local_addr,
+                receive_limits.advertised().as_usize(),
+                self.config.send_capacity,
+                usage,
+            )?;
+        }
         let socket = match usage {
             UdpUse::Polling => UdpResponder::peer_only(socket),
             UdpUse::Listening => UdpResponder::new(socket),

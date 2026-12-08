@@ -7,65 +7,38 @@ use tokio::net::UdpSocket;
 
 use crate::{Error, Result};
 
-// OpenBSD can enable ancillary options before pledge that cannot be queried
-// with the inet promise. Budget the fixed control records emitted by
-// ip_savecontrol/ip6_savecontrol and udp_sbappend, including alignment.
-// IP_RECVIF carries a variable-length sockaddr_dl with an 8-bit sdl_len.
-pub(crate) const IPV4_RECEIVE_CONTROL: usize = cmsg_space::<libc::timeval>()
-    + cmsg_space::<libc::in_addr>()
-    + cmsg_space::<[u8; u8::MAX as usize]>()
-    + cmsg_space::<u8>() // TTL
-    + cmsg_space::<u32>() // routing table
-    + cmsg_space::<u16>() // destination port
-    + cmsg_space::<u32>(); // IPsec flow info
-pub(crate) const IPV6_RECEIVE_CONTROL: usize = cmsg_space::<libc::timeval>()
-    + cmsg_space::<libc::in6_pktinfo>()
-    + cmsg_space::<libc::c_int>() // hop limit
-    + cmsg_space::<libc::c_int>() // traffic class
-    + cmsg_space::<u16>() // destination port
-    + cmsg_space::<u32>(); // IPsec flow info
-
-pub(super) fn prepare(
+pub(super) fn prepare_owned(
     socket: &UdpSocket,
     local: SocketAddr,
-    adopted: bool,
     receive_capacity: usize,
     send_capacity: usize,
     usage: super::udp::UdpUse,
 ) -> Result<()> {
     // sosend charges the outgoing control message against SO_SNDBUF.
     // sbappendaddr also charges the sender sockaddr against SO_RCVBUF.
-    let (address_len, control_len, adopted_control) = if local.is_ipv4() {
+    let (address_len, control_len) = if local.is_ipv4() {
         (
             size_of::<libc::sockaddr_in>(),
             cmsg_space::<libc::in_addr>(),
-            IPV4_RECEIVE_CONTROL,
         )
     } else {
         (
             size_of::<libc::sockaddr_in6>(),
             cmsg_space::<libc::in6_pktinfo>(),
-            IPV6_RECEIVE_CONTROL,
         )
     };
-    let reply_control = if matches!(usage, super::udp::UdpUse::Listening) {
+    let packet_info = if matches!(usage, super::udp::UdpUse::Listening) {
         control_len
     } else {
         0
     };
-    let receive_control = if adopted {
-        adopted_control
-    } else {
-        reply_control
-    };
     // An owned full-size listener also accepts the larger native IPv6 UDP
     // payload (65,535 bytes minus the 8-byte UDP header).
-    let receive_payload =
-        if !adopted && local.is_ipv6() && receive_capacity == crate::MAX_UDP_PAYLOAD {
-            u16::MAX as usize - 8
-        } else {
-            receive_capacity
-        };
+    let receive_payload = if local.is_ipv6() && receive_capacity == crate::MAX_UDP_PAYLOAD {
+        u16::MAX as usize - 8
+    } else {
+        receive_capacity
+    };
     let socket = SockRef::from(socket);
     let ensure = |direction,
                   payload,
@@ -81,7 +54,7 @@ pub(super) fn prepare(
             .boxed()
         };
         let mut effective = get(&socket).map_err(network_error)?;
-        if !adopted && effective < required {
+        if effective < required {
             // The earlier burst preference may have exceeded the kernel's
             // maximum. Retry just the minimum and check the effective value.
             if let Err(error) = set(&socket, required) {
@@ -99,7 +72,7 @@ pub(super) fn prepare(
     ensure(
         "receive",
         receive_capacity,
-        receive_payload + address_len + receive_control,
+        receive_payload + address_len + packet_info,
         Socket::recv_buffer_size,
         Socket::set_recv_buffer_size,
     )?;
@@ -107,7 +80,7 @@ pub(super) fn prepare(
         ensure(
             "send",
             send_capacity,
-            send_capacity + reply_control,
+            send_capacity + packet_info,
             Socket::send_buffer_size,
             Socket::set_send_buffer_size,
         )?;
@@ -159,45 +132,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn adoption_checks_each_queue_without_modifying_it() {
-        let receive = 4096 + std::mem::size_of::<libc::sockaddr_in>() + IPV4_RECEIVE_CONTROL;
-        let send = 8192 + cmsg_space::<libc::in_addr>();
-        for (rx, tx, failure) in [
-            (receive - 1, send, Some("receive capacity 4096")),
-            (receive, send - 1, Some("send capacity 8192")),
-            (receive, send, None),
+    async fn adoption_preserves_queues_smaller_than_the_declared_capacities() {
+        for usage in [
+            super::super::udp::UdpUse::Polling,
+            super::super::udp::UdpUse::Listening,
         ] {
-            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-            socket.set_nonblocking(true).unwrap();
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let options = SockRef::from(&socket);
-            options.set_recv_buffer_size(rx).unwrap();
-            options.set_send_buffer_size(tx).unwrap();
-            let result = crate::UdpEndpointBuilder::from_socket(
-                UdpSocket::from_std(socket.try_clone().unwrap()).unwrap(),
-                4096,
-                8192,
-            )
-            .prepare_socket(super::super::udp::UdpUse::Listening)
-            .await;
-            match failure {
-                Some(direction) => {
-                    let error = result
-                        .err()
-                        .expect("queue below required capacity")
-                        .to_string();
-                    assert!(error.contains(direction), "{error}");
-                    let actual = if tx < send { tx } else { rx };
-                    assert!(
-                        error.contains(&format!("effective queue is {actual}")),
-                        "{error}"
-                    );
-                }
-                None => {
-                    drop(result.unwrap());
-                }
-            }
-            assert_eq!(options.recv_buffer_size().unwrap(), rx);
-            assert_eq!(options.send_buffer_size().unwrap(), tx);
+            options.set_recv_buffer_size(1024).unwrap();
+            options.set_send_buffer_size(1024).unwrap();
+            let receive_queue = options.recv_buffer_size().unwrap();
+            let send_queue = options.send_buffer_size().unwrap();
+            assert!(receive_queue < 8192 && send_queue < 4096);
+
+            let (endpoint, _runner) = crate::UdpEndpointBuilder::from_socket(socket, 8192, 4096)
+                .prepare_socket(usage)
+                .await
+                .unwrap()
+                .into_parts();
+            let peer = endpoint.handle(endpoint.local_addr()).unwrap();
+            assert_eq!(peer.receive_limits().advertised().as_usize(), 8192);
+            assert_eq!(peer.send_capacity(), 4096);
+            endpoint.test_responder().test_socket(|socket| {
+                let options = SockRef::from(socket);
+                assert_eq!(options.recv_buffer_size().unwrap(), receive_queue);
+                assert_eq!(options.send_buffer_size().unwrap(), send_queue);
+            });
         }
     }
 }

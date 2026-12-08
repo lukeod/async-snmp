@@ -17,10 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking.** Configure command and notification listeners with
   `ListenerSource`. Managed UDP listeners advertise 1,472 bytes by default
   and can send 65,507. Adopt a UDP listener with explicit receive and send
-  capacities. Receive metadata distinguishes the observed destination and
-  ingress interface. UDP listeners reply from the receiving port and, for
-  ordinary unicast, the addressed local IP when available. Deferred Inform ACKs
-  use the same socket or connected TCP session.
+  capacities and provision its kernel queues before handoff. Receive metadata
+  distinguishes the observed destination and ingress interface. UDP listeners
+  reply from the receiving port and, for ordinary unicast, the addressed local
+  IP when available. Deferred Inform ACKs use the same socket or connected TCP
+  session.
 - **Breaking.** Configure managed notification admission and delivery with
   `NotificationRoleConfig`. A standalone socketless notification processor
   returns separate `Trap` and `Inform` outcomes. An accepted Inform owns a

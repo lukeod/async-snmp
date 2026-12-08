@@ -501,11 +501,9 @@ mod platform {
 
     const CONTROL_LEN: usize = 128;
     #[cfg(target_os = "openbsd")]
-    const RECEIVE_CONTROL_LEN: usize = {
-        use crate::transport::udp_buffer::{IPV4_RECEIVE_CONTROL, IPV6_RECEIVE_CONTROL};
-        assert!(IPV4_RECEIVE_CONTROL >= IPV6_RECEIVE_CONTROL);
-        IPV4_RECEIVE_CONTROL
-    };
+    // Leave space for destination and interface records alongside inherited
+    // options such as timestamps. The decoder accepts partial metadata.
+    const RECEIVE_CONTROL_LEN: usize = 512;
     #[cfg(not(target_os = "openbsd"))]
     const RECEIVE_CONTROL_LEN: usize = CONTROL_LEN;
     const OPTION_ON: libc::c_int = 1;
@@ -1411,41 +1409,29 @@ mod tests {
         // OpenBSD netinet/in.h. libc does not expose these two options.
         const IP_RECVTTL: i32 = 31;
         const IP_RECVDSTPORT: i32 = 33;
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        socket.set_nonblocking(true).unwrap();
-        let adopt = || UdpSocket::from_std(socket.try_clone().unwrap()).unwrap();
-        let inherited = adopt();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket2::SockRef::from(&socket)
+            .set_recv_buffer_size(2 * PAYLOAD)
+            .unwrap();
         for (level, option) in [
             (libc::IPPROTO_IP, libc::IP_RECVIF),
             (libc::IPPROTO_IP, IP_RECVTTL),
             (libc::IPPROTO_IP, IP_RECVDSTPORT),
             (libc::SOL_SOCKET, libc::SO_TIMESTAMP),
         ] {
-            platform::set_socket_option(&inherited, level, option).unwrap();
+            platform::set_socket_option(&socket, level, option).unwrap();
         }
-        let builder = |socket| {
-            crate::ListenerSource::udp_socket(socket, PAYLOAD, 1472).prepare(TcpServiceSettings {
-                budget: Arc::new(BufferBudget::new(4 * 1024 * 1024)),
-                overload_timeout: std::time::Duration::from_secs(1),
-            })
-        };
-        let options = socket2::SockRef::from(&socket);
-        let address_len = std::mem::size_of::<libc::sockaddr_in>();
-        options
-            .set_recv_buffer_size(PAYLOAD + address_len + 128)
-            .unwrap();
-        let error = builder(inherited).await.err().unwrap();
-        assert!(error.to_string().contains("receive capacity 8192"));
-        options
-            .set_recv_buffer_size(
-                PAYLOAD + address_len + crate::transport::udp_buffer::IPV4_RECEIVE_CONTROL,
-            )
-            .unwrap();
         let PreparedListener::Udp {
             endpoint,
             runner: _runner,
             ..
-        } = builder(adopt()).await.unwrap()
+        } = crate::ListenerSource::udp_socket(socket, PAYLOAD, 1472)
+            .prepare(TcpServiceSettings {
+                budget: Arc::new(BufferBudget::new(4 * 1024 * 1024)),
+                overload_timeout: std::time::Duration::from_secs(1),
+            })
+            .await
+            .unwrap()
         else {
             unreachable!()
         };

@@ -205,8 +205,8 @@ impl UdpListenerSource {
     }
     /// Take over a bound, unconnected socket on its original Tokio runtime.
     /// Supply the receive size advertised to v3 peers and the encoded send limit.
-    /// On OpenBSD each preconfigured kernel queue must hold one such datagram
-    /// and its kernel metadata. Adoption preserves both queue sizes.
+    /// The caller provisions the kernel queues for those capacities, including
+    /// socket metadata. Adoption preserves both queue sizes.
     pub fn from_socket(socket: UdpSocket, receive_capacity: usize, send_capacity: usize) -> Self {
         Self {
             endpoint: UdpEndpointBuilder::from_socket(socket, receive_capacity, send_capacity),
