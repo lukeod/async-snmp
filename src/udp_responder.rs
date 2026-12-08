@@ -3,25 +3,16 @@
 //! Packet-info ancillary data is used on Linux, Android, Apple platforms,
 //! Windows, FreeBSD, NetBSD, OpenBSD, and DragonFly BSD when the socket accepts
 //! the relevant option. Other platforms do not provide an implementation here.
-//! If metadata setup is unavailable or fails, construction emits a warning and
-//! receive and send use Tokio's ordinary UDP operations, allowing the kernel to
-//! select the response source address.
+//! If metadata setup fails, listeners report it and continue receiving. OpenBSD
+//! uses recvmsg even then so message flags can still identify group traffic.
 
 use std::future::poll_fn;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+#[cfg(any(windows, all(test, target_os = "openbsd")))]
+use std::net::Ipv4Addr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Mutex;
 use std::task::{Poll, ready};
-
-#[cfg(any(
-    test,
-    windows,
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "netbsd",
-    target_os = "openbsd",
-))]
-use std::sync::Arc;
 
 use tokio::net::UdpSocket;
 use tokio_util::sync::CancellationToken;
@@ -31,165 +22,81 @@ use tokio_util::sync::CancellationToken;
 pub(crate) struct ReceivedDatagram {
     pub(crate) len: usize,
     pub(crate) source: SocketAddr,
-    pub(crate) destination: Option<DestinationMetadata>,
+    pub(crate) metadata: ReceiveMetadata,
 }
 
-/// Ancillary metadata identifying the local destination of a datagram.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct DestinationMetadata {
-    pub(crate) ip: IpAddr,
-    /// Zero means that the platform did not identify an incoming interface.
+/// Facts supplied by the kernel for one datagram. An adopted socket may have
+/// queued an interface or group indication before destination reporting began.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ReceiveMetadata {
+    pub(crate) destination: Option<IpAddr>,
     pub(crate) interface_index: u32,
-    /// The ordinary local IPv4 address supplied by packet-info, when the
-    /// platform provides it independently of the datagram destination.
-    ipv4_ordinary_local: Option<Ipv4Addr>,
+    /// The kernel identified a multicast or broadcast datagram, including a
+    /// subnet-directed IPv4 broadcast that cannot be recognized by its address.
+    received_as_group: bool,
 }
 
-impl DestinationMetadata {
+impl ReceiveMetadata {
+    #[cfg(any(test, windows))]
     fn new(ip: IpAddr, interface_index: u32) -> Self {
         Self {
-            ip,
+            destination: Some(ip),
             interface_index,
-            ipv4_ordinary_local: None,
+            ..Self::default()
         }
     }
 
-    #[cfg(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "watchos",
-        target_os = "visionos",
-    ))]
-    fn from_ipv4_packet_info(
-        destination: Ipv4Addr,
-        interface_index: u32,
-        ordinary_local: Ipv4Addr,
-    ) -> Self {
-        Self {
-            ip: IpAddr::V4(destination),
-            interface_index,
-            ipv4_ordinary_local: Some(ordinary_local),
+    fn reply_source(self, bound: IpAddr) -> io::Result<Option<PacketSource>> {
+        let bound = bound.to_canonical();
+        if group_address(bound) {
+            return Err(no_unicast_source());
         }
-    }
-
-    fn direct_classification(self) -> DestinationClassification {
-        if intrinsically_non_unicast(self.ip) {
-            return DestinationClassification::NonUnicast;
+        if self.received_as_group || self.destination.is_some_and(group_address) {
+            // The kernel can choose an ordinary source on a wildcard bind.
+            // A concrete IPv4 bind could itself be the directed broadcast.
+            return if bound.is_unspecified() {
+                Ok(None)
+            } else {
+                Err(no_unicast_source())
+            };
         }
-        match (self.ip, self.ipv4_ordinary_local) {
-            (IpAddr::V4(destination), Some(ordinary_local)) => {
-                if destination == ordinary_local {
-                    DestinationClassification::Unicast
-                } else {
-                    DestinationClassification::NonUnicast
+        if !bound.is_unspecified() {
+            // A concrete unicast bind already selects the correct IP and port.
+            return Ok(None);
+        }
+        Ok(self
+            .destination
+            .filter(|ip| !ip.to_canonical().is_unspecified())
+            .map(|ip| {
+                let interface_index = match ip {
+                    IpAddr::V6(ip) if ip.is_unicast_link_local() => self.interface_index,
+                    _ => 0,
+                };
+                PacketSource {
+                    ip,
+                    interface_index,
                 }
-            }
-            (IpAddr::V6(_), _) => DestinationClassification::Unicast,
-            (IpAddr::V4(_), None) => DestinationClassification::Unknown,
-        }
+            }))
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum DestinationClassification {
-    Unicast,
-    NonUnicast,
-    Unknown,
-}
-
-#[cfg(any(
-    test,
-    windows,
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "netbsd",
-    target_os = "openbsd",
-))]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Ipv4InterfaceAddress {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PacketSource {
+    ip: IpAddr,
     interface_index: u32,
-    address: Ipv4Addr,
-    broadcast: Option<Ipv4Addr>,
 }
 
-#[cfg(any(
-    windows,
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "netbsd",
-    target_os = "openbsd",
-))]
-const MAX_IPV4_INTERFACE_ADDRESSES: usize = 4096;
-
-#[cfg(any(
-    test,
-    windows,
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "netbsd",
-    target_os = "openbsd",
-))]
-const INTERFACE_SNAPSHOT_TTL: std::time::Duration = std::time::Duration::from_secs(30);
-
-#[cfg(any(
-    test,
-    windows,
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "netbsd",
-    target_os = "openbsd",
-))]
-fn classify_from_ipv4_interfaces(
-    destination: Ipv4Addr,
-    interface_index: u32,
-    interfaces: &[Ipv4InterfaceAddress],
-) -> DestinationClassification {
-    // An exact address on the received interface wins over another address's
-    // broadcast calculation. This preserves unicast semantics for aliases and
-    // point-to-point-sized prefixes.
-    if interface_index == 0
-        || interfaces.iter().any(|interface| {
-            interface.interface_index == interface_index && interface.address == destination
-        })
-    {
-        return if interface_index == 0 {
-            DestinationClassification::Unknown
-        } else {
-            DestinationClassification::Unicast
-        };
-    }
-    if interfaces.iter().any(|interface| {
-        interface.interface_index == interface_index && interface.broadcast == Some(destination)
-    }) {
-        DestinationClassification::NonUnicast
-    } else {
-        DestinationClassification::Unknown
-    }
+fn no_unicast_source() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AddrNotAvailable,
+        "no ordinary local address available for UDP send",
+    )
 }
 
-#[cfg(any(test, windows))]
-fn ipv4_directed_broadcast(address: Ipv4Addr, netmask: Ipv4Addr) -> Option<Ipv4Addr> {
-    let address = u32::from(address);
-    let netmask = u32::from(netmask);
-    let prefix = netmask.leading_ones();
-    let canonical_mask = if prefix == 0 {
-        0
-    } else {
-        u32::MAX << (32 - prefix)
-    };
-    if netmask != canonical_mask || prefix >= 31 {
-        return None;
-    }
-    Some(Ipv4Addr::from((address & netmask) | !netmask))
-}
-
-fn intrinsically_non_unicast(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast(),
-        IpAddr::V6(ip) => ip.is_unspecified() || ip.is_multicast(),
+fn group_address(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => ip.is_multicast() || ip.is_broadcast(),
+        IpAddr::V6(ip) => ip.is_multicast(),
     }
 }
 
@@ -201,131 +108,6 @@ pub(crate) struct UdpResponder {
     shutdown: CancellationToken,
     observation: crate::transport::observation::Observation,
     packet_info: bool,
-    #[cfg(any(
-        test,
-        windows,
-        target_os = "freebsd",
-        target_os = "dragonfly",
-        target_os = "netbsd",
-        target_os = "openbsd",
-    ))]
-    ipv4_interfaces: Arc<InterfaceSnapshotState>,
-}
-
-#[cfg(any(
-    test,
-    windows,
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "netbsd",
-    target_os = "openbsd",
-))]
-#[derive(Debug, Default)]
-struct InterfaceSnapshotCache {
-    last_good: Option<Arc<[Ipv4InterfaceAddress]>>,
-    last_attempt: Option<std::time::Instant>,
-    refresh_in_flight: bool,
-}
-
-#[cfg(any(
-    test,
-    windows,
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "netbsd",
-    target_os = "openbsd",
-))]
-#[derive(Debug)]
-struct InterfaceSnapshotState {
-    cache: std::sync::Mutex<InterfaceSnapshotCache>,
-    generation: tokio::sync::watch::Sender<u64>,
-}
-
-#[cfg(any(
-    test,
-    windows,
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "netbsd",
-    target_os = "openbsd",
-))]
-impl Default for InterfaceSnapshotState {
-    fn default() -> Self {
-        let (generation, _) = tokio::sync::watch::channel(0);
-        Self {
-            cache: std::sync::Mutex::new(InterfaceSnapshotCache::default()),
-            generation,
-        }
-    }
-}
-
-#[cfg(any(
-    test,
-    windows,
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "netbsd",
-    target_os = "openbsd",
-))]
-impl InterfaceSnapshotState {
-    fn cache(&self) -> std::sync::MutexGuard<'_, InterfaceSnapshotCache> {
-        self.cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn publish(&self, result: io::Result<Vec<Ipv4InterfaceAddress>>) {
-        let (addresses, error) = self.cache().record(result);
-        if let Some(error) = error {
-            tracing::debug!(
-                target: "async_snmp::udp",
-                %error,
-                retained_last_good = addresses.is_some(),
-                "could not refresh IPv4 interface-address snapshot"
-            );
-        }
-        self.generation
-            .send_modify(|generation| *generation = generation.wrapping_add(1));
-    }
-}
-
-#[cfg(any(
-    test,
-    windows,
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "netbsd",
-    target_os = "openbsd",
-))]
-impl InterfaceSnapshotCache {
-    fn current_if_fresh(
-        &self,
-        now: std::time::Instant,
-    ) -> Option<Option<Arc<[Ipv4InterfaceAddress]>>> {
-        self.last_attempt
-            .filter(|attempt| now.saturating_duration_since(*attempt) < INTERFACE_SNAPSHOT_TTL)
-            .map(|_| self.last_good.clone())
-    }
-
-    fn begin_refresh(&mut self, now: std::time::Instant) {
-        self.last_attempt = Some(now);
-        self.refresh_in_flight = true;
-    }
-
-    fn record(
-        &mut self,
-        result: io::Result<Vec<Ipv4InterfaceAddress>>,
-    ) -> (Option<Arc<[Ipv4InterfaceAddress]>>, Option<io::Error>) {
-        self.refresh_in_flight = false;
-        match result {
-            Ok(addresses) => {
-                let addresses = Arc::from(addresses);
-                self.last_good = Some(Arc::clone(&addresses));
-                (Some(addresses), None)
-            }
-            Err(error) => (self.last_good.clone(), Some(error)),
-        }
-    }
 }
 
 impl UdpResponder {
@@ -340,6 +122,10 @@ impl UdpResponder {
         &self.observation
     }
 
+    pub(crate) fn peer_only(socket: UdpSocket) -> Self {
+        Self::with_socket(Some(socket), false)
+    }
+
     pub(crate) fn new(socket: UdpSocket) -> Self {
         let result = platform::enable_packet_info(&socket);
         Self::from_setup_result(socket, result)
@@ -351,10 +137,10 @@ impl UdpResponder {
                 target: "async_snmp::udp",
                 %error,
                 local_addr = ?socket.local_addr().ok(),
-                "UDP destination metadata unavailable; replies will use kernel source selection"
+                "UDP destination metadata unavailable"
             );
         }
-        Self::with_socket(Some(socket), result.is_ok())
+        Self::with_socket(Some(socket), result.is_ok() || cfg!(target_os = "openbsd"))
     }
 
     fn with_socket(socket: Option<UdpSocket>, packet_info: bool) -> Self {
@@ -364,15 +150,6 @@ impl UdpResponder {
             shutdown: CancellationToken::new(),
             observation: Default::default(),
             packet_info,
-            #[cfg(any(
-                test,
-                windows,
-                target_os = "freebsd",
-                target_os = "dragonfly",
-                target_os = "netbsd",
-                target_os = "openbsd",
-            ))]
-            ipv4_interfaces: Arc::new(InterfaceSnapshotState::default()),
         }
     }
 
@@ -385,14 +162,6 @@ impl UdpResponder {
         // Take under the same lock as any pending nonblocking syscall. No
         // endpoint or reply route can keep the socket alive across a poll.
         drop(self.socket.lock().unwrap().take());
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub(crate) fn ipv4_multicast_source(&self) -> Option<Ipv4Addr> {
-        let socket = self.socket.lock().unwrap();
-        socket2::SockRef::from(socket.as_ref()?)
-            .multicast_if_v4()
-            .ok()
     }
 
     #[cfg(test)]
@@ -417,7 +186,7 @@ impl UdpResponder {
                         ReceivedDatagram {
                             len,
                             source,
-                            destination: None,
+                            metadata: ReceiveMetadata::default(),
                         }
                     })
                 };
@@ -433,8 +202,37 @@ impl UdpResponder {
     pub(crate) async fn send_to(
         &self,
         data: &[u8],
+        local: SocketAddr,
+        peer: SocketAddr,
+    ) -> crate::Result<()> {
+        self.complete_send(peer, async {
+            if group_address(local.ip()) {
+                return Err(no_unicast_source());
+            }
+            self.send_plain(data, peer).await
+        })
+        .await
+    }
+
+    pub(crate) async fn reply_to(
+        &self,
+        data: &[u8],
+        local: SocketAddr,
+        received: ReceivedDatagram,
+    ) -> crate::Result<()> {
+        self.complete_send(received.source, async {
+            match received.metadata.reply_source(local.ip())? {
+                Some(source) => self.send_with_source(data, received.source, source).await,
+                None => self.send_plain(data, received.source).await,
+            }
+        })
+        .await
+    }
+
+    async fn complete_send(
+        &self,
         destination: SocketAddr,
-        source: Option<DestinationMetadata>,
+        send: impl std::future::Future<Output = io::Result<()>>,
     ) -> crate::Result<()> {
         let closed = || {
             crate::Error::Closed {
@@ -445,7 +243,7 @@ impl UdpResponder {
         tokio::select! {
             biased;
             () = self.shutdown.cancelled() => Err(closed()),
-            result = self.send_datagram(data, destination, source) => result.map_err(|source| {
+            result = send => result.map_err(|source| {
                 if source.get_ref().is_some_and(|error| error.is::<UdpEndpointClosed>()) {
                     closed()
                 } else {
@@ -455,200 +253,15 @@ impl UdpResponder {
         }
     }
 
-    async fn send_datagram(
+    async fn send_with_source(
         &self,
         data: &[u8],
         destination: SocketAddr,
-        source: Option<DestinationMetadata>,
-    ) -> io::Result<()> {
-        let Some(source) = source.filter(|_| self.packet_info) else {
-            return self.send_plain(data, destination).await;
-        };
-
-        let exact_result = self
-            .send_with_metadata(data, destination, source, false)
-            .await;
-        let exact_error = match exact_result {
-            Ok(()) => return Ok(()),
-            Err(error) => error,
-        };
-
-        // Only synchronous source-selection failures prove that the exact send
-        // did not emit a datagram. Ambiguous errors must never be retried.
-        if !source_selection_failure(&exact_error) {
-            return Err(exact_error);
-        }
-
-        let classification = self.classify_destination(source).await;
-        let recovery = recovery_after_exact_failure(classification, source.interface_index);
-        if matches!(recovery, SendRecovery::None) {
-            return Err(exact_error);
-        }
-
-        if matches!(
-            recovery,
-            SendRecovery::InterfaceOnly | SendRecovery::InterfaceThenKernel
-        ) {
-            tracing::debug!(
-                target: "async_snmp::udp",
-                source_ip = %source.ip,
-                interface_index = source.interface_index,
-                ?classification,
-                %exact_error,
-                "UDP exact-source reply failed; retrying on the received interface"
-            );
-            match self
-                .send_with_metadata(data, destination, source, true)
-                .await
-            {
-                Ok(()) => return Ok(()),
-                Err(error) if source_selection_failure(&error) => {
-                    if !matches!(recovery, SendRecovery::InterfaceThenKernel) {
-                        return Err(error);
-                    }
-                    tracing::debug!(
-                        target: "async_snmp::udp",
-                        source_ip = %source.ip,
-                        interface_index = source.interface_index,
-                        ?classification,
-                        %error,
-                        "UDP reply interface selection failed; retrying with kernel source selection"
-                    );
-                }
-                Err(error) => return Err(error),
-            }
-        } else if matches!(recovery, SendRecovery::KernelOnly) {
-            tracing::debug!(
-                target: "async_snmp::udp",
-                source_ip = %source.ip,
-                ?classification,
-                %exact_error,
-                "UDP reply source was non-unicast and no interface was reported; retrying with kernel source selection"
-            );
-        }
-
-        self.send_plain(data, destination).await
-    }
-
-    async fn classify_destination(&self, source: DestinationMetadata) -> DestinationClassification {
-        let direct = source.direct_classification();
-        if direct != DestinationClassification::Unknown {
-            return direct;
-        }
-
-        #[cfg(any(
-            windows,
-            target_os = "freebsd",
-            target_os = "dragonfly",
-            target_os = "netbsd",
-            target_os = "openbsd",
-        ))]
-        if let IpAddr::V4(destination) = source.ip
-            && let Some(interfaces) = self.ipv4_interface_snapshot().await
-        {
-            return classify_from_ipv4_interfaces(destination, source.interface_index, &interfaces);
-        }
-
-        DestinationClassification::Unknown
-    }
-
-    #[cfg(any(
-        windows,
-        target_os = "freebsd",
-        target_os = "dragonfly",
-        target_os = "netbsd",
-        target_os = "openbsd",
-    ))]
-    async fn ipv4_interface_snapshot(&self) -> Option<Arc<[Ipv4InterfaceAddress]>> {
-        self.ipv4_interface_snapshot_with(platform::ipv4_interface_addresses)
-            .await
-    }
-
-    #[cfg(any(
-        test,
-        windows,
-        target_os = "freebsd",
-        target_os = "dragonfly",
-        target_os = "netbsd",
-        target_os = "openbsd",
-    ))]
-    async fn ipv4_interface_snapshot_with<F>(
-        &self,
-        enumerate: F,
-    ) -> Option<Arc<[Ipv4InterfaceAddress]>>
-    where
-        F: FnOnce() -> io::Result<Vec<Ipv4InterfaceAddress>> + Send + 'static,
-    {
-        let mut enumerate = Some(enumerate);
-        let mut generation = self.ipv4_interfaces.generation.subscribe();
-
-        loop {
-            let start_refresh = {
-                let now = std::time::Instant::now();
-                let mut cache = self.ipv4_interfaces.cache();
-                if cache.refresh_in_flight {
-                    false
-                } else if let Some(addresses) = cache.current_if_fresh(now) {
-                    return addresses;
-                } else {
-                    cache.begin_refresh(now);
-                    true
-                }
-            };
-
-            if start_refresh {
-                let state = Arc::clone(&self.ipv4_interfaces);
-                let enumerate = enumerate
-                    .take()
-                    .expect("an interface refresh is started at most once per caller");
-
-                // Enumeration and publication must outlive both the initiating
-                // waiter and its Tokio runtime. At most one bounded enumeration
-                // thread exists for this shared snapshot state.
-                let worker_state = Arc::clone(&state);
-                if let Err(error) = std::thread::Builder::new()
-                    .name("async-snmp-ipv4-interfaces".into())
-                    .spawn(move || {
-                        let result =
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(enumerate))
-                                .unwrap_or_else(|_| {
-                                    Err(io::Error::other(
-                                        "IPv4 interface-address enumeration panicked",
-                                    ))
-                                });
-                        worker_state.publish(result);
-                    })
-                {
-                    state.publish(Err(error));
-                }
-            }
-
-            // A watch receiver observes completion even when publication races
-            // with this await, without keeping the cache mutex locked.
-            generation
-                .changed()
-                .await
-                .expect("the interface snapshot state owns its generation sender");
-        }
-    }
-
-    async fn send_with_metadata(
-        &self,
-        data: &[u8],
-        destination: SocketAddr,
-        source: DestinationMetadata,
-        unspecified_source: bool,
+        source: PacketSource,
     ) -> io::Result<()> {
         self.write(|socket| {
             socket.try_io(tokio::io::Interest::WRITABLE, || {
-                platform::send_with_source(
-                    socket,
-                    data,
-                    destination,
-                    source,
-                    unspecified_source,
-                    &self.observation,
-                )
+                platform::send_with_source(socket, data, destination, source, &self.observation)
             })
         })
         .await
@@ -700,35 +313,16 @@ fn closed_socket() -> io::Error {
     io::Error::new(io::ErrorKind::NotConnected, UdpEndpointClosed)
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SendRecovery {
-    None,
-    InterfaceOnly,
-    KernelOnly,
-    InterfaceThenKernel,
-}
-
-fn recovery_after_exact_failure(
-    classification: DestinationClassification,
-    interface_index: u32,
-) -> SendRecovery {
-    match (classification, interface_index == 0) {
-        (DestinationClassification::Unicast, _) => SendRecovery::None,
-        (DestinationClassification::Unknown, true) => SendRecovery::None,
-        (DestinationClassification::Unknown, false) => SendRecovery::InterfaceOnly,
-        (DestinationClassification::NonUnicast, true) => SendRecovery::KernelOnly,
-        (DestinationClassification::NonUnicast, false) => SendRecovery::InterfaceThenKernel,
-    }
-}
-
-fn source_selection_failure(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::InvalidInput
-            | io::ErrorKind::AddrNotAvailable
-            | io::ErrorKind::NetworkUnreachable
-    )
-}
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
+mod unix_receive;
 
 #[cfg(any(
     target_os = "linux",
@@ -741,13 +335,12 @@ fn source_selection_failure(error: &io::Error) -> bool {
     target_os = "freebsd",
 ))]
 mod platform {
-    use std::io::{IoSlice, IoSliceMut};
+    use std::io::IoSlice;
     use std::os::fd::AsRawFd;
 
     use nix::libc;
     use nix::sys::socket::{
-        ControlMessage, ControlMessageOwned, MsgFlags, SockaddrStorage, recvmsg, sendmsg,
-        setsockopt, sockopt::Ipv6RecvPacketInfo,
+        ControlMessage, MsgFlags, SockaddrStorage, sendmsg, setsockopt, sockopt::Ipv6RecvPacketInfo,
     };
 
     use super::*;
@@ -786,179 +379,36 @@ mod platform {
         buf: &mut [u8],
         observation: &crate::transport::observation::Observation,
     ) -> io::Result<ReceivedDatagram> {
-        let mut iov = [IoSliceMut::new(buf)];
-        // Space for packet-info representations and, on FreeBSD, the separate
-        // IPv4 destination and receive-interface messages.
-        #[cfg(not(target_os = "freebsd"))]
-        let mut control = nix::cmsg_space!(libc::in6_pktinfo, libc::in_addr);
+        use nix::sys::socket::cmsg_space;
+        // Reserve room for packet info even when an inherited timestamp precedes it.
+        const PACKET_INFO: usize = cmsg_space::<libc::in6_pktinfo>() + cmsg_space::<[i64; 2]>();
+        // Linux can emit SCM_TIMESTAMPING (three time64 timespecs) in addition
+        // to SCM_TIMESTAMPNS before the IPv4 or IPv6 packet-info record.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const CONTROL: usize = PACKET_INFO + cmsg_space::<[[i64; 2]; 3]>();
         #[cfg(target_os = "freebsd")]
-        let mut control = nix::cmsg_space!(libc::in6_pktinfo, libc::in_addr, libc::sockaddr_dl);
-        let message = recvmsg::<SockaddrStorage>(
-            socket.as_raw_fd(),
-            &mut iov,
-            Some(&mut control),
-            MsgFlags::empty(),
-        )
-        .map_err(io::Error::from)?;
-        observation.read(message.bytes);
-        if message
-            .flags
-            .intersects(MsgFlags::MSG_TRUNC | MsgFlags::MSG_CTRUNC)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "UDP datagram or packet metadata exceeded its receive buffer",
-            ));
-        }
-
-        let source = message
-            .address
-            .as_ref()
-            .and_then(decode_socket_addr)
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "received a non-IP UDP address")
-            })?;
-        let mut destination_ip = None;
-        let mut interface_index = 0;
-        #[cfg(not(target_os = "freebsd"))]
-        let mut ordinary_ipv4_local = None;
-        for control in message
-            .cmsgs()
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
-        {
-            match control {
-                #[cfg(any(
-                    target_os = "linux",
-                    target_os = "android",
-                    target_os = "macos",
-                    target_os = "ios",
-                    target_os = "tvos",
-                    target_os = "watchos",
-                    target_os = "visionos",
-                ))]
-                ControlMessageOwned::Ipv4PacketInfo(info) => {
-                    let ip = std::net::Ipv4Addr::from(info.ipi_addr.s_addr.to_ne_bytes());
-                    let ordinary_local =
-                        std::net::Ipv4Addr::from(info.ipi_spec_dst.s_addr.to_ne_bytes());
-                    destination_ip = Some(IpAddr::V4(ip));
-                    interface_index = normalize_interface_index(info.ipi_ifindex);
-                    ordinary_ipv4_local = Some(ordinary_local);
-                }
-                ControlMessageOwned::Ipv6PacketInfo(info) => {
-                    destination_ip =
-                        Some(IpAddr::V6(std::net::Ipv6Addr::from(info.ipi6_addr.s6_addr)));
-                    interface_index = normalize_interface_index(info.ipi6_ifindex);
-                }
-                #[cfg(any(
-                    target_os = "macos",
-                    target_os = "ios",
-                    target_os = "tvos",
-                    target_os = "watchos",
-                    target_os = "visionos",
-                    target_os = "freebsd",
-                ))]
-                ControlMessageOwned::Ipv4RecvDstAddr(addr) => {
-                    destination_ip = Some(IpAddr::V4(std::net::Ipv4Addr::from(
-                        addr.s_addr.to_ne_bytes(),
-                    )));
-                }
-                #[cfg(target_os = "freebsd")]
-                ControlMessageOwned::Ipv4RecvIf(address) => {
-                    interface_index = u32::from(address.sdl_index);
-                }
-                _ => {}
-            }
-        }
-        Ok(ReceivedDatagram {
-            len: message.bytes,
-            source,
-            destination: destination_ip.map(|ip| match ip {
-                #[cfg(not(target_os = "freebsd"))]
-                IpAddr::V4(ip) if ordinary_ipv4_local.is_some() => {
-                    DestinationMetadata::from_ipv4_packet_info(
-                        ip,
-                        interface_index,
-                        ordinary_ipv4_local.expect("checked above"),
-                    )
-                }
-                #[cfg(target_os = "freebsd")]
-                IpAddr::V4(ip) => DestinationMetadata::new(IpAddr::V4(ip), interface_index),
-                _ => DestinationMetadata::new(ip, interface_index),
-            }),
-        })
-    }
-
-    #[cfg(target_os = "freebsd")]
-    pub(super) fn ipv4_interface_addresses() -> io::Result<Vec<Ipv4InterfaceAddress>> {
-        use nix::ifaddrs::getifaddrs;
-        use nix::net::if_::{InterfaceFlags, if_nametoindex};
-
-        let mut addresses = Vec::new();
-        for interface in getifaddrs().map_err(io::Error::from)? {
-            if !interface
-                .flags
-                .contains(InterfaceFlags::IFF_UP | InterfaceFlags::IFF_BROADCAST)
-            {
-                continue;
-            }
-            let Some(address) = interface
-                .address
-                .and_then(|address| address.as_sockaddr_in().map(|address| address.ip()))
-            else {
-                continue;
-            };
-            let Some(broadcast) = interface
-                .broadcast
-                .and_then(|address| address.as_sockaddr_in().map(|address| address.ip()))
-            else {
-                continue;
-            };
-            let Ok(interface_index) = if_nametoindex(interface.interface_name.as_str()) else {
-                continue;
-            };
-            if addresses.len() == MAX_IPV4_INTERFACE_ADDRESSES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "IPv4 interface address snapshot exceeded its limit",
-                ));
-            }
-            addresses.push(Ipv4InterfaceAddress {
-                interface_index,
-                address,
-                broadcast: Some(broadcast),
-            });
-        }
-        Ok(addresses)
+        const CONTROL: usize = PACKET_INFO + cmsg_space::<libc::sockaddr_dl>();
+        #[cfg(target_vendor = "apple")]
+        const CONTROL: usize = PACKET_INFO;
+        super::unix_receive::recv_with_control::<CONTROL>(socket, buf, observation)
     }
 
     pub(super) fn send_with_source(
         socket: &UdpSocket,
         data: &[u8],
         destination: SocketAddr,
-        source: DestinationMetadata,
-        unspecified_source: bool,
+        source: PacketSource,
         observation: &crate::transport::observation::Observation,
     ) -> io::Result<()> {
         let destination = SockaddrStorage::from(destination);
         let iov = [IoSlice::new(data)];
         let sent = match source.ip {
-            IpAddr::V4(ip) => send_ipv4(
-                socket,
-                &iov,
-                &destination,
-                ip,
-                source.interface_index,
-                unspecified_source,
-            ),
+            IpAddr::V4(ip) => send_ipv4(socket, &iov, &destination, ip),
             IpAddr::V6(ip) => {
                 let info = libc::in6_pktinfo {
                     ipi6_ifindex: c_interface_index(source.interface_index),
                     ipi6_addr: libc::in6_addr {
-                        s6_addr: if unspecified_source {
-                            std::net::Ipv6Addr::UNSPECIFIED.octets()
-                        } else {
-                            ip.octets()
-                        },
+                        s6_addr: ip.octets(),
                     },
                 };
                 sendmsg(
@@ -995,17 +445,11 @@ mod platform {
         iov: &[IoSlice<'_>],
         destination: &SockaddrStorage,
         ip: std::net::Ipv4Addr,
-        interface_index: u32,
-        unspecified_source: bool,
     ) -> nix::Result<usize> {
         let info = libc::in_pktinfo {
-            ipi_ifindex: interface_index as _,
+            ipi_ifindex: 0,
             ipi_spec_dst: libc::in_addr {
-                s_addr: if unspecified_source {
-                    0
-                } else {
-                    u32::from_ne_bytes(ip.octets())
-                },
+                s_addr: u32::from_ne_bytes(ip.octets()),
             },
             ipi_addr: libc::in_addr { s_addr: 0 },
         };
@@ -1024,15 +468,9 @@ mod platform {
         iov: &[IoSlice<'_>],
         destination: &SockaddrStorage,
         ip: std::net::Ipv4Addr,
-        _interface_index: u32,
-        unspecified_source: bool,
     ) -> nix::Result<usize> {
         let addr = libc::in_addr {
-            s_addr: if unspecified_source {
-                0
-            } else {
-                u32::from_ne_bytes(ip.octets())
-            },
+            s_addr: u32::from_ne_bytes(ip.octets()),
         };
         sendmsg(
             socket.as_raw_fd(),
@@ -1041,21 +479,6 @@ mod platform {
             MsgFlags::empty(),
             Some(destination),
         )
-    }
-
-    fn decode_socket_addr(storage: &SockaddrStorage) -> Option<SocketAddr> {
-        storage
-            .as_sockaddr_in()
-            .copied()
-            .map(SocketAddr::from)
-            .or_else(|| storage.as_sockaddr_in6().copied().map(SocketAddr::from))
-    }
-
-    fn normalize_interface_index<T>(index: T) -> u32
-    where
-        u32: TryFrom<T>,
-    {
-        u32::try_from(index).unwrap_or(0)
     }
 
     fn c_interface_index<T>(index: u32) -> T
@@ -1077,11 +500,19 @@ mod platform {
     use super::*;
 
     const CONTROL_LEN: usize = 128;
+    #[cfg(target_os = "openbsd")]
+    const RECEIVE_CONTROL_LEN: usize = {
+        use crate::transport::udp_buffer::{IPV4_RECEIVE_CONTROL, IPV6_RECEIVE_CONTROL};
+        assert!(IPV4_RECEIVE_CONTROL >= IPV6_RECEIVE_CONTROL);
+        IPV4_RECEIVE_CONTROL
+    };
+    #[cfg(not(target_os = "openbsd"))]
+    const RECEIVE_CONTROL_LEN: usize = CONTROL_LEN;
     const OPTION_ON: libc::c_int = 1;
 
-    #[derive(Clone, Copy)]
-    #[repr(align(8))]
-    struct Aligned<T>(T);
+    #[cfg(all(test, target_os = "openbsd"))]
+    use super::unix_receive::decode_metadata;
+    use super::unix_receive::{Aligned, recv_with_control};
 
     pub(super) fn enable_packet_info(socket: &UdpSocket) -> io::Result<()> {
         if socket.local_addr()?.is_ipv4() {
@@ -1096,74 +527,25 @@ mod platform {
         set_socket_option(socket, libc::IPPROTO_IP, libc::IP_PKTINFO)
     }
 
-    #[cfg(any(target_os = "dragonfly", target_os = "openbsd"))]
+    #[cfg(target_os = "openbsd")]
+    fn enable_ipv4_packet_info(socket: &UdpSocket) -> io::Result<()> {
+        // IP_RECVIF aborts a process pledged to "stdio inet". Adopted sockets
+        // can still supply it when the caller enabled it before pledge.
+        set_socket_option(socket, libc::IPPROTO_IP, libc::IP_RECVDSTADDR)
+    }
+
+    #[cfg(target_os = "dragonfly")]
     fn enable_ipv4_packet_info(socket: &UdpSocket) -> io::Result<()> {
         set_socket_option(socket, libc::IPPROTO_IP, libc::IP_RECVDSTADDR)?;
         set_socket_option(socket, libc::IPPROTO_IP, libc::IP_RECVIF)
     }
 
-    #[allow(unsafe_code)]
     pub(super) fn recv_with_packet_info(
         socket: &UdpSocket,
         buf: &mut [u8],
         observation: &crate::transport::observation::Observation,
     ) -> io::Result<ReceivedDatagram> {
-        // SAFETY: `sockaddr_storage` is a plain C storage type for which the
-        // all-zero bit pattern is valid initialization.
-        let mut source: libc::sockaddr_storage = unsafe { mem::zeroed() };
-        let mut control = Aligned([0_u8; CONTROL_LEN]);
-        let mut iov = libc::iovec {
-            iov_base: buf.as_mut_ptr().cast(),
-            iov_len: buf.len(),
-        };
-        // SAFETY: an all-zero `msghdr` is valid before its pointer/length
-        // fields are initialized below.
-        let mut message: libc::msghdr = unsafe { mem::zeroed() };
-        message.msg_name = (&mut source as *mut libc::sockaddr_storage).cast();
-        message.msg_namelen = mem::size_of_val(&source) as _;
-        message.msg_iov = &mut iov;
-        message.msg_iovlen = 1;
-        message.msg_control = control.0.as_mut_ptr().cast();
-        message.msg_controllen = CONTROL_LEN as _;
-
-        // SAFETY: every pointer in `message` refers to live writable storage
-        // with the matching length for the duration of the call.
-        let len = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut message, 0) };
-        if len < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        observation.read(len as usize);
-        if message.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "UDP datagram or packet metadata exceeded its receive buffer",
-            ));
-        }
-
-        // SAFETY: `recvmsg` initialized `source` and bounded `msg_namelen` by
-        // the supplied `sockaddr_storage`; the destination storage is at least
-        // as large and does not overlap it.
-        let source = unsafe {
-            let (_, address) = socket2::SockAddr::try_init(|storage, storage_len| {
-                *storage_len = message.msg_namelen as _;
-                ptr::copy_nonoverlapping(
-                    (&source as *const libc::sockaddr_storage).cast::<u8>(),
-                    storage.cast::<u8>(),
-                    message.msg_namelen as usize,
-                );
-                Ok(())
-            })?;
-            address.as_socket()
-        }
-        .ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "received a non-IP UDP address")
-        })?;
-
-        Ok(ReceivedDatagram {
-            len: len as usize,
-            source,
-            destination: decode_destination(&message),
-        })
+        recv_with_control::<RECEIVE_CONTROL_LEN>(socket, buf, observation)
     }
 
     #[allow(unsafe_code)]
@@ -1171,8 +553,7 @@ mod platform {
         socket: &UdpSocket,
         data: &[u8],
         destination: SocketAddr,
-        source: DestinationMetadata,
-        unspecified_source: bool,
+        source: PacketSource,
         observation: &crate::transport::observation::Observation,
     ) -> io::Result<()> {
         let destination = socket2::SockAddr::from(destination);
@@ -1199,13 +580,9 @@ mod platform {
                 libc::IP_PKTINFO,
                 libc::in_pktinfo {
                     ipi_addr: libc::in_addr {
-                        s_addr: if unspecified_source {
-                            0
-                        } else {
-                            u32::from_ne_bytes(ip.octets())
-                        },
+                        s_addr: u32::from_ne_bytes(ip.octets()),
                     },
-                    ipi_ifindex: source.interface_index,
+                    ipi_ifindex: 0,
                 },
             ),
             #[cfg(any(target_os = "dragonfly", target_os = "openbsd"))]
@@ -1214,11 +591,7 @@ mod platform {
                 libc::IPPROTO_IP,
                 libc::IP_SENDSRCADDR,
                 libc::in_addr {
-                    s_addr: if unspecified_source {
-                        0
-                    } else {
-                        u32::from_ne_bytes(ip.octets())
-                    },
+                    s_addr: u32::from_ne_bytes(ip.octets()),
                 },
             ),
             IpAddr::V6(ip) => encode_control(
@@ -1227,11 +600,7 @@ mod platform {
                 libc::IPV6_PKTINFO,
                 libc::in6_pktinfo {
                     ipi6_addr: libc::in6_addr {
-                        s6_addr: if unspecified_source {
-                            std::net::Ipv6Addr::UNSPECIFIED.octets()
-                        } else {
-                            ip.octets()
-                        },
+                        s6_addr: ip.octets(),
                     },
                     ipi6_ifindex: source.interface_index,
                 },
@@ -1255,7 +624,7 @@ mod platform {
     }
 
     #[allow(unsafe_code)]
-    fn set_socket_option(socket: &UdpSocket, level: i32, name: i32) -> io::Result<()> {
+    pub(super) fn set_socket_option(socket: &UdpSocket, level: i32, name: i32) -> io::Result<()> {
         // SAFETY: `OPTION_ON` is live for the call and its pointer and length
         // describe one `c_int`, as required by these socket options.
         let result = unsafe {
@@ -1274,182 +643,73 @@ mod platform {
         }
     }
 
-    #[allow(unsafe_code)]
-    fn decode_destination(message: &libc::msghdr) -> Option<DestinationMetadata> {
-        // This private helper is called only while `message` references the
-        // aligned control buffer just populated by `recvmsg`.
-        // SAFETY: the private caller preserves that control-buffer invariant.
-        let mut control = unsafe { libc::CMSG_FIRSTHDR(message) };
-        let mut destination_ip = None;
-        let mut interface_index = 0;
-        while !control.is_null() {
-            // SAFETY: CMSG_FIRSTHDR/CMSG_NXTHDR returned this non-null header
-            // within the caller-validated control buffer.
-            let header = unsafe { &*control };
-            // SAFETY: CMSG_LEN performs only the platform alignment calculation.
-            let empty_len = unsafe { libc::CMSG_LEN(0) as usize };
-            if header.cmsg_len as usize >= empty_len {
-                match (header.cmsg_level, header.cmsg_type) {
-                    #[cfg(target_os = "netbsd")]
-                    (libc::IPPROTO_IP, libc::IP_PKTINFO)
-                        if header.cmsg_len as usize >= {
-                            // SAFETY: CMSG_LEN performs only the platform
-                            // alignment calculation for this payload size.
-                            unsafe {
-                                libc::CMSG_LEN(mem::size_of::<libc::in_pktinfo>() as _) as usize
-                            }
-                        } =>
-                    {
-                        // SAFETY: the checked cmsg length contains an
-                        // `in_pktinfo`; ancillary payload may be unaligned.
-                        let info = unsafe {
-                            ptr::read_unaligned(libc::CMSG_DATA(control).cast::<libc::in_pktinfo>())
-                        };
-                        destination_ip = Some(IpAddr::V4(std::net::Ipv4Addr::from(
-                            info.ipi_addr.s_addr.to_ne_bytes(),
-                        )));
-                        interface_index = info.ipi_ifindex;
-                    }
-                    #[cfg(any(target_os = "dragonfly", target_os = "openbsd"))]
-                    (libc::IPPROTO_IP, libc::IP_RECVDSTADDR)
-                        if header.cmsg_len as usize >= {
-                            // SAFETY: CMSG_LEN performs only the platform
-                            // alignment calculation for this payload size.
-                            unsafe { libc::CMSG_LEN(mem::size_of::<libc::in_addr>() as _) as usize }
-                        } =>
-                    {
-                        // SAFETY: the checked cmsg length contains an `in_addr`;
-                        // unaligned read is required because ancillary payload
-                        // alignment is not represented by the pointer type.
-                        let addr = unsafe {
-                            ptr::read_unaligned(libc::CMSG_DATA(control).cast::<libc::in_addr>())
-                        };
-                        destination_ip = Some(IpAddr::V4(std::net::Ipv4Addr::from(
-                            addr.s_addr.to_ne_bytes(),
-                        )));
-                    }
-                    #[cfg(any(target_os = "dragonfly", target_os = "openbsd"))]
-                    (libc::IPPROTO_IP, libc::IP_RECVIF)
-                        if header.cmsg_len as usize >= {
-                            // SAFETY: CMSG_LEN performs only the platform
-                            // alignment calculation for this payload size.
-                            unsafe {
-                                libc::CMSG_LEN(mem::size_of::<libc::sockaddr_dl>() as _) as usize
-                            }
-                        } =>
-                    {
-                        // SAFETY: the checked cmsg length contains a
-                        // `sockaddr_dl`; ancillary payload may be unaligned.
-                        let address = unsafe {
-                            ptr::read_unaligned(
-                                libc::CMSG_DATA(control).cast::<libc::sockaddr_dl>(),
-                            )
-                        };
-                        interface_index = u32::from(address.sdl_index);
-                    }
-                    (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO)
-                        if header.cmsg_len as usize >= {
-                            // SAFETY: CMSG_LEN performs only the platform
-                            // alignment calculation for this payload size.
-                            unsafe {
-                                libc::CMSG_LEN(mem::size_of::<libc::in6_pktinfo>() as _) as usize
-                            }
-                        } =>
-                    {
-                        // SAFETY: the checked cmsg length contains an
-                        // `in6_pktinfo`; ancillary payload may be unaligned.
-                        let info = unsafe {
-                            ptr::read_unaligned(
-                                libc::CMSG_DATA(control).cast::<libc::in6_pktinfo>(),
-                            )
-                        };
-                        destination_ip =
-                            Some(IpAddr::V6(std::net::Ipv6Addr::from(info.ipi6_addr.s6_addr)));
-                        interface_index = info.ipi6_ifindex;
-                    }
-                    _ => {}
-                }
-            }
-            // SAFETY: `control` is the current header in the live control
-            // buffer and `message` retains the length returned by `recvmsg`.
-            control = unsafe { libc::CMSG_NXTHDR(message, control) };
-        }
-        destination_ip.map(|ip| DestinationMetadata::new(ip, interface_index))
+    #[cfg(all(test, target_os = "openbsd"))]
+    #[tokio::test]
+    async fn queued_ipv6_payload_survives_truncated_control_without_packet_info() {
+        // A short control buffer truncates SO_TIMESTAMP like an inherited
+        // IPv6 extension header without requiring privileged socket options.
+        const CONTROL: usize = size_of::<libc::cmsghdr>();
+        let socket = UdpSocket::bind("[::1]:0").await.unwrap();
+        set_socket_option(&socket, libc::SOL_SOCKET, libc::SO_TIMESTAMP).unwrap();
+        let sender = UdpSocket::bind("[::1]:0").await.unwrap();
+        let local = socket.local_addr().unwrap();
+        sender.send_to(b"queued", local).await.unwrap();
+        sender.send_to(b"longer", local).await.unwrap();
+        socket.peek_from(&mut [0; 1]).await.unwrap();
+        enable_packet_info(&socket).unwrap();
+
+        let mut payload = [0; 6];
+        let observation = Default::default();
+        let received = recv_with_control::<CONTROL>(&socket, &mut payload, &observation).unwrap();
+        assert_eq!(&payload[..received.len], b"queued");
+        assert_eq!(received.source, sender.local_addr().unwrap());
+        assert_eq!(received.metadata, ReceiveMetadata::default());
+
+        socket.peek_from(&mut [0; 1]).await.unwrap();
+        let error =
+            recv_with_control::<CONTROL>(&socket, &mut payload[..1], &observation).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
+    #[cfg(all(test, target_os = "openbsd"))]
+    #[test]
     #[allow(unsafe_code)]
-    pub(super) fn ipv4_interface_addresses() -> io::Result<Vec<Ipv4InterfaceAddress>> {
-        struct InterfaceList(*mut libc::ifaddrs);
+    fn recvif_decodes_the_index_from_a_short_sockaddr_dl() {
+        let group = Ipv4Addr::new(239, 1, 2, 3);
+        let mut control = Aligned([0_u8; CONTROL_LEN]);
+        // SAFETY: zero is valid for msghdr, and the control storage stays live
+        // and aligned through both encodes and the decode.
+        let mut message: libc::msghdr = unsafe { mem::zeroed() };
+        message.msg_control = control.0.as_mut_ptr().cast();
+        message.msg_controllen = CONTROL_LEN as _;
+        encode_control(
+            &mut message,
+            libc::IPPROTO_IP,
+            libc::IP_RECVDSTADDR,
+            group.octets(),
+        )
+        .unwrap();
+        let first_len = message.msg_controllen;
+        let rest = &mut control.0[first_len as usize..];
+        message.msg_control = rest.as_mut_ptr().cast();
+        message.msg_controllen = rest.len() as _;
 
-        impl Drop for InterfaceList {
-            fn drop(&mut self) {
-                // SAFETY: the pointer was returned by `getifaddrs` and is
-                // released exactly once after traversal finishes.
-                if !self.0.is_null() {
-                    unsafe { libc::freeifaddrs(self.0) };
-                }
-            }
-        }
+        // ip_savecontrol ends this form immediately before sdl_data.
+        let mut prefix = [0_u8; mem::offset_of!(libc::sockaddr_dl, sdl_data)];
+        prefix[0] = prefix.len() as u8;
+        prefix[1] = libc::AF_LINK as u8;
+        let offset = mem::offset_of!(libc::sockaddr_dl, sdl_index);
+        prefix[offset..offset + 2].copy_from_slice(&37_u16.to_ne_bytes());
+        encode_control(&mut message, libc::IPPROTO_IP, libc::IP_RECVIF, prefix).unwrap();
+        message.msg_control = control.0.as_mut_ptr().cast();
+        message.msg_controllen += first_len;
 
-        let mut head = ptr::null_mut();
-        // SAFETY: `head` is a live output pointer populated by `getifaddrs`.
-        if unsafe { libc::getifaddrs(&mut head) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let interfaces = InterfaceList(head);
-        let mut addresses = Vec::new();
-        let mut current = interfaces.0;
-        while !current.is_null() {
-            // SAFETY: every node in the getifaddrs-owned linked list remains
-            // live until `interfaces` is dropped after this traversal.
-            let interface = unsafe { &*current };
-            let required_flags = (libc::IFF_UP | libc::IFF_BROADCAST) as libc::c_uint;
-            if interface.ifa_flags & required_flags == required_flags
-                && !interface.ifa_name.is_null()
-            {
-                // SAFETY: non-null AF_INET pointers in an `ifaddrs` entry
-                // reference live `sockaddr_in` values for the list lifetime.
-                let address = unsafe { ipv4_sockaddr(interface.ifa_addr) };
-                // BSD exposes the broadcast/destination union as ifa_dstaddr;
-                // IFF_BROADCAST establishes which union member is active.
-                let broadcast = unsafe { ipv4_sockaddr(interface.ifa_dstaddr) };
-                if let (Some(address), Some(broadcast)) = (address, broadcast) {
-                    // SAFETY: getifaddrs supplies a NUL-terminated interface
-                    // name that remains live for the list lifetime.
-                    let interface_index = unsafe { libc::if_nametoindex(interface.ifa_name) };
-                    if interface_index != 0 {
-                        if addresses.len() == MAX_IPV4_INTERFACE_ADDRESSES {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "IPv4 interface address snapshot exceeded its limit",
-                            ));
-                        }
-                        addresses.push(Ipv4InterfaceAddress {
-                            interface_index,
-                            address,
-                            broadcast: Some(broadcast),
-                        });
-                    }
-                }
-            }
-            current = interface.ifa_next;
-        }
-        Ok(addresses)
-    }
-
-    #[allow(unsafe_code)]
-    unsafe fn ipv4_sockaddr(address: *const libc::sockaddr) -> Option<Ipv4Addr> {
-        if address.is_null() {
-            return None;
-        }
-        // SAFETY: the caller guarantees a live sockaddr; reading its family is
-        // valid before deciding whether the larger IPv4 representation applies.
-        if unsafe { (*address).sa_family as i32 } != libc::AF_INET {
-            return None;
-        }
-        // SAFETY: AF_INET identifies this live sockaddr as `sockaddr_in`.
-        let address = unsafe { &*address.cast::<libc::sockaddr_in>() };
-        Some(Ipv4Addr::from(address.sin_addr.s_addr.to_ne_bytes()))
+        let metadata = decode_metadata(
+            &control.0[..message.msg_controllen as usize],
+            message.msg_flags,
+        );
+        assert_eq!(metadata.destination, Some(IpAddr::V4(group)));
+        assert_eq!(metadata.interface_index, 37);
     }
 
     #[allow(unsafe_code)]
@@ -1494,8 +754,6 @@ mod platform {
     use std::ptr;
     use std::sync::LazyLock;
 
-    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
-    use windows_sys::Win32::NetworkManagement::IpHelper;
     use windows_sys::Win32::Networking::WinSock;
 
     use super::*;
@@ -1530,8 +788,16 @@ mod platform {
         Ok(())
     }
 
-    #[allow(unsafe_code)]
     pub(super) fn recv_with_packet_info(
+        socket: &UdpSocket,
+        buf: &mut [u8],
+        observation: &crate::transport::observation::Observation,
+    ) -> io::Result<ReceivedDatagram> {
+        recv_with_control::<CONTROL_LEN>(socket, buf, observation)
+    }
+
+    #[allow(unsafe_code)]
+    fn recv_with_control<const N: usize>(
         socket: &UdpSocket,
         buf: &mut [u8],
         observation: &crate::transport::observation::Observation,
@@ -1542,7 +808,7 @@ mod platform {
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::Unsupported, "WSARecvMsg is unavailable")
             })?;
-        let mut control = Aligned([0_u8; CONTROL_LEN]);
+        let mut control = Aligned([0_u8; N]);
         // SAFETY: `SOCKADDR_INET` is a C address union for which zero is a
         // valid initial state before WSARecvMsg fills it.
         let mut source: WinSock::SOCKADDR_INET = unsafe { mem::zeroed() };
@@ -1562,7 +828,7 @@ mod platform {
             dwBufferCount: 1,
             Control: WinSock::WSABUF {
                 buf: control.0.as_mut_ptr(),
-                len: CONTROL_LEN as u32,
+                len: N as u32,
             },
             dwFlags: 0,
         };
@@ -1582,13 +848,21 @@ mod platform {
         if result == WinSock::SOCKET_ERROR {
             // WSAGetLastError must immediately follow the failing Winsock call;
             // GetLastError/last_os_error uses a different thread-local slot.
-            return Err(winsock_error(unsafe { WinSock::WSAGetLastError() }));
+            let error = unsafe { WinSock::WSAGetLastError() };
+            // WSAEMSGSIZE also reports ancillary-only truncation. Winsock has
+            // completed this receive and the payload and peer are available.
+            if error != WinSock::WSAEMSGSIZE
+                || message.dwFlags & (WinSock::MSG_CTRUNC | WinSock::MSG_TRUNC)
+                    != WinSock::MSG_CTRUNC
+            {
+                return Err(winsock_error(error));
+            }
         }
         observation.read(len as usize);
-        if message.dwFlags & (WinSock::MSG_TRUNC | WinSock::MSG_CTRUNC) != 0 {
+        if message.dwFlags & WinSock::MSG_TRUNC != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "UDP datagram or packet metadata exceeded its receive buffer",
+                "UDP datagram exceeded its receive buffer",
             ));
         }
 
@@ -1610,11 +884,42 @@ mod platform {
             io::Error::new(io::ErrorKind::InvalidData, "received a non-IP UDP address")
         })?;
 
+        message.Control.len = message.Control.len.min(N as u32);
+        let mut metadata = decode_destination(&message).unwrap_or_default();
+        metadata.received_as_group =
+            message.dwFlags & (WinSock::MSG_BCAST | WinSock::MSG_MCAST) != 0;
         Ok(ReceivedDatagram {
             len: len as usize,
             source,
-            destination: decode_destination(&message),
+            metadata,
         })
+    }
+
+    #[cfg(test)]
+    #[tokio::test]
+    async fn ancillary_truncation_delivers_the_complete_payload_and_peer() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        enable_packet_info(&server).unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sender
+            .send_to(b"trap", server.local_addr().unwrap())
+            .await
+            .unwrap();
+        let mut payload = [0; 4];
+        // A control header alone cannot hold the IPv4 packet-info record.
+        let received = server
+            .async_io(tokio::io::Interest::READABLE, || {
+                recv_with_control::<{ size_of::<WinSock::CMSGHDR>() }>(
+                    &server,
+                    &mut payload,
+                    &Default::default(),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(&payload[..received.len], b"trap");
+        assert_eq!(received.source, sender.local_addr().unwrap());
+        assert_eq!(received.metadata.destination, None);
     }
 
     #[allow(unsafe_code)]
@@ -1622,19 +927,13 @@ mod platform {
         socket: &UdpSocket,
         data: &[u8],
         destination: SocketAddr,
-        source: DestinationMetadata,
-        unspecified_source: bool,
+        source: PacketSource,
         observation: &crate::transport::observation::Observation,
     ) -> io::Result<()> {
         let destination = socket2::SockAddr::from(destination);
         let mut control = Aligned([0_u8; CONTROL_LEN]);
         let control_len = match source.ip {
             IpAddr::V4(ip) => {
-                let ip = if unspecified_source {
-                    std::net::Ipv4Addr::UNSPECIFIED
-                } else {
-                    ip
-                };
                 let source_address = socket2::SockAddr::from(SocketAddr::new(IpAddr::V4(ip), 0));
                 // SAFETY: socket2 constructed an AF_INET address at least as
                 // large and aligned as `SOCKADDR_IN`; the value is copied.
@@ -1646,16 +945,11 @@ mod platform {
                     WinSock::IP_PKTINFO,
                     WinSock::IN_PKTINFO {
                         ipi_addr: source_address.sin_addr,
-                        ipi_ifindex: source.interface_index,
+                        ipi_ifindex: 0,
                     },
                 )
             }
             IpAddr::V6(ip) => {
-                let ip = if unspecified_source {
-                    std::net::Ipv6Addr::UNSPECIFIED
-                } else {
-                    ip
-                };
                 let source_address = socket2::SockAddr::from(SocketAddr::new(IpAddr::V6(ip), 0));
                 // SAFETY: socket2 constructed an AF_INET6 address at least as
                 // large and aligned as `SOCKADDR_IN6`; the value is copied.
@@ -1738,7 +1032,7 @@ mod platform {
     }
 
     #[allow(unsafe_code)]
-    fn decode_destination(message: &WinSock::WSAMSG) -> Option<DestinationMetadata> {
+    fn decode_destination(message: &WinSock::WSAMSG) -> Option<ReceiveMetadata> {
         let header_size = data_align(mem::size_of::<WinSock::CMSGHDR>());
         let mut offset = 0_usize;
         while offset.checked_add(header_size)? <= message.Control.len as usize {
@@ -1767,7 +1061,7 @@ mod platform {
                     // SAFETY: the active union representation is the IPv4
                     // address written by Winsock for an IP_PKTINFO message.
                     let octets = unsafe { info.ipi_addr.S_un.S_addr }.to_ne_bytes();
-                    return Some(DestinationMetadata::new(
+                    return Some(ReceiveMetadata::new(
                         IpAddr::V4(Ipv4Addr::from(octets)),
                         info.ipi_ifindex,
                     ));
@@ -1782,7 +1076,7 @@ mod platform {
                     // SAFETY: the active union representation is the byte array
                     // written by Winsock for an IPV6_PKTINFO message.
                     let address = unsafe { info.ipi6_addr.u.Byte };
-                    return Some(DestinationMetadata::new(
+                    return Some(ReceiveMetadata::new(
                         IpAddr::V6(std::net::Ipv6Addr::from(address)),
                         info.ipi6_ifindex,
                     ));
@@ -1792,116 +1086,6 @@ mod platform {
             offset = offset.checked_add(header_align(message_len))?;
         }
         None
-    }
-
-    #[allow(unsafe_code)]
-    pub(super) fn ipv4_interface_addresses() -> io::Result<Vec<Ipv4InterfaceAddress>> {
-        const MAX_TABLE_ATTEMPTS: usize = 3;
-
-        let mut required = 0_u32;
-        // SAFETY: a null table is the documented size-query form, and
-        // `required` is a live output pointer.
-        let result =
-            unsafe { IpHelper::GetIpAddrTable(ptr::null_mut(), &mut required, false.into()) };
-        if result != ERROR_INSUFFICIENT_BUFFER && result != NO_ERROR {
-            return Err(io::Error::from_raw_os_error(result as i32));
-        }
-        let (storage, required) = load_ipv4_table(required, MAX_TABLE_ATTEMPTS, |table, size| {
-            // SAFETY: `load_ipv4_table` provides a live, aligned allocation of
-            // exactly the capacity reported through `size`.
-            unsafe { IpHelper::GetIpAddrTable(table, size, false.into()) }
-        })?;
-        if storage.is_empty() {
-            return Ok(Vec::new());
-        }
-        let capacity = storage.len() * mem::size_of::<u32>();
-        let table = storage.as_ptr().cast::<IpHelper::MIB_IPADDRTABLE>();
-
-        let rows_offset = mem::offset_of!(IpHelper::MIB_IPADDRTABLE, table);
-        if required as usize > capacity || (required as usize) < rows_offset {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Winsock returned an invalid IPv4 interface table size",
-            ));
-        }
-        // SAFETY: the successful API call initialized the fixed header inside
-        // the validated table buffer.
-        let count = unsafe { (*table).dwNumEntries as usize };
-        let available_rows =
-            (required as usize - rows_offset) / mem::size_of::<IpHelper::MIB_IPADDRROW_XP>();
-        if count > available_rows || count > MAX_IPV4_INTERFACE_ADDRESSES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Windows returned an invalid or oversized IPv4 interface table",
-            ));
-        }
-        // SAFETY: `count` was bounded by the initialized table size and the
-        // first row starts at the ABI-defined `table` field offset.
-        let rows: &[IpHelper::MIB_IPADDRROW_XP] = unsafe {
-            std::slice::from_raw_parts(storage.as_ptr().cast::<u8>().add(rows_offset).cast(), count)
-        };
-        Ok(rows
-            .iter()
-            .filter(|row| {
-                let inactive =
-                    (IpHelper::MIB_IPADDR_DELETED | IpHelper::MIB_IPADDR_DISCONNECTED) as u16;
-                row.wType & inactive == 0
-            })
-            .map(|row| {
-                let address = Ipv4Addr::from(row.dwAddr.to_ne_bytes());
-                let netmask = Ipv4Addr::from(row.dwMask.to_ne_bytes());
-                // GetIpAddrTable does not populate dwBCastAddr reliably. Its
-                // address and mask fields provide the interface prefix needed
-                // to derive the subnet-directed all-ones broadcast address.
-                let broadcast = ipv4_directed_broadcast(address, netmask);
-                Ipv4InterfaceAddress {
-                    interface_index: row.dwIndex,
-                    address,
-                    broadcast,
-                }
-            })
-            .collect())
-    }
-
-    fn load_ipv4_table<F>(
-        mut required: u32,
-        max_attempts: usize,
-        mut get_table: F,
-    ) -> io::Result<(Vec<u32>, u32)>
-    where
-        F: FnMut(*mut IpHelper::MIB_IPADDRTABLE, &mut u32) -> u32,
-    {
-        const MAX_TABLE_SIZE: u32 = 1024 * 1024;
-
-        for _ in 0..max_attempts {
-            if required == 0 {
-                return Ok((Vec::new(), 0));
-            }
-            if required > MAX_TABLE_SIZE {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "IPv4 interface table exceeded its bounded buffer",
-                ));
-            }
-            let word_count = (required as usize).div_ceil(mem::size_of::<u32>());
-            let mut storage = vec![0_u32; word_count];
-            let capacity = (storage.len() * mem::size_of::<u32>()) as u32;
-            let mut returned_size = capacity;
-            let result = get_table(
-                storage.as_mut_ptr().cast::<IpHelper::MIB_IPADDRTABLE>(),
-                &mut returned_size,
-            );
-            if result == NO_ERROR {
-                return Ok((storage, returned_size));
-            }
-            if result != ERROR_INSUFFICIENT_BUFFER {
-                return Err(io::Error::from_raw_os_error(result as i32));
-            }
-            required = returned_size;
-        }
-        Err(io::Error::other(
-            "IPv4 interface table kept growing during bounded retries",
-        ))
     }
 
     fn winsock_error(code: i32) -> io::Error {
@@ -1995,68 +1179,6 @@ mod platform {
             Ok(function)
         }
     });
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn winsock_codes_map_to_source_selection_and_readiness_kinds() {
-            assert_eq!(
-                winsock_error(WinSock::WSAEWOULDBLOCK).kind(),
-                io::ErrorKind::WouldBlock
-            );
-            assert_eq!(
-                winsock_error(WinSock::WSAEADDRNOTAVAIL).kind(),
-                io::ErrorKind::AddrNotAvailable
-            );
-            assert_eq!(
-                winsock_error(WinSock::WSAEINVAL).kind(),
-                io::ErrorKind::InvalidInput
-            );
-            assert_eq!(
-                winsock_error(WinSock::WSAENETUNREACH).kind(),
-                io::ErrorKind::NetworkUnreachable
-            );
-            for code in [
-                WinSock::WSAEADDRNOTAVAIL,
-                WinSock::WSAEINVAL,
-                WinSock::WSAENETUNREACH,
-            ] {
-                assert!(source_selection_failure(&winsock_error(code)));
-            }
-        }
-
-        #[test]
-        fn ipv4_table_growth_retries_are_bounded() {
-            let header_size = mem::size_of::<IpHelper::MIB_IPADDRTABLE>() as u32;
-            let grown_size = header_size + mem::size_of::<IpHelper::MIB_IPADDRROW_XP>() as u32;
-            let mut calls = 0;
-            let (storage, returned) = load_ipv4_table(header_size, 3, |table, size| {
-                calls += 1;
-                if calls == 1 {
-                    *size = grown_size;
-                    return ERROR_INSUFFICIENT_BUFFER;
-                }
-                let _ = table;
-                NO_ERROR
-            })
-            .unwrap();
-            assert_eq!(calls, 2);
-            assert!(storage.len() * mem::size_of::<u32>() >= grown_size as usize);
-            assert_eq!(returned, grown_size);
-
-            let mut calls = 0;
-            let error = load_ipv4_table(header_size, 3, |_table, size| {
-                calls += 1;
-                *size = size.saturating_add(4);
-                ERROR_INSUFFICIENT_BUFFER
-            })
-            .unwrap_err();
-            assert_eq!(calls, 3);
-            assert!(error.to_string().contains("kept growing"));
-        }
-    }
 }
 
 #[cfg(not(any(
@@ -2095,8 +1217,7 @@ mod platform {
         _socket: &UdpSocket,
         _data: &[u8],
         _destination: SocketAddr,
-        _source: DestinationMetadata,
-        _unspecified_source: bool,
+        _source: PacketSource,
         _observation: &crate::transport::observation::Observation,
     ) -> io::Result<()> {
         unreachable!("packet info cannot be enabled on this platform")
@@ -2147,7 +1268,7 @@ mod tests {
             )
         });
 
-        assert!(!responder.packet_info);
+        assert_eq!(responder.packet_info, cfg!(target_os = "openbsd"));
         let output = output.lock().unwrap();
         let output = String::from_utf8_lossy(&output);
         assert!(output.contains("UDP destination metadata unavailable"));
@@ -2175,10 +1296,10 @@ mod tests {
         let mut request = [0_u8; 64];
         let received = responder.recv(&mut request).await.unwrap();
         assert_eq!(&request[..received.len], b"request");
-        assert_eq!(received.destination, None);
+        assert_eq!(received.metadata, ReceiveMetadata::default());
 
         responder
-            .send_to(b"response", received.source, None)
+            .reply_to(b"response", local, received)
             .await
             .unwrap();
         let mut response = [0_u8; 64];
@@ -2196,7 +1317,7 @@ mod tests {
         let local = socket.local_addr().unwrap();
         let responder = UdpResponder::new(socket);
         let writer = responder.writer.lock().await;
-        let mut pending = std::pin::pin!(responder.send_to(b"queued", local, None));
+        let mut pending = std::pin::pin!(responder.send_to(b"queued", local, local));
         assert!(futures::poll!(&mut pending).is_pending());
 
         responder.close();
@@ -2227,18 +1348,14 @@ mod tests {
     #[tokio::test]
     async fn large_response_is_sent_as_an_ordinary_udp_datagram() {
         let server = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        let local = server.local_addr().unwrap();
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let destination = SocketAddr::from(([127, 0, 0, 1], local.port()));
         let responder = UdpResponder::new(server);
         let payload = vec![0x5a; 8 * 1024];
-
-        responder
-            .send_to(
-                &payload,
-                client.local_addr().unwrap(),
-                Some(DestinationMetadata::new("127.0.0.1".parse().unwrap(), 0)),
-            )
-            .await
-            .unwrap();
+        client.send_to(b"q", destination).await.unwrap();
+        let request = responder.recv(&mut [0; 1]).await.unwrap();
+        responder.reply_to(&payload, local, request).await.unwrap();
 
         let mut received = vec![0_u8; payload.len()];
         let (len, source) = client.recv_from(&mut received).await.unwrap();
@@ -2248,409 +1365,115 @@ mod tests {
     }
 
     #[test]
-    fn destination_metadata_classifies_from_interface_evidence() {
-        let interfaces = [Ipv4InterfaceAddress {
-            interface_index: 23,
-            address: "192.0.2.10".parse().unwrap(),
-            broadcast: ipv4_directed_broadcast(
-                "192.0.2.10".parse().unwrap(),
-                "255.255.255.0".parse().unwrap(),
-            ),
-        }];
-
-        assert_eq!(
-            classify_from_ipv4_interfaces("192.0.2.10".parse().unwrap(), 23, &interfaces),
-            DestinationClassification::Unicast
-        );
-
-        assert_eq!(
-            classify_from_ipv4_interfaces("192.0.2.255".parse().unwrap(), 23, &interfaces),
-            DestinationClassification::NonUnicast
-        );
-
-        assert_eq!(
-            classify_from_ipv4_interfaces("198.51.100.255".parse().unwrap(), 23, &interfaces),
-            DestinationClassification::Unknown
-        );
-
-        assert_eq!(
-            classify_from_ipv4_interfaces("192.0.2.255".parse().unwrap(), 24, &interfaces),
-            DestinationClassification::Unknown
-        );
-
-        let aliased_interface = [
-            interfaces[0],
-            Ipv4InterfaceAddress {
-                interface_index: 23,
-                address: "192.0.2.255".parse().unwrap(),
-                broadcast: ipv4_directed_broadcast(
-                    "192.0.2.255".parse().unwrap(),
-                    "255.255.255.255".parse().unwrap(),
-                ),
-            },
-        ];
-        assert_eq!(
-            classify_from_ipv4_interfaces("192.0.2.255".parse().unwrap(), 23, &aliased_interface),
-            DestinationClassification::Unicast
-        );
-
-        let multicast = DestinationMetadata::new("ff02::1".parse().unwrap(), 29);
-        assert_eq!(multicast.interface_index, 29);
-        assert_eq!(
-            multicast.direct_classification(),
-            DestinationClassification::NonUnicast
-        );
-    }
-
-    #[test]
-    fn directed_broadcast_handles_zero_point_to_point_and_host_prefixes() {
-        assert_eq!(
-            ipv4_directed_broadcast(
-                "198.51.100.7".parse().unwrap(),
-                "255.255.255.192".parse().unwrap(),
-            ),
-            Some("198.51.100.63".parse().unwrap())
-        );
-        assert_eq!(
-            ipv4_directed_broadcast("198.51.100.7".parse().unwrap(), "0.0.0.0".parse().unwrap()),
-            Some(Ipv4Addr::BROADCAST)
-        );
-        assert_eq!(
-            ipv4_directed_broadcast(
-                "198.51.100.6".parse().unwrap(),
-                "255.255.255.254".parse().unwrap(),
-            ),
-            None
-        );
-        assert_eq!(
-            ipv4_directed_broadcast(
-                "198.51.100.7".parse().unwrap(),
-                "255.255.255.255".parse().unwrap(),
-            ),
-            None
-        );
-    }
-
-    #[cfg(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "watchos",
-        target_os = "visionos",
-    ))]
-    #[test]
-    fn packet_info_difference_is_non_unicast_evidence() {
-        let exact = DestinationMetadata::from_ipv4_packet_info(
-            "192.0.2.10".parse().unwrap(),
-            17,
-            "192.0.2.10".parse().unwrap(),
-        );
-        assert_eq!(
-            exact.direct_classification(),
-            DestinationClassification::Unicast
-        );
-
-        let broadcast = DestinationMetadata::from_ipv4_packet_info(
-            "192.0.2.255".parse().unwrap(),
-            17,
-            "192.0.2.10".parse().unwrap(),
-        );
-        assert_eq!(
-            broadcast.direct_classification(),
-            DestinationClassification::NonUnicast
-        );
-    }
-
-    #[test]
-    fn unknown_destination_recovery_is_interface_only() {
-        assert_eq!(
-            recovery_after_exact_failure(DestinationClassification::Unknown, 17),
-            SendRecovery::InterfaceOnly
-        );
-        assert_eq!(
-            recovery_after_exact_failure(DestinationClassification::Unknown, 0),
-            SendRecovery::None
-        );
-        assert_eq!(
-            recovery_after_exact_failure(DestinationClassification::NonUnicast, 17),
-            SendRecovery::InterfaceThenKernel
-        );
-        assert_eq!(
-            recovery_after_exact_failure(DestinationClassification::NonUnicast, 0),
-            SendRecovery::KernelOnly
-        );
-        assert_eq!(
-            recovery_after_exact_failure(DestinationClassification::Unicast, 17),
-            SendRecovery::None
-        );
-    }
-
-    #[test]
-    fn snapshot_failure_preserves_last_known_good_addresses() {
-        let now = std::time::Instant::now();
-        let address = Ipv4InterfaceAddress {
-            interface_index: 17,
-            address: "192.0.2.10".parse().unwrap(),
-            broadcast: Some("192.0.2.255".parse().unwrap()),
-        };
-        let mut cache = InterfaceSnapshotCache::default();
-        cache.begin_refresh(now);
-        let (first, error) = cache.record(Ok(vec![address]));
-        assert!(error.is_none());
-        assert_eq!(first.as_deref(), Some([address].as_slice()));
-
-        cache.begin_refresh(now + INTERFACE_SNAPSHOT_TTL);
-        let (retained, error) = cache.record(Err(io::Error::other("injected refresh failure")));
-        assert_eq!(retained.as_deref(), Some([address].as_slice()));
-        assert_eq!(error.unwrap().to_string(), "injected refresh failure");
-        assert_eq!(
-            cache.current_if_fresh(now + INTERFACE_SNAPSHOT_TTL),
-            Some(retained),
-            "a failed refresh is throttled while preserving the last-known snapshot"
-        );
-
-        let mut empty_cache = InterfaceSnapshotCache::default();
-        empty_cache.begin_refresh(now);
-        let (addresses, error) =
-            empty_cache.record(Err(io::Error::other("injected initial failure")));
-        assert!(addresses.is_none());
-        assert!(error.is_some());
-        assert_eq!(empty_cache.current_if_fresh(now), Some(None));
-    }
-
-    #[tokio::test]
-    async fn cancelled_snapshot_waiter_does_not_orphan_refresh() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let responder = Arc::new(UdpResponder::with_socket(None, false));
-        let retained = Ipv4InterfaceAddress {
-            interface_index: 17,
-            address: "192.0.2.10".parse().unwrap(),
-            broadcast: Some("192.0.2.255".parse().unwrap()),
-        };
-        {
-            let mut cache = responder.ipv4_interfaces.cache();
-            cache.last_good = Some(Arc::from([retained]));
+    fn wildcard_replies_use_the_address_and_only_scope_link_local_ipv6() {
+        for (destination, index) in [("192.0.2.3", 0), ("2001:db8::3", 0), ("fe80::3", 11)] {
+            let ip: IpAddr = destination.parse().unwrap();
+            let bound = if ip.is_ipv4() { "0.0.0.0" } else { "::" }.parse().unwrap();
+            let metadata = ReceiveMetadata::new(ip, 11);
+            assert_eq!(
+                metadata.reply_source(bound).unwrap(),
+                Some(PacketSource {
+                    ip,
+                    interface_index: index
+                })
+            );
         }
-
-        let calls = Arc::new(AtomicUsize::new(0));
-        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let initiating_waiter = {
-            let responder = Arc::clone(&responder);
-            let calls = Arc::clone(&calls);
-            tokio::spawn(async move {
-                responder
-                    .ipv4_interface_snapshot_with(move || {
-                        calls.fetch_add(1, Ordering::SeqCst);
-                        started_tx.send(()).unwrap();
-                        release_rx.recv().unwrap();
-                        Err(io::Error::other("injected detached refresh failure"))
-                    })
-                    .await
-            })
-        };
-
-        started_rx.await.unwrap();
-        initiating_waiter.abort();
-        assert!(initiating_waiter.await.unwrap_err().is_cancelled());
-
-        let second_calls = Arc::clone(&calls);
-        let second_waiter = responder.ipv4_interface_snapshot_with(move || {
-            second_calls.fetch_add(1, Ordering::SeqCst);
-            panic!("an in-flight snapshot refresh must be shared")
-        });
-        tokio::pin!(second_waiter);
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(20), &mut second_waiter)
-                .await
-                .is_err(),
-            "the second waiter must remain pending on the first enumeration"
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-
-        release_tx.send(()).unwrap();
-        let snapshot = second_waiter.await;
-        assert_eq!(snapshot.as_deref(), Some([retained].as_slice()));
-
-        let final_calls = Arc::clone(&calls);
-        let throttled = responder
-            .ipv4_interface_snapshot_with(move || {
-                final_calls.fetch_add(1, Ordering::SeqCst);
-                panic!("a completed failed refresh must be throttled")
-            })
-            .await;
-        assert_eq!(throttled.as_deref(), Some([retained].as_slice()));
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
-    fn runtime_shutdown_does_not_orphan_snapshot_refresh() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let responder = Arc::new(UdpResponder::with_socket(None, false));
-        let address = Ipv4InterfaceAddress {
-            interface_index: 17,
-            address: "192.0.2.10".parse().unwrap(),
-            broadcast: Some("192.0.2.255".parse().unwrap()),
+    fn group_bound_reply_without_a_unicast_source_returns_an_error() {
+        for bound in ["239.1.2.3", "ff02::1", "255.255.255.255"] {
+            let error = ReceiveMetadata::default()
+                .reply_source(bound.parse().unwrap())
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AddrNotAvailable);
+        }
+        let group = ReceiveMetadata {
+            received_as_group: true,
+            ..Default::default()
         };
-        let calls = Arc::new(AtomicUsize::new(0));
-        let mut completion = responder.ipv4_interfaces.generation.subscribe();
-        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        assert_eq!(
+            group
+                .reply_source("192.0.2.255".parse().unwrap())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AddrNotAvailable
+        );
+    }
 
-        let runtime_a = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime_a.block_on({
-            let responder = Arc::clone(&responder);
-            let calls = Arc::clone(&calls);
-            async move {
-                tokio::spawn(async move {
-                    responder
-                        .ipv4_interface_snapshot_with(move || {
-                            calls.fetch_add(1, Ordering::SeqCst);
-                            started_tx.send(()).unwrap();
-                            release_rx.recv().unwrap();
-                            Ok(vec![address])
-                        })
-                        .await
-                });
-                started_rx.await.unwrap();
-            }
-        });
-
-        drop(runtime_a);
-        release_tx.send(()).unwrap();
-
-        let runtime_b = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime_b.block_on(async {
-            tokio::time::timeout(std::time::Duration::from_secs(1), completion.changed())
-                .await
-                .expect("refresh publication must survive shutdown of its originating runtime")
-                .unwrap();
-
-            let later_calls = Arc::clone(&calls);
-            let snapshot = tokio::time::timeout(
-                std::time::Duration::from_secs(1),
-                responder.ipv4_interface_snapshot_with(move || {
-                    later_calls.fetch_add(1, Ordering::SeqCst);
-                    panic!("a published refresh must remain throttled in a later runtime")
-                }),
+    #[cfg(target_os = "openbsd")]
+    #[tokio::test]
+    async fn adopted_ipv4_socket_receives_its_advertised_payload_with_extra_metadata() {
+        use crate::transport::{
+            TcpServiceSettings, framing::BufferBudget, listener::PreparedListener,
+        };
+        const PAYLOAD: usize = 8192;
+        // OpenBSD netinet/in.h. libc does not expose these two options.
+        const IP_RECVTTL: i32 = 31;
+        const IP_RECVDSTPORT: i32 = 33;
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let adopt = || UdpSocket::from_std(socket.try_clone().unwrap()).unwrap();
+        let inherited = adopt();
+        for (level, option) in [
+            (libc::IPPROTO_IP, libc::IP_RECVIF),
+            (libc::IPPROTO_IP, IP_RECVTTL),
+            (libc::IPPROTO_IP, IP_RECVDSTPORT),
+            (libc::SOL_SOCKET, libc::SO_TIMESTAMP),
+        ] {
+            platform::set_socket_option(&inherited, level, option).unwrap();
+        }
+        let builder = |socket| {
+            crate::ListenerSource::Udp(
+                crate::UdpEndpoint::builder()
+                    .from_socket(socket)
+                    .receive_capacity(PAYLOAD)
+                    .send_capacity(1472),
             )
-            .await
-            .expect("a later runtime must not wait on an orphaned refresh");
-            assert_eq!(snapshot.as_deref(), Some([address].as_slice()));
-        });
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn panicked_snapshot_refresh_clears_in_flight_state() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let responder = UdpResponder::with_socket(None, false);
-        let calls = Arc::new(AtomicUsize::new(0));
-        let first_calls = Arc::clone(&calls);
-        let snapshot = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            responder.ipv4_interface_snapshot_with(move || {
-                first_calls.fetch_add(1, Ordering::SeqCst);
-                panic!("injected interface enumeration panic")
-            }),
-        )
-        .await
-        .expect("a panicked enumeration must notify its waiter");
-        assert!(snapshot.is_none());
-        assert!(!responder.ipv4_interfaces.cache().refresh_in_flight);
-
-        let later_calls = Arc::clone(&calls);
-        let throttled = responder
-            .ipv4_interface_snapshot_with(move || {
-                later_calls.fetch_add(1, Ordering::SeqCst);
-                panic!("a panicked refresh must still be throttled")
+            .prepare(TcpServiceSettings {
+                budget: Arc::new(BufferBudget::new(4 * 1024 * 1024)),
+                overload_timeout: std::time::Duration::from_secs(1),
             })
-            .await;
-        assert!(throttled.is_none());
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn fallback_is_limited_to_synchronous_source_selection_failures() {
-        for kind in [
-            io::ErrorKind::InvalidInput,
-            io::ErrorKind::AddrNotAvailable,
-            io::ErrorKind::NetworkUnreachable,
-        ] {
-            assert!(source_selection_failure(&io::Error::from(kind)));
-        }
-        for kind in [
-            io::ErrorKind::WouldBlock,
-            io::ErrorKind::Interrupted,
-            io::ErrorKind::ConnectionRefused,
-            io::ErrorKind::Other,
-        ] {
-            assert!(!source_selection_failure(&io::Error::from(kind)));
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn broadcast_reply_uses_received_interface_without_duplicates() {
-        let server = UdpSocket::bind("0.0.0.0:0").await.unwrap();
-        let port = server.local_addr().unwrap().port();
-        let (observer, _events) = crate::TransportObserver::channel(8).unwrap();
-        let responder = UdpResponder::new(server).with_observation(
-            crate::transport::observation::Observation(Some(observer.clone())),
-        );
+        };
+        let options = socket2::SockRef::from(&socket);
+        let address_len = std::mem::size_of::<libc::sockaddr_in>();
+        options
+            .set_recv_buffer_size(PAYLOAD + address_len + 128)
+            .unwrap();
+        let error = builder(inherited).await.err().unwrap();
+        assert!(error.to_string().contains("receive capacity 8192"));
+        options
+            .set_recv_buffer_size(
+                PAYLOAD + address_len + crate::transport::udp_buffer::IPV4_RECEIVE_CONTROL,
+            )
+            .unwrap();
+        let PreparedListener::Udp {
+            endpoint,
+            runner: _runner,
+            ..
+        } = builder(adopt()).await.unwrap()
+        else {
+            unreachable!()
+        };
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        client.set_broadcast(true).unwrap();
-        let destination = SocketAddr::from(([127, 255, 255, 255], port));
-
-        client.send_to(b"request", destination).await.unwrap();
-        let mut request = [0_u8; 64];
-        let received = responder.recv(&mut request).await.unwrap();
-        assert_eq!(&request[..received.len], b"request");
-        let metadata = received.destination.expect("missing IP_PKTINFO metadata");
-        assert_eq!(metadata.ip, destination.ip());
-        assert_ne!(metadata.interface_index, 0);
-        assert_eq!(
-            metadata.direct_classification(),
-            DestinationClassification::NonUnicast
-        );
-
-        responder
-            .send_to(b"response", received.source, received.destination)
+        let payload = vec![0x5a; PAYLOAD];
+        client
+            .send_to(&payload, endpoint.local_addr())
             .await
             .unwrap();
-        let mut response = [0_u8; 64];
-        let (len, source) = tokio::time::timeout(
+        let mut buffer = vec![0; PAYLOAD];
+        let received = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            client.recv_from(&mut response),
+            endpoint.test_responder().recv(&mut buffer),
         )
         .await
-        .expect("broadcast request did not receive a reply")
+        .unwrap()
         .unwrap();
-        assert_eq!(&response[..len], b"response");
-        assert_eq!(source.ip(), "127.0.0.1".parse::<IpAddr>().unwrap());
-
-        assert!(
-            tokio::time::timeout(
-                std::time::Duration::from_millis(50),
-                client.recv_from(&mut response),
-            )
-            .await
-            .is_err(),
-            "broadcast fallback emitted a duplicate reply"
-        );
-        assert_eq!(observer.stats().socket_read_bytes, 7);
-        assert_eq!(observer.stats().socket_written_bytes, 8);
+        assert_eq!(received.len, PAYLOAD);
+        assert_eq!(buffer, payload);
+        let destination = received.metadata;
+        assert_eq!(destination.destination, Some(endpoint.local_addr().ip()));
+        assert_ne!(destination.interface_index, 0);
     }
 
     #[cfg(target_os = "linux")]
@@ -2667,12 +1490,16 @@ mod tests {
         client.send_to(b"request", destination).await.unwrap();
         let mut request = [0_u8; 64];
         let received = responder.recv(&mut request).await.unwrap();
-        let metadata = received.destination.expect("missing IPV6_PKTINFO metadata");
-        assert_eq!(metadata.ip, destination.ip());
+        let metadata = received.metadata;
+        assert_eq!(metadata.destination, Some(destination.ip()));
         assert_ne!(metadata.interface_index, 0);
         assert_eq!(
-            metadata.direct_classification(),
-            DestinationClassification::Unicast
+            metadata
+                .reply_source("::".parse().unwrap())
+                .unwrap()
+                .unwrap()
+                .interface_index,
+            0
         );
     }
 

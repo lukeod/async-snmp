@@ -741,7 +741,8 @@ mod tests {
         let (receiver, _runner) = manual().prepare().await.unwrap().into_parts();
         let role = receiver.processor();
         let data = inform(Arc::new(AtomicBool::new(false)));
-        let message = role.test_message(data, "127.0.0.1:9999".parse().unwrap(), None);
+        let message =
+            role.test_message(data, "127.0.0.1:9999".parse().unwrap(), Default::default());
         let mut work = role.prepare(message).unwrap();
         assert!(work.admission.reserve(&role.inner.delivery));
         role.inner.pending.shutdown();

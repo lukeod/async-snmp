@@ -58,6 +58,8 @@ mod received;
 pub use received::*;
 mod tcp;
 mod udp;
+#[cfg(target_os = "openbsd")]
+pub(crate) mod udp_buffer;
 mod udp_core;
 pub(crate) mod udp_error;
 

@@ -112,7 +112,7 @@ async fn command_only_community_dispatch_keeps_admission_and_unmatched_responses
             let received = crate::udp_responder::ReceivedDatagram {
                 len: bytes.len(),
                 source: peer.local_addr().unwrap(),
-                destination: None,
+                metadata: Default::default(),
             };
             let info = ReceivedMessageInfo::udp(
                 endpoint,
@@ -222,7 +222,7 @@ async fn shared_correlation_rejection_still_reaches_the_command_application() {
     let received = crate::udp_responder::ReceivedDatagram {
         len: request.len(),
         source,
-        destination: None,
+        metadata: Default::default(),
     };
     let request = bytes::Bytes::from(request);
     let message = || {

@@ -215,6 +215,7 @@ pub struct ReceivedMessageInfo {
     local_addr: SocketAddr,
     peer_addr: SocketAddr,
     datagram_destination: Option<IpAddr>,
+    ingress_interface: Option<std::num::NonZeroU32>,
     session_id: Option<SessionId>,
     received_at: Instant,
     received_len: usize,
@@ -239,6 +240,7 @@ impl ReceivedMessageInfo {
             local_addr,
             peer_addr,
             datagram_destination,
+            ingress_interface: None,
             session_id: None,
             received_at,
             received_len,
@@ -262,6 +264,7 @@ impl ReceivedMessageInfo {
             local_addr,
             peer_addr,
             datagram_destination: None,
+            ingress_interface: None,
             session_id: Some(session_id),
             received_at,
             received_len,
@@ -298,6 +301,21 @@ impl ReceivedMessageInfo {
     pub const fn datagram_destination(self) -> Option<IpAddr> {
         self.datagram_destination
     }
+    /// Ingress interface index reported by the receiving UDP socket, when available.
+    pub const fn ingress_interface(self) -> Option<std::num::NonZeroU32> {
+        self.ingress_interface
+    }
+
+    /// Add the ingress interface reported for a UDP datagram. Zero means unknown.
+    /// Stream receptions carry no per-datagram interface.
+    #[must_use]
+    pub fn with_ingress_interface(mut self, index: u32) -> Self {
+        if self.transport == TransportKind::Udp {
+            self.ingress_interface = std::num::NonZeroU32::new(index);
+        }
+        self
+    }
+
     /// TCP connection identity, absent for datagrams.
     pub const fn session_id(self) -> Option<SessionId> {
         self.session_id
@@ -410,7 +428,7 @@ impl ReplyRoute {
                 endpoint_id,
                 local_addr,
             } => {
-                let send = responder.send_to(&data, received.source, received.destination);
+                let send = responder.reply_to(&data, *local_addr, *received);
                 let result = tokio::select! { biased;
                     () = tokio::time::sleep_until(deadline) => Err(self.timeout_error(started)),
                     result = send => result,
@@ -568,7 +586,7 @@ mod tests {
                 endpoint,
                 local,
                 received.source,
-                received.destination.map(|destination| destination.ip),
+                received.metadata.destination,
                 Instant::now(),
                 received.len,
             );

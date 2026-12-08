@@ -2181,19 +2181,19 @@ impl NotificationRole {
         &self,
         data: Bytes,
         source: SocketAddr,
-        destination: Option<crate::udp_responder::DestinationMetadata>,
+        metadata: crate::udp_responder::ReceiveMetadata,
     ) -> crate::transport::ReceivedMessage {
         let received = ReceivedDatagram {
             len: data.len(),
             source,
-            destination,
+            metadata,
         };
         let responder = self.inner.udp_responder.clone().expect("UDP test fixture");
         let info = crate::ReceivedMessageInfo::udp(
             self.inner.endpoint_id,
             responder.test_socket(|socket| socket.local_addr().unwrap()),
             source,
-            destination.map(|destination| destination.ip),
+            received.metadata.destination,
             tokio::time::Instant::now(),
             data.len(),
         );
@@ -6159,7 +6159,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push_back(std::io::ErrorKind::BrokenPipe.into());
-            let message = role.test_message(wire.clone(), source, None);
+            let message = role.test_message(wire.clone(), source, Default::default());
             assert!(matches!(
                 role.process(message).await,
                 lifecycle::NotificationDisposition::Rejected

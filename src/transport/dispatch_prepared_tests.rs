@@ -79,7 +79,7 @@ async fn message_with(pdu: crate::Pdu, config: crate::UsmConfig) -> ReceivedMess
         crate::udp_responder::ReceivedDatagram {
             len: info.received_len(),
             source,
-            destination: None,
+            metadata: Default::default(),
         },
         super::super::ProcessingLimits::UDP,
     )

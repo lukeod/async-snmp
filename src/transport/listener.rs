@@ -121,7 +121,7 @@ impl ListenerSource {
         match self {
             Self::Udp(builder) => {
                 let (endpoint, runner) = builder
-                    .prepare_with_reuse_address(false)
+                    .prepare_socket(super::udp::UdpUse::Listening)
                     .await?
                     .into_parts();
                 let bound = BoundListener {

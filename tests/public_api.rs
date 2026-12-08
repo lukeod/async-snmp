@@ -18,8 +18,8 @@ use async_snmp::{
     ConstructionStage, DEFAULT_CONSTRUCTION_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, DEFAULT_SEND_TIMEOUT,
     DecodeConfig, DecodeError, DecodeErrorKind, DecodeErrorOrigin, Error, ErrorIndex, ErrorKind,
     ErrorStatus, GetBulkPdu, Oid, Pdu, PduBody, RequestPdu, RequestRegistration, ResponsePdu,
-    StandardPduType, UdpControl, UdpEndpoint, UdpHandle, UdpStats, Value, ValueKind,
-    VarBind, Version, WalkAbortReason,
+    StandardPduType, UdpControl, UdpEndpoint, UdpHandle, UdpStats, Value, ValueKind, VarBind,
+    Version, WalkAbortReason,
 };
 use bytes::Bytes;
 
