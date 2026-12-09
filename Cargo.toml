@@ -59,7 +59,7 @@ nix = { version = "0.32", features = ["net", "socket", "uio"] }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_NetworkManagement_IpHelper", "Win32_System_IO"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_NetworkManagement_IpHelper", "Win32_System_IO"] }
 
 [dev-dependencies]
 # Examples use Tokio's default multi-threaded #[tokio::main] flavor.
