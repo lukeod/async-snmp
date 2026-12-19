@@ -1050,7 +1050,7 @@ pub struct UdpHandle {
 impl UdpHandle {
     #[cfg(feature = "agent")]
     pub(super) fn closed_token(&self) -> CancellationToken {
-        self.inner.shutdown_complete.clone()
+        self.inner.responder.shutdown_token().clone()
     }
 
     /// Address of the prepared peer.

@@ -395,6 +395,8 @@ impl LocalEngine {
     /// Minimum advertised receive capacity of declared endpoints and retained
     /// processing inputs. UDP endpoints and configured TCP sessions unregister
     /// when they close. TCP listener registrations remain through service drain.
+    /// A notification sender stops contributing when it is dropped or cancelled,
+    /// or when its UDP endpoint or TCP session begins shutdown.
     /// Client registrations remain until their last clone is dropped.
     /// Caller-owned command processing retains admitted input capacity through
     /// cleanup. Returns `None` while no registrations remain. Per-message v3

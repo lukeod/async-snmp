@@ -200,6 +200,36 @@ async fn receiver_shutdown_unregisters_capacity_with_queued_notification() {
 }
 
 #[tokio::test]
+async fn udp_sender_capacity_ends_when_shutdown_is_requested() {
+    let (agent, _agent_runner, _) = Agent::builder()
+        .listener(tcp_source(32768))
+        .prepare()
+        .await
+        .unwrap()
+        .into_parts();
+    let engine = agent.local_engine();
+    let (endpoint, _udp_runner) = async_snmp::UdpEndpoint::builder()
+        .bind("127.0.0.1:0")
+        .receive_capacity(1472)
+        .prepare()
+        .await
+        .unwrap()
+        .into_parts();
+    let _sender = agent
+        .notification_sender()
+        .build(
+            NotificationSinkId::new("udp").unwrap(),
+            endpoint.handle("127.0.0.1:162".parse().unwrap()).unwrap(),
+            async_snmp::NotificationCredentials::v2c("public"),
+        )
+        .unwrap();
+    assert_eq!(engine.receive_capacity().unwrap().as_usize(), 1472);
+
+    endpoint.control().request_shutdown();
+    assert_eq!(engine.receive_capacity().unwrap().as_usize(), 32768);
+}
+
+#[tokio::test]
 async fn closed_tcp_sink_unregisters_capacity_even_after_inform_exchange() {
     let engine = LocalEngine::new(
         AuthoritativeEngine::install(b"tcp-sink-capacity-engine".as_slice(), |_| {
@@ -251,9 +281,10 @@ async fn closed_tcp_sink_unregisters_capacity_even_after_inform_exchange() {
     );
     assert_eq!(engine.receive_capacity().unwrap().as_usize(), 8192);
 
-    session.control().shutdown().await;
+    session.control().request_shutdown();
     assert_eq!(control.status(), AgentStatus::Running);
     assert_eq!(engine.receive_capacity().unwrap().as_usize(), 32768);
+    session.join().await.unwrap();
     let client = Client::builder(
         agent.bound_addresses()[0].local_addr.to_string(),
         Auth::v2c("public"),

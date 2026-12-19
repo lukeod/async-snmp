@@ -743,7 +743,7 @@ impl TcpControl {
 impl TcpTransport {
     #[cfg(feature = "agent")]
     pub(super) fn closed_token(&self) -> CancellationToken {
-        self.inner.state.complete.clone()
+        self.inner.state.shutdown.clone()
     }
 
     /// Address of the prepared peer.
