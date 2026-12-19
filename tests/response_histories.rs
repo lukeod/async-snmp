@@ -39,8 +39,10 @@ async fn udp_batch_error_and_inform_histories_keep_each_input_length() {
     let server = tokio::spawn(async move {
         let mut buffer = [0; 4096];
         let mut lengths = Vec::new();
+        let mut request_bytes = 0;
         for index in 0..6 {
             let (length, source) = socket.recv_from(&mut buffer).await.unwrap();
+            request_bytes += length;
             if index == 5 {
                 // This operation has no accepted input, unlike the preceding five.
                 break;
@@ -54,7 +56,7 @@ async fn udp_batch_error_and_inform_histories_keep_each_input_length() {
             socket.send_to(b"malformed", source).await.unwrap();
             socket.send_to(&reply, source).await.unwrap();
         }
-        lengths
+        (lengths, request_bytes)
     });
     let (observer, mut events) = async_snmp::TransportObserver::channel(64).unwrap();
     let endpoint = async_snmp::UdpEndpoint::builder()
@@ -86,7 +88,7 @@ async fn udp_batch_error_and_inform_histories_keep_each_input_length() {
         .unwrap();
     let no_response = client.get(&oids[0]).await.unwrap_err();
     assert!(no_response.response_metadata().is_none());
-    let lengths = server.await.unwrap();
+    let (lengths, request_bytes) = server.await.unwrap();
     assert_eq!(batch.metadata.received_messages.len(), 3);
     assert_eq!(
         error.response_metadata().unwrap().received_messages.len(),
@@ -128,11 +130,10 @@ async fn udp_batch_error_and_inform_histories_keep_each_input_length() {
     assert_eq!(stats.received_messages, 10);
     assert_eq!(stats.sent_messages, 6);
     assert_eq!(
-        stats.socket_read_bytes,
+        stats.received_message_bytes,
         lengths.iter().sum::<usize>() as u64 + 5 * 9
     );
-    assert_eq!(stats.received_message_bytes, stats.socket_read_bytes);
-    assert_eq!(stats.sent_message_bytes, stats.socket_written_bytes);
+    assert_eq!(stats.sent_message_bytes, request_bytes as u64);
     let mut receipts = Vec::new();
     while let Ok(event) = events.try_recv() {
         if let async_snmp::ObservationEvent::Received(info) = event {
@@ -339,7 +340,6 @@ async fn tcp_history_counts_one_frame_despite_segmentation_and_adjacent_rejectio
     assert!(record.decode_anomalies.is_empty());
     let stats = observer.stats();
     assert_eq!(stats.received_messages, 3);
-    assert_eq!(stats.socket_read_bytes, input_bytes as u64);
     assert_eq!(stats.received_message_bytes, input_bytes as u64);
     assert_eq!(stats.sent_messages, 1);
     let mut matched = 0;

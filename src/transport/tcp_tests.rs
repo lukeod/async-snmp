@@ -1478,12 +1478,8 @@ async fn cancelling_started_write_finishes_frame_before_next_message() {
     next.await.unwrap().unwrap();
     assert_eq!(observer.stats().sent_messages, 2);
     assert_eq!(
-        observer.stats().socket_written_bytes,
-        (1024 * 1024 + 3) as u64
-    );
-    assert_eq!(
         observer.stats().sent_message_bytes,
-        observer.stats().socket_written_bytes
+        (1024 * 1024 + 3) as u64
     );
     assert!(!running.control().is_shutdown());
     running.shutdown().await.unwrap();
@@ -1539,7 +1535,6 @@ async fn partial_write_uses_original_exchange_deadline_and_closes_session() {
         .unwrap()
         .unwrap();
     assert!(remaining.is_empty());
-    assert_eq!(observer.stats().socket_written_bytes, prefix.len() as u64);
     assert_eq!(observer.stats().sent_messages, 0);
     assert_eq!(observer.stats().sent_message_bytes, 0);
     assert!(events.try_recv().is_err());

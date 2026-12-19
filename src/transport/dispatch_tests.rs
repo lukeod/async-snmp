@@ -222,14 +222,58 @@ async fn shared_correlation_rejection_still_reaches_the_command_application() {
             ProcessingLimits::UDP,
         )
     };
-    let mut tasks = JoinSet::new();
-    let accepted = message();
-    let info = accepted.info;
-    roles.dispatch(accepted, core.clone(), &mut tasks);
-    let request = tokio::time::timeout(Duration::from_secs(2), work.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    // Leave the first command in the only ingress slot, then close the role.
+    for (route, disposition) in [
+        ("commands", MessageDisposition::ApplicationQueued),
+        ("commands", MessageDisposition::Overloaded),
+        ("unselected", MessageDisposition::Disabled),
+    ] {
+        if disposition == MessageDisposition::Disabled {
+            disabled.cancel();
+        }
+        let mut tasks = JoinSet::new();
+        let command = message();
+        let info = command.info;
+        roles.dispatch(command, core.clone(), &mut tasks);
+        assert_eq!(
+            events.try_recv().unwrap(),
+            ObservationEvent::Disposition {
+                info,
+                disposition: MessageDisposition::CorrelationRejected(
+                    CorrelationRejection::TrailingBytes
+                ),
+            }
+        );
+        tasks.join_all().await;
+        assert_eq!(
+            events.try_recv().unwrap(),
+            ObservationEvent::Disposition { info, disposition }
+        );
+        assert!(events.try_recv().is_err());
+
+        let output = std::fs::read_to_string(log.path()).unwrap();
+        let id = format!("reception_id={:?}", info.reception_id());
+        let mut lines = output.lines().filter(|line| line.contains(&id));
+        let correlation = lines.next().unwrap();
+        let dispatch = lines.next().unwrap();
+        assert!(lines.next().is_none());
+        for line in [correlation, dispatch] {
+            assert!(line.contains("DEBUG") && line.contains("transport=Udp"));
+            assert!(line.contains(&source.to_string()));
+        }
+        assert!(correlation.contains("stage=\"correlation\""));
+        assert!(correlation.contains("reason=TrailingBytes"));
+        assert!(correlation.contains("request_id=57"));
+        assert!(!correlation.contains("disposition="));
+        assert!(dispatch.contains("stage=\"dispatch\""));
+        assert!(dispatch.contains(&format!("routing=\"{route}\"")));
+        assert!(dispatch.contains(&format!("disposition={disposition:?}")));
+        assert!(!dispatch.contains("TrailingBytes"));
+    }
+    assert_eq!(core.stats().correlated_datagrams, 0);
+    assert_eq!(core.stats().discarded_datagrams, 0);
+
+    let request = work.try_recv().unwrap();
     let (input, _) = request.message.into_processing().unwrap();
     let processor = crate::CommandProcessor::builder()
         .community("public")
@@ -247,52 +291,6 @@ async fn shared_correlation_rejection_still_reaches_the_command_application() {
         .unwrap();
     assert_eq!(pdu.pdu_type(), crate::PduType::Response);
     assert_eq!(pdu.request_id(), request_id);
-    assert!(
-        matches!(events.try_recv().unwrap(), ObservationEvent::Disposition { info: observed, disposition: MessageDisposition::ApplicationQueued } if observed == info)
-    );
-    assert!(events.try_recv().is_err());
-    assert_eq!(core.stats().correlated_datagrams, 0);
-    // The first command still holds ingress admission, so the next fallback
-    // selects the same role but cannot enter its queue.
-    roles.dispatch(message(), core.clone(), &mut tasks);
-    while tasks.join_next().await.is_some() {}
-    assert!(matches!(
-        events.try_recv().unwrap(),
-        ObservationEvent::Disposition {
-            disposition: MessageDisposition::Overloaded,
-            ..
-        }
-    ));
-    disabled.cancel();
-    roles.dispatch(message(), core, &mut tasks);
-    while tasks.join_next().await.is_some() {}
-    assert!(matches!(
-        events.try_recv().unwrap(),
-        ObservationEvent::Disposition {
-            disposition: MessageDisposition::Disabled,
-            ..
-        }
-    ));
-    assert!(events.try_recv().is_err());
-
-    let output = std::fs::read_to_string(log.path()).unwrap();
-    let events: Vec<_> = output
-        .lines()
-        .filter(|line| line.contains("response correlation rejected"))
-        .collect();
-    assert_eq!(events.len(), 3);
-    for (event, (route, disposition)) in events.iter().zip([
-        ("commands", "ApplicationQueued"),
-        ("commands", "Overloaded"),
-        ("unselected", "Disabled"),
-    ]) {
-        for field in ["DEBUG", "TrailingBytes", "transport=Udp", "request_id=57"] {
-            assert!(event.contains(field), "missing {field}: {event}");
-        }
-        assert!(event.contains(&format!("routing=\"{route}\"")));
-        assert!(event.contains(&format!("disposition={disposition}")));
-        assert!(event.contains(&source.to_string()));
-    }
 }
 
 #[tokio::test]
@@ -498,6 +496,10 @@ async fn shared_udp_counts_discarded_responses_without_consuming_request() {
             .await
     });
     let (_, source) = receive(&peer).await;
+    assert!(matches!(
+        observations.try_recv().unwrap(),
+        ObservationEvent::Sent(_)
+    ));
     let response = community(crate::Pdu::response(41, 0, 0, vec![]));
     let wrong_community = CommunityMessage::v2c("other", crate::Pdu::response(41, 0, 0, vec![]))
         .unwrap()
@@ -517,17 +519,19 @@ async fn shared_udp_counts_discarded_responses_without_consuming_request() {
     {
         sender.send_to(bytes, source).await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
-            while let Some(event) = observations.recv().await {
-                if matches!(event, ObservationEvent::Disposition {
-                    info,
-                    disposition: MessageDisposition::CorrelationRejected(actual),
-                    ..
-                } if actual == reason && info.peer_addr() == sender.local_addr().unwrap())
-                {
-                    return;
-                }
+            let Some(ObservationEvent::Received(info)) = observations.recv().await else {
+                panic!("expected the incoming response");
+            };
+            assert_eq!(info.peer_addr(), sender.local_addr().unwrap());
+            for disposition in [
+                MessageDisposition::CorrelationRejected(reason),
+                MessageDisposition::Unmatched,
+            ] {
+                assert_eq!(
+                    observations.recv().await,
+                    Some(ObservationEvent::Disposition { info, disposition })
+                );
             }
-            panic!("observation channel closed before response disposition");
         })
         .await
         .unwrap();

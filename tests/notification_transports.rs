@@ -734,11 +734,14 @@ async fn selected_udp_retransmissions_keep_port_and_cancellation_stops_retries()
     let trap = cold();
     let mut pending = Box::pin(sender.send_inform(NotificationRequest::new(trap, 0, vec![])));
     let mut buffer = [0; 2048];
+    let mut sent_bytes = 0;
     for _ in 0..2 {
         tokio::select! {
             result = &mut pending => panic!("retry completed early: {result:?}"),
             received = tokio::time::timeout(WAIT, socket.recv_from(&mut buffer)) => {
-                assert_eq!(received.unwrap().unwrap().1, agent.bound_addresses()[0].local_addr);
+                let (len, source) = received.unwrap().unwrap();
+                assert_eq!(source, agent.bound_addresses()[0].local_addr);
+                sent_bytes += len;
             }
         }
     }
@@ -750,10 +753,7 @@ async fn selected_udp_retransmissions_keep_port_and_cancellation_stops_retries()
     );
     assert_eq!(observer.stats().sent_messages, 2);
     assert_eq!(observer.stats().received_messages, 0);
-    assert_eq!(
-        observer.stats().socket_written_bytes,
-        observer.stats().sent_message_bytes
-    );
+    assert_eq!(observer.stats().sent_message_bytes, sent_bytes as u64);
     agent.shutdown().await.unwrap();
 }
 

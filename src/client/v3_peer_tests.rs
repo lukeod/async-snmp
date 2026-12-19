@@ -342,13 +342,19 @@ async fn v3_udp_suffix_policy(level: SecurityLevel, config: DecodeConfig) {
         stats.received_messages,
         if config.trailing_bytes { 2 } else { 3 }
     );
-    assert_eq!(stats.received_message_bytes, stats.socket_read_bytes);
     let mut inputs = Vec::new();
     while let Ok(event) = events.try_recv() {
         if let async_snmp::ObservationEvent::Received(info) = event {
             inputs.push(info);
         }
     }
+    assert_eq!(
+        stats.received_message_bytes,
+        inputs
+            .iter()
+            .map(|info| info.received_len() as u64)
+            .sum::<u64>()
+    );
     for record in records {
         assert_eq!(
             inputs.iter().filter(|&&info| info == record.info).count(),

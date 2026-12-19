@@ -150,10 +150,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   configuration, remote engine ID policy and optional provisioned engine
   binding match. Each client checks cached identities against its own policy
   and binding before using them.
-- `ResponseIdentity::Reject(reason)` and
-  `NotificationProcessResult::Rejected(reason)` now carry typed reasons.
-  Transport observers distinguish a candidate rejection that keeps the
-  exchange open from a terminal validator error.
+- **Breaking.** `ObservationStats` drops `socket_read_bytes` and
+  `socket_written_bytes`. Use `received_message_bytes` and `sent_message_bytes`
+  for complete messages. Instrument caller-owned I/O to count partial TCP
+  reads and writes.
+- On observed built-in endpoints, `MessageDisposition::CorrelationRejected(reason)`
+  identifies a failed correlation check. On shared UDP listeners, match the
+  reception ID to the subsequent application disposition or discarded response.
+  Transport DEBUG logs use the same `reception_id` across these stages.
+  Observers distinguish a candidate rejection that keeps the exchange open
+  from a terminal validator error. Socketless notification processing exposes
+  `NotificationProcessResult::Rejected(reason)`.
 - Socketless notification Reports and early `tooBig` replies carry a
   `NotificationReply`. Send its `bytes` on the original route. Its
   `request_id` and `message_id` describe the incoming message when available.

@@ -362,12 +362,22 @@ notification metadata. Shared discovery can appear in several operation historie
 while observation records the physical input once. `Sent` records a completed local
 socket write. Events contain metadata only.
 
-Complete-message counters include malformed UDP input and complete TCP frames before
-security processing. Socket-byte counters also include partial TCP I/O.
-They exclude network headers, TCP
-retransmissions and kernel drops. Processing dispositions record individual stages,
-including candidate validation before an operation's final result. Full or dropped
-event consumers increase `dropped_events` while protocol work and counters continue.
+`received_message_bytes` includes malformed UDP datagrams and complete TCP frames
+before security processing. `sent_message_bytes` counts each message once the
+socket accepts it in full. Incomplete or oversized TCP frames and unfinished
+writes contribute no bytes. Measure partial I/O at the socket if you own it.
+Full queues and dropped consumers increase `dropped_events` while protocol work
+and counters continue.
+
+Dispositions describe stages of one reception. On a shared UDP listener, an
+incoming command can reuse a pending request ID. A `CorrelationRejected(reason)`
+event can therefore be followed by `ApplicationQueued` for the same reception.
+If dispatch identifies the input as a response, it records `Unmatched`.
+If capacity runs out before classification, it records `Overloaded`.
+Join these events by `info.reception_id()` or use the `reception_id` field in
+transport DEBUG logs.
+Only candidates rejected by the client validator contribute to
+`Timeout::rejections()`.
 
 ## Command-line tools
 

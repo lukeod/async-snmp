@@ -431,16 +431,13 @@ pub(crate) fn trace_correlation_rejection(
     version: Option<Version>,
     wire_id: Option<i32>,
     reason: CorrelationRejection,
-    routing: &'static str,
-    disposition: MessageDisposition,
 ) {
     let (request_id, message_id) = correlation_ids(version, wire_id);
     tracing::debug!(
         target: "async_snmp::transport",
         stage = "correlation",
         ?reason,
-        routing,
-        ?disposition,
+        reception_id = ?info.reception_id(),
         peer = %info.peer_addr(),
         transport = ?info.transport(),
         request_id,
@@ -470,14 +467,7 @@ fn trace_missing_correlation_identity(data: &[u8], info: crate::ReceivedMessageI
     } else {
         CorrelationRejection::MalformedEnvelope
     };
-    trace_correlation_rejection(
-        info,
-        envelope.map(|e| e.version),
-        None,
-        reason,
-        "discarded",
-        MessageDisposition::Malformed,
-    );
+    trace_correlation_rejection(info, envelope.map(|e| e.version), None, reason);
 }
 
 #[cfg(test)]

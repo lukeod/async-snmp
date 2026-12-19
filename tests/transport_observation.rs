@@ -1,4 +1,4 @@
-//! Observation counts physical I/O independently of application provenance.
+//! Observation counts complete messages independently of application provenance.
 #![cfg(feature = "agent")]
 
 use async_snmp::{
@@ -44,8 +44,6 @@ async fn full_or_dropped_observer_does_not_backpressure_shared_udp() {
     let stats = observer.stats();
     assert_eq!(stats.received_messages, 4);
     assert_eq!(stats.sent_messages, 4);
-    assert_eq!(stats.socket_read_bytes, stats.received_message_bytes);
-    assert_eq!(stats.socket_written_bytes, stats.sent_message_bytes);
     assert!(stats.dropped_events > 0);
     assert!(matches!(
         events.try_recv().unwrap(),
@@ -125,8 +123,6 @@ async fn shared_udp_observes_commands_sink_sends_and_inform_acknowledgements_onc
     }
     let stats = observer.stats();
     assert_eq!((stats.received_messages, stats.sent_messages), (3, 4));
-    assert_eq!(stats.socket_read_bytes, stats.received_message_bytes);
-    assert_eq!(stats.socket_written_bytes, stats.sent_message_bytes);
     let mut received = Vec::new();
     let mut sent = Vec::new();
     let mut delivered = 0;
@@ -152,6 +148,17 @@ async fn shared_udp_observes_commands_sink_sends_and_inform_acknowledgements_onc
     }
     assert_eq!(received.len(), 3);
     assert_eq!(sent.len(), 4);
+    assert_eq!(
+        stats.received_message_bytes,
+        received
+            .iter()
+            .map(|info| info.received_len() as u64)
+            .sum::<u64>()
+    );
+    assert_eq!(
+        stats.sent_message_bytes,
+        sent.iter().map(|info| info.sent_len as u64).sum::<u64>()
+    );
     assert_eq!(delivered, 1);
     assert_eq!(
         received
@@ -195,8 +202,6 @@ async fn accepted_and_outbound_tcp_sessions_keep_distinct_observation_identity()
     let response = client.get(&query()).await.unwrap();
     let stats = observer.stats();
     assert_eq!((stats.received_messages, stats.sent_messages), (2, 2));
-    assert_eq!(stats.socket_read_bytes, stats.received_message_bytes);
-    assert_eq!(stats.socket_written_bytes, stats.sent_message_bytes);
     let mut inputs = Vec::new();
     while let Ok(event) = events.try_recv() {
         if let ObservationEvent::Received(info) = event {
@@ -204,6 +209,15 @@ async fn accepted_and_outbound_tcp_sessions_keep_distinct_observation_identity()
         }
     }
     assert_eq!(inputs.len(), 2);
+    // Both ends of the same TCP connection share this observer.
+    assert_eq!(stats.received_message_bytes, stats.sent_message_bytes);
+    assert_eq!(
+        stats.received_message_bytes,
+        inputs
+            .iter()
+            .map(|info| info.received_len() as u64)
+            .sum::<u64>()
+    );
     assert_eq!(
         inputs
             .iter()
@@ -222,7 +236,7 @@ async fn accepted_and_outbound_tcp_sessions_keep_distinct_observation_identity()
 }
 
 #[tokio::test]
-async fn incomplete_and_oversized_tcp_input_counts_only_successful_socket_reads() {
+async fn incomplete_and_oversized_tcp_frames_contribute_no_messages_or_bytes() {
     for bytes in [vec![0x30, 3, 1], vec![0x30, 0x82, 2, 0]] {
         let (observer, mut events) = TransportObserver::channel(8).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -242,7 +256,7 @@ async fn incomplete_and_oversized_tcp_input_counts_only_successful_socket_reads(
             .await
             .unwrap();
         assert!(running.join().await.is_err());
-        assert_eq!(observer.stats().socket_read_bytes, bytes.len() as u64);
+        assert_eq!(observer.stats().received_message_bytes, 0);
         assert_eq!(observer.stats().received_messages, 0);
         assert!(events.try_recv().is_err());
         drop(observer);
@@ -432,7 +446,6 @@ async fn malformed_udp_input_is_counted_before_correlation() {
     assert!(
         matches!(tokio::time::timeout(WAIT, events.recv()).await.unwrap().unwrap(), ObservationEvent::Disposition { info: same, disposition: MessageDisposition::Malformed } if same == info)
     );
-    assert_eq!(observer.stats().socket_read_bytes, 9);
     assert_eq!(observer.stats().received_message_bytes, 9);
     endpoint.shutdown().await.unwrap();
 }
@@ -484,12 +497,12 @@ async fn delivery_overload_is_a_disposition_without_extra_message_accounting() {
         }
     };
     assert_eq!(observer.stats().received_messages, 2);
-    assert_eq!(
-        observer.stats().socket_read_bytes,
-        observer.stats().received_message_bytes
-    );
     assert_eq!(observer.stats().sent_messages, 0);
     let delivered = receiver.recv().await.unwrap();
+    assert_eq!(
+        observer.stats().received_message_bytes,
+        (delivered.receive_info.received_len() + overloaded.received_len()) as u64
+    );
     assert_ne!(
         delivered.receive_info.reception_id(),
         overloaded.reception_id()

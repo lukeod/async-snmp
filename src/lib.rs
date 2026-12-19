@@ -413,10 +413,14 @@
 //! | ERROR | UDP receive failures and agent request-task/handler-contract failures |
 //! | WARN | Authentication, correlation, compatibility, parse, and source-policy anomalies |
 //! | INFO | Agent shutdown requests |
-//! | DEBUG | Request/response flow, engine discovery, retries, and walk progress |
+//! | DEBUG | Request/response flow, correlation failures, shared UDP dispatch, engine discovery, retries, and walk progress |
 //! | TRACE | Detailed BER, value, USM, crypto, and packet-processing state |
 //!
 //! ### Structured fields
+//!
+//! On shared UDP listeners, use `reception_id` to link a failed correlation
+//! check to the subsequent dispatch decision. The same [`ReceptionId`] is
+//! available in [`ObservationEvent`] metadata.
 //!
 //! Operation fields use the `snmp.` prefix:
 //!

@@ -5,7 +5,7 @@
 //! client candidates retain their exchange-specific validation. Failure never tries
 //! another credential context. Application roles on one endpoint share USM users.
 use super::{
-    CorrelationEnvelope, CorrelationRejection, MessageDisposition, ReceivedMessage,
+    CorrelationEnvelope, MessageDisposition, ReceivedMessage, ReceivedMessageInfo,
     RequestRegistration, TcpSessionSettings,
     ingress::ApplicationIngress,
     trace_correlation_rejection,
@@ -281,29 +281,21 @@ pub(crate) struct DispatchRoles {
     peer_exchange_bytes: Arc<Mutex<HashMap<SocketAddr, Weak<Semaphore>>>>,
 }
 
-#[derive(Clone, Copy)]
-struct RejectedCorrelation {
-    version: Version,
-    wire_id: i32,
-    reason: CorrelationRejection,
-}
-
-impl RejectedCorrelation {
-    fn trace(
-        self,
-        info: crate::ReceivedMessageInfo,
-        routing: &'static str,
-        disposition: MessageDisposition,
-    ) {
-        trace_correlation_rejection(
-            info,
-            Some(self.version),
-            Some(self.wire_id),
-            self.reason,
-            routing,
-            disposition,
-        );
-    }
+fn trace_dispatch(
+    info: ReceivedMessageInfo,
+    routing: &'static str,
+    disposition: MessageDisposition,
+) {
+    tracing::debug!(
+        target: "async_snmp::transport",
+        stage = "dispatch",
+        reception_id = ?info.reception_id(),
+        peer = %info.peer_addr(),
+        transport = ?info.transport(),
+        routing,
+        ?disposition,
+        "message disposition"
+    );
 }
 
 impl DispatchRoles {
@@ -355,7 +347,8 @@ impl DispatchRoles {
         } else if let Some(notifications) = &self.notifications {
             notifications.note_overload();
         }
-        message.observe(super::MessageDisposition::Overloaded);
+        message.observe(MessageDisposition::Overloaded);
+        trace_dispatch(message.info, "unselected", MessageDisposition::Overloaded);
     }
     fn peer_response_budget(&self, peer: SocketAddr) -> Option<Arc<Semaphore>> {
         let peer = super::shared_peer_key(peer);
@@ -379,38 +372,26 @@ impl DispatchRoles {
         core: &UdpCore,
         message: &ReceivedMessage,
         envelope: Option<CorrelationEnvelope>,
-    ) -> (Option<CandidateRegistration>, Option<RejectedCorrelation>) {
-        if self.client_exchanges
-            && let Some(envelope) = envelope
-            && let Some(wire_id) = envelope.request_id(&message.bytes)
-        {
-            return match core.candidate_registration(
-                wire_id,
-                &message.bytes,
-                envelope,
-                message.info,
-            ) {
-                Ok(candidate) => (candidate, None),
-                Err(reason) => (
-                    None,
-                    Some(RejectedCorrelation {
-                        version: envelope.version,
-                        wire_id,
-                        reason,
-                    }),
-                ),
-            };
+    ) -> Option<CandidateRegistration> {
+        if !self.client_exchanges {
+            return None;
         }
-        (None, None)
-    }
-
-    fn observe_unrouted_response(message: &ReceivedMessage, rejected: Option<RejectedCorrelation>) {
-        if let Some(rejected) = rejected {
-            let disposition = MessageDisposition::CorrelationRejected(rejected.reason);
-            rejected.trace(message.info, "discarded", disposition);
-            message.observe(disposition);
-        } else {
-            message.observe(MessageDisposition::Unmatched);
+        let envelope = envelope?;
+        let wire_id = envelope.request_id(&message.bytes)?;
+        match core.candidate_registration(wire_id, &message.bytes, envelope, message.info) {
+            Ok(candidate) => candidate,
+            Err(reason) => {
+                // An inbound command or notification can share a pending ID.
+                // Record the failed check before independent application admission.
+                trace_correlation_rejection(
+                    message.info,
+                    Some(envelope.version),
+                    Some(wire_id),
+                    reason,
+                );
+                message.observe(MessageDisposition::CorrelationRejected(reason));
+                None
+            }
         }
     }
 
@@ -418,7 +399,19 @@ impl DispatchRoles {
         let (request_id, message_id) = super::diagnostic_ids(&message.bytes);
         let info = message.info;
         let disposition = MessageDisposition::Rejected;
-        tracing::debug!(target: "async_snmp::transport", stage = "dispatch", reason = "client_credentials_conflict", routing = "discarded", ?disposition, peer = %info.peer_addr(), transport = ?info.transport(), request_id, message_id, "response correlation rejected");
+        tracing::debug!(
+            target: "async_snmp::transport",
+            stage = "dispatch",
+            reception_id = ?info.reception_id(),
+            reason = "client_credentials_conflict",
+            routing = "discarded",
+            ?disposition,
+            peer = %info.peer_addr(),
+            transport = ?info.transport(),
+            request_id,
+            message_id,
+            "response correlation rejected"
+        );
         message.observe(disposition);
     }
 
@@ -445,7 +438,7 @@ impl DispatchRoles {
         tasks: &mut JoinSet<()>,
     ) {
         let envelope = CorrelationEnvelope::parse(&message.bytes);
-        let (registration, rejected) = self.response_candidate(&core, &message, envelope);
+        let registration = self.response_candidate(&core, &message, envelope);
         let candidate = registration.is_some();
         let slots = if candidate {
             &self.exchanges
@@ -458,9 +451,6 @@ impl DispatchRoles {
             &self.application_bytes
         };
         let Ok(slot) = slots.clone().try_acquire_owned() else {
-            if let Some(rejected) = rejected {
-                rejected.trace(message.info, "unselected", MessageDisposition::Overloaded);
-            }
             self.note_udp_overload(&message);
             return;
         };
@@ -468,9 +458,6 @@ impl DispatchRoles {
             .clone()
             .try_acquire_many_owned(message.bytes.len() as u32)
         else {
-            if let Some(rejected) = rejected {
-                rejected.trace(message.info, "unselected", MessageDisposition::Overloaded);
-            }
             self.note_udp_overload(&message);
             return;
         };
@@ -517,7 +504,8 @@ impl DispatchRoles {
                     core.deliver_candidate(registration, message.into_packet(), buffers);
                 } else {
                     core.note_discarded();
-                    Self::observe_unrouted_response(&message, rejected);
+                    message.observe(MessageDisposition::Unmatched);
+                    trace_dispatch(message.info, "discarded", MessageDisposition::Unmatched);
                 }
                 return;
             }
@@ -568,9 +556,7 @@ impl DispatchRoles {
                     message.observe(MessageDisposition::Disabled);
                     ("unselected", MessageDisposition::Disabled)
                 };
-            if let Some(rejected) = rejected {
-                rejected.trace(info, routing, disposition);
-            }
+            trace_dispatch(info, routing, disposition);
         });
     }
 }

@@ -1060,15 +1060,11 @@ struct WriteCommand {
 }
 
 async fn read_loop(
-    read: tokio::net::tcp::OwnedReadHalf,
+    mut read: tokio::net::tcp::OwnedReadHalf,
     state: &SessionState,
     transport: std::sync::Weak<TcpTransportInner>,
     roles: Option<Arc<super::dispatch::ListenerDispatch>>,
 ) -> Result<()> {
-    let mut read = super::observation::ObservedRead {
-        inner: read,
-        observation: state.observation.clone(),
-    };
     let mut framer = BerFramer::new(
         state.receive_limits.accepted(),
         state.options.header_timeout,
@@ -1264,10 +1260,7 @@ async fn write_loop(
                     }
                     .boxed());
                 }
-                Ok(written) => {
-                    state.observation.written(written);
-                    offset += written;
-                }
+                Ok(written) => offset += written,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(source) => {
                     return Err(Error::Network {

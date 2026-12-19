@@ -64,9 +64,7 @@ impl UdpResponder {
                 .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?;
             let mut buf = ReadBuf::new(buf);
             let peer = ready!(socket.poll_recv_from(cx, &mut buf))?;
-            let len = buf.filled().len();
-            self.observation.read(len);
-            Poll::Ready(Ok((len, peer)))
+            Poll::Ready(Ok((buf.filled().len(), peer)))
         })
         .await
     }
@@ -90,7 +88,6 @@ impl UdpResponder {
                     }
                     .boxed()
                 })?;
-                self.observation.written(written);
                 if written != data.len() {
                     return Poll::Ready(Err(crate::Error::Network {
                         target: peer,
@@ -122,10 +119,7 @@ mod tests {
         let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let local = server.local_addr().unwrap();
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let (observer, _events) = crate::TransportObserver::channel(8).unwrap();
-        let responder = UdpResponder::new(server).with_observation(
-            crate::transport::observation::Observation(Some(observer.clone())),
-        );
+        let responder = UdpResponder::new(server);
         client.send_to(b"request", local).await.unwrap();
 
         let mut request = [0_u8; 64];
@@ -137,9 +131,6 @@ mod tests {
         let (len, source) = client.recv_from(&mut response).await.unwrap();
         assert_eq!(&response[..len], b"response");
         assert_eq!(source, local);
-        assert_eq!(observer.stats().socket_read_bytes, 7);
-        assert_eq!(observer.stats().socket_written_bytes, 8);
-        assert_eq!(observer.stats().sent_messages, 0);
     }
 
     #[tokio::test]

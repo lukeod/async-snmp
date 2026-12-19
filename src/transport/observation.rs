@@ -2,13 +2,10 @@
 
 use super::{EndpointId, ReceivedMessageInfo, SessionId, TransportKind};
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
-use std::task::{Context, Poll};
-use tokio::io::{AsyncRead, ReadBuf};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
@@ -45,6 +42,8 @@ pub enum MessageDisposition {
     /// timeliness publication, response-shape or operation checks can still fail.
     CandidateValidated,
     /// Correlation rejected the input before queuing it for validation.
+    /// A shared UDP listener can still route it to an application or discard
+    /// an unmatched response. Link subsequent stages by reception ID.
     CorrelationRejected(super::CorrelationRejection),
     /// The validator rejected a candidate and the exchange remains open.
     CandidateRejected,
@@ -80,9 +79,8 @@ pub enum ObservationEvent {
 /// Cumulative counters over all endpoints configured with one observer.
 ///
 /// Complete input includes malformed UDP and complete BER frames before security
-/// processing. Incomplete/oversized TCP frames contribute only socket bytes.
-/// Socket bytes count successful reads and writes, including partial TCP I/O.
-/// They exclude network headers, TCP retransmissions and kernel-dropped input.
+/// processing. Sends count once the socket accepts the entire message.
+/// Partial writes and incomplete or oversized TCP frames contribute no bytes.
 /// Dispositions never add message bytes. Atomic fields are sampled individually.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ObservationStats {
@@ -90,8 +88,6 @@ pub struct ObservationStats {
     pub received_message_bytes: u64,
     pub sent_messages: u64,
     pub sent_message_bytes: u64,
-    pub socket_read_bytes: u64,
-    pub socket_written_bytes: u64,
     pub dispositions: u64,
     /// Events lost because the queue was full or the consumer was dropped.
     pub dropped_events: u64,
@@ -102,8 +98,6 @@ struct Counters {
     received_message_bytes: AtomicU64,
     sent_messages: AtomicU64,
     sent_message_bytes: AtomicU64,
-    socket_read_bytes: AtomicU64,
-    socket_written_bytes: AtomicU64,
     dispositions: AtomicU64,
     dropped_events: AtomicU64,
 }
@@ -114,8 +108,6 @@ impl Counters {
             received_message_bytes: self.received_message_bytes.load(Ordering::Relaxed),
             sent_messages: self.sent_messages.load(Ordering::Relaxed),
             sent_message_bytes: self.sent_message_bytes.load(Ordering::Relaxed),
-            socket_read_bytes: self.socket_read_bytes.load(Ordering::Relaxed),
-            socket_written_bytes: self.socket_written_bytes.load(Ordering::Relaxed),
             dispositions: self.dispositions.load(Ordering::Relaxed),
             dropped_events: self.dropped_events.load(Ordering::Relaxed),
         }
@@ -184,22 +176,6 @@ impl ObservationReceiver {
 #[derive(Clone, Default, Debug)]
 pub(crate) struct Observation(pub(crate) Option<TransportObserver>);
 impl Observation {
-    pub(crate) fn read(&self, length: usize) {
-        if let Some(observer) = &self.0 {
-            observer
-                .counters
-                .socket_read_bytes
-                .fetch_add(length as u64, Ordering::Relaxed);
-        }
-    }
-    pub(crate) fn written(&self, length: usize) {
-        if let Some(observer) = &self.0 {
-            observer
-                .counters
-                .socket_written_bytes
-                .fetch_add(length as u64, Ordering::Relaxed);
-        }
-    }
     pub(crate) fn received(&self, info: ReceivedMessageInfo) {
         if let Some(observer) = &self.0 {
             observer
@@ -234,22 +210,5 @@ impl Observation {
                 .fetch_add(1, Ordering::Relaxed);
             observer.emit(ObservationEvent::Disposition { info, disposition });
         }
-    }
-}
-
-pub(crate) struct ObservedRead<R> {
-    pub(crate) inner: R,
-    pub(crate) observation: Observation,
-}
-impl<R: AsyncRead + Unpin> AsyncRead for ObservedRead<R> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buffer: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        let before = buffer.filled().len();
-        let result = Pin::new(&mut self.inner).poll_read(cx, buffer);
-        self.observation.read(buffer.filled().len() - before);
-        result
     }
 }

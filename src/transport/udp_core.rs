@@ -662,8 +662,6 @@ impl UdpCore {
                     envelope.map(|e| e.version),
                     Some(wire_id),
                     reason,
-                    "discarded",
-                    MessageDisposition::CorrelationRejected(reason),
                 );
                 false
             }
@@ -1733,6 +1731,7 @@ mod tests {
             assert!(trace.contains(field), "missing {field}: {trace}");
         }
         assert!(trace.contains(&target.to_string()));
+        assert!(trace.contains(&format!("reception_id={:?}", info.reception_id())));
         {
             let pending = core.shard(request_id).pending.lock().unwrap();
             let PendingEntry::Slot(slot) = pending.get(&request_id).unwrap() else {
