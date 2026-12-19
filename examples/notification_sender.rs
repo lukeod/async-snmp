@@ -12,9 +12,8 @@
 use async_snmp::notification::{NotificationAdmissionDecision, oids};
 use async_snmp::{
     Agent, Auth, AuthProtocol, AuthoritativeEngine, Client, LocalEngine, NotificationCredentials,
-    NotificationReceiver, NotificationRequest, NotificationSinkId, NotificationUsm, PrivProtocol,
-    ScopedContext, SecurityLevel, SinkOutcome, SinkStatus, UsmConfig, UsmUserEntry, Value, VarBind,
-    oid,
+    NotificationReceiver, NotificationRequest, NotificationUsm, PrivProtocol, ScopedContext,
+    SecurityLevel, SinkOutcome, SinkStatus, UsmConfig, UsmUserEntry, Value, VarBind, oid,
 };
 use std::time::Duration;
 
@@ -64,7 +63,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     let sender = agent.notification_sender().build(
-        NotificationSinkId::new("local-receiver")?,
         agent
             .udp_endpoint(agent.bound_addresses()[0].endpoint_id)
             .unwrap()
@@ -77,10 +75,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let outcome = sender
         .send_trap(NotificationRequest::new(oids::cold_start(), 100, vec![]))
         .await;
-    check_delivery("agent coldStart trap", outcome)?;
+    check_delivery("agent coldStart trap", destination, outcome)?;
     let warm_start = NotificationRequest::new(oids::warm_start(), 200, vec![]);
     check_delivery(
         "agent warmStart Inform",
+        destination,
         sender.send_inform(warm_start).await,
     )?;
 
@@ -144,15 +143,19 @@ fn interface_bindings() -> Vec<VarBind> {
     ]
 }
 
-fn check_delivery(label: &str, sink: SinkOutcome) -> Result<(), Box<dyn std::error::Error>> {
-    match sink.status {
+fn check_delivery(
+    label: &str,
+    destination: std::net::SocketAddr,
+    outcome: SinkOutcome,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match outcome.status {
         SinkStatus::Succeeded => {
-            println!("{label} sent to {} ({})", sink.sink.id(), sink.sink.dest());
+            println!("{label} sent to {destination}");
             Ok(())
         }
         SinkStatus::Failed(error) => Err(error),
         SinkStatus::Skipped(reason) => {
-            Err(format!("{label} skipped for {}: {reason}", sink.sink.id()).into())
+            Err(format!("{label} skipped for {destination}: {reason}").into())
         }
     }
 }

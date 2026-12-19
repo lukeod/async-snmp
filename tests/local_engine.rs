@@ -9,9 +9,8 @@ use async_snmp::message::{MsgFlags, MsgGlobalData, ScopedPdu, V3Message};
 use async_snmp::v3::UsmSecurityParams;
 use async_snmp::{
     Agent, AgentStatus, Auth, AuthoritativeEngine, Client, Error, ListenerSource, LocalEngine,
-    MessageSize, NotificationReceiver, NotificationRequest, NotificationSinkId, NotificationStatus,
-    RequestPdu, Retry, SecurityLevel, TcpListenerSource, TcpOptions, TcpTransport, Value, Version,
-    oid,
+    MessageSize, NotificationReceiver, NotificationRequest, NotificationStatus, RequestPdu, Retry,
+    SecurityLevel, TcpListenerSource, TcpOptions, TcpTransport, Value, Version, oid,
 };
 use bytes::Bytes;
 use tokio::net::{TcpListener, UdpSocket};
@@ -218,7 +217,6 @@ async fn udp_sender_capacity_ends_when_shutdown_is_requested() {
     let _sender = agent
         .notification_sender()
         .build(
-            NotificationSinkId::new("udp").unwrap(),
             endpoint.handle("127.0.0.1:162".parse().unwrap()).unwrap(),
             async_snmp::NotificationCredentials::v2c("public"),
         )
@@ -262,7 +260,6 @@ async fn closed_tcp_sink_unregisters_capacity_even_after_inform_exchange() {
         .inform_retry(Retry::none())
         .inform_timeout(WAIT)
         .build(
-            NotificationSinkId::new("tcp").unwrap(),
             session.transport(),
             async_snmp::NotificationCredentials::v2c("public"),
         )

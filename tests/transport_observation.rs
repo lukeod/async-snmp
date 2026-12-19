@@ -3,8 +3,8 @@
 
 use async_snmp::{
     Agent, Auth, AuthoritativeEngine, Client, ClientBuilder, ListenerSource, MessageDisposition,
-    NotificationReceiver, NotificationRequest, NotificationSinkId, ObservationEvent, Retry,
-    TcpListenerSource, TcpTransport, TransportObserver, UdpEndpoint, oid,
+    NotificationReceiver, NotificationRequest, ObservationEvent, Retry, TcpListenerSource,
+    TcpTransport, TransportObserver, UdpEndpoint, oid,
 };
 use std::{convert::Infallible, time::Duration};
 use tokio::io::AsyncWriteExt;
@@ -83,7 +83,6 @@ async fn shared_udp_observes_commands_sink_sends_and_inform_acknowledgements_onc
         .inform_retry(Retry::none())
         .inform_timeout(WAIT)
         .build(
-            NotificationSinkId::new("remote").unwrap(),
             agent
                 .udp_endpoint(agent.bound_addresses()[0].endpoint_id)
                 .unwrap()

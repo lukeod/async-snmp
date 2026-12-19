@@ -1505,7 +1505,7 @@ async fn short_authority_supports_authenticated_commands_proxy_contexts_and_info
 async fn managed_inform_binds_final_keys_to_one_short_authority_on_a_shared_listener() {
     use async_snmp::{
         Agent, AuthoritativeEngine, LocalizedUsmKeys, NotificationCredentials, NotificationRequest,
-        NotificationSinkId, NotificationUsm, UsmSecurityContext, UsmUserEntry,
+        NotificationUsm, UsmSecurityContext, UsmUserEntry,
     };
     let level = SecurityLevel::AuthPriv;
     let authority = RemoteEngineIdPolicy::AllowShort.admit("abcd").unwrap();
@@ -1564,7 +1564,6 @@ async fn managed_inform_binds_final_keys_to_one_short_authority_on_a_shared_list
         .inform_timeout(LOOPBACK_TIMEOUT)
         .inform_retry(Retry::none())
         .build(
-            NotificationSinkId::new("short-id").unwrap(),
             agent
                 .udp_endpoint(agent.bound_addresses()[0].endpoint_id)
                 .unwrap()
@@ -1587,7 +1586,6 @@ async fn managed_inform_binds_final_keys_to_one_short_authority_on_a_shared_list
         agent
             .notification_sender()
             .build(
-                NotificationSinkId::new("strict").unwrap(),
                 udp_peer,
                 NotificationCredentials::v3(None, Some(inform_user))
             )

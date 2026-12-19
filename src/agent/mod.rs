@@ -179,8 +179,7 @@ pub mod vacm;
 
 pub use notification::{
     NotificationCredentials, NotificationRequest, NotificationSender, NotificationSenderBuilder,
-    NotificationSinkId, NotificationSinkIdError, NotificationSinkSummary, NotificationUsm,
-    SinkOutcome, SinkSkipReason, SinkStatus,
+    NotificationSinkSummary, NotificationUsm, SinkOutcome, SinkSkipReason, SinkStatus,
 };
 pub use vacm::{
     DuplicateVacmAccessEntry, VacmAccessIndex, VacmBuilder, VacmConfig, VacmSecurityModel, View,

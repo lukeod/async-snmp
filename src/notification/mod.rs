@@ -427,12 +427,21 @@ pub struct NotificationWireIdentity {
 }
 
 /// V3 message and USM identity retained from a received notification.
+///
+/// The authoritative engine is the sender for a Trap and the receiver for
+/// an Inform (RFC 3414 §1.5.1). The clock values are those in the incoming
+/// message, even when the receiver uses a different time for its response.
+/// At `noAuthNoPriv` these values are unauthenticated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct V3NotificationWireIdentity {
     /// V3 message ID from msgGlobalData.
     pub msg_id: i32,
     /// Authoritative engine ID carried in the USM security parameters.
     pub authoritative_engine_id: Bytes,
+    /// USM `msgAuthoritativeEngineBoots` counter.
+    pub authoritative_engine_boots: u32,
+    /// USM `msgAuthoritativeEngineTime` in seconds.
+    pub authoritative_engine_time: u32,
     /// USM username carried on the wire.
     pub username: Bytes,
     /// Actual security level carried on the wire.
@@ -3095,8 +3104,16 @@ mod tests {
                         security_level,
                         ..
                     },
+                wire_identity,
                 ..
             }) => {
+                let identity = wire_identity.v3.unwrap();
+                assert_eq!(
+                    identity.authoritative_engine_id.as_ref(),
+                    b"remote-sender-engine"
+                );
+                assert_eq!(identity.authoritative_engine_boots, 7);
+                assert_eq!(identity.authoritative_engine_time, 123_456);
                 assert_eq!(username.as_ref(), b"trapuser");
                 assert_eq!(security_level, SecurityLevel::AuthNoPriv);
             }
@@ -4375,13 +4392,18 @@ mod tests {
         let earliest = receiver.inner.local_engine().current_boots_time().unwrap();
         let result = receiver.handle_v3(msg, client_addr).await.unwrap();
         let latest = receiver.inner.local_engine().current_boots_time().unwrap();
+        let received = result.expect("accepted Inform");
         assert!(matches!(
-            result,
-            Some(ReceivedNotification {
-                notification: Notification::InformV3 { .. },
-                ..
-            })
+            received.notification,
+            Notification::InformV3 { .. }
         ));
+        let identity = received.wire_identity.v3.unwrap();
+        assert_eq!(
+            identity.authoritative_engine_id.as_ref(),
+            receiver.engine_id()
+        );
+        assert_eq!(identity.authoritative_engine_boots, 7);
+        assert_eq!(identity.authoritative_engine_time, incoming_time);
 
         let mut buf = vec![0u8; 4096];
         let (len, _) = tokio::time::timeout(

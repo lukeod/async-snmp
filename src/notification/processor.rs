@@ -852,6 +852,8 @@ impl NotificationProcessor {
                         v3: Some(V3NotificationWireIdentity {
                             msg_id: inbound.global_data.msg_id,
                             authoritative_engine_id: inbound.usm_params.engine_id.clone(),
+                            authoritative_engine_boots: inbound.usm_params.engine_boots,
+                            authoritative_engine_time: inbound.usm_params.engine_time,
                             username: inbound.usm_params.username.clone(),
                             security_level: inbound.security_level,
                         }),

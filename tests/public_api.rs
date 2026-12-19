@@ -15,9 +15,8 @@ use async_snmp::{
 };
 #[cfg(feature = "agent")]
 use async_snmp::{
-    BoxFuture, GetNextResult, GetResult, NotificationSinkId, NotificationSinkIdError,
-    NotificationSinkSummary, SetFailure, SetHandler, SetRequest, SetResult, SetValidationError,
-    oid,
+    BoxFuture, GetNextResult, GetResult, SetFailure, SetHandler, SetRequest, SetResult,
+    SetValidationError, oid,
 };
 use bytes::Bytes;
 
@@ -684,46 +683,4 @@ fn vacm_duplicate_and_replacement_apis_are_public() {
         )
         .build()
         .unwrap();
-}
-
-#[cfg(feature = "agent")]
-#[test]
-fn notification_sink_identity_types_are_public() {
-    use std::collections::{BTreeMap, HashMap};
-
-    let one = NotificationSinkId::new("p").unwrap();
-    let thirty_two = NotificationSinkId::try_from([b'x'; 32]).unwrap();
-    let non_utf8 = NotificationSinkId::try_from(&b"edge\xff"[..]).unwrap();
-
-    assert_eq!(one.as_bytes(), b"p");
-    assert_eq!(thirty_two.as_bytes(), &[b'x'; 32]);
-    assert_eq!(non_utf8.as_bytes(), b"edge\xff");
-    assert_eq!(non_utf8.to_string(), "edge\\xff");
-    assert_eq!(
-        format!("{non_utf8:?}"),
-        "NotificationSinkId(b\"edge\\xff\")"
-    );
-
-    let empty: NotificationSinkIdError = NotificationSinkId::new([]).unwrap_err();
-    assert_eq!(empty.length(), 0);
-    assert_eq!(
-        empty.to_string(),
-        "notification sink ID length 0 is outside 1..=32 octets"
-    );
-    let too_long = NotificationSinkId::try_from(vec![b'x'; 33]).unwrap_err();
-    assert_eq!(too_long.length(), 33);
-    let multibyte = NotificationSinkId::new("é".repeat(17)).unwrap_err();
-    assert_eq!(multibyte.length(), 34);
-
-    let from_str = NotificationSinkId::try_from(String::from("primary")).unwrap();
-    let from_bytes = NotificationSinkId::try_from(Vec::from(&b"primary"[..])).unwrap();
-    assert_eq!(from_str, from_bytes);
-
-    let mut hash = HashMap::new();
-    hash.insert(from_str.clone(), "hash");
-    assert_eq!(hash.get(&from_bytes), Some(&"hash"));
-    let ordered = BTreeMap::from([(non_utf8.clone(), 2), (one.clone(), 1)]);
-    assert_eq!(ordered.keys().next(), Some(&non_utf8));
-
-    let _: Option<NotificationSinkSummary> = None;
 }

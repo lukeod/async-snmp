@@ -2,7 +2,7 @@
 //! Run with `cargo run --example shared_udp_roles --features agent`.
 use async_snmp::{
     Agent, Auth, Client, ListenerSource, NotificationCredentials, NotificationReceiver,
-    NotificationRequest, NotificationSender, NotificationSinkId, oid,
+    NotificationRequest, NotificationSender, oid,
 };
 
 #[tokio::main]
@@ -23,7 +23,6 @@ async fn main() -> async_snmp::Result<()> {
     let socket = device.udp_endpoint(bound.endpoint_id).unwrap();
     let destination = collector.bound_addresses()[0].local_addr;
     let sender = NotificationSender::builder(device.local_engine()).build(
-        NotificationSinkId::new("collector").unwrap(),
         socket.handle(destination)?,
         NotificationCredentials::v2c("public"),
     )?;

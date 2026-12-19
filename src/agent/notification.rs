@@ -2,8 +2,6 @@
 //!
 //! Notification senders share independently prepared peers and engine state.
 
-use std::fmt;
-use std::fmt::Write;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,134 +21,6 @@ use crate::v3::{LocalizedUsmKeys, UsmConfig};
 use crate::varbind::VarBind;
 use crate::version::{CommunityVersion, Version};
 use crate::{Community, ScopedContext};
-
-const MAX_NOTIFICATION_SINK_ID_LEN: usize = 32;
-
-/// Stable caller-supplied identifier for a notification sink.
-///
-/// The identifier is operational metadata and is never derived from sink
-/// credentials. Keep it stable across agent restarts when retaining sink
-/// delivery outcomes outside the library. Configured identifiers
-/// contain 1 to 32 octets, matching the `snmpTargetAddrName` size defined by
-/// RFC 3413. Identifiers are opaque octets and need not contain UTF-8.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct NotificationSinkId(Arc<[u8]>);
-
-/// Error returned when a notification sink identifier has an invalid length.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("notification sink ID length {length} is outside 1..=32 octets")]
-pub struct NotificationSinkIdError {
-    length: usize,
-}
-
-impl NotificationSinkIdError {
-    /// Return the rejected identifier length in octets.
-    #[must_use]
-    pub const fn length(&self) -> usize {
-        self.length
-    }
-}
-
-impl NotificationSinkId {
-    /// Create a notification sink identifier from bytes or text.
-    ///
-    /// Returns [`NotificationSinkIdError`] unless `id` contains 1 to 32
-    /// octets. Text inputs are measured by their UTF-8 encoding.
-    pub fn new(id: impl AsRef<[u8]>) -> std::result::Result<Self, NotificationSinkIdError> {
-        Self::try_from(id.as_ref())
-    }
-
-    /// Return the identifier octets.
-    #[must_use]
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.0
-    }
-
-    fn from_arc(id: Arc<[u8]>) -> std::result::Result<Self, NotificationSinkIdError> {
-        let length = id.len();
-        if !(1..=MAX_NOTIFICATION_SINK_ID_LEN).contains(&length) {
-            return Err(NotificationSinkIdError { length });
-        }
-        Ok(Self(id))
-    }
-}
-
-fn write_escaped_id(bytes: &[u8], f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    for &byte in bytes {
-        for escaped in std::ascii::escape_default(byte) {
-            f.write_char(char::from(escaped))?;
-        }
-    }
-    Ok(())
-}
-
-impl fmt::Debug for NotificationSinkId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("NotificationSinkId(b\"")?;
-        write_escaped_id(self.as_bytes(), f)?;
-        f.write_str("\")")
-    }
-}
-
-impl fmt::Display for NotificationSinkId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write_escaped_id(self.as_bytes(), f)
-    }
-}
-
-impl AsRef<[u8]> for NotificationSinkId {
-    fn as_ref(&self) -> &[u8] {
-        self.as_bytes()
-    }
-}
-
-impl TryFrom<&[u8]> for NotificationSinkId {
-    type Error = NotificationSinkIdError;
-
-    fn try_from(id: &[u8]) -> std::result::Result<Self, Self::Error> {
-        Self::from_arc(Arc::from(id))
-    }
-}
-
-impl TryFrom<Vec<u8>> for NotificationSinkId {
-    type Error = NotificationSinkIdError;
-
-    fn try_from(id: Vec<u8>) -> std::result::Result<Self, Self::Error> {
-        Self::from_arc(Arc::from(id))
-    }
-}
-
-impl<const N: usize> TryFrom<&[u8; N]> for NotificationSinkId {
-    type Error = NotificationSinkIdError;
-
-    fn try_from(id: &[u8; N]) -> std::result::Result<Self, Self::Error> {
-        Self::try_from(id.as_slice())
-    }
-}
-
-impl<const N: usize> TryFrom<[u8; N]> for NotificationSinkId {
-    type Error = NotificationSinkIdError;
-
-    fn try_from(id: [u8; N]) -> std::result::Result<Self, Self::Error> {
-        Self::try_from(Vec::from(id))
-    }
-}
-
-impl TryFrom<&str> for NotificationSinkId {
-    type Error = NotificationSinkIdError;
-
-    fn try_from(id: &str) -> std::result::Result<Self, Self::Error> {
-        Self::try_from(id.as_bytes())
-    }
-}
-
-impl TryFrom<String> for NotificationSinkId {
-    type Error = NotificationSinkIdError;
-
-    fn try_from(id: String) -> std::result::Result<Self, Self::Error> {
-        Self::try_from(id.into_bytes())
-    }
-}
 
 /// USM credentials for one managed outbound notification operation.
 #[derive(Clone, Debug)]
@@ -299,7 +169,6 @@ impl NotificationCredentials {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct NotificationSinkSummary {
-    id: NotificationSinkId,
     dest: SocketAddr,
     transport: crate::TransportKind,
     endpoint_id: crate::EndpointId,
@@ -313,12 +182,6 @@ pub struct NotificationSinkSummary {
 }
 
 impl NotificationSinkSummary {
-    /// Stable caller-supplied sink identifier.
-    #[must_use]
-    pub fn id(&self) -> &NotificationSinkId {
-        &self.id
-    }
-
     /// Sink destination address.
     #[must_use]
     pub fn dest(&self) -> SocketAddr {
@@ -407,12 +270,11 @@ pub enum SinkStatus {
 /// Delivery outcome for a single configured notification sink.
 ///
 /// Trap success records a completed local socket write. Inform success records
-/// an acknowledgement from the peer.
+/// an acknowledgement from the peer. Inspect the destination with
+/// [`NotificationSender::notification_sink`] and keep any labels with the sender.
 #[must_use = "inspect the notification delivery status"]
 #[derive(Debug)]
 pub struct SinkOutcome {
-    /// Credential-free configured sink identity and protocol summary.
-    pub sink: NotificationSinkSummary,
     /// The delivery status for this sink.
     pub status: SinkStatus,
     /// Accepted response deviations for an Inform exchange. Empty for traps,
@@ -537,7 +399,6 @@ impl NotificationSenderBuilder {
     /// Build a sender for this prepared UDP peer or TCP session.
     pub fn build(
         self,
-        id: NotificationSinkId,
         peer: impl Into<BuiltinTransport>,
         mut credentials: NotificationCredentials,
     ) -> Result<NotificationSender> {
@@ -581,7 +442,6 @@ impl NotificationSenderBuilder {
             ),
         };
         let summary = NotificationSinkSummary {
-            id,
             dest: peer.peer_addr(),
             transport: peer.transport_kind(),
             endpoint_id: peer.endpoint_id(),
@@ -660,7 +520,6 @@ impl NotificationSender {
                 }
             };
         SinkOutcome {
-            sink: self.summary.clone(),
             status,
             metadata: crate::client::ResponseMetadata::default(),
         }
@@ -704,11 +563,7 @@ impl NotificationSender {
                 }
             }
         };
-        SinkOutcome {
-            sink: self.summary.clone(),
-            status,
-            metadata,
-        }
+        SinkOutcome { status, metadata }
     }
 
     async fn get_or_create_inform_client(&self) -> Result<Client<BuiltinTransport>> {
@@ -881,7 +736,7 @@ impl NotificationSender {
             }
         }?;
 
-        tracing::debug!(target: "async_snmp::agent", { snmp.sink_id = %self.summary.id, snmp.dest = %self.summary.dest, snmp.bytes = data.len() }, "sending trap");
+        tracing::debug!(target: "async_snmp::agent", { snmp.dest = %self.summary.dest, snmp.bytes = data.len() }, "sending trap");
         tokio::select! {
             biased;
             () = self.cancel.cancelled() => return Err(Error::Config("notification sender stopped".into()).boxed()),
@@ -935,8 +790,8 @@ mod tests {
     #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
     use super::NotificationUsm;
     use super::{
-        NotificationCredentials, NotificationRequest, NotificationSender, NotificationSinkId,
-        SinkSkipReason, SinkStatus,
+        NotificationCredentials, NotificationRequest, NotificationSender, SinkSkipReason,
+        SinkStatus,
     };
     use crate::agent::{Agent, VacmSecurityModel};
     use crate::handler::SecurityModel;
@@ -967,7 +822,6 @@ mod tests {
         agent
             .notification_sender()
             .build(
-                NotificationSinkId::new("test-sink").unwrap(),
                 agent
                     .udp_endpoint(agent.bound_addresses()[0].endpoint_id)
                     .unwrap()
@@ -1005,7 +859,6 @@ mod tests {
         let sender = agent
             .notification_sender()
             .build(
-                NotificationSinkId::new("des-sink").unwrap(),
                 agent
                     .udp_endpoint(agent.bound_addresses()[0].endpoint_id)
                     .unwrap()
@@ -1107,7 +960,6 @@ mod tests {
             .inform_timeout(std::time::Duration::from_secs(1))
             .inform_retry(crate::Retry::none())
             .build(
-                NotificationSinkId::new("des-inform").unwrap(),
                 agent
                     .udp_endpoint(agent.bound_addresses()[0].endpoint_id)
                     .unwrap()
@@ -1221,7 +1073,6 @@ mod tests {
             .inform_timeout(std::time::Duration::from_secs(1))
             .inform_retry(crate::Retry::none())
             .build(
-                NotificationSinkId::new("cached-des").unwrap(),
                 agent
                     .udp_endpoint(agent.bound_addresses()[0].endpoint_id)
                     .unwrap()
@@ -1640,7 +1491,6 @@ mod tests {
         let sender = agent
             .notification_sender()
             .build(
-                NotificationSinkId::new("public").unwrap(),
                 agent
                     .udp_endpoint(agent.bound_addresses()[0].endpoint_id)
                     .unwrap()
@@ -1686,7 +1536,6 @@ mod tests {
         for _ in 0..2 {
             let sender = super::NotificationSender::builder(engine.clone())
                 .build(
-                    NotificationSinkId::new("collector").unwrap(),
                     endpoint.handle(socket.local_addr().unwrap()).unwrap(),
                     NotificationCredentials::v3(
                         Some(super::NotificationUsm::no_auth("collector")),

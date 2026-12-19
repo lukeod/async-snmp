@@ -55,9 +55,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   owns routing, limits, deadlines and sends, including TCP framing and connection
   management.
 - **Breaking.** Prepare notification senders independently of command
-  listeners. Call `NotificationSenderBuilder::build(id, peer, credentials)`
-  with one prepared peer. Each send returns a `SinkOutcome`. Applications
-  schedule delivery to multiple destinations.
+  listeners. Call `NotificationSenderBuilder::build(peer, credentials)` for
+  each destination. Applications schedule delivery and associate labels with
+  senders, outcomes and tracing spans. `NotificationSinkId`,
+  `NotificationSinkIdError` and the `snmp.sink_id` trace field are removed.
+  `SinkOutcome` retains `status` and `metadata`. Read destination details from
+  `sender.notification_sink()` in place of `outcome.sink`.
+- **Breaking.** `V3NotificationWireIdentity` now includes
+  `authoritative_engine_boots` and `authoritative_engine_time` from the incoming
+  USM parameters. These describe the Trap sender or the Inform receiver.
+  Update struct literals and exhaustive patterns for the new fields.
 - **Breaking.** Replace `client_exchanges(true)` with `udp_manager()` on
   `AgentBuilder` or `NotificationReceiverBuilder` to initiate exchanges on
   UDP listeners. Omit the call to keep manager exchanges disabled.

@@ -187,6 +187,13 @@ if the Report encodes zero. The originator decides whether to
 rediscover after a stale-engine Report. An established async-snmp `Client`
 can explicitly call `rediscover_engine()`.
 
+Managed and socketless events expose the incoming SNMPv3 USM parameters
+through `wire_identity.v3`. For a Trap, `authoritative_engine_id`,
+`authoritative_engine_boots` and `authoritative_engine_time` describe the
+sender. For an Inform they describe the receiver as seen by the sender.
+Collectors can track boots changes across authenticated Traps from the same
+engine. Values in `noAuthNoPriv` messages are unverified.
+
 `NotificationProcessor` returns a Trap event or an Inform event with an owned
 `InformResponse`. Encode the response after successful persistence to use the current engine
 time and sender state with the original validated credentials. The result is an
@@ -259,15 +266,19 @@ must dispatch incoming messages between its manager and responder roles.
 
 ### Originate notifications
 
-Start the command agent independently of sink setup. Build a
-`NotificationSender` from an engine, a prepared UDP peer or TCP session, and
-`NotificationCredentials`. The application owns the transport and supervises
-its reader. For multiple destinations, build one sender per destination and
-schedule their send futures together. A sender created by
-`agent.notification_sender()` shares the agent's engine, notify views and
-shutdown token. Use `NotificationSender::builder(engine)` for an independent
-lifetime. SNMPv3 Traps use the sender's persisted engine and Informs discover
-the receiver's authoritative engine.
+Call `agent.notification_sender().build(peer, credentials)` with a prepared
+UDP peer or TCP session and `NotificationCredentials`. The sender shares the
+agent's engine, notify views and shutdown token. For an independent lifetime,
+use `NotificationSender::builder(engine).build(peer, credentials)`. The
+application owns the transport and supervises its reader. SNMPv3 Traps use
+the sender's persisted engine and Informs discover the receiver's authoritative
+engine.
+
+For multiple destinations, build one sender per destination and schedule
+their sends together. Keep labels alongside the senders and associate them
+with results or tracing spans in your application. Each `SinkOutcome` contains
+the delivery status and exchange metadata. Use `sender.notification_sink()`
+for the destination and protocol settings without credentials.
 
 To poll or send Informs from the command UDP port, call
 `Agent::builder().udp_manager()`, obtain the bound UDP endpoint, and pass a

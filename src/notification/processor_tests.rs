@@ -589,9 +589,9 @@ fn named_identity_authenticated_v3_trap_and_inform_echo() {
         ),
         VarBind::new(oids::sys_uptime(), Value::TimeTicks(0)),
     ];
-    for (kind, engine_id) in [
-        (crate::PduType::TrapV2, remote.as_slice()),
-        (crate::PduType::InformRequest, local.engine_id()),
+    for (kind, engine_id, boots, time) in [
+        (crate::PduType::TrapV2, remote.as_slice(), 9, 12_345),
+        (crate::PduType::InformRequest, local.engine_id(), 1, 42),
     ] {
         let inform = kind == crate::PduType::InformRequest;
         let key = security.derive_keys(engine_id).unwrap().auth_key.unwrap();
@@ -603,8 +603,8 @@ fn named_identity_authenticated_v3_trap_and_inform_echo() {
         .unwrap();
         let usm = UsmSecurityParams::new(
             Bytes::copy_from_slice(engine_id),
-            1,
-            0,
+            boots,
+            time,
             security.username().clone(),
         )
         .unwrap()
@@ -658,6 +658,10 @@ fn named_identity_authenticated_v3_trap_and_inform_echo() {
             event.notification.security_level(),
             Some(SecurityLevel::AuthNoPriv)
         );
+        let identity = event.wire_identity.v3.unwrap();
+        assert_eq!(identity.authoritative_engine_id.as_ref(), engine_id);
+        assert_eq!(identity.authoritative_engine_boots, boots);
+        assert_eq!(identity.authoritative_engine_time, time);
         assert_eq!(event.notification.is_confirmed(), inform);
         assert_eq!(event.notification.trap_oid().unwrap(), oids::cold_start());
         assert_eq!(event.notification.uptime(), Some(0));

@@ -396,11 +396,7 @@ async fn shared_sender_originates_an_inform_from_the_selected_listener() {
         .notification_sender()
         .inform_retry(Retry::none())
         .inform_timeout(Duration::from_secs(2))
-        .build(
-            crate::NotificationSinkId::new("selected").unwrap(),
-            handle,
-            crate::NotificationCredentials::v2c("public"),
-        )
+        .build(handle, crate::NotificationCredentials::v2c("public"))
         .unwrap();
     let outcome = sender
         .send_inform(NotificationRequest::new(trap(), 1, vec![]))

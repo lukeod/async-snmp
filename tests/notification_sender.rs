@@ -15,8 +15,8 @@ use async_snmp::notification::{
 use async_snmp::v3::{AuthProtocol, PrivProtocol};
 use async_snmp::varbind::VarBind;
 use async_snmp::{
-    Auth, AuthoritativeEngine, Client, NotificationPdu, NotificationRequest, NotificationSinkId,
-    PduType, Retry, SecurityLevel, TrapV1Notification, Value, Version, oid,
+    Auth, AuthoritativeEngine, Client, NotificationPdu, NotificationRequest, PduType, Retry,
+    SecurityLevel, TrapV1Notification, Value, Version, oid,
 };
 use bytes::Bytes;
 use std::sync::Arc;
@@ -867,7 +867,6 @@ async fn agent_v2c_trap_to_sink() {
     let sender = agent
         .notification_sender()
         .build(
-            NotificationSinkId::new("v2c").unwrap(),
             command_peer(&agent, recv_addr),
             async_snmp::NotificationCredentials::v2c("public"),
         )
@@ -916,7 +915,6 @@ async fn agent_trap_send_timeout_is_bounded_and_reported() {
         .notification_sender()
         .trap_send_timeout(Duration::ZERO)
         .build(
-            NotificationSinkId::new("timed").unwrap(),
             command_peer(&agent, recv_addr),
             async_snmp::NotificationCredentials::v2c("public"),
         )
@@ -957,7 +955,6 @@ async fn agent_rejects_unrepresentable_trap_send_timeout() {
         .notification_sender()
         .trap_send_timeout(Duration::MAX)
         .build(
-            NotificationSinkId::new("timed").unwrap(),
             command_peer(&agent, "127.0.0.1:162".parse().unwrap()),
             async_snmp::NotificationCredentials::v2c("public"),
         )
@@ -983,7 +980,6 @@ async fn agent_v2c_inform_to_sink() {
     let sender = agent
         .notification_sender()
         .build(
-            NotificationSinkId::new("v2c").unwrap(),
             command_peer(&agent, recv_addr),
             async_snmp::NotificationCredentials::v2c("public"),
         )
@@ -1030,7 +1026,6 @@ async fn agent_inform_senders_share_source_endpoint() {
     let first_sender = agent
         .notification_sender()
         .build(
-            NotificationSinkId::new("first").unwrap(),
             command_peer(&agent, first_addr),
             async_snmp::NotificationCredentials::v2c("public"),
         )
@@ -1038,7 +1033,6 @@ async fn agent_inform_senders_share_source_endpoint() {
     let second_sender = agent
         .notification_sender()
         .build(
-            NotificationSinkId::new("second").unwrap(),
             command_peer(&agent, second_addr),
             async_snmp::NotificationCredentials::v2c("private"),
         )
@@ -1109,7 +1103,6 @@ async fn agent_v3_trap_to_sink() {
     let sender = agent
         .notification_sender()
         .build(
-            NotificationSinkId::new("v3").unwrap(),
             command_peer(&agent, recv_addr),
             async_snmp::NotificationCredentials::v3(
                 Some(localized_notification_user(
@@ -1157,7 +1150,6 @@ async fn v1_sender_rejects_a_multicast_bind_before_writing() {
     let engine = async_snmp::LocalEngine::new(no_op_authoritative_engine(b"trap-sender")).unwrap();
     let sender = async_snmp::NotificationSender::builder(engine)
         .build(
-            NotificationSinkId::new("v1").unwrap(),
             endpoint.handle(receiver.local_addr().unwrap()).unwrap(),
             async_snmp::NotificationCredentials::v1("public"),
         )
@@ -1199,7 +1191,6 @@ async fn agent_v1_trap_to_sink_from_wildcard_bind() {
     let sender = agent
         .notification_sender()
         .build(
-            NotificationSinkId::new("v1").unwrap(),
             command_peer(&agent, recv_addr),
             async_snmp::NotificationCredentials::v1("public"),
         )
@@ -1234,32 +1225,9 @@ async fn agent_v1_trap_to_sink_from_wildcard_bind() {
 }
 
 #[tokio::test]
-async fn agent_preserves_non_utf8_sink_id_octets() {
-    let id = NotificationSinkId::try_from(&b"binary\x00\xff"[..]).unwrap();
-    let agent = Agent::builder()
-        .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
-        .udp_manager()
-        .spawn()
-        .await
-        .unwrap();
-
-    let sender = agent
-        .notification_sender()
-        .build(
-            id.clone(),
-            command_peer(&agent, "127.0.0.1:9".parse().unwrap()),
-            async_snmp::NotificationCredentials::v1("public"),
-        )
-        .unwrap();
-
-    assert_eq!(sender.notification_sink().id(), &id);
-}
-
-#[tokio::test]
-async fn sink_outcomes_preserve_public_configuration_and_redact_credentials() {
+async fn sender_summaries_expose_configuration_without_credentials() {
     const COMMUNITY_SECRET: &str = "community-summary-secret";
     const USER_SECRET: &str = "username-summary-secret";
-    const CONTEXT_SECRET: &str = "context-summary-secret";
 
     let dest: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
     let agent = Agent::builder()
@@ -1273,7 +1241,6 @@ async fn sink_outcomes_preserve_public_configuration_and_redact_credentials() {
     let community = agent
         .notification_sender()
         .build(
-            NotificationSinkId::new("community").unwrap(),
             command_peer(&agent, dest),
             async_snmp::NotificationCredentials::v2c(COMMUNITY_SECRET),
         )
@@ -1281,7 +1248,6 @@ async fn sink_outcomes_preserve_public_configuration_and_redact_credentials() {
     let usm = agent
         .notification_sender()
         .build(
-            NotificationSinkId::new("usm").unwrap(),
             command_peer(&agent, dest),
             async_snmp::NotificationCredentials::v3(
                 Some(async_snmp::NotificationUsm::no_auth(USER_SECRET)),
@@ -1290,12 +1256,11 @@ async fn sink_outcomes_preserve_public_configuration_and_redact_credentials() {
         )
         .unwrap();
 
-    let summaries = [community.notification_sink(), usm.notification_sink()];
-    assert_eq!(summaries[0].id().as_bytes(), b"community");
+    let summaries: [&async_snmp::NotificationSinkSummary; 2] =
+        [community.notification_sink(), usm.notification_sink()];
     assert_eq!(summaries[0].dest(), dest);
     assert_eq!(summaries[0].version(), Version::V2c);
     assert_eq!(summaries[0].trap_security_level(), None);
-    assert_eq!(summaries[1].id().as_bytes(), b"usm");
     assert_eq!(summaries[1].dest(), dest);
     assert_eq!(summaries[1].version(), Version::V3);
     assert_eq!(
@@ -1304,15 +1269,8 @@ async fn sink_outcomes_preserve_public_configuration_and_redact_credentials() {
     );
 
     let rendered = format!("{summaries:?}");
-    for secret in [COMMUNITY_SECRET, USER_SECRET, CONTEXT_SECRET] {
+    for secret in [COMMUNITY_SECRET, USER_SECRET] {
         assert!(!rendered.contains(secret), "summary exposed {secret}");
-    }
-
-    let request = NotificationRequest::new(oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1), 0, vec![])
-        .with_context_name(CONTEXT_SECRET);
-    for sender in [&community, &usm] {
-        let outcome = sender.send_trap(request.clone()).await;
-        assert_eq!(&outcome.sink, sender.notification_sink());
     }
 }
 
@@ -1339,7 +1297,6 @@ async fn agent_inform_reports_failing_sink() {
         .inform_timeout(Duration::from_millis(50))
         .inform_retry(Retry::none())
         .build(
-            NotificationSinkId::new("dead").unwrap(),
             command_peer(&agent, dead_addr),
             async_snmp::NotificationCredentials::v2c("public"),
         )
@@ -1350,7 +1307,7 @@ async fn agent_inform_reports_failing_sink() {
         .send_inform(NotificationRequest::new(trap_oid.clone(), 0, vec![]))
         .await;
 
-    assert_eq!(outcome.sink.dest(), dead_addr);
+    assert_eq!(sender.notification_sink().dest(), dead_addr);
     assert!(matches!(outcome.status, SinkStatus::Failed(_)));
 }
 
@@ -1402,7 +1359,6 @@ async fn pinned_inform_rejects_a_different_discovered_engine() {
         .inform_retry(Retry::none())
         .inform_timeout(Duration::from_millis(100))
         .build(
-            NotificationSinkId::new("inform-only").unwrap(),
             command_peer(&agent, receiver.bound_addresses()[0].local_addr),
             async_snmp::NotificationCredentials::v3(
                 None,
@@ -1421,9 +1377,9 @@ async fn pinned_inform_rejects_a_different_discovered_engine() {
         traps.status,
         SinkStatus::Skipped(async_snmp::SinkSkipReason::OperationNotConfigured)
     ));
-    assert_eq!(traps.sink.trap_security_level(), None);
+    assert_eq!(sender.notification_sink().trap_security_level(), None);
     assert_eq!(
-        traps.sink.inform_security_level(),
+        sender.notification_sink().inform_security_level(),
         Some(async_snmp::SecurityLevel::AuthNoPriv)
     );
     let informs = sender
@@ -1510,7 +1466,6 @@ async fn agent_failed_v3_inform_exposes_accepted_exchange_metadata() {
         .inform_timeout(Duration::from_secs(1))
         .inform_retry(Retry::none())
         .build(
-            NotificationSinkId::new("metadata").unwrap(),
             command_peer(&agent, peer.addr()),
             async_snmp::NotificationCredentials::v3(
                 None,
@@ -1608,7 +1563,6 @@ async fn agent_malformed_v3_inform_acknowledgement_retains_metadata_once() {
         .inform_timeout(Duration::from_secs(2))
         .inform_retry(Retry::fixed(1, Duration::ZERO).unwrap())
         .build(
-            NotificationSinkId::new("malformed").unwrap(),
             command_peer(&agent, peer.addr()),
             async_snmp::NotificationCredentials::v3(
                 None,
@@ -1679,7 +1633,6 @@ async fn agent_reports_v1_trap_conversion_failure() {
     let sender = agent
         .notification_sender()
         .build(
-            NotificationSinkId::new("v1").unwrap(),
             command_peer(&agent, sink_addr),
             async_snmp::NotificationCredentials::v1("public"),
         )
@@ -1697,7 +1650,7 @@ async fn agent_reports_v1_trap_conversion_failure() {
         ))
         .await;
 
-    assert_eq!(outcome.sink.dest(), sink_addr);
+    assert_eq!(sender.notification_sink().dest(), sink_addr);
     assert!(matches!(
         &outcome.status,
         SinkStatus::Failed(error)
@@ -1721,7 +1674,6 @@ async fn agent_v1_inform_is_explicitly_skipped() {
     let sender = agent
         .notification_sender()
         .build(
-            NotificationSinkId::new("v1").unwrap(),
             command_peer(&agent, sink_addr),
             async_snmp::NotificationCredentials::v1("public"),
         )
@@ -1732,7 +1684,7 @@ async fn agent_v1_inform_is_explicitly_skipped() {
         .send_inform(NotificationRequest::new(trap_oid.clone(), 0, vec![]))
         .await;
 
-    assert_eq!(outcome.sink.dest(), sink_addr);
+    assert_eq!(sender.notification_sink().dest(), sink_addr);
     assert!(matches!(
         &outcome.status,
         SinkStatus::Skipped(SinkSkipReason::InformUnsupportedForV1)

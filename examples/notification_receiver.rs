@@ -177,6 +177,15 @@ async fn receive_notifications(
     while let Some(received) = receiver.recv().await {
         println!("[{label} receiver]");
         handle_notification(&received.notification, received.receive_info.peer_addr());
+        if let Some(identity) = received.wire_identity.v3 {
+            // The Trap sender or Inform receiver is authoritative.
+            println!(
+                "  USM authoritative engine {:?}, boots={}, time={}s",
+                identity.authoritative_engine_id,
+                identity.authoritative_engine_boots,
+                identity.authoritative_engine_time,
+            );
+        }
         if let async_snmp::NotificationAcknowledgement::Completed(outcome) = received.inform_ack {
             println!("  Inform acknowledgement: {outcome:?}");
         }

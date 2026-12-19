@@ -2,8 +2,8 @@
 use async_snmp::message::CommunityMessage;
 use async_snmp::{
     Agent, Auth, ClientBuilder, ListenerSource, Notification, NotificationPdu,
-    NotificationReceiver, NotificationRequest, NotificationSinkId, Retry, SinkStatus, TcpTransport,
-    TransportKind, UdpEndpoint, Value, VarBind, Version, oid,
+    NotificationReceiver, NotificationRequest, Retry, SinkStatus, TcpTransport, TransportKind,
+    UdpEndpoint, Value, VarBind, Version, oid,
 };
 use std::collections::HashSet;
 use std::net::IpAddr;
@@ -12,9 +12,6 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 const WAIT: Duration = Duration::from_secs(3);
-fn id(value: &str) -> NotificationSinkId {
-    NotificationSinkId::new(value).unwrap()
-}
 fn cold() -> async_snmp::Oid {
     oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1)
 }
@@ -102,7 +99,6 @@ async fn shared_wildcard_udp_commands_and_notifications_use_one_port() {
         .inform_retry(Retry::none())
         .inform_timeout(WAIT)
         .build(
-            id("shared"),
             agent
                 .udp_endpoint(agent.bound_addresses()[0].endpoint_id)
                 .unwrap()
@@ -176,7 +172,6 @@ async fn v1_udp_traps_use_the_sink_source_address_and_port() {
         let sender = agent
             .notification_sender()
             .build(
-                id("udp"),
                 udp_endpoint.handle(destination).unwrap(),
                 async_snmp::NotificationCredentials::v1("public"),
             )
@@ -253,7 +248,6 @@ async fn prepared_agent_sends_over_dedicated_udp_and_tcp_peers() {
         .inform_timeout(WAIT)
         .inform_retry(Retry::none())
         .build(
-            id("tcp"),
             tcp_session.transport(),
             async_snmp::NotificationCredentials::v2c("public"),
         )
@@ -263,7 +257,6 @@ async fn prepared_agent_sends_over_dedicated_udp_and_tcp_peers() {
         .inform_timeout(WAIT)
         .inform_retry(Retry::none())
         .build(
-            id("udp"),
             udp_endpoint
                 .handle(udp.bound_addresses()[0].local_addr)
                 .unwrap(),
@@ -298,7 +291,6 @@ async fn prepared_agent_sends_over_dedicated_udp_and_tcp_peers() {
                 matches!(outcome.status, SinkStatus::Succeeded),
                 "{outcome:?}"
             );
-            assert_eq!(&outcome.sink, summary);
             let received = tokio::time::timeout(WAIT, receiver.recv())
                 .await
                 .unwrap()
@@ -332,11 +324,7 @@ async fn runner_abort_wakes_pending_informs_and_blocks_external_peer_traps() {
         .notification_sender()
         .inform_timeout(Duration::from_secs(60))
         .inform_retry(Retry::none())
-        .build(
-            id("external"),
-            peer,
-            async_snmp::NotificationCredentials::v2c("public"),
-        )
+        .build(peer, async_snmp::NotificationCredentials::v2c("public"))
         .unwrap();
     let engine = agent.local_engine();
     assert_eq!(
@@ -433,7 +421,6 @@ async fn community_notification_requests_use_originating_context_for_vacm() {
     let v1 = agent
         .notification_sender()
         .build(
-            id("v1"),
             peer.clone(),
             async_snmp::NotificationCredentials::v1("notify"),
         )
@@ -442,11 +429,7 @@ async fn community_notification_requests_use_originating_context_for_vacm() {
         .notification_sender()
         .inform_timeout(WAIT)
         .inform_retry(Retry::none())
-        .build(
-            id("v2c"),
-            peer,
-            async_snmp::NotificationCredentials::v2c("notify"),
-        )
+        .build(peer, async_snmp::NotificationCredentials::v2c("notify"))
         .unwrap();
 
     let default_request = NotificationRequest::new(cold(), 7, vec![]);
@@ -605,7 +588,6 @@ async fn shared_v3_notifications_keep_trap_and_inform_authority_separate() {
         .inform_timeout(WAIT)
         .inform_retry(Retry::none())
         .build(
-            id("community"),
             peer.clone(),
             async_snmp::NotificationCredentials::v2c("notifications"),
         )
@@ -614,7 +596,7 @@ async fn shared_v3_notifications_keep_trap_and_inform_authority_separate() {
         .notification_sender()
         .inform_timeout(WAIT)
         .inform_retry(Retry::none())
-        .build(id("private"), peer, credentials)
+        .build(peer, credentials)
         .unwrap();
     let endpoint = UdpEndpoint::builder()
         .bind("127.0.0.1:0")
@@ -741,7 +723,6 @@ async fn selected_udp_retransmissions_keep_port_and_cancellation_stops_retries()
         .inform_timeout(Duration::from_millis(100))
         .inform_retry(Retry::fixed(10, Duration::from_millis(10)).unwrap())
         .build(
-            id("retry"),
             agent
                 .udp_endpoint(agent.bound_addresses()[0].endpoint_id)
                 .unwrap()
@@ -793,7 +774,6 @@ async fn selected_peer_send_capacity_is_applied_to_traps() {
     let sender = agent
         .notification_sender()
         .build(
-            id("limited"),
             udp_endpoint.handle(target.local_addr().unwrap()).unwrap(),
             async_snmp::NotificationCredentials::v2c("public"),
         )
@@ -835,7 +815,6 @@ async fn tcp_traps_and_informs_exceed_udp_capacity() {
         .inform_timeout(WAIT)
         .inform_retry(Retry::none())
         .build(
-            id("large"),
             tcp_session.transport(),
             async_snmp::NotificationCredentials::v2c("public"),
         )
@@ -886,7 +865,6 @@ async fn large_octet_strings_are_allowed_for_v1_trap_originators_over_tcp() {
     let v1 = agent
         .notification_sender()
         .build(
-            id("v1"),
             route.transport(),
             async_snmp::NotificationCredentials::v1("public"),
         )
@@ -894,7 +872,6 @@ async fn large_octet_strings_are_allowed_for_v1_trap_originators_over_tcp() {
     let v2c = agent
         .notification_sender()
         .build(
-            id("v2c"),
             route.transport(),
             async_snmp::NotificationCredentials::v2c("public"),
         )

@@ -782,7 +782,6 @@ async fn localized_inform_discovery_allows_colliding_commands() {
     let originator = source
         .notification_sender()
         .build(
-            "receiver".try_into().unwrap(),
             endpoint(&source)
                 .handle(peer.local_addr().unwrap())
                 .unwrap(),
