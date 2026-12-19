@@ -27,9 +27,10 @@ use std::{
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-/// Roles selected during endpoint preparation. Standalone TCP listeners discard
-/// recognizable replies before admitting messages to their application. Mixed
-/// listeners also classify messages to select an application or exchange.
+/// Roles selected during endpoint preparation. Standalone UDP listeners discard
+/// community Responses before admission and leave v3 to the application processor.
+/// Standalone TCP also classifies v3 replies before waiting for an application slot.
+/// Mixed listeners classify messages to select an application or exchange.
 pub(crate) enum ListenerDispatch {
     #[cfg(feature = "agent")]
     Commands {
@@ -86,14 +87,14 @@ impl ListenerDispatch {
         tasks: &mut JoinSet<()>,
     ) {
         match self {
+            Self::Mixed(roles) => roles.dispatch(message, core, tasks),
+            _ if is_community_response(&message) => {
+                core.note_discarded();
+                message.observe(MessageDisposition::Unmatched);
+            }
             #[cfg(feature = "agent")]
             Self::Commands { ingress, .. } => {
-                if is_community_response(&message) {
-                    core.note_discarded();
-                    message.observe(MessageDisposition::Unmatched);
-                } else {
-                    ingress.deliver_udp(message);
-                }
+                ingress.deliver_udp(message);
             }
             Self::Notifications {
                 role,
@@ -125,7 +126,6 @@ impl ListenerDispatch {
                     role.process(message).await;
                 });
             }
-            Self::Mixed(roles) => roles.dispatch(message, core, tasks),
         }
     }
 
@@ -835,7 +835,6 @@ impl UsmSecurityContext {
     }
 }
 
-#[cfg(feature = "agent")]
 fn is_community_response(message: &ReceivedMessage) -> bool {
     CorrelationEnvelope::parse(&message.bytes)
         .filter(|envelope| matches!(envelope.version, Version::V1 | Version::V2c))

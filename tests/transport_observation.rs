@@ -369,6 +369,47 @@ async fn rejected_and_disabled_notification_inputs_remain_observable() {
 }
 
 #[tokio::test]
+async fn standalone_udp_notification_receiver_discards_unmatched_community_responses() {
+    use async_snmp::{CommunityVersion, ResponsePdu, UdpListenerSource, message::CommunityMessage};
+
+    let (observer, mut events) = TransportObserver::channel(8).unwrap();
+    let mut receiver = NotificationReceiver::builder()
+        .listener(ListenerSource::Udp(
+            UdpListenerSource::bind("127.0.0.1:0").observer(observer),
+        ))
+        .spawn()
+        .await
+        .unwrap();
+    let bound = receiver.bound_addresses()[0];
+    let endpoint = receiver.udp_endpoint(bound.endpoint_id).unwrap();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    for version in [CommunityVersion::V1, CommunityVersion::V2c] {
+        let response = ResponsePdu::success(version.into(), 7, vec![]).unwrap();
+        let bytes = CommunityMessage::new(version, "public", response)
+            .unwrap()
+            .encode()
+            .unwrap();
+        socket.send_to(&bytes, bound.local_addr).await.unwrap();
+        tokio::time::timeout(WAIT, async {
+            let Some(ObservationEvent::Received(received)) = events.recv().await else {
+                panic!("expected receipt of the response");
+            };
+            assert_eq!(
+                events.recv().await,
+                Some(ObservationEvent::Disposition {
+                    info: received,
+                    disposition: MessageDisposition::Unmatched,
+                })
+            );
+        })
+        .await
+        .unwrap();
+    }
+    assert_eq!(endpoint.stats().discarded_datagrams, 2);
+    receiver.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn malformed_udp_input_is_counted_before_correlation() {
     let (observer, mut events) = TransportObserver::channel(8).unwrap();
     let endpoint = UdpEndpoint::builder()

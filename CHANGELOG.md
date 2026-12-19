@@ -25,8 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   IP for peers that require replies from the address they contacted. Managed
   UDP reports the bound address and peer. Applications that need per-datagram
   destination or ingress interface information can retain socket ownership and
-  use the command or notification processor. TCP ACKs use the receiving session. Standalone TCP listeners discard recognizable unmatched Responses
-  and Reports before they consume command or notification processing slots.
+  use the command or notification processor. TCP ACKs use the receiving session.
+  Standalone UDP and TCP listeners discard recognizable unmatched SNMPv1
+  and v2c Responses before command or notification admission. Standalone
+  TCP listeners also discard recognizable SNMPv3 Responses and Reports.
 - In v0.19.1, `AgentBuilder::bind(addr)` requested a 4 MiB kernel receive queue.
   Its replacement, `ListenerSource::udp(addr)`, uses the OS default, subject to
   the single-datagram minimum on OpenBSD. To retain the 4 MiB request, use
