@@ -95,7 +95,7 @@ jobs:
         if: matrix.agent_integrations == true
         run: >-
           cargo test --locked ${{ matrix.arguments }}
-          --test command_processor --test manual_ack --test notification_processor
+          --test command_processor --test managed_informs --test notification_processor
           --test notification_transports --test security_context
 
   minimal-features:
@@ -160,7 +160,7 @@ jobs:
         if: matrix.feature == 'crypto-fips'
         run: >-
           cargo test --locked --no-default-features --features agent,crypto-fips
-          --test command_processor --test manual_ack --test notification_processor
+          --test command_processor --test managed_informs --test notification_processor
           --test notification_transports --test security_context
 
   test:

@@ -47,7 +47,6 @@ impl Delivery {
 pub(super) struct NotificationAdmission {
     failure: Option<NotificationDisposition>,
     permit: Option<OwnedPermit<ReceivedNotification>>,
-    pub(super) pending_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 impl NotificationAdmission {
     pub(super) fn reserve(&mut self, delivery: &Delivery) -> bool {
@@ -75,32 +74,6 @@ impl NotificationAdmission {
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 self.failure = Some(NotificationDisposition::Disabled);
-                false
-            }
-        }
-    }
-    pub(super) fn reserve_delivery(&mut self, inner: &ReceiverInner, inform: bool) -> bool {
-        if !self.reserve(&inner.delivery) {
-            return false;
-        }
-        if !inform
-            || inner.acknowledgement_mode == InformAcknowledgementMode::Automatic
-            || self.pending_permit.is_some()
-        {
-            return true;
-        }
-        match inner.pending.slots.clone().try_acquire_owned() {
-            Ok(permit) => {
-                self.pending_permit = Some(permit);
-                true
-            }
-            Err(tokio::sync::TryAcquireError::Closed) => {
-                self.failure = Some(NotificationDisposition::Disabled);
-                false
-            }
-            Err(tokio::sync::TryAcquireError::NoPermits) => {
-                inner.delivery.overloaded.fetch_add(1, Ordering::Relaxed);
-                self.failure = Some(NotificationDisposition::Overloaded);
                 false
             }
         }
@@ -145,9 +118,8 @@ impl ServiceState {
         }
     }
 
-    fn request_shutdown(&self, delivery: &Delivery, pending: &pending::PendingRegistry) {
+    fn request_shutdown(&self, delivery: &Delivery) {
         delivery.close_admission();
-        pending.shutdown();
         self.shutdown.cancel();
     }
 }
@@ -168,12 +140,11 @@ impl NotificationLease {
 pub(crate) struct RunnerCleanup {
     pub(super) delivery: Arc<Delivery>,
     pub(super) state: Arc<ServiceState>,
-    pub(super) pending: Arc<pending::PendingRegistry>,
     pub(super) capacity_registration: Option<crate::ReceiveCapacityRegistration>,
 }
 impl RunnerCleanup {
     pub(crate) fn request_shutdown(&self) {
-        self.state.request_shutdown(&self.delivery, &self.pending);
+        self.state.request_shutdown(&self.delivery);
     }
     #[cfg(feature = "agent")]
     pub(crate) fn shutdown_token(&self) -> &CancellationToken {
@@ -222,12 +193,10 @@ pub struct NotificationControl {
 impl NotificationControl {
     /// Request standalone-service or attached-role shutdown.
     ///
-    /// This invalidates pending manual acknowledgements. A driven runner
-    /// drains admitted automatic response attempts. Queued events remain
-    /// available to the consumer.
+    /// A driven runner drains admitted response attempts. Queued events
+    /// remain available to the consumer.
     pub fn request_shutdown(&self) {
-        self.state
-            .request_shutdown(&self.inner.delivery, &self.inner.pending);
+        self.state.request_shutdown(&self.inner.delivery);
     }
     /// Wait for termination. An unstarted runner must be driven or dropped.
     pub async fn wait_closed(&self) {
@@ -313,18 +282,16 @@ impl NotificationReceiver {
     }
     /// Receive one accepted event with a cancellation-safe wait.
     ///
-    /// Automatic mode attempts acknowledgement before delivery. Manual mode
-    /// requires explicit completion. `None` means the queue and all admitted
-    /// producers have finished. Check the runner result or control status for
-    /// its terminal outcome.
+    /// For Informs, the receiver attempts a response before delivery.
+    /// `None` means the queue and all admitted producers have finished.
+    /// Check the runner result or control status for its terminal outcome.
     pub async fn recv(&mut self) -> Option<ReceivedNotification> {
         self.events.recv().await
     }
     /// Stop admission for this notification role.
     ///
-    /// Use [`Self::recv`] to drain queued and admitted events. Admitted automatic
-    /// Inform response attempts continue. Admitted manual tokens remain usable
-    /// until their deadlines while the runner stays active.
+    /// Use [`Self::recv`] to drain queued and admitted events. Admitted
+    /// Inform response attempts continue.
     pub fn close(&mut self) {
         self.inner.delivery.close_admission();
         self.events.close();
@@ -347,7 +314,6 @@ impl NotificationReceiver {
 impl Drop for NotificationReceiver {
     fn drop(&mut self) {
         self.close();
-        self.inner.pending.shutdown();
     }
 }
 
@@ -447,8 +413,7 @@ impl RunningNotificationReceiver {
     }
     /// Request shutdown and join the runner. Queued events remain available.
     ///
-    /// Shutdown invalidates pending manual acknowledgements and drains
-    /// admitted automatic response attempts.
+    /// Shutdown drains admitted response attempts.
     pub async fn shutdown(&mut self) -> Result<()> {
         self.control().request_shutdown();
         self.join().await
@@ -488,8 +453,7 @@ impl NotificationRunner {
     }
     /// Drive the receiver until service shutdown or a fatal listener failure.
     /// Individual endpoints can stop while the service remains active.
-    /// Graceful shutdown invalidates pending manual acknowledgements and drains
-    /// admitted automatic response attempts before closing session writers.
+    /// Graceful shutdown drains admitted response attempts before closing session writers.
     /// Queued events remain available after shutdown.
     pub async fn run(self) -> Result<()> {
         // On cancellation, drop the network before publishing runner completion.
@@ -501,13 +465,6 @@ impl NotificationRunner {
         } = self;
         cleanup.started();
         let mut children = tokio::task::JoinSet::new();
-        if processor.has_pending_worker() {
-            children.spawn(
-                processor
-                    .clone()
-                    .run_pending(cleanup.state.shutdown.clone()),
-            );
-        }
         let (failures, mut failure_rx) = mpsc::channel(listeners.len());
         for source in listeners {
             let state = network.0.clone();
@@ -568,7 +525,7 @@ pub(crate) struct NotificationWork {
     info: crate::ReceivedMessageInfo,
     observation: crate::transport::observation::Observation,
     result: Result<(NotificationProcessResult, crate::transport::ReplyRoute)>,
-    pub(super) admission: NotificationAdmission,
+    admission: NotificationAdmission,
 }
 impl NotificationWork {
     pub(crate) async fn run(mut self) -> NotificationDisposition {
@@ -599,10 +556,6 @@ impl NotificationWork {
 }
 
 impl NotificationRole {
-    pub(crate) fn has_pending_worker(&self) -> bool {
-        self.inner.acknowledgement_mode == InformAcknowledgementMode::ApplicationControlled
-    }
-
     pub(crate) fn security_context(&self) -> &crate::UsmSecurityContext {
         &self.inner.protocol.inner.security_context
     }
@@ -632,7 +585,6 @@ impl NotificationRole {
             tokio::pin!(notified);
             notified.as_mut().enable();
             if self.inner.active.load(Ordering::Acquire) == 0 {
-                self.inner.pending.drain().await;
                 return;
             }
             notified.await;
@@ -651,7 +603,6 @@ impl NotificationRole {
         Some(NotificationAdmission {
             failure: None,
             permit: Some(permit),
-            pending_permit: None,
         })
     }
     pub(crate) async fn process(

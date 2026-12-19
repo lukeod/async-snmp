@@ -274,11 +274,6 @@ impl AgentRunner {
             role.started();
         }
         let mut children: JoinSet<Result<()>> = JoinSet::new();
-        if let Some((processor, role)) = &self.notification_role
-            && processor.has_pending_worker()
-        {
-            children.spawn(processor.clone().run_pending(role.shutdown_token().clone()));
-        }
         let (failures, mut failure_rx) = mpsc::channel(self.listeners.len());
         let mut requests = RequestTasks::new(
             self.processor.inner.cancel.child_token(),

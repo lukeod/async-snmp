@@ -42,12 +42,11 @@
 //! defaults with no fallback after security failure. Atomic replacement affects
 //! later inputs; in-flight messages and deferred responses retain selected keys.
 //!
-//! Managed notifications default to automatic acknowledgement before delivery.
-//! [`NotificationAcknowledgement`] distinguishes traps, completed local attempts
-//! and application-controlled [`PendingInformAck`] capabilities. Persist first,
-//! then acknowledge; drop/reject sends nothing. Manual mode bounds outstanding
-//! Informs after dequeue (256 and 30 seconds from acceptance by default).
-//! Retransmissions are independent; acknowledgement is not exactly-once delivery.
+//! Managed receivers attempt to acknowledge Informs before delivery.
+//! [`NotificationAcknowledgement`] records the local outcome. To persist
+//! an event first, use [`NotificationProcessor`] with caller-owned I/O and
+//! call [`InformResponse::encode`] after persistence. Retransmissions are
+//! independent events.
 //!
 //! ## Protocol and API coverage
 //!
@@ -702,17 +701,16 @@ pub use message_size::{
     ReceiveLimits, UDP_RECEIVE_BUFFER_SIZE, UDP_RECEIVE_LIMITS,
 };
 pub use notification::{
-    EncodedInformResponse, InformAckOutcome, InformAcknowledgementMode, InformResponse,
-    Notification, NotificationAcknowledgement, NotificationAdmissionDecision,
-    NotificationAdmissionError, NotificationAdmissionInfo, NotificationAdmissionPolicy,
-    NotificationAdmissionResult, NotificationBindings, NotificationControl, NotificationPduClass,
-    NotificationPrefixDeviation, NotificationPrefixRejection, NotificationProcessResult,
-    NotificationProcessor, NotificationProcessorBuilder, NotificationReceiver,
-    NotificationReceiverBuilder, NotificationRejection, NotificationReply, NotificationRoleConfig,
-    NotificationRunner, NotificationStatus, NotificationVarbindValidation,
-    NotificationWireIdentity, PendingInformAck, PreparedNotificationReceiver, ProcessedInform,
-    ProcessedNotification, ReceivedNotification, RunningNotificationReceiver,
-    V3NotificationWireIdentity, validate_notification_varbinds,
+    EncodedInformResponse, InformAckOutcome, InformResponse, Notification,
+    NotificationAcknowledgement, NotificationAdmissionDecision, NotificationAdmissionError,
+    NotificationAdmissionInfo, NotificationAdmissionPolicy, NotificationAdmissionResult,
+    NotificationBindings, NotificationControl, NotificationPduClass, NotificationPrefixDeviation,
+    NotificationPrefixRejection, NotificationProcessResult, NotificationProcessor,
+    NotificationProcessorBuilder, NotificationReceiver, NotificationReceiverBuilder,
+    NotificationRejection, NotificationReply, NotificationRoleConfig, NotificationRunner,
+    NotificationStatus, NotificationVarbindValidation, NotificationWireIdentity,
+    PreparedNotificationReceiver, ProcessedInform, ProcessedNotification, ReceivedNotification,
+    RunningNotificationReceiver, V3NotificationWireIdentity, validate_notification_varbinds,
 };
 pub use oid::Oid;
 pub use pdu::{

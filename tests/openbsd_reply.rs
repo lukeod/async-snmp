@@ -5,9 +5,9 @@
 ))]
 
 use async_snmp::{
-    Agent, Auth, AuthoritativeEngine, Client, InformAckOutcome, InformAcknowledgementMode,
-    ListenerSource, NotificationAcknowledgement, NotificationRoleConfig, PduType, Retry,
-    UdpEndpoint, UsmUser, UsmUserEntry, oid,
+    Agent, Auth, AuthoritativeEngine, Client, InformAckOutcome, ListenerSource,
+    NotificationAcknowledgement, NotificationRoleConfig, PduType, Retry, UdpEndpoint, UsmUser,
+    UsmUserEntry, oid,
 };
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
@@ -53,12 +53,8 @@ fn managed_udp_replies_use_the_receiving_address_and_port() {
                 check_named_ipv6_zone().await;
             }
             for local in [local_v4, IpAddr::V6(Ipv6Addr::LOCALHOST)] {
-                for ack_mode in [
-                    InformAcknowledgementMode::Automatic,
-                    InformAcknowledgementMode::ApplicationControlled,
-                ] {
-                    check_replies(local, ack_mode).await;
-                }
+                check_replies(local, false).await;
+                check_replies(local, true).await;
             }
         });
 }
@@ -89,18 +85,17 @@ async fn check_named_ipv6_zone() {
     endpoint.shutdown().await.unwrap();
 }
 
-async fn check_replies(local: IpAddr, ack_mode: InformAcknowledgementMode) {
+async fn check_replies(local: IpAddr, supplied_socket: bool) {
     let bind = SocketAddr::new(local, 0);
     let loopback = if local.is_ipv4() {
         "127.0.0.1:0"
     } else {
         "[::1]:0"
     };
-    let listener = match ack_mode {
-        InformAcknowledgementMode::Automatic => ListenerSource::udp(bind.to_string()),
-        InformAcknowledgementMode::ApplicationControlled => {
-            ListenerSource::udp_socket(UdpSocket::bind(bind).await.unwrap(), 1472, 1472)
-        }
+    let listener = if supplied_socket {
+        ListenerSource::udp_socket(UdpSocket::bind(bind).await.unwrap(), 1472, 1472)
+    } else {
+        ListenerSource::udp(bind.to_string())
     };
     let engine =
         AuthoritativeEngine::install(b"reply-route-engine".to_vec(), |_| Ok::<_, Infallible>(()))
@@ -115,8 +110,7 @@ async fn check_replies(local: IpAddr, ack_mode: InformAcknowledgementMode) {
         .notifications(
             NotificationRoleConfig::new()
                 .community("public")
-                .admit_all_notifications()
-                .acknowledgement_mode(ack_mode),
+                .admit_all_notifications(),
         )
         .spawn()
         .await
@@ -131,9 +125,10 @@ async fn check_replies(local: IpAddr, ack_mode: InformAcknowledgementMode) {
         .request_timeout(WAIT);
     // Keep a loopback source for the alternate-address check. Also exercise
     // automatic client creation after pledge on each address family.
-    let manager = match ack_mode {
-        InformAcknowledgementMode::Automatic => manager.build_with(&peer).await.unwrap(),
-        InformAcknowledgementMode::ApplicationControlled => manager.connect().await.unwrap(),
+    let manager = if supplied_socket {
+        manager.connect().await.unwrap()
+    } else {
+        manager.build_with(&peer).await.unwrap()
     };
     let response = manager
         .get(&oid!(1, 3, 6, 1, 6, 3, 10, 2, 1, 1, 0))
@@ -163,19 +158,10 @@ async fn check_replies(local: IpAddr, ack_mode: InformAcknowledgementMode) {
         assert_eq!(event.receive_info.datagram_destination(), None);
         assert_eq!(event.receive_info.local_addr(), bound);
         assert_eq!(event.receive_info.peer_addr(), peer.local_addr());
-        match (ack_mode, event.inform_ack) {
-            (
-                InformAcknowledgementMode::Automatic,
-                NotificationAcknowledgement::Completed(InformAckOutcome::Sent),
-            ) => {}
-            (
-                InformAcknowledgementMode::ApplicationControlled,
-                NotificationAcknowledgement::Pending(ack),
-            ) => {
-                assert!(matches!(ack.acknowledge().await, InformAckOutcome::Sent));
-            }
-            (_, other) => panic!("unexpected acknowledgment {other:?}"),
-        }
+        assert!(matches!(
+            event.inform_ack,
+            NotificationAcknowledgement::Completed(InformAckOutcome::Sent)
+        ));
     });
     let reply = reply.unwrap();
     let [ack] = reply.received_messages.as_slice() else {

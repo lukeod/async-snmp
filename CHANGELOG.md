@@ -26,7 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ListenerSource`. Managed UDP listeners advertise 1,472 bytes by default
   and can send 65,507. Adopt a UDP listener with explicit receive and send
   capacities and provision its kernel queues before handoff. UDP replies use
-  the receiving socket and port, including deferred Inform ACKs. On a wildcard
+  the receiving socket and port, including Inform ACKs. On a wildcard
   bind the kernel chooses the source IP. Bind one listener per local unicast
   IP for peers that require replies from the address they contacted. Managed
   UDP reports the bound address and peer. Applications that need per-datagram
@@ -44,9 +44,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Error::AgentConstructionTimeout { elapsed }` reports the total time spent
   preparing listeners and local state.
 - **Breaking.** Configure managed notification admission and delivery with
-  `NotificationRoleConfig`. A standalone socketless notification processor
-  returns separate `Trap` and `Inform` outcomes. An accepted Inform owns a
-  response capability which can be consumed after persistence.
+  `NotificationRoleConfig`. Standalone and attached receivers attempt Inform
+  responses before delivery. Remove `acknowledgement_mode`, `max_pending_informs`
+  and `pending_inform_timeout` calls. `InformAcknowledgementMode`, `PendingInformAck`
+  and `NotificationAcknowledgement::Pending` are removed. Managed DES/3DES
+  Inform credentials require durable sender state at startup.
+  To persist before acknowledging, use [`NotificationProcessor` with caller-owned
+  I/O](examples/notification_socketless.rs). It returns separate `Trap` and
+  `Inform` outcomes. Call `InformResponse::encode` after persistence. The caller
+  owns routing, limits, deadlines and sends, including TCP framing and connection
+  management.
 - **Breaking.** Prepare notification senders independently of command
   listeners. Call `NotificationSenderBuilder::build(id, peer, credentials)`
   with one prepared peer. Each send returns a `SinkOutcome`. Applications
@@ -102,8 +109,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   field. Update direct field patterns and handle optional uptime. SNMPv1
   still supplies its timestamp as `Some(ticks)`.
 - Inform receivers validate the ordinary Response bindings before delivering an
-  event or issuing a pending acknowledgement. An unencodable echo fails during
-  processing. An oversized Inform can still receive an empty `tooBig` reply.
+  event. An unencodable echo fails during processing. An oversized Inform can
+  still receive an empty `tooBig` reply.
 - Inform senders report `Error::InformEchoMismatch` when a successful Response
   changes the binding count, name or value. Name and value mismatches identify
   the zero-based position in the full Inform, including its two prefix bindings.

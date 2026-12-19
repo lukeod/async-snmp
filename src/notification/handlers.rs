@@ -1,9 +1,9 @@
 //! Managed notification admission, automatic response sending and delivery.
 
 use super::{
-    EncodedInformResponse, InformAckOutcome, InformAcknowledgementMode, InformResponse,
-    NotificationAcknowledgement, NotificationProcessResult, NotificationReply, NotificationRole,
-    ProcessedNotification, ReceivedNotification, lifecycle::NotificationAdmission,
+    EncodedInformResponse, InformAckOutcome, InformResponse, NotificationAcknowledgement,
+    NotificationProcessResult, NotificationReply, NotificationRole, ReceivedNotification,
+    lifecycle::NotificationAdmission,
 };
 use crate::error::{Error, Result, SafeError};
 use crate::transport::ReplyRoute;
@@ -43,54 +43,22 @@ impl NotificationRole {
             }
             .boxed()),
             NotificationProcessResult::Trap(event) => {
-                if !admission.reserve_delivery(&self.inner, false) {
+                if !admission.reserve(&self.inner.delivery) {
                     return Ok(None);
                 }
-                Ok(Some(ReceivedNotification::trap(
-                    event.notification,
-                    event.receive_info,
-                    event.wire_identity,
+                Ok(Some(ReceivedNotification::new(
+                    *event,
+                    NotificationAcknowledgement::NotRequired,
                 )))
             }
             NotificationProcessResult::Inform(inform) => {
-                if !admission.reserve_delivery(&self.inner, true) {
+                if !admission.reserve(&self.inner.delivery) {
                     return Ok(None);
                 }
-                let ProcessedNotification {
-                    notification,
-                    receive_info,
-                    wire_identity,
-                } = inform.event;
-                let response = inform.response;
-                if self.inner.acknowledgement_mode
-                    == InformAcknowledgementMode::ApplicationControlled
-                {
-                    let permit = admission
-                        .pending_permit
-                        .take()
-                        .expect("manual Inform admission reserved outstanding work");
-                    let inform_ack = match self.inner.pending.install(
-                        response,
-                        route,
-                        permit,
-                        self.inner.pending_inform_timeout,
-                    ) {
-                        Ok(pending) => NotificationAcknowledgement::Pending(pending),
-                        Err(outcome) => NotificationAcknowledgement::Completed(outcome),
-                    };
-                    return Ok(Some(ReceivedNotification {
-                        notification,
-                        receive_info,
-                        wire_identity,
-                        inform_ack,
-                    }));
-                }
-                let outcome = self.complete_response(response, &route, None, None).await;
-                Ok(Some(ReceivedNotification::inform(
-                    notification,
-                    receive_info,
-                    wire_identity,
-                    outcome,
+                let outcome = self.complete_response(inform.response, &route).await;
+                Ok(Some(ReceivedNotification::new(
+                    inform.event,
+                    NotificationAcknowledgement::Completed(outcome),
                 )))
             }
         }
@@ -125,14 +93,11 @@ impl NotificationRole {
             .await
     }
 
-    pub(super) async fn complete_response(
+    async fn complete_response(
         &self,
         response: InformResponse,
-        route: &crate::transport::ReplyRoute,
-        deadline: Option<tokio::time::Instant>,
-        cancel: Option<tokio_util::sync::CancellationToken>,
+        route: &ReplyRoute,
     ) -> InformAckOutcome {
-        let started = tokio::time::Instant::now();
         #[cfg(test)]
         let injected = self
             .inner
@@ -146,28 +111,13 @@ impl NotificationRole {
             Some(error) => Err(error),
             None => response.encode(),
         };
-        if cancel.as_ref().is_some_and(|cancel| cancel.is_cancelled()) {
-            return InformAckOutcome::Failed(
-                Error::Closed {
-                    target: route.peer_addr(),
-                }
-                .boxed(),
-            );
-        }
-        if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
-            return InformAckOutcome::Failed(route.timeout_error(started));
-        }
         let (bytes, outcome) = match encoded {
             Ok(EncodedInformResponse::Response(bytes)) => (bytes, InformAckOutcome::Sent),
             Ok(EncodedInformResponse::TooBig(bytes)) => (bytes, InformAckOutcome::SentTooBig),
             Ok(EncodedInformResponse::Suppressed) => return InformAckOutcome::SuppressedBySize,
             Err(error) => return InformAckOutcome::Failed(error),
         };
-        let sent = match deadline {
-            Some(deadline) => self.send_response_before(bytes, route, deadline).await,
-            None => self.send_response(bytes, route).await,
-        };
-        match sent {
+        match self.send_response(bytes, route).await {
             Ok(()) => outcome,
             Err(error) => InformAckOutcome::Failed(error),
         }

@@ -9,7 +9,7 @@
 //!
 //! Preparation returns a single consumer and an owned runner. Drive the runner
 //! independently to receive notifications even while the consumer is unpolled.
-//! Automatic acknowledgement is the default and occurs before delivery:
+//! The receiver attempts to acknowledge accepted Informs before delivery.
 //!
 //! ```rust,no_run
 //! use async_snmp::{NotificationReceiver, NotificationRoleConfig};
@@ -37,23 +37,11 @@
 //! by default), with at most 64 concurrent protocol tasks and bounded
 //! UDP input. A full UDP delivery queue drops deliverable Informs before
 //! acknowledgement. TCP waits for capacity until the [admission deadline](#tcp-sessions).
-//! In application-controlled mode, events carry [`PendingInformAck`]. Persist or
-//! process the event, then call its `acknowledge()` method. At most 256 Informs
-//! remain outstanding by default, including dequeued events; their default
-//! lifetime is 30 seconds. Saturation rejects new Informs without affecting traps
-//! or shared roles and does not close TCP; delivery-queue overload retains its
-//! transport policy. The deadline starts at acceptance and includes encoding/send.
-//! Expiry releases service-owned request/key memory and permits even if the weak
-//! token is retained. Drop/reject sends nothing. First polling `acknowledge()`
-//! commits a supervised attempt that survives abandoning its waiter, bounded by
-//! the original deadline and service shutdown. Replies retain the original UDP
-//! destination/source route or exact TCP session; closed routes are not replaced.
-//! Protocol Reports are independent of application completion.
+//! Replies use the receiving UDP socket or TCP session. To persist events
+//! before acknowledging them, use [`NotificationProcessor`] with caller-owned I/O.
 //!
-//! [`NotificationReceiver::close`] stops admission. Admitted manual tokens
-//! remain usable until their deadlines while the runner stays active.
-//! Graceful shutdown drains admitted automatic response attempts. Shutdown,
-//! consumer drop and runner abort invalidate pending manual acknowledgements.
+//! [`NotificationReceiver::close`] stops admission. Graceful shutdown drains
+//! admitted response attempts.
 //! Cancelling `recv()` leaves the event queue intact. Dropping the consumer or
 //! aborting the runner can lose volatile events, including acknowledged events.
 //! Acknowledgement is not a durability guarantee. Queue EOF does not report the
@@ -75,7 +63,7 @@
 //! [`InformResponse`]; persist/process before `encode()`, then send on the original
 //! route. Encoding retains validated keys across credential replacement and
 //! samples current engine time/sender state. Caller-owned I/O must bound retained
-//! capabilities, deadlines and sends; managed pending-ack bounds do not apply.
+//! capabilities and set deadlines for encoding and sending.
 //!
 //! # SNMPv1 and SNMPv2c
 //!
@@ -309,15 +297,14 @@
 //! delivery. If it fits, every echoed name and value must pass outbound Response
 //! validation before the processor delivers the notification. For an oversized
 //! candidate, the managed receiver attempts to send a fitting empty-varbind
-//! `tooBig` Response in either acknowledgement mode. If the alternate also
+//! `tooBig` Response. If the alternate also
 //! exceeds the limit, the receiver counts a silent drop. Both outcomes end
 //! processing before delivery.
 //! [RFC 3416 §4.2.7](https://www.rfc-editor.org/rfc/rfc3416.html#section-4.2.7)
 //!
-//! Automatic mode attempts the ordinary Response before
-//! [`NotificationReceiver::recv`] delivers the notification. Application-controlled
-//! and socketless processing expose the payload so the application can inspect and
-//! persist it before encoding the Response.
+//! Managed receivers reserve delivery capacity and attempt the ordinary
+//! Response before [`NotificationReceiver::recv`] delivers the notification.
+//! The event records the local outcome in [`ReceivedNotification::inform_ack`].
 //!
 //! [`NotificationRoleConfig::admit_all_notifications`] also admits
 //! unverified `noAuthNoPriv` notifications that pass USM. Use an admission policy
@@ -358,8 +345,6 @@
 
 mod handlers;
 mod lifecycle;
-mod pending;
-pub use pending::{InformAcknowledgementMode, NotificationAcknowledgement, PendingInformAck};
 mod processor;
 #[cfg(test)]
 mod processor_tests;
@@ -454,6 +439,15 @@ pub struct V3NotificationWireIdentity {
     pub security_level: SecurityLevel,
 }
 
+/// Local acknowledgement state of a managed notification.
+#[derive(Debug)]
+pub enum NotificationAcknowledgement {
+    /// Traps do not require a response.
+    NotRequired,
+    /// The receiver finished its response attempt before delivering the Inform.
+    Completed(InformAckOutcome),
+}
+
 /// Local acknowledgement result for a delivered Inform.
 #[derive(Debug)]
 pub enum InformAckOutcome {
@@ -473,9 +467,8 @@ pub enum InformAckOutcome {
 
 /// One delivered notification and its local acknowledgement result.
 ///
-/// Traps use [`NotificationAcknowledgement::NotRequired`]. Automatic Informs
-/// carry a completed local outcome; application-controlled Informs carry an
-/// owned pending capability. Persistence is the application's responsibility.
+/// Traps use [`NotificationAcknowledgement::NotRequired`]. Informs carry
+/// the local response outcome. Persistence is the application's responsibility.
 /// The source and wire identity are transmission metadata and must not be
 /// treated as a semantic-event deduplication key.
 #[derive(Debug)]
@@ -486,35 +479,17 @@ pub struct ReceivedNotification {
     pub receive_info: crate::ReceivedMessageInfo,
     /// Version, request ID, and V3 message/security identity from the wire.
     pub wire_identity: NotificationWireIdentity,
-    /// Distinguishes traps, completed attempts and application-controlled Informs.
+    /// Whether a response was required and the outcome of any attempt.
     pub inform_ack: NotificationAcknowledgement,
 }
 
 impl ReceivedNotification {
-    fn trap(
-        notification: Notification,
-        receive_info: crate::ReceivedMessageInfo,
-        wire_identity: NotificationWireIdentity,
-    ) -> Self {
+    fn new(event: ProcessedNotification, inform_ack: NotificationAcknowledgement) -> Self {
         Self {
-            notification,
-            receive_info,
-            wire_identity,
-            inform_ack: NotificationAcknowledgement::NotRequired,
-        }
-    }
-
-    fn inform(
-        notification: Notification,
-        receive_info: crate::ReceivedMessageInfo,
-        wire_identity: NotificationWireIdentity,
-        outcome: InformAckOutcome,
-    ) -> Self {
-        Self {
-            notification,
-            receive_info,
-            wire_identity,
-            inform_ack: NotificationAcknowledgement::Completed(outcome),
+            notification: event.notification,
+            receive_info: event.receive_info,
+            wire_identity: event.wire_identity,
+            inform_ack,
         }
     }
 }
@@ -678,7 +653,7 @@ impl<'a> NotificationAdmissionInfo<'a> {
 ///
 /// A policy error or panic is contained and treated as
 /// [`NotificationAdmissionDecision::Reject`]. Keep evaluation bounded and use
-/// in-memory policy state. Use manual acknowledgement or caller-owned I/O for
+/// in-memory policy state. Use [`NotificationProcessor`] with caller-owned I/O for
 /// application processing that must finish before an Inform Response is sent.
 pub trait NotificationAdmissionPolicy: Send + Sync + 'static {
     /// Decide whether the receiver will service this validated notification.
@@ -831,9 +806,6 @@ pub struct NotificationRoleConfig {
     decode_config: crate::DecodeConfig,
     admission_policy: Option<Arc<dyn NotificationAdmissionPolicy>>,
     response_send_timeout: Duration,
-    acknowledgement_mode: InformAcknowledgementMode,
-    max_pending_informs: usize,
-    pending_inform_timeout: Duration,
 }
 
 impl Default for NotificationRoleConfig {
@@ -847,9 +819,6 @@ impl Default for NotificationRoleConfig {
             decode_config: crate::DecodeConfig::default(),
             admission_policy: None,
             response_send_timeout: crate::client::DEFAULT_SEND_TIMEOUT,
-            acknowledgement_mode: InformAcknowledgementMode::Automatic,
-            max_pending_informs: 256,
-            pending_inform_timeout: Duration::from_secs(30),
         }
     }
 }
@@ -859,31 +828,6 @@ impl NotificationRoleConfig {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Choose automatic (default) or application-controlled Inform responses.
-    #[must_use]
-    pub fn acknowledgement_mode(mut self, mode: InformAcknowledgementMode) -> Self {
-        self.acknowledgement_mode = mode;
-        self
-    }
-
-    /// Bound outstanding manual Informs, including events already dequeued.
-    /// Defaults to 256. The permit remains service-owned through completion.
-    /// Saturation rejects new deliverable Informs on UDP/TCP,
-    /// without disabling traps or other roles on shared transports.
-    #[must_use]
-    pub fn max_pending_informs(mut self, limit: usize) -> Self {
-        self.max_pending_informs = limit;
-        self
-    }
-
-    /// Absolute lifetime of a manual Inform from acceptance (default 30 seconds).
-    /// Expiry releases request/keys and permits even if its token is retained.
-    #[must_use]
-    pub fn pending_inform_timeout(mut self, timeout: Duration) -> Self {
-        self.pending_inform_timeout = timeout;
-        self
     }
 
     /// Bound queued and admitted notifications. Default: 256 events. A full UDP
@@ -1066,18 +1010,6 @@ impl NotificationRoleConfig {
         self,
         requires_admission_policy: bool,
     ) -> Result<ValidatedNotificationRole> {
-        if self.max_pending_informs == 0
-            || self.max_pending_informs > tokio::sync::Semaphore::MAX_PERMITS
-        {
-            return Err(Error::Config(
-                "max_pending_informs must be nonzero and representable".into(),
-            )
-            .boxed());
-        }
-        if self.pending_inform_timeout.is_zero() {
-            return Err(Error::Config("pending_inform_timeout must be nonzero".into()).boxed());
-        }
-        crate::transport::checked_deadline(self.pending_inform_timeout, "pending Inform timeout")?;
         if self.queue_capacity == 0
             || self.queue_capacity > tokio::sync::Semaphore::MAX_PERMITS
             || self.max_processing == 0
@@ -1366,8 +1298,6 @@ impl NotificationReceiverBuilder {
             }
             None => crate::UsmSecurityContext::new(std::mem::take(&mut self.usm_users))?,
         };
-        let manual_acknowledgement =
-            self.role.acknowledgement_mode == InformAcknowledgementMode::ApplicationControlled;
         let role = self.role.validate(security_context_required)?;
 
         if let Some(engine) = &self.local_engine {
@@ -1394,7 +1324,7 @@ impl NotificationReceiverBuilder {
             user.priv_protocol()
                 .is_some_and(|protocol| !protocol.is_des_family())
         });
-        if uses_des && self.des_salt_state.is_none() && !manual_acknowledgement {
+        if uses_des && self.des_salt_state.is_none() {
             return Err(Error::Config(
                 "durable DES sender state is required for DES/3DES notification receiving".into(),
             )
@@ -1468,8 +1398,7 @@ impl NotificationReceiverBuilder {
                 self.des_salt_state.take(),
             ),
         };
-        let security_context =
-            security_context.attach(&local_engine, manual_acknowledgement, true)?;
+        let security_context = security_context.attach(&local_engine, false, true)?;
         let capacity_registration =
             crate::transport::listener::PreparedListener::register_receive_capacities(
                 &mut listeners,
@@ -1535,8 +1464,7 @@ impl Default for NotificationReceiverBuilder {
 ///
 /// - SNMPv1 Trap (different PDU structure)
 /// - SNMPv2c/v3 Trap (bindings interpreted by [`NotificationVarbindValidation`])
-/// - `InformRequest` (confirmed notification; managed automatic mode attempts
-///   its response before delivery, manual mode returns a pending capability)
+/// - `InformRequest` (managed receivers attempt a response before delivery)
 ///
 /// V1/v2c community and content are cleartext and have no cryptographic
 /// integrity; without a configured community allowlist they are unverified.
@@ -1589,8 +1517,7 @@ pub enum Notification {
     /// `InformRequest` (confirmed notification) - v2c.
     ///
     /// When returned by [`NotificationReceiver`], the Inform has passed admission
-    /// and response sizing. Automatic mode attempts its response before delivery;
-    /// application-controlled mode delivers a pending acknowledgement.
+    /// and response sizing. The receiver attempts its response before delivery.
     InformV2c {
         /// Cleartext community string; unverified without a configured allowlist.
         community: Community,
@@ -1605,8 +1532,7 @@ pub enum Notification {
     /// `InformRequest` (confirmed notification) - v3.
     ///
     /// When returned by [`NotificationReceiver`], the Inform has passed admission
-    /// and response sizing. Automatic mode attempts its response before delivery;
-    /// application-controlled mode delivers a pending acknowledgement.
+    /// and response sizing. The receiver attempts its response before delivery.
     InformV3 {
         /// Username from USM; authenticated only at `AuthNoPriv`/`AuthPriv`.
         username: Bytes,
@@ -1745,12 +1671,11 @@ impl Notification {
 /// Receives SNMP traps and informs on UDP endpoints, TCP listeners, and
 /// configured TCP sessions.
 ///
-/// For accepted `InformRequest` notifications, automatic mode finalizes and
-/// attempts the ordinary Response-PDU before delivery. Application-controlled
-/// mode returns a pending acknowledgement for explicit completion. In either
-/// mode, the receiver discards an Inform before delivery if its ordinary
-/// response exceeds the size limit. It attempts the `tooBig` alternate when it
-/// fits or counts a silent drop.
+/// The receiver reserves queue capacity and attempts to acknowledge accepted
+/// Informs before delivery. If the ordinary response is already oversized at
+/// admission, the receiver sends a fitting `tooBig` reply or counts a silent
+/// drop without delivering the Inform. Use [`NotificationProcessor`] to persist
+/// events before acknowledging them with caller-owned I/O.
 ///
 /// # SNMPv3 authentication
 ///
@@ -1815,7 +1740,6 @@ impl ValidatedNotificationRole {
         let Self(role) = self;
         let (sender, events) = mpsc::channel(role.queue_capacity);
         let delivery = Arc::new(Delivery::new(sender));
-        let pending = pending::PendingRegistry::new(role.max_pending_informs);
         #[cfg(test)]
         let udp = network.udp.first().filter(|endpoint| {
             network.bound[..listener_count]
@@ -1840,9 +1764,6 @@ impl ValidatedNotificationRole {
                 crate::UdpEndpoint::endpoint_id,
             ),
             delivery: delivery.clone(),
-            pending: pending.clone(),
-            acknowledgement_mode: role.acknowledgement_mode,
-            pending_inform_timeout: role.pending_inform_timeout,
             max_processing: role.max_processing,
             processing: Arc::new(tokio::sync::Semaphore::new(role.max_processing)),
             active: std::sync::atomic::AtomicUsize::new(0),
@@ -1877,7 +1798,6 @@ impl ValidatedNotificationRole {
             RunnerCleanup {
                 delivery,
                 state,
-                pending,
                 capacity_registration,
             },
         )
@@ -1895,9 +1815,6 @@ struct ReceiverInner {
     #[cfg(test)]
     endpoint_id: crate::EndpointId,
     delivery: Arc<Delivery>,
-    pending: Arc<pending::PendingRegistry>,
-    acknowledgement_mode: InformAcknowledgementMode,
-    pending_inform_timeout: Duration,
     response_send_timeout: Duration,
     #[cfg(test)]
     response_send_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
@@ -2133,19 +2050,10 @@ impl NotificationRole {
         data: bytes::Bytes,
         route: &crate::transport::ReplyRoute,
     ) -> Result<()> {
-        let deadline = tokio::time::Instant::now()
+        let started = tokio::time::Instant::now();
+        let deadline = started
             .checked_add(self.inner.response_send_timeout)
             .expect("response send timeout validated by builder");
-        self.send_response_before(data, route, deadline).await
-    }
-
-    async fn send_response_before(
-        &self,
-        data: bytes::Bytes,
-        route: &crate::transport::ReplyRoute,
-        deadline: tokio::time::Instant,
-    ) -> Result<()> {
-        let started = tokio::time::Instant::now();
         if started >= deadline {
             return Err(route.timeout_error(started));
         }
@@ -2655,7 +2563,7 @@ mod tests {
             }
         })
         .unwrap();
-        let receiver = NotificationReceiver::builder()
+        let mut receiver = NotificationReceiver::builder()
             .discover_trap_engines(true)
             .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .authoritative_engine(engine.clone())
@@ -2665,30 +2573,26 @@ mod tests {
                     .auth(AuthProtocol::Sha1, b"authpass12345678")
                     .unwrap(),
             ))
-            .role(
-                NotificationRoleConfig::new()
-                    .admit_all_notifications()
-                    .acknowledgement_mode(InformAcknowledgementMode::ApplicationControlled),
-            )
+            .role(NotificationRoleConfig::new().admit_all_notifications())
             .spawn()
             .await
             .unwrap();
 
-        let inform = receiver
-            .handle_v3(
+        let role = receiver.processor();
+        let work = role
+            .prepare(role.test_message(
                 build_noauth_v3_inform(&engine_id, b"informuser"),
                 "127.0.0.1:9999".parse().unwrap(),
-            )
-            .await
-            .unwrap()
+            ))
             .unwrap();
-        let NotificationAcknowledgement::Pending(pending) = inform.inform_ack else {
-            panic!("expected a pending acknowledgement");
-        };
         engine.set_elapsed_for_test(u64::from(crate::v3::MAX_ENGINE_TIME) + 1);
+        assert_eq!(
+            work.run().await,
+            lifecycle::NotificationDisposition::Delivered
+        );
         assert!(matches!(
-            pending.acknowledge().await,
-            InformAckOutcome::Failed(error)
+            receiver.recv().await.unwrap().inform_ack,
+            NotificationAcknowledgement::Completed(InformAckOutcome::Failed(error))
                 if error.kind() == crate::ErrorKind::AuthoritativeEnginePersistence
         ));
         let calls_after_failure = calls.load(Ordering::Relaxed);
@@ -4353,6 +4257,78 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
+    #[tokio::test]
+    async fn managed_v3_ack_sends_too_big_when_engine_time_grows_after_sizing() {
+        let engine = AuthoritativeEngine::for_test(b"clock-engine".as_slice(), 1);
+        let level = SecurityLevel::AuthNoPriv;
+        let (wire, pdu, _) = build_v3_inform_at_level(
+            engine.engine_id(),
+            b"user",
+            level,
+            crate::UDP_RECEIVE_LIMITS.advertised(),
+        );
+        // The echo fits exactly until the engine time needs a second octet.
+        let limit = wire.len();
+        let mut receiver = NotificationReceiver::builder()
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
+            .role(
+                NotificationRoleConfig::new()
+                    .admit_all_notifications()
+                    .max_response_size(limit),
+            )
+            .authoritative_engine(engine.clone())
+            .usm_user(registered_inform_user(
+                inform_user(level, b"user"),
+                engine.engine_id(),
+            ))
+            .spawn()
+            .await
+            .unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let role = receiver.processor();
+        engine.set_elapsed_for_test(127);
+        let work = role
+            .prepare(role.test_message(wire, peer.local_addr().unwrap()))
+            .unwrap();
+        engine.set_elapsed_for_test(128);
+        assert_eq!(
+            work.run().await,
+            lifecycle::NotificationDisposition::Delivered
+        );
+        assert!(matches!(
+            receiver.recv().await.unwrap().inform_ack,
+            NotificationAcknowledgement::Completed(InformAckOutcome::SentTooBig)
+        ));
+        let mut wire = vec![0; 8192];
+        let len = tokio::time::timeout(Duration::from_secs(2), peer.recv(&mut wire))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(len <= limit);
+        let response = crate::message::V3Message::decode(
+            Bytes::copy_from_slice(&wire[..len]),
+            crate::DecodeConfig::DEFAULT,
+        )
+        .unwrap()
+        .value;
+        let reply = &response.scoped_pdu().unwrap().pdu;
+        assert_eq!(reply.request_id(), pdu.request_id);
+        assert_eq!(
+            reply.error_fields(),
+            Some((crate::ErrorStatus::TooBig.as_i32(), 0))
+        );
+        assert!(reply.varbinds().is_empty());
+        let usm = crate::v3::UsmSecurityParams::decode(
+            response.security_params,
+            crate::DecodeConfig::DEFAULT,
+        )
+        .unwrap()
+        .value;
+        assert_eq!(usm.engine_time, 128);
+        receiver.shutdown().await.unwrap();
     }
 
     /// RFC 3414 Section 3.1 Steps 1(a) and 6: an Inform Response is generated

@@ -108,8 +108,7 @@ and required features.
 - [trap and inform sending](examples/notification_sender.rs) and
   [receiving](examples/notification_receiver.rs)
 - [a writable agent with VACM read and write views](examples/agent_with_set.rs)
-- [caller-owned notification I/O and USM context selection](examples/notification_socketless.rs)
-- [persisting notifications before Inform acknowledgement](examples/notification_durable.rs)
+- [selecting a USM context and persisting Informs before acknowledgement on a caller-owned socket](examples/notification_socketless.rs)
 - [caller-owned command I/O and bounded shutdown](examples/command_socketless.rs)
 - [calling the library from synchronous code](examples/sync_wrapper.rs)
 - [streaming batched GETs with MIB names](examples/mib_get.rs),
@@ -198,9 +197,9 @@ Send the reply on the original route and set any deadline for deferred responses
 
 Use `admission_policy` on `NotificationProcessorBuilder` or `NotificationRoleConfig` to restrict validated
 notifications by source, identity, security level, context, class, or OID.
-Admission runs before Inform sizing, delivery, and any Inform Response. Inspect
-the application payload after delivery and use deferred acknowledgement when
-processing must finish before the ordinary Response is sent.
+Admission runs before Inform sizing, delivery, and any Inform Response.
+Use `NotificationProcessor` when you need to inspect the application payload
+before sending the ordinary Response.
 
 For admitted Informs, the processor checks the ordinary Response size before
 delivery. An oversized response yields
@@ -246,8 +245,8 @@ acknowledgements. Sends and exchanges fail after termination.
 
 Configure a standalone receiver with
 `NotificationReceiver::builder().listener(source).role(role)`, where
-`NotificationRoleConfig` supplies filtering, admission and acknowledgement
-policy. Managed UDP listeners advertise 1,472 bytes by default and can send
+`NotificationRoleConfig` sets filters, admission policy, queue capacity
+and response limits. Managed UDP listeners advertise 1,472 bytes by default and can send
 65,507. Set `UdpListenerSource::receive_capacity` to advertise a larger
 single-datagram capacity. Managed UDP reports the peer and the socket's bound
 address. Replies use the receiving socket and port. On a wildcard bind, the
@@ -290,33 +289,31 @@ For outbound commands, Traps or Informs, use a separate `TcpTransport` with
 `connect` or supply a stream with `TcpTransport::builder().from_stream(stream)`.
 [Combined TCP listener example](examples/shared_tcp_roles.rs)
 
-Managed Inform acknowledgement defaults to `Automatic`: the local attempt
-finishes before delivery. `inform_ack` is an enum, replacing the former optional
-outcome: traps are `NotRequired`, finished attempts are `Completed(InformAckOutcome)`,
-and application-controlled Informs carry `Pending(PendingInformAck)`. A completed
-state can also report failure to install manual completion work. Select
-`ApplicationControlled`, persist/process the event, then consume the pending token
-with `acknowledge().await`. Drop or `reject()` sends nothing. Retransmissions remain
-independent events; acknowledgement provides no exactly-once guarantee.
+### Acknowledge Informs
 
-In either mode, the receiver handles oversized Informs before delivery and
-attempts to send the `tooBig` alternate when it fits. For a delivered Inform,
-`InformAckOutcome::Sent` records successful local transmission of the ordinary
-response. If that response grows beyond the limit at completion, `SentTooBig`
-records transmission of the alternate and `SuppressedBySize` records a counted
-silent drop. `Failed` carries a completion error.
+Standalone and agent-attached receivers reserve delivery capacity, attempt
+the Inform response on the receiving UDP socket or TCP session, then deliver
+the event. A full UDP queue drops the Inform before an ordinary response.
+TCP waits for capacity up to the admission deadline. `receiver.close()` stops
+admission and graceful shutdown drains admitted attempts.
 
-Manual mode defaults to 256 outstanding Informs and a 30-second deadline from
-acceptance, including encoding and sending. These bounds survive dequeue. Tokens
-hold weak references; expiry frees service-owned request/key memory and permits
-even if the application retains a token. First polling `acknowledge()` commits a
-supervised attempt that continues under its deadline if its waiter is abandoned.
-It sends to the original peer through the receiving UDP socket or TCP session. `receiver.close()` stops admission. Admitted tokens remain usable
-until their deadlines while the runner stays active. Graceful shutdown drains
-admitted automatic response attempts. Shutdown, consumer drop and runner abort
-invalidate pending manual acknowledgements. Pending-slot saturation rejects
-new Informs without closing TCP or blocking traps and shared roles. Delivery-queue
-overload keeps its configured transport policy.
+`ReceivedNotification::inform_ack` reports `NotificationAcknowledgement::NotRequired`
+for traps and `Completed(InformAckOutcome)` for Informs. `Sent` records a successful
+local send. The receiver handles oversized responses before delivery. If the
+response grows beyond the limit during encoding, `SentTooBig` records transmission
+of the alternate and `SuppressedBySize` records a counted silent drop. `Failed`
+carries the local error. An ACK gives no persistence guarantee. Retransmissions
+are independent events.
+
+If you used application-controlled acknowledgements in 0.19, switch to
+[`NotificationProcessor` with caller-owned I/O](examples/notification_socketless.rs).
+Persist the event before calling `inform.response.encode()`, then send any
+resulting bytes on the original route. Drop the response to withhold the ACK.
+Your application bounds outstanding work, sets deadlines and handles shutdown.
+For TCP it also manages connections, frames incoming BER messages and writes
+complete replies.
+
+### Drain command processing
 
 Command cancellation, deadline or shutdown can return before SET undo/free
 finishes. Keep the Tokio runtime driven and close admission with

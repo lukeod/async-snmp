@@ -1039,3 +1039,64 @@ async fn tcp_shutdown_drains_reserved_acknowledgement_and_abort_terminates_route
         }
     }
 }
+
+#[tokio::test]
+async fn tcp_inform_ack_retains_session_write_timeout() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let wait = Duration::from_secs(5);
+    let write_timeout = Duration::from_secs(10);
+    let ack_timeout = Duration::from_secs(30);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = listener.local_addr().unwrap();
+    let builder = NotificationReceiver::builder()
+        .listener(crate::ListenerSource::Session(
+            crate::TcpTransport::builder()
+                .target(target)
+                .write_timeout(write_timeout),
+        ))
+        .role(crate::NotificationRoleConfig::new().response_send_timeout(ack_timeout));
+    let (receiver, peer) = tokio::join!(builder.spawn(), listener.accept());
+    let mut receiver = receiver.unwrap();
+    let mut peer = peer.unwrap().0;
+    let session = receiver.tcp_sessions().pop().unwrap();
+    let mut prefix = [0; 1];
+    session.test_stall_write_after(prefix.len());
+
+    peer.write_all(&build_v2c_inform(b"public")).await.unwrap();
+    tokio::time::timeout(wait, peer.read_exact(&mut prefix))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(prefix, [0x30]);
+
+    tokio::time::pause();
+    tokio::time::advance(write_timeout).await;
+    tokio::time::resume();
+
+    let event = tokio::time::timeout(wait, receiver.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let session_id = event.receive_info.session_id().unwrap();
+    let NotificationAcknowledgement::Completed(InformAckOutcome::Failed(error)) = event.inform_ack
+    else {
+        panic!(
+            "expected a session write timeout, got {:?}",
+            event.inform_ack
+        );
+    };
+    assert_eq!(error.kind(), crate::ErrorKind::Timeout);
+    assert!(
+        matches!(
+            &*error,
+            Error::SharedOperation { source } if matches!(
+                &**source, Error::Session { session_id: failed_session, peer_addr, .. }
+                    if *failed_session == session_id && *peer_addr == target
+            )
+        ),
+        "unexpected session error: {error:?}"
+    );
+    receiver.shutdown().await.unwrap();
+}
