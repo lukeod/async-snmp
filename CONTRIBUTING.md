@@ -1,5 +1,9 @@
 # Contributing to async-snmp
 
+Before proposing a feature or changing a public guarantee, read the
+[design principles](ARCHITECTURE.md). Describe the caller's need, the
+behavior they can rely on and the responsibilities they retain.
+
 ## Set up your development environment
 
 1. Fork and clone the repository.

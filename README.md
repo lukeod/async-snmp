@@ -404,4 +404,6 @@ You can use async-snmp under either the
 
 ## Contributing
 
-See the [contribution guide](CONTRIBUTING.md).
+The [design principles](ARCHITECTURE.md) explain which responsibilities
+belong to the library and which belong to applications. See the
+[contribution guide](CONTRIBUTING.md) for development and testing.
