@@ -23,6 +23,10 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 /// and must finish a partially written message or close that session.
 pub trait MessageIo: Send + Sync {
     /// Transmit a complete encoded message to the selected peer.
+    ///
+    /// The manager stops polling a pending send on timeout, shutdown or reader
+    /// failure. The adapter owns any I/O that outlives the send future. A cancelled
+    /// send can leave the outcome of a remote SET unknown.
     fn send(&self, peer: SocketAddr, bytes: Bytes) -> impl Future<Output = Result<()>> + Send;
 
     /// Receive a complete message and its actual peer address.
@@ -192,6 +196,10 @@ impl<I> Drop for MessageDriver<I> {
 }
 impl<I: MessageIo> MessageDriver<I> {
     /// Read and correlate complete messages until closed or the adapter reports failure.
+    ///
+    /// On reader failure, requests already waiting for a response can still
+    /// validate queued messages within their deadline. A request whose send
+    /// is still pending can return [`Error::Closed`] even if a reply was queued.
     pub async fn run(self) -> Result<()> {
         let inner = &self.inner;
         loop {
@@ -379,18 +387,15 @@ impl Exchange<'_> {
             permit = acquire => permit,
         });
         let slot = self.core.register(request, self.target, self.strict)?;
-        if Instant::now() >= deadline {
-            return Err(slot.timeout_error(self.target));
-        }
+        let send = super::exchange::send_before_deadline(deadline, send, || {
+            slot.timeout_error(self.target)
+        });
         tokio::select! {
             biased;
-            () = tokio::time::sleep_until(deadline) => return Err(slot.timeout_error(self.target)),
-            // The reader may have parked the final response and seen EOF while
-            // a completed write was waiting for the request task to resume.
-            result = send => result?,
             () = self.closed.cancelled() => {
                 return Err(Error::Closed { target: self.target }.boxed());
             }
+            result = send => result?,
         }
         Ok(slot)
     }

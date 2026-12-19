@@ -7,7 +7,7 @@ use bytes::Bytes;
 use std::{net::SocketAddr, time::Duration};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
-fn get_response(bytes: Bytes) -> Bytes {
+fn response_for(bytes: Bytes) -> Bytes {
     use async_snmp::message::CommunityMessage;
     use async_snmp::{DecodeConfig, ResponsePdu, VarBind, Version};
 
@@ -56,7 +56,7 @@ async fn session_matches_ipv6_peers_across_flow_changes() {
     let query = tokio::spawn(async move { client.get(&oid!(1, 3, 6)).await });
     let (sent_to, request) = writes.recv().await.unwrap();
     assert_eq!(sent_to, target);
-    let response = get_response(request);
+    let response = response_for(request);
     replies.send((response.clone(), received)).await.unwrap();
     let result = query.await.unwrap().unwrap();
     let info = result.metadata.received_messages[0].info;
@@ -71,16 +71,37 @@ async fn session_matches_ipv6_peers_across_flow_changes() {
     assert_eq!(result.unwrap_err().kind(), ErrorKind::Config);
 }
 
-struct SessionIo {
+type PendingWrite = (Bytes, oneshot::Sender<()>);
+
+struct DelayedWriteIo {
     peer: SocketAddr,
-    writes: mpsc::UnboundedSender<(Bytes, oneshot::Sender<()>)>,
+    writes: mpsc::Sender<PendingWrite>,
     frames: Mutex<mpsc::UnboundedReceiver<Bytes>>,
 }
 
-impl MessageIo for SessionIo {
+impl DelayedWriteIo {
+    fn new(
+        peer: SocketAddr,
+    ) -> (
+        Self,
+        mpsc::Receiver<PendingWrite>,
+        mpsc::UnboundedSender<Bytes>,
+    ) {
+        let (writes, pending) = mpsc::channel(1);
+        let (inbound, frames) = mpsc::unbounded_channel();
+        let io = Self {
+            peer,
+            writes,
+            frames: Mutex::new(frames),
+        };
+        (io, pending, inbound)
+    }
+}
+
+impl MessageIo for DelayedWriteIo {
     async fn send(&self, _peer: SocketAddr, bytes: Bytes) -> async_snmp::Result<()> {
         let (complete, written) = oneshot::channel();
-        self.writes.send((bytes, complete)).unwrap();
+        self.writes.send((bytes, complete)).await.unwrap();
         written.await.unwrap();
         Ok(())
     }
@@ -97,22 +118,59 @@ impl MessageIo for SessionIo {
 }
 
 #[tokio::test(start_paused = true)]
-async fn final_response_at_eof_requires_a_completed_write() {
-    for write_completed in [true, false] {
-        let peer = "127.0.0.1:161".parse().unwrap();
-        let (writes, mut written) = mpsc::unbounded_channel();
-        let (inbound, frames) = mpsc::unbounded_channel();
-        let (manager, driver) = MessageManager::session(
-            SessionIo {
-                peer,
-                writes,
-                frames: Mutex::new(frames),
-            },
-            "127.0.0.1:1161".parse().unwrap(),
-            peer,
-            ProcessingLimits::new(ReceiveLimits::tcp(4096).unwrap(), 4096).unwrap(),
-            1,
-        )
+async fn late_datagram_response_does_not_release_a_blocked_retry_after_read_failure() {
+    let peer = "127.0.0.1:161".parse().unwrap();
+    let mut endpoint = super::TestEndpoint::new("127.0.0.1:1161".parse().unwrap());
+    let attempts = async_snmp::AttemptTracker::default();
+    let client = ClientBuilder::new(Auth::v2c("public"))
+        .track_attempts(attempts.clone())
+        .request_timeout(Duration::from_secs(1))
+        .retry(async_snmp::Retry::fixed(1, Duration::ZERO).unwrap())
+        .with_peer(endpoint.manager.peer(peer).unwrap())
+        .unwrap();
+    let oid = oid!(1, 3, 6);
+    let set = client.set(&oid, Value::Integer(7));
+    tokio::pin!(set);
+    assert!(futures::poll!(set.as_mut()).is_pending());
+    let (_, request) = endpoint.requests.try_recv().unwrap();
+
+    // Fill the adapter's send queue while the original SET is in flight.
+    client.send_trap(&oid, 0, vec![]).await.unwrap();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    // A zero-delay retry yields once before entering the adapter.
+    assert!(futures::poll!(set.as_mut()).is_pending());
+    assert!(futures::poll!(set.as_mut()).is_pending());
+    assert_eq!(attempts.snapshot().timeout_retries.started, 1);
+    endpoint
+        .replies
+        .try_send((response_for(request), peer))
+        .unwrap();
+    drop(endpoint.replies);
+    endpoint.driver.run().await.unwrap_err();
+    endpoint.requests.try_recv().expect("queued Trap");
+    if let Err(error) = set.await {
+        assert_eq!(error.kind(), ErrorKind::Closed);
+    }
+    assert!(
+        endpoint.requests.try_recv().is_err(),
+        "SET sent after read failure"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_response_survives_read_failure_after_observed_write_completion() {
+    let peer = "127.0.0.1:161".parse().unwrap();
+    let local = "127.0.0.1:1161".parse().unwrap();
+    for (session, completion_observed) in
+        [(true, true), (true, false), (false, true), (false, false)]
+    {
+        let (io, mut pending, inbound) = DelayedWriteIo::new(peer);
+        let (manager, driver) = if session {
+            let limits = ProcessingLimits::new(ReceiveLimits::tcp(4096).unwrap(), 4096).unwrap();
+            MessageManager::session(io, local, peer, limits, 1)
+        } else {
+            MessageManager::datagrams(io, local, ProcessingLimits::UDP, 1)
+        }
         .unwrap();
         let client = ClientBuilder::new(Auth::v2c("public"))
             .with_peer(manager.peer(peer).unwrap())
@@ -121,20 +179,82 @@ async fn final_response_at_eof_requires_a_completed_write() {
         let get = client.get(&oid);
         tokio::pin!(get);
         assert!(futures::poll!(get.as_mut()).is_pending());
-        let (request, complete) = written.try_recv().unwrap();
+        let (request, complete) = pending.try_recv().unwrap();
 
-        // Drive the reader through the response and EOF before the GET resumes.
-        if write_completed {
-            complete.send(()).unwrap();
+        // The adapter always signals completion. Polling the GET here
+        // lets the manager observe it before the reader exits.
+        complete.send(()).unwrap();
+        if completion_observed {
+            assert!(futures::poll!(get.as_mut()).is_pending());
         }
-        inbound.send(get_response(request)).unwrap();
+        inbound.send(response_for(request)).unwrap();
         drop(inbound);
         assert_eq!(driver.run().await.unwrap_err().kind(), ErrorKind::Closed);
         let result = get.await;
-        if write_completed {
+        if completion_observed {
             assert_eq!(result.unwrap().single().unwrap().value, Value::Integer(7));
         } else {
             assert_eq!(result.unwrap_err().kind(), ErrorKind::Closed);
         }
     }
+}
+
+#[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
+#[tokio::test(start_paused = true)]
+async fn active_reader_accepts_a_late_v3_response_after_retry() {
+    use super::{CapturedV3Request, TestV3Engine, V3ReplyBuilder};
+    let local = "127.0.0.1:1161".parse().unwrap();
+    let peer = "127.0.0.1:161".parse().unwrap();
+    let (io, mut pending, inbound) = DelayedWriteIo::new(peer);
+    let (manager, driver) = MessageManager::datagrams(io, local, ProcessingLimits::UDP, 1).unwrap();
+    let engine = TestV3Engine::new(Bytes::from_static(b"engine"));
+    let cache = async_snmp::EngineCache::new();
+    cache
+        .insert_discovered(
+            peer,
+            async_snmp::DiscoveredEngine::new(
+                engine.engine_id.clone(),
+                async_snmp::MessageSize::new(1472).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let client = ClientBuilder::new(async_snmp::UsmConfig::new("user"))
+        .engine_cache(std::sync::Arc::new(cache))
+        .request_timeout(Duration::from_secs(1))
+        .retry(async_snmp::Retry::fixed(1, Duration::ZERO).unwrap())
+        .with_peer(manager.peer(peer).unwrap())
+        .unwrap();
+    let oid = oid!(1, 3, 6);
+    let get = client.get(&oid);
+    tokio::pin!(get);
+    assert!(futures::poll!(get.as_mut()).is_pending());
+    let (first, complete) = pending.try_recv().unwrap();
+    complete.send(()).unwrap();
+    assert!(futures::poll!(get.as_mut()).is_pending());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(futures::poll!(get.as_mut()).is_pending());
+    assert!(futures::poll!(get.as_mut()).is_pending());
+    let (retry, complete) = pending.try_recv().unwrap();
+    complete.send(()).unwrap();
+    assert!(futures::poll!(get.as_mut()).is_pending());
+
+    let original = CapturedV3Request::decode(first, local, None, &engine).unwrap();
+    let retry = CapturedV3Request::decode(retry, local, None, &engine).unwrap();
+    assert_ne!(original.global_data.msg_id(), retry.global_data.msg_id());
+    let response = V3ReplyBuilder::response_to(&original, &engine)
+        .varbinds(vec![async_snmp::VarBind::new(
+            oid.clone(),
+            Value::Integer(1),
+        )])
+        .build()
+        .unwrap();
+    inbound.send(response).unwrap();
+    let reader = driver.run();
+    tokio::pin!(reader);
+    assert!(futures::poll!(reader.as_mut()).is_pending());
+    assert_eq!(
+        get.await.unwrap().single().unwrap().value,
+        Value::Integer(1)
+    );
 }

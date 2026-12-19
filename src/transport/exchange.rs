@@ -1,5 +1,25 @@
 use super::*;
 
+pub(super) async fn send_before_deadline(
+    deadline: tokio::time::Instant,
+    send: impl Future<Output = Result<()>>,
+    expired: impl Fn() -> Box<Error>,
+) -> Result<()> {
+    tokio::pin!(send);
+    // An I/O wakeup can precede the timer tick even after the deadline.
+    // Check before each poll that could write, including the first.
+    let send = std::future::poll_fn(|cx| {
+        if tokio::time::Instant::now() >= deadline {
+            std::task::Poll::Ready(Err(expired()))
+        } else {
+            send.as_mut().poll(cx)
+        }
+    });
+    tokio::time::timeout_at(deadline, send)
+        .await
+        .unwrap_or_else(|_| Err(expired()))
+}
+
 /// Internal interface between the SNMP client and a prepared manager peer.
 pub(crate) trait RequestTransport: Send + Sync {
     /// Send owned encoded data to the target.
@@ -28,7 +48,6 @@ pub(crate) trait RequestTransport: Send + Sync {
     ) -> impl Future<Output = Result<()>> + Send {
         async move {
             crate::message_size::enforce_outbound_size(data.len(), self.send_capacity())?;
-            checked_deadline(timeout, "transport send timeout")?;
             let deadline = tokio::time::Instant::now()
                 .checked_add(timeout)
                 .ok_or_else(|| {
@@ -37,16 +56,10 @@ pub(crate) trait RequestTransport: Send + Sync {
                     )
                     .boxed()
                 })?;
-            if tokio::time::Instant::now() >= deadline {
-                return Err(
-                    Error::Timeout(crate::Timeout::new(self.peer_addr(), timeout, 0)).boxed(),
-                );
-            }
-            tokio::time::timeout_at(deadline, self.send(data))
-                .await
-                .map_err(|_| {
-                    Error::Timeout(crate::Timeout::new(self.peer_addr(), timeout, 0)).boxed()
-                })?
+            send_before_deadline(deadline, self.send(data), || {
+                Error::Timeout(crate::Timeout::new(self.peer_addr(), timeout, 0)).boxed()
+            })
+            .await
         }
     }
 

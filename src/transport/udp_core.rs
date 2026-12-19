@@ -179,6 +179,8 @@ pub(crate) struct UdpRegistration {
     aliases: BTreeSet<i32>,
     owner: Arc<RegistrationOwner>,
     correlation_window: Option<Arc<CorrelationWindow>>,
+    #[cfg(test)]
+    after_empty_lookup: Option<fn(&UdpCore)>,
 }
 
 impl UdpRegistration {
@@ -444,6 +446,8 @@ impl UdpCore {
             aliases,
             owner,
             correlation_window,
+            #[cfg(test)]
+            after_empty_lookup: None,
         })
     }
 
@@ -897,6 +901,14 @@ impl UdpCore {
                 if let Some(PendingEntry::Slot(slot)) = pending.get_mut(&request_id)
                     && Arc::ptr_eq(&slot.owner, &registration.owner)
                 {
+                    // Decide closure while holding the queue lock. Once we
+                    // unlock, the reader can enqueue a final reply and close
+                    // before we wait. Either event leaves a notify permit.
+                    if slot.responses.is_empty() && self.closed.load(Ordering::Acquire) {
+                        drop(pending);
+                        tracing::trace!(target: "async_snmp::transport", { request_id, %target }, "transport shut down");
+                        return Err(Error::Closed { target }.boxed());
+                    }
                     slot.responses.pop_front()
                 } else if self.closed.load(Ordering::Acquire) {
                     tracing::trace!(target: "async_snmp::transport", { request_id, %target }, "transport shut down (slot missing)");
@@ -951,11 +963,9 @@ impl UdpCore {
                 }
             }
 
-            // Checked after the response lookup so a response delivered
-            // before shutdown is still offered to the validator.
-            if self.closed.load(Ordering::Acquire) {
-                tracing::trace!(target: "async_snmp::transport", { request_id, %target }, "transport shut down");
-                return Err(Error::Closed { target }.boxed());
+            #[cfg(test)]
+            if let Some(hook) = registration.after_empty_lookup {
+                hook(self);
             }
 
             tokio::select! {
@@ -1440,6 +1450,27 @@ mod tests {
         assert_eq!(core.stats().discarded_datagrams, 0);
         let (data, _) = core.wait_for_response(&registration, addr).await.unwrap();
         assert_eq!(data, first);
+    }
+
+    #[tokio::test]
+    async fn response_queued_between_empty_lookup_and_wait_survives_close() {
+        let core = Arc::new(UdpCore::new());
+        let mut registration = core
+            .register(community_registration(7, b"public"), test_addr(), true)
+            .unwrap();
+        // Run the reader's final delivery and shutdown after the waiter
+        // releases the shard lock, before it starts waiting for notification.
+        registration.after_empty_lookup = Some(|core| {
+            assert!(core.deliver(7, community_packet(7, b"public"), test_addr()));
+            core.close();
+        });
+
+        let (data, _) = core
+            .wait_for_response(&registration, test_addr())
+            .await
+            .unwrap();
+        assert_eq!(data, community_packet(7, b"public"));
+        assert_eq!(core.pending_counts(), (0, 0));
     }
 
     #[tokio::test]

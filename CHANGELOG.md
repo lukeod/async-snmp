@@ -12,9 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking.** Custom manager I/O implements `MessageIo` for complete
   sends and receives. `MessageManager` and each client own registration,
   discovery, validation, retries and cancellation. Build a client on a
-  prepared peer with `ClientBuilder::with_peer`. Built-in UDP polling uses
-  peer-only reception and preserves scoped IPv6 target addresses.
-  Caller-owned TCP sessions accept a final response received before EOF.
+  prepared peer with `ClientBuilder::with_peer`. On shutdown or read failure,
+  the manager stops polling pending adapter sends. A request already waiting
+  for a reply can still validate a queued response. If the send was pending,
+  `Error::Closed` can leave the outcome of a SET unknown.
+  Built-in UDP polling uses peer-only reception and preserves scoped IPv6
+  target addresses. Built-in TCP accepts a final response received before EOF.
   IPv6 peer matching preserves meaningful zones and ignores flow information.
 - **Breaking.** Configure command and notification listeners with
   `ListenerSource`. Managed UDP listeners advertise 1,472 bytes by default

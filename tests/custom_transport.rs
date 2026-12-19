@@ -33,13 +33,12 @@ impl MessageIo for ChannelIo {
         Ok(())
     }
     async fn receive(&self) -> async_snmp::Result<(Bytes, SocketAddr)> {
-        Ok(self
-            .inbound
+        self.inbound
             .lock()
             .await
             .recv()
             .await
-            .expect("test wire stays open"))
+            .ok_or_else(|| async_snmp::Error::Config("test input closed".into()).boxed())
     }
 }
 
@@ -288,18 +287,21 @@ struct TestEndpoint {
 
 impl TestEndpoint {
     fn new(local: SocketAddr) -> Self {
+        Self::with_session(local, None)
+    }
+
+    fn with_session(local: SocketAddr, session: Option<SocketAddr>) -> Self {
         let (outbound, requests) = mpsc::channel(1);
         let (replies, inbound) = mpsc::channel(1);
-        let (manager, driver) = MessageManager::datagrams(
-            ChannelIo {
-                outbound,
-                inbound: Mutex::new(inbound),
-                blocked_peer: None,
-            },
-            local,
-            ProcessingLimits::UDP,
-            1,
-        )
+        let io = ChannelIo {
+            outbound,
+            inbound: Mutex::new(inbound),
+            blocked_peer: None,
+        };
+        let (manager, driver) = match session {
+            Some(peer) => MessageManager::session(io, local, peer, ProcessingLimits::UDP, 1),
+            None => MessageManager::datagrams(io, local, ProcessingLimits::UDP, 1),
+        }
         .unwrap();
         Self {
             manager,
@@ -328,6 +330,109 @@ async fn closing_reader_releases_adapter_with_idle_client() {
         client.get(&oid!(1, 3, 6)).await.unwrap_err().kind(),
         async_snmp::ErrorKind::Closed
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn manager_shutdown_cancels_a_request_waiting_to_write() {
+    enum Shutdown {
+        Explicit,
+        DriverDropped,
+        ReadFailed,
+    }
+    let local = "127.0.0.1:11161".parse().unwrap();
+    let peer = "127.0.0.1:161".parse().unwrap();
+    for session in [None, Some(peer)] {
+        for shutdown in [
+            Shutdown::Explicit,
+            Shutdown::DriverDropped,
+            Shutdown::ReadFailed,
+        ] {
+            let mut endpoint = TestEndpoint::with_session(local, session);
+            let client = ClientBuilder::new(Auth::v2c("public"))
+                .with_peer(endpoint.manager.peer(peer).unwrap())
+                .unwrap();
+            let oid = oid!(1, 3, 6);
+            client.send_trap(&oid, 0, vec![]).await.unwrap();
+            let request = client.get(&oid);
+            tokio::pin!(request);
+            assert!(futures::poll!(request.as_mut()).is_pending());
+
+            match shutdown {
+                Shutdown::Explicit => {
+                    endpoint.manager.close();
+                    endpoint.driver.run().await.unwrap();
+                }
+                Shutdown::DriverDropped => drop(endpoint.driver),
+                Shutdown::ReadFailed => {
+                    drop(endpoint.replies);
+                    assert_eq!(
+                        endpoint.driver.run().await.unwrap_err().kind(),
+                        async_snmp::ErrorKind::Config
+                    );
+                }
+            }
+            endpoint.requests.try_recv().expect("queued Trap");
+            assert_eq!(
+                request.await.unwrap_err().kind(),
+                async_snmp::ErrorKind::Closed
+            );
+            assert!(
+                endpoint.requests.try_recv().is_err(),
+                "GET sent after close"
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn trap_waiting_to_write_obeys_its_send_deadline() {
+    let local = "127.0.0.1:11161".parse().unwrap();
+    let mut endpoint = TestEndpoint::new(local);
+    let client = ClientBuilder::new(Auth::v2c("public"))
+        .send_timeout(Duration::from_nanos(1))
+        .with_peer(endpoint.manager.peer(local).unwrap())
+        .unwrap();
+    let oid = oid!(1, 3, 6);
+    client.send_trap(&oid, 0, vec![]).await.unwrap();
+    let trap = client.send_trap(&oid, 1, vec![]);
+    tokio::pin!(trap);
+    assert!(futures::poll!(trap.as_mut()).is_pending());
+
+    tokio::time::advance(Duration::from_nanos(2)).await;
+    endpoint.requests.try_recv().expect("first Trap");
+    assert_eq!(
+        trap.await.unwrap_err().kind(),
+        async_snmp::ErrorKind::Timeout
+    );
+    assert!(endpoint.requests.try_recv().is_err(), "expired Trap sent");
+}
+
+#[tokio::test(start_paused = true)]
+async fn set_waiting_to_write_obeys_its_request_deadline() {
+    let local = "127.0.0.1:1161".parse().unwrap();
+    let peer = "127.0.0.1:161".parse().unwrap();
+    for session in [None, Some(peer)] {
+        let mut endpoint = TestEndpoint::with_session(local, session);
+        let client = ClientBuilder::new(Auth::v2c("public"))
+            .request_timeout(Duration::from_nanos(1))
+            .retry(Retry::none())
+            .with_peer(endpoint.manager.peer(peer).unwrap())
+            .unwrap();
+        let oid = oid!(1, 3, 6);
+        client.send_trap(&oid, 0, vec![]).await.unwrap();
+        let set = client.set(&oid, async_snmp::Value::Integer(1));
+        tokio::pin!(set);
+        assert!(futures::poll!(set.as_mut()).is_pending());
+
+        // Free the adapter after expiry, before the next timer tick.
+        tokio::time::advance(Duration::from_nanos(2)).await;
+        endpoint.requests.try_recv().expect("queued Trap");
+        assert_eq!(
+            set.await.unwrap_err().kind(),
+            async_snmp::ErrorKind::Timeout
+        );
+        assert!(endpoint.requests.try_recv().is_err(), "expired SET sent");
+    }
 }
 
 #[tokio::test(start_paused = true)]
