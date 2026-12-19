@@ -598,14 +598,14 @@ impl RegisteredHandler {
 /// Agent authorization policy selected by the builder.
 pub(crate) enum AgentAuthorization {
     Unset,
-    Vacm(VacmConfig),
+    Vacm(Arc<VacmConfig>),
     InvalidVacm(DuplicateVacmAccessEntry),
     AllowAll,
     Conflict,
 }
 
 impl AgentAuthorization {
-    pub(crate) fn vacm(&self) -> Option<&VacmConfig> {
+    pub(crate) fn vacm(&self) -> Option<&Arc<VacmConfig>> {
         match self {
             Self::Vacm(vacm) => Some(vacm),
             Self::Unset | Self::InvalidVacm(_) | Self::AllowAll | Self::Conflict => None,
@@ -1759,12 +1759,11 @@ impl Agent {
     /// Prepare an originator sharing the agent's engine, VACM notify views, and
     /// cancellation token. Supply a prepared peer when building the sender.
     pub fn notification_sender(&self) -> NotificationSenderBuilder {
-        let builder = NotificationSender::builder(self.local_engine())
-            .cancellation_token(self.cancellation_token());
-        match self.inner.authorization.vacm() {
-            Some(vacm) => builder.vacm(vacm.clone()),
-            None => builder,
-        }
+        NotificationSenderBuilder::new(
+            self.local_engine(),
+            self.inner.authorization.vacm().cloned(),
+            self.cancellation_token(),
+        )
     }
 
     /// Shared local engine state, independent of this service's endpoints.

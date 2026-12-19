@@ -560,7 +560,7 @@ pub(super) fn configure_vacm(
         AgentAuthorization::Unset
         | AgentAuthorization::Vacm(_)
         | AgentAuthorization::InvalidVacm(_) => match configure(VacmBuilder::new()).build() {
-            Ok(config) => AgentAuthorization::Vacm(config),
+            Ok(config) => AgentAuthorization::Vacm(Arc::new(config)),
             Err(error) => AgentAuthorization::InvalidVacm(error),
         },
         AgentAuthorization::AllowAll | AgentAuthorization::Conflict => AgentAuthorization::Conflict,

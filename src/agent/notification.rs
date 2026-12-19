@@ -459,7 +459,7 @@ impl NotificationRequest {
 pub struct NotificationSender {
     _capacity: crate::ReceiveCapacityRegistration,
     local_engine: crate::LocalEngine,
-    vacm: Option<super::VacmConfig>,
+    vacm: Option<Arc<super::VacmConfig>>,
     cancel: tokio_util::sync::CancellationToken,
     peer: BuiltinTransport,
     summary: NotificationSinkSummary,
@@ -476,7 +476,7 @@ pub struct NotificationSender {
 /// Configure a sender's notify views, deadlines, and retry policy.
 pub struct NotificationSenderBuilder {
     local_engine: crate::LocalEngine,
-    vacm: Option<super::VacmConfig>,
+    vacm: Option<Arc<super::VacmConfig>>,
     cancel: tokio_util::sync::CancellationToken,
     trap_send_timeout: Duration,
     inform_timeout: Duration,
@@ -484,10 +484,25 @@ pub struct NotificationSenderBuilder {
 }
 
 impl NotificationSenderBuilder {
+    pub(super) fn new(
+        local_engine: crate::LocalEngine,
+        vacm: Option<Arc<super::VacmConfig>>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Self {
+        Self {
+            local_engine,
+            vacm,
+            cancel,
+            trap_send_timeout: crate::DEFAULT_SEND_TIMEOUT,
+            inform_timeout: crate::client::DEFAULT_REQUEST_TIMEOUT,
+            inform_retry: Retry::default(),
+        }
+    }
+
     /// Apply this VACM configuration's notify views to outgoing notifications.
     #[must_use]
     pub fn vacm(mut self, config: super::VacmConfig) -> Self {
-        self.vacm = Some(config);
+        self.vacm = Some(Arc::new(config));
         self
     }
 
@@ -602,14 +617,11 @@ impl NotificationSenderBuilder {
 impl NotificationSender {
     /// Start an originator using this engine identity, boots, and privacy state.
     pub fn builder(local_engine: crate::LocalEngine) -> NotificationSenderBuilder {
-        NotificationSenderBuilder {
+        NotificationSenderBuilder::new(
             local_engine,
-            vacm: None,
-            cancel: tokio_util::sync::CancellationToken::new(),
-            trap_send_timeout: crate::DEFAULT_SEND_TIMEOUT,
-            inform_timeout: crate::client::DEFAULT_REQUEST_TIMEOUT,
-            inform_retry: Retry::default(),
-        }
+            None,
+            tokio_util::sync::CancellationToken::new(),
+        )
     }
 
     /// Credential-free description of this sender's notification sink.
@@ -1454,14 +1466,12 @@ mod tests {
             .unwrap();
         let extra = VarBind::new(denied_extra, Value::Integer(1));
 
-        assert!(
-            !test_sender(&agent, NotificationCredentials::v2c("trap-denied")).notification_allowed(
-                &denied_trap,
-                &[],
-                false,
-                b""
-            )
-        );
+        let sender = test_sender(&agent, NotificationCredentials::v2c("trap-denied"));
+        assert!(std::sync::Arc::ptr_eq(
+            sender.vacm.as_ref().unwrap(),
+            agent.inner.authorization.vacm().unwrap(),
+        ));
+        assert!(!sender.notification_allowed(&denied_trap, &[], false, b""));
         assert!(
             !test_sender(&agent, NotificationCredentials::v2c("extra-denied"))
                 .notification_allowed(&allowed_trap, &[extra], false, b"")
