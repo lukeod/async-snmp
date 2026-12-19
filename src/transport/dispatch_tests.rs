@@ -27,9 +27,8 @@ fn agent_with_listener(
         .community(b"public")
         .allow_all_access()
         .authoritative_engine(engine(id))
-        .shared_port(crate::SharedPort::ManagerAndNotifications(
-            crate::NotificationRoleConfig::new().admit_all_notifications(),
-        ))
+        .udp_manager()
+        .notifications(crate::NotificationRoleConfig::new().admit_all_notifications())
 }
 fn endpoint(agent: &Agent) -> UdpEndpoint {
     agent
@@ -92,7 +91,6 @@ async fn command_only_community_dispatch_keeps_admission_and_unmatched_responses
         let disabled = CancellationToken::new();
         let drops = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let ingress = ApplicationIngress {
-            admission_hook: None,
             sender,
             disabled: disabled.clone(),
             capacity: Arc::new(Semaphore::new(1)),
@@ -186,7 +184,6 @@ async fn shared_correlation_rejection_still_reaches_the_command_application() {
     let disabled = CancellationToken::new();
     let roles = Arc::new(DispatchRoles::new(
         Some(ApplicationIngress {
-            admission_hook: None,
             sender,
             disabled: disabled.clone(),
             capacity: Arc::new(Semaphore::new(1)),
@@ -443,7 +440,7 @@ async fn shared_udp_listener_controls_source_mismatch_warnings() {
     for warn in [true, false] {
         let (log, _guard) = crate::util::capture_traces();
         let service = Agent::builder()
-            .shared_port(crate::SharedPort::Manager)
+            .udp_manager()
             .listener(ListenerSource::Udp(
                 UdpListenerSource::bind("127.0.0.1:0").warn_on_source_mismatch(warn),
             ))
@@ -477,7 +474,7 @@ async fn shared_udp_listener_controls_source_mismatch_warnings() {
 async fn shared_udp_counts_discarded_responses_without_consuming_request() {
     let (observer, mut observations) = TransportObserver::channel(16).unwrap();
     let service = Agent::builder()
-        .shared_port(crate::SharedPort::Manager)
+        .udp_manager()
         .listener(crate::ListenerSource::Udp(
             crate::UdpListenerSource::bind("127.0.0.1:0").observer(observer),
         ))
@@ -1152,7 +1149,7 @@ async fn command_only_proxy_uses_listener_endpoint_for_upstream_request() {
         .listener(crate::ListenerSource::udp("127.0.0.1:0"))
         .community(b"public")
         .allow_all_access()
-        .shared_port(crate::SharedPort::Manager)
+        .udp_manager()
         .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), proxy.clone())
         .prepare()
         .await
@@ -1301,7 +1298,7 @@ async fn one_peers_parked_candidates_leave_response_bytes_for_other_peers() {
 async fn standalone_collector_polls_with_full_queue_and_after_consumer_drop() {
     let (mut collector, runner) = NotificationReceiver::builder()
         .listener(crate::ListenerSource::udp("127.0.0.1:0"))
-        .shared_port()
+        .udp_manager()
         .role(crate::NotificationRoleConfig::new().queue_capacity(1))
         .prepare()
         .await
@@ -1470,9 +1467,8 @@ async fn combined_application_failures_publish_shared_counters_once() {
 #[tokio::test]
 async fn attached_notification_silent_drop_is_visible_on_shared_engine() {
     let mut service = agent(b"shared-silent-drop")
-        .shared_port(crate::SharedPort::ManagerAndNotifications(
-            crate::NotificationRoleConfig::new().max_response_size(1),
-        ))
+        .udp_manager()
+        .notifications(crate::NotificationRoleConfig::new().max_response_size(1))
         .spawn()
         .await
         .unwrap();
@@ -1551,9 +1547,8 @@ async fn replaced_credentials_preserve_udp_application_collisions_and_reject_old
             .authoritative_engine(engine(b"replacement-collision-engine"))
             .security_context(security_context.clone())
             .allow_all_access()
-            .shared_port(crate::SharedPort::ManagerAndNotifications(
-                crate::NotificationRoleConfig::new().admit_all_notifications(),
-            ))
+            .udp_manager()
+            .notifications(crate::NotificationRoleConfig::new().admit_all_notifications())
             .listener(crate::ListenerSource::Udp(
                 crate::UdpListenerSource::bind("127.0.0.1:0").observer(observer),
             ))

@@ -1500,7 +1500,10 @@ async fn partial_write_uses_original_exchange_deadline_and_closes_session() {
     .await;
     // Make the writer stall after the prefix regardless of socket buffer sizes.
     let mut prefix = [0; 3];
-    prepared.transport.test_stall_write_after(prefix.len());
+    prepared
+        .transport
+        .control()
+        .test_stall_write_after(prefix.len());
     let running = prepared.spawn();
     let transport = running.transport();
     let exchange_timeout = Duration::from_secs(10);
@@ -1553,10 +1556,10 @@ async fn retained_candidates_exhaust_session_budget_without_unbounded_allocation
     )
     .await;
     let running = prepared.spawn();
-    let _registration = running
-        .inner
-        .state
-        .core
+    let SessionRole::Manager { core, .. } = &running.inner.state.role else {
+        panic!("expected a standalone TCP manager");
+    };
+    let _registration = core
         .register(registration(1), running.peer_addr(), true)
         .unwrap();
     let mut frames = Vec::new();

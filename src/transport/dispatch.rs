@@ -29,8 +29,8 @@ use tokio::task::JoinSet;
 
 /// Roles selected during endpoint preparation. Standalone UDP listeners discard
 /// community Responses before admission and leave v3 to the application processor.
-/// Standalone TCP also classifies v3 replies before waiting for an application slot.
-/// Mixed listeners classify messages to select an application or exchange.
+/// TCP classifies replies before waiting for an application slot.
+/// Mixed UDP listeners can also route replies to manager exchanges.
 pub(crate) enum ListenerDispatch {
     #[cfg(feature = "agent")]
     Commands {
@@ -39,7 +39,6 @@ pub(crate) enum ListenerDispatch {
     },
     Notifications {
         role: crate::notification::NotificationRole,
-        processing: Arc<Semaphore>,
         bytes: Arc<Semaphore>,
     },
     Mixed(Arc<DispatchRoles>),
@@ -61,7 +60,6 @@ impl ListenerDispatch {
         let limit = role.processing_limit();
         Self::Notifications {
             role,
-            processing: Arc::new(Semaphore::new(limit)),
             bytes: application_byte_budget(limit),
         }
     }
@@ -96,28 +94,23 @@ impl ListenerDispatch {
             Self::Commands { ingress, .. } => {
                 ingress.deliver_udp(message);
             }
-            Self::Notifications {
-                role,
-                processing,
-                bytes,
-            } => {
+            Self::Notifications { role, bytes } => {
                 if !role.is_enabled() {
                     message.observe(MessageDisposition::Disabled);
                     return;
                 }
-                let permits = processing.clone().try_acquire_owned().and_then(|slot| {
-                    bytes
-                        .clone()
-                        .try_acquire_many_owned(message.bytes.len() as u32)
-                        .map(|buffer| (slot, buffer))
-                });
+                let permits = role
+                    .processing_slots()
+                    .clone()
+                    .try_acquire_owned()
+                    .and_then(|slot| {
+                        bytes
+                            .clone()
+                            .try_acquire_many_owned(message.bytes.len() as u32)
+                            .map(|buffer| (slot, buffer))
+                    });
                 let Ok(permits) = permits else {
-                    let disposition = if role.note_overload() {
-                        MessageDisposition::Overloaded
-                    } else {
-                        MessageDisposition::Disabled
-                    };
-                    message.observe(disposition);
+                    observe_notification_overload(role, &message);
                     return;
                 };
                 let role = role.clone();
@@ -129,44 +122,47 @@ impl ListenerDispatch {
         }
     }
 
+    /// Classify a complete listener frame before waiting for application capacity.
+    /// Only UDP endpoints can have locally initiated exchanges.
     pub(crate) async fn dispatch_tcp(
         &self,
         mut message: ReceivedMessage,
         mut buffers: super::framing::BufferPermits,
-        core: Arc<UdpCore>,
         settings: &TcpSessionSettings,
         tasks: &mut JoinSet<()>,
     ) -> Result<()> {
-        let (app, security_context) = match self {
+        let security_context = match self {
             #[cfg(feature = "agent")]
             Self::Commands {
-                ingress,
-                security_context,
-            } => (TcpApplication::Commands(ingress), security_context),
-            Self::Notifications {
-                role, processing, ..
-            } => (
-                TcpApplication::Notifications(role, processing),
-                role.security_context(),
-            ),
-            Self::Mixed(roles) => {
-                return roles
-                    .dispatch_tcp(message, buffers, core, settings, tasks)
-                    .await;
-            }
+                security_context, ..
+            } => security_context,
+            Self::Notifications { role, .. } => role.security_context(),
+            Self::Mixed(roles) => &roles.security_context,
         };
-        // Standalone listeners have no exchange to receive a reply. Discard it
-        // before waiting for a command or notification processing slot.
         let envelope = CorrelationEnvelope::parse(&message.bytes);
-        if matches!(
-            security_context.classify(&mut message, None, envelope, &mut false, &mut buffers),
-            Ok(Some(PduType::Response | PduType::Report))
-        ) {
+        let class =
+            security_context.classify(&mut message, None, envelope, &mut false, &mut buffers);
+        if matches!(class, Ok(Some(PduType::Response | PduType::Report))) {
             message.observe(MessageDisposition::Unmatched);
             return Ok(());
         }
-        app.deliver(message, buffers, settings, tasks, false, None)
-            .await
+        let app = match self {
+            #[cfg(feature = "agent")]
+            Self::Commands { ingress, .. } => TcpApplication::Commands(ingress),
+            Self::Notifications { role, .. } => TcpApplication::Notifications(role),
+            Self::Mixed(roles) => {
+                let commands = roles.commands.as_ref().filter(|role| role.is_enabled());
+                if let Some(role) = roles.notification_route(class, commands.is_some()) {
+                    TcpApplication::Notifications(role)
+                } else if let Some(ingress) = commands {
+                    TcpApplication::Commands(ingress)
+                } else {
+                    message.observe(MessageDisposition::Disabled);
+                    return Ok(());
+                }
+            }
+        };
+        app.deliver(message, buffers, settings, tasks).await
     }
 }
 
@@ -178,14 +174,24 @@ fn application_byte_budget(limit: usize) -> Arc<Semaphore> {
     ))
 }
 
+fn observe_notification_overload(
+    role: &crate::notification::NotificationRole,
+    message: &ReceivedMessage,
+) -> MessageDisposition {
+    let disposition = if role.note_overload() {
+        MessageDisposition::Overloaded
+    } else {
+        MessageDisposition::Disabled
+    };
+    message.observe(disposition);
+    disposition
+}
+
 enum TcpApplication<'a> {
     Commands(&'a ApplicationIngress),
-    Notifications(
-        &'a crate::notification::NotificationRole,
-        &'a Arc<Semaphore>,
-    ),
-    Disabled,
+    Notifications(&'a crate::notification::NotificationRole),
 }
+
 impl TcpApplication<'_> {
     async fn deliver(
         self,
@@ -193,104 +199,72 @@ impl TcpApplication<'_> {
         buffers: super::framing::BufferPermits,
         settings: &TcpSessionSettings,
         tasks: &mut JoinSet<()>,
-        fail_fast: bool,
-        rejected: Option<RejectedCorrelation>,
     ) -> Result<()> {
         let observation = message.reply.observation().clone();
         let info = message.info;
-        let target = message.info.peer_addr();
-        let session = message.info.session_id();
-        let routing = match self {
-            Self::Commands(_) => "commands",
-            Self::Notifications(..) => "notifications",
-            Self::Disabled => "unselected",
-        };
         let admit = async {
-            if let Self::Notifications(processor, processing) = self {
-                if !processor.is_enabled() {
-                    message.observe(super::MessageDisposition::Disabled);
-                    return Ok::<Option<MessageDisposition>, Box<Error>>(Some(
-                        MessageDisposition::Disabled,
-                    ));
+            match self {
+                Self::Commands(commands) => {
+                    let disposition = commands.deliver_tcp(message, buffers, settings).await;
+                    observation.disposition(info, disposition);
                 }
-                let admission = async {
-                    let slot = acquire_tcp(processing.clone(), fail_fast).await?;
-                    let session_slot = acquire_tcp(settings.application.clone(), fail_fast).await?;
-                    if let Some(work) = processor.admit_tcp(message, fail_fast).await? {
-                        tasks.spawn(async move {
-                            let (_slot, _session_slot, _buffers) = (slot, session_slot, buffers);
-                            let disposition = work.run().await.message_disposition();
-                            if let Some(rejected) = rejected {
-                                rejected.trace(info, routing, disposition);
-                            }
-                        });
-                        Ok::<Option<MessageDisposition>, Box<Error>>(None)
-                    } else {
-                        Ok(Some(MessageDisposition::Disabled))
+                Self::Notifications(processor) => {
+                    let reserve = async {
+                        let session_slot =
+                            settings.application.clone().acquire_owned().await.ok()?;
+                        let slot = processor
+                            .processing_slots()
+                            .clone()
+                            .acquire_owned()
+                            .await
+                            .ok()?;
+                        if let Some(work) = processor.admit_tcp(message).await {
+                            tasks.spawn(async move {
+                                let _permits = (slot, session_slot, buffers);
+                                work.run().await;
+                            });
+                        }
+                        // The processor records its own disposition once called.
+                        Some(())
+                    };
+                    tokio::select! {
+                        biased;
+                        () = processor.admission_closed() => observation.disposition(info, MessageDisposition::Disabled),
+                        result = reserve => if result.is_none() {
+                            observation.disposition(info, MessageDisposition::Disabled);
+                        },
                     }
-                };
-                tokio::select! { biased;
-                    () = processor.admission_closed() => { observation.disposition(info, MessageDisposition::Disabled); Ok(Some(MessageDisposition::Disabled)) },
-                    result = admission => result,
                 }
-            } else if let Self::Commands(commands) = self {
-                commands
-                    .deliver_tcp(message, buffers, settings, fail_fast)
-                    .await
-                    .map(Some)
-            } else {
-                message.observe(super::MessageDisposition::Disabled);
-                Ok(Some(MessageDisposition::Disabled))
             }
         };
-        let result = match tokio::time::timeout(settings.service.overload_timeout, admit).await {
-            Ok(Ok(disposition)) => Ok(disposition),
-            Ok(Err(error)) => Err(Error::Network {
-                target,
-                source: std::io::Error::other(format!(
-                    "TCP session {session:?} admission failed: {error}"
-                )),
-            }
-            .boxed()),
-            Err(_) => {
-                // This branch cancelled ingress before it could publish its
-                // outcome. Completed ingress errors report their own outcome.
-                if matches!(self, Self::Commands(_)) {
-                    observation.disposition(info, MessageDisposition::Overloaded);
-                }
-                Err(Error::Network {
-                    target,
-                    source: std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        format!("TCP session {session:?} admission overload deadline"),
-                    ),
-                }
-                .boxed())
-            }
+        if tokio::time::timeout(settings.service.overload_timeout, admit)
+            .await
+            .is_ok()
+        {
+            return Ok(());
+        }
+
+        // Role closure may race the deadline. Keep the other role on this session alive.
+        let overloaded = match self {
+            Self::Commands(commands) => commands.is_enabled(),
+            Self::Notifications(processor) => processor.note_overload(),
         };
-        if let Self::Notifications(processor, _) = self
-            && result.is_err()
-        {
-            // Admission errors race with consumer/role closure. An independently
-            // disabled role does not make a shared session overloaded.
-            if !processor.note_overload() {
-                observation.disposition(info, super::MessageDisposition::Disabled);
-                if let Some(rejected) = rejected {
-                    rejected.trace(info, routing, MessageDisposition::Disabled);
-                }
-                return Ok(());
-            }
-            observation.disposition(info, super::MessageDisposition::Overloaded);
+        if !overloaded {
+            observation.disposition(info, MessageDisposition::Disabled);
+            return Ok(());
         }
-        if let Some(rejected) = rejected
-            && let Some(disposition) = result
-                .as_ref()
-                .copied()
-                .unwrap_or(Some(MessageDisposition::Overloaded))
-        {
-            rejected.trace(info, routing, disposition);
+        observation.disposition(info, MessageDisposition::Overloaded);
+        Err(Error::Network {
+            target: info.peer_addr(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "TCP session {:?} admission overload deadline",
+                    info.session_id()
+                ),
+            ),
         }
-        result.map(|_| ())
+        .boxed())
     }
 }
 
@@ -300,7 +274,7 @@ pub(crate) struct DispatchRoles {
     pub(crate) notifications: Option<crate::notification::NotificationRole>,
     pub(crate) security_context: UsmSecurityContext,
     client_exchanges: bool,
-    application: Arc<Semaphore>,
+    udp_application: Arc<Semaphore>,
     exchanges: Arc<Semaphore>,
     application_bytes: Arc<Semaphore>,
     exchange_bytes: Arc<Semaphore>,
@@ -345,7 +319,7 @@ impl DispatchRoles {
             notifications,
             security_context,
             client_exchanges,
-            application: Arc::new(Semaphore::new(application_limit)),
+            udp_application: Arc::new(Semaphore::new(application_limit)),
             exchanges: Arc::new(Semaphore::new(64)),
             application_bytes: application_byte_budget(application_limit),
             exchange_bytes: Arc::new(Semaphore::new(4 * 1024 * 1024)),
@@ -476,7 +450,7 @@ impl DispatchRoles {
         let slots = if candidate {
             &self.exchanges
         } else {
-            &self.application
+            &self.udp_application
         };
         let budget = if candidate {
             &self.exchange_bytes
@@ -550,7 +524,7 @@ impl DispatchRoles {
             // Correlation is only a classification allowance. Application work
             // must obtain its own admission before releasing that allowance.
             let (_slot, _buffer) = if candidate {
-                let Ok(app_slot) = roles.application.clone().try_acquire_owned() else {
+                let Ok(app_slot) = roles.udp_application.clone().try_acquire_owned() else {
                     roles.note_udp_overload(&message);
                     return;
                 };
@@ -582,10 +556,12 @@ impl DispatchRoles {
             let info = message.info;
             let (routing, disposition) =
                 if let Some(processor) = roles.notification_route(class, commands.is_some()) {
-                    (
-                        "notifications",
-                        processor.process(message).await.message_disposition(),
-                    )
+                    // Only a classified notification competes with TCP for processing.
+                    let disposition = match processor.processing_slots().try_acquire() {
+                        Ok(_permit) => processor.process(message).await.message_disposition(),
+                        Err(_) => observe_notification_overload(processor, &message),
+                    };
+                    ("notifications", disposition)
                 } else if let Some(commands) = commands {
                     ("commands", commands.deliver_udp(message))
                 } else {
@@ -596,64 +572,6 @@ impl DispatchRoles {
                 rejected.trace(info, routing, disposition);
             }
         });
-    }
-    /// TCP reuses frame/session/service byte permits rather than UDP classifier
-    /// budgets. Admission pauses occur between complete frames, outside peer
-    /// framing deadlines. Mixed-role sessions fail immediately on app overload.
-    pub(crate) async fn dispatch_tcp(
-        self: &Arc<Self>,
-        mut message: ReceivedMessage,
-        mut buffers: super::framing::BufferPermits,
-        core: Arc<UdpCore>,
-        settings: &TcpSessionSettings,
-        tasks: &mut JoinSet<()>,
-    ) -> Result<()> {
-        let envelope = CorrelationEnvelope::parse(&message.bytes);
-        let (registration, rejected) = self.response_candidate(&core, &message, envelope);
-        let mut client_context = registration.is_some();
-        let class = self.security_context.classify(
-            &mut message,
-            registration
-                .as_ref()
-                .map(|candidate| candidate.registration()),
-            envelope,
-            &mut client_context,
-            &mut buffers,
-        );
-        if message
-            .prepared
-            .as_ref()
-            .is_some_and(|prepared| prepared.client_conflict)
-        {
-            Self::reject_client_conflict(&message);
-            return Ok(());
-        }
-        if matches!(class, Ok(Some(PduType::Response | PduType::Report)))
-            || (client_context && !matches!(class, Ok(Some(_))))
-        {
-            if let Some(registration) = registration {
-                core.deliver_candidate(registration, message.into_packet(), buffers);
-            } else {
-                Self::observe_unrouted_response(&message, rejected);
-            }
-            return Ok(());
-        }
-        let commands = self.commands.as_ref().filter(|role| role.is_enabled());
-        let notification = self.notification_route(class, commands.is_some());
-        let app = match (notification, commands) {
-            (Some(role), _) => TcpApplication::Notifications(role, &self.application),
-            (_, Some(ingress)) => TcpApplication::Commands(ingress),
-            _ => TcpApplication::Disabled,
-        };
-        app.deliver(
-            message,
-            buffers,
-            settings,
-            tasks,
-            self.client_exchanges,
-            rejected,
-        )
-        .await
     }
 }
 
@@ -868,22 +786,6 @@ fn peek_pdu_class(decoder: &Decoder<'_>, version: Version) -> Result<Option<PduT
         .filter(|kind| crate::pdu::pdu_type_valid_for_version(*kind, version))
         .ok_or_else(|| decoder.malformed(crate::DecodeErrorKind::UnknownPduType(tag)))?;
     Ok(Some(kind))
-}
-
-async fn acquire_tcp(
-    limit: Arc<Semaphore>,
-    fail_fast: bool,
-) -> Result<tokio::sync::OwnedSemaphorePermit> {
-    if fail_fast {
-        limit
-            .try_acquire_owned()
-            .map_err(|_| Error::Config("TCP application capacity exhausted".into()).boxed())
-    } else {
-        limit
-            .acquire_owned()
-            .await
-            .map_err(|_| Error::Config("TCP application admission closed".into()).boxed())
-    }
 }
 
 #[cfg(all(test, any(feature = "crypto-rustcrypto", feature = "crypto-fips")))]

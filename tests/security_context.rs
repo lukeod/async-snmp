@@ -47,9 +47,8 @@ async fn explicit_empty_contexts_require_engine_and_application_policy() {
         .security_context(context.clone())
         .authoritative_engine(engine(b"context-engine"))
         .allow_all_access()
-        .shared_port(async_snmp::SharedPort::ManagerAndNotifications(
-            NotificationRoleConfig::new(),
-        ))
+        .udp_manager()
+        .notifications(NotificationRoleConfig::new())
         .prepare()
         .await
         .err()
@@ -177,9 +176,8 @@ async fn replacement_reaches_shared_command_and_notification_roles_without_crypt
         .authoritative_engine(engine(b"shared-context-engine"))
         .security_context(context.clone())
         .allow_all_access()
-        .shared_port(async_snmp::SharedPort::ManagerAndNotifications(
-            NotificationRoleConfig::new().admit_all_notifications(),
-        ))
+        .udp_manager()
+        .notifications(NotificationRoleConfig::new().admit_all_notifications())
         .spawn()
         .await
         .unwrap();
@@ -332,9 +330,8 @@ async fn inline_receivers_select_same_username_for_traps_and_informs_by_engine()
         .usm_user(trap_entry)
         .usm_user(inform_entry)
         .allow_all_access()
-        .shared_port(async_snmp::SharedPort::ManagerAndNotifications(
-            NotificationRoleConfig::new().admit_all_notifications(),
-        ))
+        .udp_manager()
+        .notifications(NotificationRoleConfig::new().admit_all_notifications())
         .spawn()
         .await
         .unwrap();
@@ -426,9 +423,8 @@ async fn replacement_can_add_aes_after_empty_context_preparation() {
         .authoritative_engine(engine(b"dynamic-privacy-engine"))
         .security_context(context.clone())
         .allow_all_access()
-        .shared_port(async_snmp::SharedPort::ManagerAndNotifications(
-            NotificationRoleConfig::new().admit_all_notifications(),
-        ))
+        .udp_manager()
+        .notifications(NotificationRoleConfig::new().admit_all_notifications())
         .spawn()
         .await
         .unwrap();
@@ -510,9 +506,8 @@ async fn inline_des_entries_require_sender_state_only_on_their_local_engine() {
             .authoritative_engine(engine(LOCAL.as_bytes()))
             .usm_user(entry)
             .allow_all_access()
-            .shared_port(async_snmp::SharedPort::ManagerAndNotifications(
-                NotificationRoleConfig::new().admit_all_notifications(),
-            ))
+            .udp_manager()
+            .notifications(NotificationRoleConfig::new().admit_all_notifications())
     };
     let receiver = |entry| {
         NotificationReceiver::builder()

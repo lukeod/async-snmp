@@ -1554,7 +1554,7 @@ async fn managed_inform_binds_final_keys_to_one_short_authority_on_a_shared_list
         .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
         .authoritative_engine(local)
         .allow_all_access()
-        .shared_port(async_snmp::SharedPort::Manager)
+        .udp_manager()
         .spawn()
         .await
         .unwrap();

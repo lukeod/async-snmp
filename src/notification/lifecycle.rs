@@ -256,8 +256,9 @@ impl NotificationControl {
         self.inner.local_engine().subscribe_health()
     }
     /// Overload drops charged to notification processing, TCP admission or delivery.
-    /// Shared UDP dispatch charges its drops to active commands first. With
-    /// commands absent or disabled, an active notification role counts those drops.
+    /// Shared UDP dispatch charges drops before routing to active commands first.
+    /// With commands absent or disabled, an active notification role counts those
+    /// drops. Drops after routing to notifications count against this role.
     pub fn overload_drops(&self) -> u64 {
         self.inner.delivery.overloaded.load(Ordering::Relaxed)
     }
@@ -277,7 +278,7 @@ impl NotificationReceiver {
     /// Return the UDP endpoint with the matching ID in this role's bound addresses.
     ///
     /// To initiate requests on a standalone receiver's endpoint, configure
-    /// [`shared_port()`](NotificationReceiverBuilder::shared_port)
+    /// [`udp_manager()`](NotificationReceiverBuilder::udp_manager)
     /// during preparation. An attached receiver uses the selected agent
     /// endpoint's exchange capability.
     pub fn udp_endpoint(&self, id: crate::EndpointId) -> Option<crate::UdpEndpoint> {
@@ -291,9 +292,9 @@ impl NotificationReceiver {
             .cloned()
             .map(|endpoint| endpoint.with_service_lease(self.lease.clone()))
     }
-    /// Snapshot exact accepted or configured TCP sessions serving this role.
-    /// The returned handles retain the service lifetime.
-    pub fn tcp_sessions(&self) -> Vec<crate::TcpTransport> {
+    /// Inspect or close live accepted and configured TCP sessions serving this role.
+    /// Controls retain the service. Use a separate [`crate::TcpTransport`] for outbound work.
+    pub fn tcp_sessions(&self) -> Vec<crate::TcpControl> {
         self.network
             .sessions
             .lock()
@@ -609,6 +610,9 @@ impl NotificationRole {
     pub(crate) fn processing_limit(&self) -> usize {
         self.inner.max_processing
     }
+    pub(crate) fn processing_slots(&self) -> &Arc<tokio::sync::Semaphore> {
+        &self.inner.processing
+    }
     pub(crate) fn is_enabled(&self) -> bool {
         self.inner.delivery.is_open()
     }
@@ -637,41 +641,18 @@ impl NotificationRole {
     pub(crate) async fn admission_closed(&self) {
         self.inner.delivery.closed.cancelled().await;
     }
-    async fn reserve_tcp(&self, fail_fast: bool) -> Result<Option<NotificationAdmission>> {
+    async fn reserve_tcp(&self) -> Option<NotificationAdmission> {
         let delivery = &self.inner.delivery;
-        let sender = {
-            let state = delivery.state.lock().unwrap();
-            if !state.open {
-                return Ok(None);
-            }
-            let Some(sender) = state.sender.clone() else {
-                return Ok(None);
-            };
-            sender
-        };
-        let permit = if fail_fast {
-            match sender.try_reserve_owned() {
-                Ok(permit) => permit,
-                Err(mpsc::error::TrySendError::Closed(_)) => return Ok(None),
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    return Err(Error::Config("TCP notification delivery overload".into()).boxed());
-                }
-            }
-        } else {
-            tokio::select! { biased;
-                () = delivery.closed.cancelled() => return Ok(None),
-                permit = sender.reserve_owned() => match permit { Ok(permit) => permit, Err(_) => return Ok(None) },
-            }
-        };
-        let state = delivery.state.lock().unwrap();
-        if !state.open {
-            return Ok(None);
+        let sender = delivery.state.lock().unwrap().sender.clone()?;
+        let permit = sender.reserve_owned().await.ok()?;
+        if !delivery.state.lock().unwrap().open {
+            return None;
         }
-        Ok(Some(NotificationAdmission {
+        Some(NotificationAdmission {
             failure: None,
             permit: Some(permit),
             pending_permit: None,
-        }))
+        })
     }
     pub(crate) async fn process(
         &self,
@@ -686,11 +667,8 @@ impl NotificationRole {
     pub(crate) async fn admit_tcp(
         &self,
         message: crate::transport::ReceivedMessage,
-        fail_fast: bool,
-    ) -> Result<Option<NotificationWork>> {
-        let Some(mut work) = self.prepare(message) else {
-            return Ok(None);
-        };
+    ) -> Option<NotificationWork> {
+        let mut work = self.prepare(message)?;
         // Reports and Inform tooBig replies terminate before event delivery.
         if let Ok((outcome, _)) = &work.result
             && matches!(
@@ -698,14 +676,14 @@ impl NotificationRole {
                 NotificationProcessResult::Trap(_) | NotificationProcessResult::Inform(_)
             )
         {
-            let Some(admission) = self.reserve_tcp(fail_fast).await? else {
+            let Some(admission) = self.reserve_tcp().await else {
                 work.observation
                     .disposition(work.info, crate::MessageDisposition::Disabled);
-                return Ok(None);
+                return None;
             };
             work.admission = admission;
         }
-        Ok(Some(work))
+        Some(work)
     }
 
     pub(super) fn prepare(

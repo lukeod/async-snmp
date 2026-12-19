@@ -72,9 +72,8 @@ async fn shared_udp_observes_commands_sink_sends_and_inform_acknowledgements_onc
                 .send_capacity(4096)
                 .observer(observer.clone()),
         ))
-        .shared_port(async_snmp::SharedPort::ManagerAndNotifications(
-            async_snmp::NotificationRoleConfig::new(),
-        ))
+        .udp_manager()
+        .notifications(async_snmp::NotificationRoleConfig::new())
         .spawn()
         .await
         .unwrap();

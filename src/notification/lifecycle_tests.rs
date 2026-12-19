@@ -54,9 +54,8 @@ async fn attached_shutdown_drains_automatic_ack_and_preserves_terminal_status() 
     let mut agent = crate::Agent::builder()
         .listener(crate::ListenerSource::udp("127.0.0.1:0"))
         .listener(crate::ListenerSource::Tcp(tcp))
-        .shared_port(crate::SharedPort::ManagerAndNotifications(
-            crate::NotificationRoleConfig::new(),
-        ))
+        .udp_manager()
+        .notifications(crate::NotificationRoleConfig::new())
         .spawn()
         .await
         .unwrap();
@@ -105,9 +104,8 @@ async fn attached_shutdown_before_start_completes_when_runner_is_driven_or_dropp
     for drive in [true, false] {
         let (agent, runner, receiver) = crate::Agent::builder()
             .listener(crate::ListenerSource::udp("127.0.0.1:0"))
-            .shared_port(crate::SharedPort::ManagerAndNotifications(
-                crate::NotificationRoleConfig::new(),
-            ))
+            .udp_manager()
+            .notifications(crate::NotificationRoleConfig::new())
             .prepare()
             .await
             .unwrap()
@@ -430,11 +428,12 @@ async fn shared_udp_overload_uses_active_role_attribution() {
         .listener(crate::ListenerSource::Udp(
             crate::UdpListenerSource::bind("127.0.0.1:0").observer(observer),
         ))
-        .shared_port(crate::SharedPort::ManagerAndNotifications(
+        .udp_manager()
+        .notifications(
             crate::NotificationRoleConfig::new()
                 .max_processing(1)
                 .response_send_timeout(Duration::from_secs(5)),
-        ))
+        )
         .spawn()
         .await
         .unwrap();
@@ -491,50 +490,41 @@ async fn tcp_notification_admission_overload_is_counted_once() {
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpStream;
 
-    for shared_port in [false, true] {
-        let (observer, mut events) = TransportObserver::channel(16).unwrap();
-        let builder = NotificationReceiver::builder()
-            .listener(crate::ListenerSource::Tcp(
-                crate::TcpListenerSource::bind("127.0.0.1:0").observer(observer),
-            ))
-            .overload_timeout(Duration::from_millis(20))
-            .role(crate::NotificationRoleConfig::new().queue_capacity(1));
-        let builder = if shared_port {
-            builder.shared_port()
-        } else {
-            builder
-        };
-        let mut receiver = builder.spawn().await.unwrap();
-        let mut peer = TcpStream::connect(receiver.bound_addresses()[0].local_addr)
-            .await
-            .unwrap();
-        let trap = build_v2c_trap(b"public");
-        peer.write_all(&trap).await.unwrap();
-        assert_eq!(
-            next_disposition(&mut events).await,
-            MessageDisposition::NotificationDelivered
-        );
-        let session = receiver.tcp_sessions()[0].control();
+    let (observer, mut events) = TransportObserver::channel(16).unwrap();
+    let builder = NotificationReceiver::builder()
+        .listener(crate::ListenerSource::Tcp(
+            crate::TcpListenerSource::bind("127.0.0.1:0").observer(observer),
+        ))
+        .overload_timeout(Duration::from_millis(20))
+        .role(crate::NotificationRoleConfig::new().queue_capacity(1));
+    let mut receiver = builder.spawn().await.unwrap();
+    let mut peer = TcpStream::connect(receiver.bound_addresses()[0].local_addr)
+        .await
+        .unwrap();
+    let trap = build_v2c_trap(b"public");
+    peer.write_all(&trap).await.unwrap();
+    assert_eq!(
+        next_disposition(&mut events).await,
+        MessageDisposition::NotificationDelivered
+    );
+    let session = receiver.tcp_sessions().pop().unwrap();
 
-        peer.write_all(&trap).await.unwrap();
-        assert_eq!(
-            next_disposition(&mut events).await,
-            MessageDisposition::Overloaded
-        );
-        assert_eq!(receiver.control().overload_drops(), 1);
-        let error = tokio::time::timeout(Duration::from_secs(1), session.join())
-            .await
-            .unwrap()
-            .unwrap_err();
-        let reason = if shared_port {
-            "TCP notification delivery overload"
-        } else {
-            "admission overload deadline"
-        };
-        assert!(error.to_string().contains(reason), "{error}");
-        assert!(receiver.recv().await.is_some());
-        receiver.shutdown().await.unwrap();
-    }
+    peer.write_all(&trap).await.unwrap();
+    assert_eq!(
+        next_disposition(&mut events).await,
+        MessageDisposition::Overloaded
+    );
+    assert_eq!(receiver.control().overload_drops(), 1);
+    let error = tokio::time::timeout(Duration::from_secs(1), session.join())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("admission overload deadline"),
+        "{error}"
+    );
+    assert!(receiver.recv().await.is_some());
+    receiver.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -895,7 +885,7 @@ async fn colliding_informs_blocked_in_ack_leave_response_allowance_available() {
     let mut receiver = NotificationReceiver::builder()
         .listener(crate::ListenerSource::udp("127.0.0.1:0"))
         .max_tcp_buffered_bytes(1)
-        .shared_port()
+        .udp_manager()
         .role(
             crate::NotificationRoleConfig::new()
                 .queue_capacity(64)
@@ -1028,7 +1018,7 @@ async fn tcp_shutdown_drains_reserved_acknowledgement_and_abort_terminates_route
             assert!(receiver.recv().await.is_none());
             assert_eq!(receiver.control().status(), NotificationStatus::Interrupted);
         } else {
-            let session = receiver.tcp_sessions()[0].control();
+            let session = receiver.tcp_sessions().pop().unwrap();
             receiver.control().request_shutdown();
             receiver.close();
             tokio::task::yield_now().await;

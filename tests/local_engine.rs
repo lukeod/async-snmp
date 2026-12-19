@@ -332,7 +332,7 @@ async fn receiver_unregisters_configured_session_capacity_on_peer_eof() {
 
     let (stream, _) = peer.accept().await.unwrap();
     drop(stream);
-    tokio::time::timeout(WAIT, session.control().wait_closed())
+    tokio::time::timeout(WAIT, session.wait_closed())
         .await
         .unwrap();
     assert_eq!(receiver.control().status(), NotificationStatus::Running);

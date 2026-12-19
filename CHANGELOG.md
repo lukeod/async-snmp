@@ -33,8 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   destination or ingress interface information can retain socket ownership and
   use the command or notification processor. TCP ACKs use the receiving session.
   Standalone UDP and TCP listeners discard recognizable unmatched SNMPv1
-  and v2c Responses before command or notification admission. Standalone
-  TCP listeners also discard recognizable SNMPv3 Responses and Reports.
+  and v2c Responses before command or notification admission. All managed
+  TCP sessions also discard recognizable SNMPv3 Responses and Reports.
 - In v0.19.1, `AgentBuilder::bind(addr)` requested a 4 MiB kernel receive queue.
   Its replacement, `ListenerSource::udp(addr)`, uses the OS default, subject to
   the single-datagram minimum on OpenBSD. To retain the 4 MiB request, use
@@ -50,9 +50,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking.** Prepare notification senders independently of command
   listeners. Call `NotificationSenderBuilder::build(id, peer, credentials)`
   with one prepared peer. Each send returns a `SinkOutcome`. Applications
-  schedule delivery to multiple destinations. Use `AgentBuilder::shared_port` for locally initiated
-  exchanges or notifications on command listeners. Standalone receivers
-  enable local exchanges with `NotificationReceiverBuilder::shared_port`.
+  schedule delivery to multiple destinations.
+- **Breaking.** Replace `client_exchanges(true)` with `udp_manager()` on
+  `AgentBuilder` or `NotificationReceiverBuilder` to initiate exchanges on
+  UDP listeners. Omit the call to keep manager exchanges disabled.
+  `AgentBuilder::notifications` now takes a `NotificationRoleConfig` in
+  place of a `NotificationReceiverBuilder` and works independently of
+  `udp_manager()`.
+  Managed TCP sessions only serve inbound transactions and their replies,
+  including configured connections and supplied streams. `tcp_sessions()`
+  returns `TcpControl` handles. Use a separate `TcpTransport` to initiate
+  commands, Traps or Informs. Managed services no longer support initiating
+  transactions in both directions on one connection. TCP application admission
+  waits for capacity until one overload deadline, then closes that session.
 - SNMPv3 commands and Inform senders can opt into nonreserved 1–4 octet
   authoritative engine IDs for individual peers with
   `.remote_engine_id_policy(RemoteEngineIdPolicy::AllowShort)`. The three

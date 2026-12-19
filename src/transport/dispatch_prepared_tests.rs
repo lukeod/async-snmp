@@ -270,7 +270,6 @@ async fn udp_command_admission_accounts_for_optional_plaintext() {
         let capacity = message.bytes.len() * if retain_plaintext { 3 } else { 1 };
         let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
         let ingress = ApplicationIngress {
-            admission_hook: None,
             sender,
             disabled: tokio_util::sync::CancellationToken::new(),
             capacity: Arc::new(Semaphore::new(1)),

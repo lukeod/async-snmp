@@ -111,12 +111,13 @@ async fn check_replies(local: IpAddr, ack_mode: InformAcknowledgementMode) {
         .allow_all_access()
         .authoritative_engine(engine)
         .usm_user(UsmUserEntry::new(UsmUser::new("reader")))
-        .shared_port(async_snmp::SharedPort::ManagerAndNotifications(
+        .udp_manager()
+        .notifications(
             NotificationRoleConfig::new()
                 .community("public")
                 .admit_all_notifications()
                 .acknowledgement_mode(ack_mode),
-        ))
+        )
         .spawn()
         .await
         .unwrap();
@@ -212,11 +213,12 @@ async fn check_capacity(bind: &str, capacity: usize) {
         .usm_user(UsmUserEntry::new(UsmUser::new("reader")))
         .community("public")
         .allow_all_access()
-        .shared_port(async_snmp::SharedPort::ManagerAndNotifications(
+        .udp_manager()
+        .notifications(
             NotificationRoleConfig::new()
                 .community("public")
                 .admit_all_notifications(),
-        ))
+        )
         .spawn()
         .await
         .unwrap();

@@ -142,7 +142,7 @@ fn transport_pipeline(criterion: &mut Criterion) {
                 .await
                 .unwrap();
             let manager = secure_builder(b"benchmark-manager")
-                .shared_port(async_snmp::SharedPort::Manager)
+                .udp_manager()
                 .spawn()
                 .await
                 .unwrap();

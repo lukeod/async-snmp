@@ -32,9 +32,8 @@ async fn attached_receiver_exposes_only_sources_that_serve_its_role() {
         .listener(async_snmp::ListenerSource::Session(
             TcpTransport::builder().target(configured_peer.local_addr().unwrap()),
         ))
-        .shared_port(async_snmp::SharedPort::ManagerAndNotifications(
-            async_snmp::NotificationRoleConfig::new(),
-        ))
+        .udp_manager()
+        .notifications(async_snmp::NotificationRoleConfig::new())
         .spawn()
         .await
         .unwrap();
@@ -76,7 +75,7 @@ async fn attached_receiver_exposes_only_sources_that_serve_its_role() {
     let receiver_sessions: HashSet<_> = receiver
         .tcp_sessions()
         .iter()
-        .map(TcpTransport::endpoint_id)
+        .map(async_snmp::TcpControl::endpoint_id)
         .collect();
     assert_eq!(
         receiver_sessions,
@@ -93,7 +92,7 @@ async fn shared_wildcard_udp_commands_and_notifications_use_one_port() {
         .listener(async_snmp::ListenerSource::udp("0.0.0.0:0"))
         .community("public")
         .allow_all_access()
-        .shared_port(async_snmp::SharedPort::Manager)
+        .udp_manager()
         .spawn()
         .await
         .unwrap();
@@ -312,118 +311,6 @@ async fn prepared_agent_sends_over_dedicated_udp_and_tcp_peers() {
 }
 
 #[tokio::test]
-async fn accepted_and_connected_sessions_send_both_directions_and_never_reconnect() {
-    let (server, runner, server_events) = Agent::builder()
-        .listener(ListenerSource::tcp("127.0.0.1:0"))
-        .shared_port(async_snmp::SharedPort::ManagerAndNotifications(
-            async_snmp::NotificationRoleConfig::new().admit_all_notifications(),
-        ))
-        .prepare()
-        .await
-        .unwrap()
-        .into_parts();
-    let mut server_events = server_events.unwrap();
-    let server_task = tokio::spawn(runner.run());
-    let mut client = Agent::builder()
-        .listener(async_snmp::ListenerSource::Session(
-            TcpTransport::builder().target(server.bound_addresses()[0].local_addr),
-        ))
-        .shared_port(async_snmp::SharedPort::ManagerAndNotifications(
-            async_snmp::NotificationRoleConfig::new().admit_all_notifications(),
-        ))
-        .spawn()
-        .await
-        .unwrap();
-    let mut client_events = client.take_notifications().unwrap();
-    let connected = client.tcp_sessions()[0].clone();
-    let outbound = client
-        .notification_sender()
-        .build(
-            id("connected"),
-            connected.clone(),
-            async_snmp::NotificationCredentials::v2c("public"),
-        )
-        .unwrap();
-    assert!(matches!(
-        outbound
-            .send_inform(NotificationRequest::new(cold(), 1, vec![]))
-            .await
-            .status,
-        SinkStatus::Succeeded
-    ));
-    let event = tokio::time::timeout(WAIT, server_events.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    let accepted = server
-        .tcp_sessions()
-        .into_iter()
-        .find(|p| Some(p.session_id()) == event.receive_info.session_id())
-        .unwrap();
-    let reverse = server
-        .notification_sender()
-        .build(
-            id("accepted"),
-            accepted.clone(),
-            async_snmp::NotificationCredentials::v2c("public"),
-        )
-        .unwrap();
-    assert_eq!(
-        reverse.notification_sink().session_id(),
-        Some(accepted.session_id())
-    );
-    for inform in [false, true] {
-        let result = if inform {
-            reverse
-                .send_inform(NotificationRequest::new(cold(), 1, vec![]))
-                .await
-        } else {
-            reverse
-                .send_trap(NotificationRequest::new(cold(), 1, vec![]))
-                .await
-        };
-        assert!(matches!(result.status, SinkStatus::Succeeded), "{result:?}");
-        let event = tokio::time::timeout(WAIT, client_events.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            event.receive_info.session_id(),
-            Some(connected.session_id())
-        );
-    }
-    assert!(matches!(
-        outbound
-            .send_trap(NotificationRequest::new(cold(), 1, vec![]))
-            .await
-            .status,
-        SinkStatus::Succeeded
-    ));
-    tokio::time::timeout(WAIT, server_events.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    accepted.control().shutdown().await;
-    for inform in [false, true] {
-        let result = if inform {
-            reverse
-                .send_inform(NotificationRequest::new(cold(), 1, vec![]))
-                .await
-        } else {
-            reverse
-                .send_trap(NotificationRequest::new(cold(), 1, vec![]))
-                .await
-        };
-        assert!(matches!(result.status, SinkStatus::Failed(_)));
-        assert_eq!(result.sink.session_id(), Some(accepted.session_id()));
-    }
-    assert_eq!(client.bound_addresses().len(), 1);
-    server.control().request_shutdown();
-    server_task.await.unwrap().unwrap();
-    client.shutdown().await.unwrap();
-}
-
-#[tokio::test]
 async fn runner_abort_wakes_pending_informs_and_blocks_external_peer_traps() {
     let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let external = UdpEndpoint::builder()
@@ -533,7 +420,7 @@ async fn community_notification_requests_use_originating_context_for_vacm() {
                 )
                 .view("events", |view| view.include(oid!(1, 3, 6)))
         })
-        .shared_port(async_snmp::SharedPort::Manager)
+        .udp_manager()
         .spawn()
         .await
         .unwrap();
@@ -666,7 +553,7 @@ async fn shared_v3_notifications_keep_trap_and_inform_authority_separate() {
     let agent = Agent::builder()
         .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
         .authoritative_engine(local_engine.clone())
-        .shared_port(async_snmp::SharedPort::Manager)
+        .udp_manager()
         .usm_user(async_snmp::UsmUserEntry::localized(
             "user",
             async_snmp::UsmConfig::new("user")
@@ -703,7 +590,7 @@ async fn shared_v3_notifications_keep_trap_and_inform_authority_separate() {
                 )
                 .view("all", |v| v.include(oid!(1, 3, 6)))
         })
-        .shared_port(async_snmp::SharedPort::Manager)
+        .udp_manager()
         .spawn()
         .await
         .unwrap();
@@ -844,7 +731,7 @@ async fn selected_udp_retransmissions_keep_port_and_cancellation_stops_retries()
         .listener(ListenerSource::Udp(
             async_snmp::UdpListenerSource::bind("127.0.0.1:0").observer(observer.clone()),
         ))
-        .shared_port(async_snmp::SharedPort::Manager)
+        .udp_manager()
         .spawn()
         .await
         .unwrap();

@@ -366,51 +366,44 @@ async fn oversized_tcp_inform_gets_toobig_while_the_event_queue_is_full() {
     .encode()
     .unwrap();
     let oversized = oversized_wire(2);
-    for shared_port in [false, true] {
-        for mode in [
-            InformAcknowledgementMode::Automatic,
-            InformAcknowledgementMode::ApplicationControlled,
-        ] {
-            let (observer, mut observations) = TransportObserver::channel(8).unwrap();
-            let builder = NotificationReceiver::builder()
-                .listener(ListenerSource::Tcp(
-                    TcpListenerSource::bind("127.0.0.1:0").observer(observer),
-                ))
-                .role(
-                    async_snmp::NotificationRoleConfig::new()
-                        .acknowledgement_mode(mode)
-                        .queue_capacity(1)
-                        .max_response_size(wire(1).len()),
-                );
-            let builder = if shared_port {
-                builder.shared_port()
-            } else {
-                builder
-            };
-            let mut receiver = builder.spawn().await.unwrap();
-            let mut peer = TcpStream::connect(receiver.bound_addresses()[0].local_addr)
-                .await
-                .unwrap();
-            peer.write_all(&trap).await.unwrap();
-            tokio::time::timeout(WAIT, async {
-                while !matches!(
-                    observations.recv().await.unwrap(),
-                    ObservationEvent::Disposition {
-                        disposition: MessageDisposition::NotificationDelivered,
-                        ..
-                    }
-                ) {}
-            })
+    for mode in [
+        InformAcknowledgementMode::Automatic,
+        InformAcknowledgementMode::ApplicationControlled,
+    ] {
+        let (observer, mut observations) = TransportObserver::channel(8).unwrap();
+        let builder = NotificationReceiver::builder()
+            .listener(ListenerSource::Tcp(
+                TcpListenerSource::bind("127.0.0.1:0").observer(observer),
+            ))
+            .role(
+                async_snmp::NotificationRoleConfig::new()
+                    .acknowledgement_mode(mode)
+                    .queue_capacity(1)
+                    .max_response_size(wire(1).len()),
+            );
+        let mut receiver = builder.spawn().await.unwrap();
+        let mut peer = TcpStream::connect(receiver.bound_addresses()[0].local_addr)
             .await
             .unwrap();
+        peer.write_all(&trap).await.unwrap();
+        tokio::time::timeout(WAIT, async {
+            while !matches!(
+                observations.recv().await.unwrap(),
+                ObservationEvent::Disposition {
+                    disposition: MessageDisposition::NotificationDelivered,
+                    ..
+                }
+            ) {}
+        })
+        .await
+        .unwrap();
 
-            peer.write_all(&oversized).await.unwrap();
-            assert_tcp_too_big(&mut peer, 2).await;
-            assert_eq!(receiver.control().overload_drops(), 0);
-            assert_eq!(event(&mut receiver).await.wire_identity.request_id, Some(1));
-            receiver.shutdown().await.unwrap();
-            assert!(receiver.recv().await.is_none());
-        }
+        peer.write_all(&oversized).await.unwrap();
+        assert_tcp_too_big(&mut peer, 2).await;
+        assert_eq!(receiver.control().overload_drops(), 0);
+        assert_eq!(event(&mut receiver).await.wire_identity.request_id, Some(1));
+        receiver.shutdown().await.unwrap();
+        assert!(receiver.recv().await.is_none());
     }
 }
 
@@ -624,9 +617,8 @@ async fn attached_manual_role_shutdown_invalidates_tokens_without_stopping_comma
         .listener(ListenerSource::udp("127.0.0.1:0"))
         .community("public")
         .allow_all_access()
-        .shared_port(async_snmp::SharedPort::ManagerAndNotifications(
-            manual().community("public"),
-        ))
+        .udp_manager()
+        .notifications(manual().community("public"))
         .spawn()
         .await
         .unwrap();

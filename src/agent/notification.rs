@@ -997,7 +997,7 @@ mod tests {
             .authoritative_engine(engine.clone())
             .des_salt_state(des_state.clone())
             .allow_all_access()
-            .shared_port(crate::SharedPort::Manager)
+            .udp_manager()
             .spawn()
             .await
             .unwrap();
@@ -1097,7 +1097,7 @@ mod tests {
             .authoritative_engine(engine.clone())
             .des_salt_state(des_state)
             .allow_all_access()
-            .shared_port(crate::SharedPort::Manager)
+            .udp_manager()
             .spawn()
             .await
             .unwrap();
@@ -1211,7 +1211,7 @@ mod tests {
             .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .local_engine(local.clone())
             .allow_all_access()
-            .shared_port(crate::SharedPort::Manager)
+            .udp_manager()
             .spawn()
             .await
             .unwrap();
@@ -1351,7 +1351,7 @@ mod tests {
                     .view("all", |view| view.include(oid!(1, 3, 6)))
                     .view("empty", |view| view)
             })
-            .shared_port(crate::SharedPort::Manager)
+            .udp_manager()
             .spawn()
             .await
             .unwrap();
@@ -1462,7 +1462,7 @@ mod tests {
                         view.include(oid!(1, 3, 6)).exclude(denied_extra.clone())
                     })
             })
-            .shared_port(crate::SharedPort::Manager)
+            .udp_manager()
             .spawn()
             .await
             .unwrap();
@@ -1531,7 +1531,7 @@ mod tests {
                         view.include(trap_oid.clone()).include(extra_oid.clone())
                     })
             })
-            .shared_port(crate::SharedPort::Manager)
+            .udp_manager()
             .spawn()
             .await
             .unwrap();
@@ -1560,7 +1560,7 @@ mod tests {
         let trap_oid = oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1);
         let permissive = Agent::builder()
             .listener(crate::ListenerSource::udp("127.0.0.1:0"))
-            .shared_port(crate::SharedPort::Manager)
+            .udp_manager()
             .spawn()
             .await
             .unwrap();
@@ -1594,7 +1594,7 @@ mod tests {
                     .view("all", |view| view.include(oid!(1, 3, 6)))
                     .view("empty", |view| view)
             })
-            .shared_port(crate::SharedPort::Manager)
+            .udp_manager()
             .spawn()
             .await
             .unwrap();
@@ -1632,7 +1632,7 @@ mod tests {
             .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .allow_all_access()
-            .shared_port(crate::SharedPort::Manager)
+            .udp_manager()
             .spawn()
             .await
             .unwrap();

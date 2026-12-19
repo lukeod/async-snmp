@@ -108,8 +108,37 @@ async fn zero_startup_deadline_follows_configuration_validation_and_precedes_bin
 }
 
 #[tokio::test]
+async fn attaching_notifications_does_not_enable_udp_manager_exchanges() {
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut agent = Agent::builder()
+        .listener(ListenerSource::udp("127.0.0.1:0"))
+        .notifications(async_snmp::NotificationRoleConfig::new())
+        .spawn()
+        .await
+        .unwrap();
+    let receiver = agent.take_notifications().unwrap();
+    let endpoint = receiver
+        .udp_endpoint(receiver.bound_addresses()[0].endpoint_id)
+        .unwrap();
+    let client = async_snmp::ClientBuilder::new(Auth::v2c("public"))
+        .retry(Retry::none())
+        .with_peer(endpoint.handle(peer.local_addr().unwrap()).unwrap())
+        .unwrap();
+    let error = client
+        .get(&oid!(1, 3, 6, 1, 6, 3, 10, 2, 1, 1, 0))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), async_snmp::ErrorKind::Config);
+    assert_eq!(
+        peer.try_recv(&mut [0]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    agent.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn shared_udp_listener_enforces_its_outbound_exchange_limit() {
-    use async_snmp::{SharedPort, TransportObserver, UdpListenerSource};
+    use async_snmp::{TransportObserver, UdpListenerSource};
 
     let (observer, _events) = TransportObserver::channel(4).unwrap();
     let agent = Agent::builder()
@@ -118,7 +147,7 @@ async fn shared_udp_listener_enforces_its_outbound_exchange_limit() {
                 .max_inflight_requests(1)
                 .observer(observer.clone()),
         ))
-        .shared_port(SharedPort::Manager)
+        .udp_manager()
         .spawn()
         .await
         .unwrap();
@@ -590,19 +619,19 @@ async fn attached_receiver_acknowledges_informs_and_returns_too_big() {
     use async_snmp::message::CommunityMessage;
     use async_snmp::{
         DecodeConfig, ErrorStatus, InformAckOutcome, NotificationAcknowledgement, NotificationPdu,
-        NotificationRoleConfig, PduType, SharedPort, VarBind, Version,
+        NotificationRoleConfig, PduType, VarBind, Version,
     };
 
     let mut agent = Agent::builder()
         .listener(ListenerSource::udp("127.0.0.1:0"))
         .community(b"public")
         .allow_all_access()
-        .shared_port(SharedPort::Notifications(
+        .notifications(
             NotificationRoleConfig::new()
                 .community(b"public")
                 .max_response_size(150)
                 .queue_capacity(1),
-        ))
+        )
         .spawn()
         .await
         .unwrap();

@@ -59,7 +59,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .local_engine(originator.clone())
         .community("public")
         .allow_all_access()
-        .shared_port(async_snmp::SharedPort::Manager)
+        .udp_manager()
         .spawn()
         .await?;
 

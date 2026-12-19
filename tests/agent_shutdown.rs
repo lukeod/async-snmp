@@ -275,9 +275,7 @@ async fn attached_role_finishes_while_agent_drains_blocked_set() {
             release_commit: release.clone(),
             committed: committed.clone(),
         }))
-        .shared_port(async_snmp::SharedPort::Notifications(
-            async_snmp::NotificationRoleConfig::new(),
-        ))
+        .notifications(async_snmp::NotificationRoleConfig::new())
         .spawn()
         .await
         .unwrap();

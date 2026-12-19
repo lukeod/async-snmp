@@ -24,15 +24,22 @@ fn agent(id: &'static [u8]) -> crate::agent::AgentBuilder {
         .community(b"public")
         .allow_all_access()
         .authoritative_engine(engine(id))
-        .shared_port(crate::SharedPort::ManagerAndNotifications(
-            crate::NotificationRoleConfig::new().admit_all_notifications(),
-        ))
+        .udp_manager()
+        .notifications(crate::NotificationRoleConfig::new().admit_all_notifications())
 }
 fn client(session: TcpTransport, auth: Auth) -> Client<TcpTransport> {
     ClientBuilder::new(auth)
         .retry(Retry::none())
         .request_timeout(Duration::from_secs(2))
         .with_peer(session)
+        .unwrap()
+}
+async fn udp_client(target: std::net::SocketAddr) -> Client {
+    Client::builder(target.to_string(), Auth::v2c("public"))
+        .retry(Retry::none())
+        .request_timeout(Duration::from_secs(1))
+        .connect()
+        .await
         .unwrap()
 }
 fn oid() -> crate::Oid {
@@ -87,7 +94,7 @@ async fn read(stream: &mut TcpStream) -> Bytes {
     .await
     .unwrap()
 }
-async fn accepted(service: &Agent) -> TcpTransport {
+async fn accepted(service: &Agent) -> TcpControl {
     until(|| !service.tcp_sessions().is_empty()).await;
     service.tcp_sessions()[0].clone()
 }
@@ -161,100 +168,66 @@ async fn coalesced_informs_with_budgets(session_budget: usize, service_budget: u
 }
 
 #[tokio::test]
-async fn accepted_and_connected_roles_exchange_both_directions_and_close_independently() {
-    let mut a = agent(b"tcp-acceptor")
-        .listener(ListenerSource::tcp("127.0.0.1:0"))
-        .spawn()
-        .await
-        .unwrap();
-    let mut b = agent(b"tcp-connector")
+async fn configured_session_serves_commands_and_notifications_from_the_accepting_peer() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut service = agent(b"tcp-connector")
         .listener(ListenerSource::Session(
-            TcpTransport::builder().target(a.bound_addresses()[0].local_addr),
+            TcpTransport::builder().target(listener.local_addr().unwrap()),
         ))
         .spawn()
         .await
         .unwrap();
-    assert_eq!(b.bound_addresses().len(), 1);
-    assert_eq!(b.bound_addresses()[0].transport, TransportKind::Tcp);
-    let mut na = a.take_notifications().unwrap();
-    let mut nb = b.take_notifications().unwrap();
-    let sa = accepted(&a).await;
-    let sb = b.tcp_sessions()[0].clone();
-    assert_eq!(sa.peer_addr(), sb.local_addr());
-    assert_eq!(sb.peer_addr(), sa.local_addr());
-    for auth in [Auth::v1("public"), Auth::v2c("public")] {
-        let ab = client(sa.clone(), auth.clone());
-        let ba = client(sb.clone(), auth);
-        let oid = oid();
-        let (x, y) = tokio::join!(ab.get(&oid), ba.get(&oid));
-        assert_eq!(
-            x.unwrap().varbinds[0].value,
-            Value::OctetString(b.engine_id().to_vec().into())
-        );
-        assert_eq!(
-            y.unwrap().varbinds[0].value,
-            Value::OctetString(a.engine_id().to_vec().into())
-        );
-        ab.send_trap(&trap(), 1, vec![]).await.unwrap();
-        let event = nb.recv().await.unwrap();
-        assert_eq!(event.receive_info.session_id(), Some(sb.session_id()));
-        assert_eq!(event.receive_info.endpoint_id(), sb.endpoint_id());
-        assert_eq!(event.receive_info.local_addr(), sb.local_addr());
-        assert!(event.receive_info.received_len() > 20);
-    }
-    let ab = client(sa.clone(), Auth::v2c("public"));
-    let ba = client(sb.clone(), Auth::v2c("public"));
-    let trap = trap();
-    let (x, y) = tokio::join!(
-        ab.send_inform(&trap, 1, vec![]),
-        ba.send_inform(&trap, 1, vec![])
-    );
-    x.unwrap();
-    y.unwrap();
-    na.recv().await.unwrap();
-    nb.recv().await.unwrap();
-    nb.close();
-    ab.get(&oid()).await.unwrap();
-    ba.get(&oid()).await.unwrap();
-    ab.send_trap(&trap, 2, vec![]).await.unwrap();
-    assert!(nb.recv().await.is_none());
-    b.shutdown().await.unwrap();
-    until(|| sa.control().is_shutdown()).await;
-    assert!(ab.get(&oid()).await.is_err());
-    let replacement = TcpTransport::connect(a.bound_addresses()[0].local_addr)
+    let mut events = service.take_notifications().unwrap();
+    let session = service.tcp_sessions().pop().unwrap();
+    let (stream, _) = listener.accept().await.unwrap();
+    let manager = TcpTransport::builder()
+        .from_stream(stream)
+        .spawn()
         .await
         .unwrap();
-    until(|| !a.tcp_sessions().is_empty()).await;
-    assert_ne!(a.tcp_sessions()[0].session_id(), sa.session_id());
-    assert!(ab.get(&oid()).await.is_err());
-    replacement.control().shutdown().await;
-    a.shutdown().await.unwrap();
+    assert_eq!(session.peer_addr(), manager.local_addr());
+    assert_eq!(session.local_addr(), manager.peer_addr());
+    for auth in [Auth::v1("public"), Auth::v2c("public")] {
+        let peer = client(manager.transport(), auth);
+        let response = peer.get(&oid()).await.unwrap();
+        assert_eq!(
+            response.varbinds[0].value,
+            Value::OctetString(service.engine_id().to_vec().into())
+        );
+        peer.send_trap(&trap(), 1, vec![]).await.unwrap();
+        let event = events.recv().await.unwrap();
+        assert_eq!(event.receive_info.session_id(), Some(session.session_id()));
+        assert_eq!(event.receive_info.endpoint_id(), session.endpoint_id());
+        assert_eq!(event.receive_info.local_addr(), session.local_addr());
+    }
+    let peer = client(manager.transport(), Auth::v2c("public"));
+    peer.send_inform(&trap(), 1, vec![]).await.unwrap();
+    assert_eq!(
+        events.recv().await.unwrap().receive_info.session_id(),
+        Some(session.session_id())
+    );
+    events.close();
+    peer.get(&oid()).await.unwrap();
+    session.shutdown().await;
+    manager.join().await.unwrap();
+    assert!(peer.get(&oid()).await.is_err());
+    service.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn standalone_notification_mixed_sources_and_outbound_session() {
-    let mut peer = agent(b"collector-peer")
-        .listener(ListenerSource::tcp("127.0.0.1:0"))
-        .spawn()
-        .await
-        .unwrap();
+async fn standalone_notification_mixed_sources_and_configured_session() {
+    let peer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut collector = NotificationReceiver::builder()
-        .shared_port()
+        .udp_manager()
         .listener(ListenerSource::udp("127.0.0.1:0"))
         .listener(ListenerSource::tcp("127.0.0.1:0"))
         .listener(ListenerSource::Session(
-            TcpTransport::builder().target(peer.bound_addresses()[0].local_addr),
+            TcpTransport::builder().target(peer.local_addr().unwrap()),
         ))
         .spawn()
         .await
         .unwrap();
-    let _peer_notifications = peer.take_notifications().unwrap();
-    assert_eq!(collector.bound_addresses().len(), 3);
-    let outbound = collector.tcp_sessions()[0].clone();
-    client(outbound.clone(), Auth::v2c("public"))
-        .get(&oid())
-        .await
-        .unwrap();
+    let configured = collector.tcp_sessions().pop().unwrap();
     for bound in collector.bound_addresses().to_vec().into_iter().take(2) {
         for auth in [Auth::v1("public"), Auth::v2c("public")] {
             let builder = Client::builder(bound.local_addr.to_string(), auth).retry(Retry::none());
@@ -270,121 +243,33 @@ async fn standalone_notification_mixed_sources_and_outbound_session() {
             assert_eq!(event.receive_info.transport(), bound.transport);
         }
     }
-    let incoming = client(accepted(&peer).await, Auth::v2c("public"));
+    let (stream, _) = peer.accept().await.unwrap();
+    let manager = TcpTransport::builder()
+        .from_stream(stream)
+        .spawn()
+        .await
+        .unwrap();
+    let incoming = client(manager.transport(), Auth::v2c("public"));
     incoming.send_inform(&trap(), 1, vec![]).await.unwrap();
     assert_eq!(
         collector.recv().await.unwrap().receive_info.session_id(),
-        Some(outbound.session_id())
+        Some(configured.session_id())
     );
-    collector.close();
-    client(outbound, Auth::v2c("public"))
-        .get(&oid())
-        .await
-        .unwrap();
     collector.shutdown().await.unwrap();
-    peer.shutdown().await.unwrap();
+    manager.join().await.unwrap();
+}
+
+async fn manager_pair() -> (TcpTransport, TcpStream) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let session = TcpTransport::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    (session, listener.accept().await.unwrap().0)
 }
 
 #[tokio::test]
-async fn collision_rejection_and_identical_ids_are_session_scoped() {
-    let mut service = agent(b"tcp-collision")
-        .listener(ListenerSource::tcp("127.0.0.1:0"))
-        .spawn()
-        .await
-        .unwrap();
-    let mut events = service.take_notifications().unwrap();
-    let mut peers = Vec::new();
-    for _ in 0..2 {
-        peers.push(
-            TcpStream::connect(service.bound_addresses()[0].local_addr)
-                .await
-                .unwrap(),
-        );
-    }
-    until(|| service.tcp_sessions().len() == 2).await;
-    let mut pending = Vec::new();
-    let calls = Arc::new(AtomicUsize::new(0));
-    for stream in &mut peers {
-        let session = service
-            .tcp_sessions()
-            .into_iter()
-            .find(|s| s.peer_addr() == stream.local_addr().unwrap())
-            .unwrap();
-        let calls = calls.clone();
-        pending.push(tokio::spawn(async move {
-            session
-                .request_with(
-                    community(crate::Pdu::get_request(41, &[oid()])),
-                    registration(41),
-                    move |packet| {
-                        let (bytes, _) = packet.into_parts();
-                        let pdu = crate::message::CommunityMessage::decode(
-                            bytes,
-                            crate::DecodeConfig::DEFAULT,
-                        )?
-                        .value
-                        .into_pdu()
-                        .unwrap();
-                        calls.fetch_add(1, Ordering::SeqCst);
-                        if pdu.varbinds().is_empty() {
-                            Ok(Candidate::Reject)
-                        } else {
-                            Ok(Candidate::Accept(()))
-                        }
-                    },
-                )
-                .await
-        }));
-        read(stream).await;
-        stream
-            .write_all(&community(crate::Pdu::inform_request(
-                41,
-                1,
-                &trap(),
-                vec![],
-            )))
-            .await
-            .unwrap();
-        read(stream).await;
-        assert_eq!(
-            events.recv().await.unwrap().wire_identity.request_id,
-            Some(41)
-        );
-        stream.write_all(&[0x30, 0]).await.unwrap();
-        stream
-            .write_all(&community(crate::Pdu::response(41, 0, 0, vec![])))
-            .await
-            .unwrap();
-    }
-    for stream in &mut peers {
-        stream
-            .write_all(&community(crate::Pdu::response(
-                41,
-                0,
-                0,
-                vec![crate::VarBind::new(oid(), Value::Null)],
-            )))
-            .await
-            .unwrap();
-    }
-    for request in pending {
-        request.await.unwrap().unwrap();
-    }
-    assert_eq!(calls.load(Ordering::SeqCst), 4);
-    service.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn complete_shared_tcp_response_precedes_framing_failure() {
-    let service = agent(b"tcp-final-response")
-        .listener(ListenerSource::tcp("127.0.0.1:0"))
-        .spawn()
-        .await
-        .unwrap();
-    let mut stream = TcpStream::connect(service.bound_addresses()[0].local_addr)
-        .await
-        .unwrap();
-    let session = accepted(&service).await;
+async fn complete_manager_response_precedes_framing_failure() {
+    let (session, mut stream) = manager_pair().await;
     let request = |id| {
         let session = session.clone();
         tokio::spawn(async move {
@@ -403,8 +288,7 @@ async fn complete_shared_tcp_response_precedes_framing_failure() {
     read(&mut stream).await;
 
     let response = community(crate::Pdu::response(41, 0, 0, vec![]));
-    // Coalesce the invalid header with the complete response so the
-    // current-thread TCP reader can encounter it before dispatch runs.
+    // The reader may see the invalid header before the waiting request runs.
     let mut wire = response.to_vec();
     wire.extend_from_slice(&[0x30, 0x80]);
     stream.write_all(&wire).await.unwrap();
@@ -415,108 +299,75 @@ async fn complete_shared_tcp_response_precedes_framing_failure() {
         matches!(error.exchange_source(), crate::Error::Decode(error)
         if error.offset == 1 && error.kind == crate::DecodeErrorKind::IndefiniteLength)
     );
-    service.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn full_shared_notification_queue_closes_session_and_fails_pending_with_identity() {
-    let mut service = NotificationReceiver::builder()
-        .listener(ListenerSource::tcp("127.0.0.1:0"))
-        .shared_port()
-        .role(crate::NotificationRoleConfig::new().queue_capacity(1))
-        .spawn()
-        .await
-        .unwrap();
-    let mut stream = TcpStream::connect(service.bound_addresses()[0].local_addr)
-        .await
-        .unwrap();
-    stream
-        .write_all(&community(crate::Pdu::inform_request(
-            1,
-            1,
-            &trap(),
-            vec![],
-        )))
-        .await
-        .unwrap();
-    read(&mut stream).await;
-    let session = service.tcp_sessions()[0].clone();
-    let id = session.session_id();
-    let handle = session.clone();
-    let request = tokio::spawn(async move {
-        handle
-            .request_with(
-                community(crate::Pdu::get_request(42, &[oid()])),
-                registration(42),
-                |_| Ok(Candidate::Accept(())),
-            )
-            .await
-    });
-    read(&mut stream).await;
-    stream
-        .write_all(&community(crate::Pdu::inform_request(
-            2,
-            1,
-            &trap(),
-            vec![],
-        )))
-        .await
-        .unwrap();
-    let error = request.await.unwrap().unwrap_err();
-    let crate::Error::SharedOperation { source } = &*error else {
-        panic!("{error:?}")
-    };
-    assert!(matches!(&**source, crate::Error::Session { session_id, .. } if *session_id == id));
-    until(|| session.control().is_shutdown()).await;
-    service.recv().await.unwrap();
-    let independent = TcpTransport::connect(service.bound_addresses()[0].local_addr)
-        .await
-        .unwrap();
-    client(independent, Auth::v2c("public"))
-        .send_inform(&trap(), 1, vec![])
-        .await
-        .unwrap();
-    service.recv().await.unwrap();
-    service.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn inbound_only_queue_pause_excludes_progress_deadline_and_times_out_separately() {
+async fn udp_manager_sharing_allows_tcp_informs_to_wait_for_capacity() {
     let options = TcpOptions {
         header_timeout: Duration::from_millis(20),
         body_timeout: Duration::from_millis(20),
         ..Default::default()
     };
     let mut service = NotificationReceiver::builder()
+        .udp_manager()
         .listener(ListenerSource::Tcp(
             TcpListenerSource::bind("127.0.0.1:0").session_options(options),
         ))
+        .listener(ListenerSource::udp("127.0.0.1:0"))
         .role(crate::NotificationRoleConfig::new().queue_capacity(1))
-        .overload_timeout(Duration::from_millis(350))
+        .overload_timeout(Duration::from_secs(2))
         .spawn()
         .await
         .unwrap();
     let mut stream = TcpStream::connect(service.bound_addresses()[0].local_addr)
         .await
         .unwrap();
-    let inform = community(crate::Pdu::inform_request(1, 1, &trap(), vec![]));
-    stream.write_all(&inform).await.unwrap();
+    let inform = |id| community(crate::Pdu::inform_request(id, 1, &trap(), vec![]));
+    stream.write_all(&inform(1)).await.unwrap();
     read(&mut stream).await;
-    stream.write_all(&inform).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(70)).await;
-    assert!(!service.tcp_sessions()[0].control().is_shutdown());
-    service.recv().await.unwrap();
-    read(&mut stream).await;
-    service.recv().await.unwrap();
-    stream.write_all(&inform).await.unwrap();
-    read(&mut stream).await;
-    let session = service.tcp_sessions()[0].clone();
-    stream.write_all(&inform).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(1), session.control().wait_closed())
+    let session = service.tcp_sessions().pop().unwrap();
+    stream.write_all(&inform(2)).await.unwrap();
+    // Wait longer than either framing deadline. Neither EOF nor a premature ACK is valid.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(70), stream.peek(&mut [0]))
+            .await
+            .is_err()
+    );
+
+    let remote = Agent::builder()
+        .community("public")
+        .allow_all_access()
+        .listener(ListenerSource::udp("127.0.0.1:0"))
+        .spawn()
         .await
         .unwrap();
-    assert!(matches!(session.control().status(), TcpStatus::Failed(_)));
-    service.recv().await.unwrap();
+    let handle = service
+        .udp_endpoint(service.bound_addresses()[1].endpoint_id)
+        .unwrap()
+        .handle(remote.bound_addresses()[0].local_addr)
+        .unwrap();
+    let manager = ClientBuilder::new(Auth::v2c("public"))
+        .retry(Retry::none())
+        .with_peer(handle)
+        .unwrap();
+    manager.get(&oid()).await.unwrap();
+
+    assert_eq!(
+        service.recv().await.unwrap().wire_identity.request_id,
+        Some(1)
+    );
+    let ack = crate::message::CommunityMessage::decode(
+        read(&mut stream).await,
+        crate::DecodeConfig::DEFAULT,
+    )
+    .unwrap()
+    .value;
+    assert_eq!(ack.pdu().standard().unwrap().request_id(), 2);
+    let event = service.recv().await.unwrap();
+    assert_eq!(event.wire_identity.request_id, Some(2));
+    assert_eq!(event.receive_info.session_id(), Some(session.session_id()));
+    assert_eq!(service.control().overload_drops(), 0);
+    remote.shutdown().await.unwrap();
     service.shutdown().await.unwrap();
 }
 
@@ -577,9 +428,7 @@ async fn selected_session_controls_retain_root_lifetime_without_driver_cycle() {
     let mut stream = TcpStream::connect(agent.bound_addresses()[0].local_addr)
         .await
         .unwrap();
-    let selected = accepted(&agent).await;
-    let control = selected.control();
-    drop(selected);
+    let control = accepted(&agent).await;
     drop(agent);
     drop(root);
     stream
@@ -687,138 +536,36 @@ fn secured(
 
 #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
 #[tokio::test]
-async fn encrypted_collision_preserves_role_and_failure_ownership() {
-    const COLLISION_ID: i32 = 77;
-    const REMOTE_ENGINE: &[u8] = b"tcp-remote-engine";
-
-    let mut service = secured_agent_with_remotes(b"tcp-secured-collision", &[REMOTE_ENGINE])
+async fn v3_commands_traps_and_informs_share_an_inbound_session() {
+    let mut service = secured_agent_with_remotes(b"tcp-v3-acceptor", &[b"tcp-remote-trap-sender"])
         .listener(ListenerSource::tcp("127.0.0.1:0"))
         .spawn()
         .await
         .unwrap();
     let mut events = service.take_notifications().unwrap();
-    let mut config = security("priv");
-    config.validate_and_precompute().unwrap();
-    let encode = |pdu: crate::Pdu, engine| {
-        let reportable = pdu.pdu_type().is_confirmed();
-        secured(pdu, COLLISION_ID, engine, &config, reportable)
-    };
-    let outgoing = encode(
-        crate::Pdu::get_request(COLLISION_ID, &[oid()]),
-        REMOTE_ENGINE,
-    );
-    let command = encode(
-        crate::Pdu::get_request(COLLISION_ID, &[oid()]),
-        service.engine_id(),
-    );
-    let inform = encode(
-        crate::Pdu::inform_request(COLLISION_ID, 1, &trap(), vec![]),
-        service.engine_id(),
-    );
-    let remote_trap = encode(
-        crate::Pdu::trap_v2(COLLISION_ID, 1, &trap(), vec![]),
-        REMOTE_ENGINE,
-    );
-    let valid = encode(
-        crate::Pdu::response(COLLISION_ID, 0, 0, vec![]),
-        REMOTE_ENGINE,
-    );
-    let mut bad = valid.to_vec();
-    *bad.last_mut().unwrap() ^= 1;
-
-    let mut stream = TcpStream::connect(service.bound_addresses()[0].local_addr)
+    let manager = TcpTransport::connect(service.bound_addresses()[0].local_addr)
         .await
         .unwrap();
     let session = accepted(&service).await;
-    let calls = Arc::new(AtomicUsize::new(0));
-    let count = calls.clone();
-    let registration = RequestRegistration::v3(
-        COLLISION_ID,
-        tokio::time::Instant::now() + Duration::from_secs(2),
-    )
-    .with_classification_usm(config, Some(Bytes::from_static(REMOTE_ENGINE)));
-    let pending = tokio::spawn(async move {
-        session
-            .request_with(outgoing, registration, move |packet| {
-                let (_, _) = packet.into_parts();
-                if count.fetch_add(1, Ordering::SeqCst) == 0 {
-                    Ok(Candidate::Reject)
-                } else {
-                    Ok(Candidate::Accept(()))
-                }
-            })
-            .await
-    });
-    read(&mut stream).await;
-    for packet in [command, inform] {
-        stream.write_all(&packet).await.unwrap();
-        read(&mut stream).await;
-    }
-    events.recv().await.unwrap();
-    stream.write_all(&remote_trap).await.unwrap();
-    events.recv().await.unwrap();
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
-    stream.write_all(&bad).await.unwrap();
-    until(|| calls.load(Ordering::SeqCst) == 1).await;
-    assert_eq!(events.usm_wrong_digests(), 0);
-    stream.write_all(&valid).await.unwrap();
-    pending.await.unwrap().unwrap();
-    service.shutdown().await.unwrap();
-}
-
-#[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
-#[tokio::test]
-async fn v3_bidirectional_commands_traps_and_informs_use_one_accepted_connected_session() {
-    let mut a = secured_agent(b"tcp-v3-acceptor")
-        .listener(ListenerSource::tcp("127.0.0.1:0"))
-        .spawn()
-        .await
-        .unwrap();
-    let mut b = secured_agent_with_remotes(b"tcp-v3-connector", &[b"tcp-remote-trap-sender"])
-        .listener(ListenerSource::Session(
-            TcpTransport::builder().target(a.bound_addresses()[0].local_addr),
-        ))
-        .spawn()
-        .await
-        .unwrap();
-    let mut na = a.take_notifications().unwrap();
-    let mut nb = b.take_notifications().unwrap();
-    let sa = accepted(&a).await;
-    let sb = b.tcp_sessions()[0].clone();
     let trap_engine = crate::LocalEngine::new(engine(b"tcp-remote-trap-sender")).unwrap();
-    let scope_a = crate::ScopedContext::new(a.engine_id().to_vec(), "a").unwrap();
-    let scope_b = crate::ScopedContext::new(b.engine_id().to_vec(), "b").unwrap();
+    let scope = crate::ScopedContext::new(trap_engine.engine_id().to_vec(), "remote").unwrap();
     for name in ["noauth", "auth", "priv"] {
-        let ab = client(sa.clone(), security(name).into());
-        let ba = client(sb.clone(), security(name).into());
-        let oid = oid();
-        let trap = trap();
-        let (x, y) = tokio::join!(ab.get(&oid), ba.get(&oid));
-        x.unwrap();
-        y.unwrap();
-        let (x, y) = tokio::join!(
-            ab.send_inform_with_scope(&scope_a, &trap, 1, vec![]),
-            ba.send_inform_with_scope(&scope_b, &trap, 1, vec![])
-        );
-        x.unwrap();
-        y.unwrap();
-        na.recv().await.unwrap();
-        nb.recv().await.unwrap();
+        let peer = client(manager.clone(), security(name).into());
+        peer.get(&oid()).await.unwrap();
+        peer.send_inform_with_scope(&scope, &trap(), 1, vec![])
+            .await
+            .unwrap();
+        let inform = events.recv().await.unwrap();
+        assert_eq!(inform.receive_info.session_id(), Some(session.session_id()));
         let sender = ClientBuilder::new(security(name))
             .local_engine(trap_engine.clone())
-            .with_peer(sa.clone())
+            .with_peer(manager.clone())
             .unwrap();
-        sender.send_trap(&trap, 1, vec![]).await.unwrap();
-        let event = nb.recv().await.unwrap();
-        assert_eq!(event.receive_info.session_id(), Some(sb.session_id()));
+        sender.send_trap(&trap(), 1, vec![]).await.unwrap();
+        let event = events.recv().await.unwrap();
+        assert_eq!(event.receive_info.session_id(), Some(session.session_id()));
     }
-    nb.close();
-    client(sa, security("priv").into())
-        .get(&oid())
-        .await
-        .unwrap();
-    a.shutdown().await.unwrap();
-    b.shutdown().await.unwrap();
+    service.shutdown().await.unwrap();
 }
 
 #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
@@ -856,9 +603,6 @@ async fn shared_discovery_selects_exact_usm_bindings_across_local_and_remote_eng
     let local = agent(b"shared-discovery-local")
         .security_context(context)
         .listener(ListenerSource::udp("127.0.0.1:0"))
-        .listener(ListenerSource::Session(
-            TcpTransport::builder().target(remote.bound_addresses()[1].local_addr),
-        ))
         .spawn()
         .await
         .unwrap();
@@ -872,7 +616,12 @@ async fn shared_discovery_selects_exact_usm_bindings_across_local_and_remote_eng
         .request_timeout(Duration::from_secs(2))
         .with_peer(udp)
         .unwrap();
-    let tcp = client(local.tcp_sessions()[0].clone(), security("auth").into());
+    let tcp = client(
+        TcpTransport::connect(remote.bound_addresses()[1].local_addr)
+            .await
+            .unwrap(),
+        security("auth").into(),
+    );
     let oid = oid();
     let (udp, tcp) = tokio::join!(udp.get(&oid), tcp.get(&oid));
     for response in [udp.unwrap(), tcp.unwrap()] {
@@ -907,7 +656,7 @@ async fn standalone_v3_tcp_and_udp_listeners_share_engine_and_full_queue_allows_
     }
     let mut collector = NotificationReceiver::builder()
         .security_context(UsmSecurityContext::new(entries).unwrap())
-        .shared_port()
+        .udp_manager()
         .listener(ListenerSource::udp("127.0.0.1:0"))
         .listener(ListenerSource::tcp("127.0.0.1:0"))
         .authoritative_engine(engine(b"tcp-collector-engine"))
@@ -1002,16 +751,8 @@ async fn standalone_v3_tcp_and_udp_listeners_share_engine_and_full_queue_allows_
 }
 
 #[tokio::test]
-async fn shared_tcp_response_above_one_megabyte_retains_exact_metadata() {
-    let service = agent(b"large-shared-tcp")
-        .listener(ListenerSource::tcp("127.0.0.1:0"))
-        .spawn()
-        .await
-        .unwrap();
-    let mut stream = TcpStream::connect(service.bound_addresses()[0].local_addr)
-        .await
-        .unwrap();
-    let session = accepted(&service).await;
+async fn manager_response_above_one_megabyte_retains_exact_metadata() {
+    let (session, mut stream) = manager_pair().await;
     let id = session.session_id();
     let pending = tokio::spawn(async move {
         session
@@ -1037,7 +778,6 @@ async fn shared_tcp_response_above_one_megabyte_retains_exact_metadata() {
     assert_eq!(received, bytes);
     assert_eq!(info.received_len(), bytes.len());
     assert_eq!(info.session_id(), Some(id));
-    service.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -1046,7 +786,7 @@ async fn configured_sessions_share_connection_budget_and_owned_stream_source() {
     let outgoing = TcpStream::connect(remote.local_addr().unwrap())
         .await
         .unwrap();
-    let (_remote, _) = remote.accept().await.unwrap();
+    let (mut remote_stream, _) = remote.accept().await.unwrap();
     let service = agent(b"configured-budget")
         .max_connections(1)
         .listener(ListenerSource::Session(
@@ -1068,7 +808,18 @@ async fn configured_sessions_share_connection_budget_and_owned_stream_source() {
             .unwrap(),
         0
     );
-    configured.control().shutdown().await;
+    remote_stream
+        .write_all(&community(crate::Pdu::get_request(3, &[oid()])))
+        .await
+        .unwrap();
+    let response = crate::message::CommunityMessage::decode(
+        read(&mut remote_stream).await,
+        crate::DecodeConfig::DEFAULT,
+    )
+    .unwrap()
+    .value;
+    assert_eq!(response.pdu().standard().unwrap().request_id(), 3);
+    configured.shutdown().await;
     until(|| service.tcp_sessions().is_empty()).await;
     let newcomer = TcpTransport::connect(service.bound_addresses()[1].local_addr)
         .await
@@ -1077,48 +828,8 @@ async fn configured_sessions_share_connection_budget_and_owned_stream_source() {
         .get(&oid())
         .await
         .unwrap();
-    assert!(
-        configured
-            .send(community(crate::Pdu::get_request(3, &[oid()])))
-            .await
-            .is_err()
-    );
+    assert!(configured.is_shutdown());
     service.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn notification_session_peer_and_control_keep_service_alive_after_consumer_drop() {
-    let peer = agent(b"notification-lease-peer")
-        .listener(ListenerSource::tcp("127.0.0.1:0"))
-        .spawn()
-        .await
-        .unwrap();
-    let (receiver, runner) = NotificationReceiver::builder()
-        .shared_port()
-        .listener(ListenerSource::Session(
-            TcpTransport::builder().target(peer.bound_addresses()[0].local_addr),
-        ))
-        .prepare()
-        .await
-        .unwrap()
-        .into_parts();
-    let selected = receiver.tcp_sessions()[0].clone();
-    let control = selected.control();
-    let task = tokio::spawn(runner.run());
-    drop(receiver);
-    client(selected.clone(), Auth::v2c("public"))
-        .get(&oid())
-        .await
-        .unwrap();
-    drop(selected);
-    assert!(!task.is_finished());
-    drop(control);
-    tokio::time::timeout(Duration::from_secs(1), task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    peer.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -1127,9 +838,8 @@ async fn overloaded_session_leaves_commands_and_other_session_progressing() {
         .community(b"public")
         .allow_all_access()
         .listener(ListenerSource::tcp("127.0.0.1:0"))
-        .shared_port(crate::SharedPort::ManagerAndNotifications(
-            crate::NotificationRoleConfig::new().queue_capacity(1),
-        ))
+        .overload_timeout(Duration::from_millis(100))
+        .notifications(crate::NotificationRoleConfig::new().queue_capacity(1))
         .spawn()
         .await
         .unwrap();
@@ -1149,7 +859,14 @@ async fn overloaded_session_leaves_commands_and_other_session_progressing() {
         .get(&oid())
         .await
         .unwrap();
-    until(|| first.control().is_shutdown()).await;
+    until(|| first.is_shutdown()).await;
+    let error = first.join().await.unwrap_err();
+    let crate::Error::SharedOperation { source } = &*error else {
+        panic!("{error:?}")
+    };
+    assert!(
+        matches!(&**source, crate::Error::Session { session_id, .. } if *session_id == first.session_id())
+    );
     // The full queue remains undrained until after the independent command finishes.
     events.recv().await.unwrap();
     service.shutdown().await.unwrap();
@@ -1189,11 +906,12 @@ async fn tcp_only_notification_accepts_and_acknowledges_frames_above_udp_capacit
 
 #[tokio::test]
 async fn closing_notification_role_resumes_paused_session_commands() {
+    let (observer, observations) = TransportObserver::channel(16).unwrap();
     let mut service = agent(b"pause-close-notifications")
-        .listener(ListenerSource::tcp("127.0.0.1:0"))
-        .shared_port(crate::SharedPort::Notifications(
-            crate::NotificationRoleConfig::new().queue_capacity(1),
+        .listener(ListenerSource::Tcp(
+            TcpListenerSource::bind("127.0.0.1:0").observer(observer),
         ))
+        .notifications(crate::NotificationRoleConfig::new().queue_capacity(1))
         .spawn()
         .await
         .unwrap();
@@ -1205,7 +923,7 @@ async fn closing_notification_role_resumes_paused_session_commands() {
     stream.write_all(&inform).await.unwrap();
     read(&mut stream).await;
     stream.write_all(&inform).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    until(|| observations.stats().received_messages == 2).await;
     events.close();
     stream
         .write_all(&community(crate::Pdu::get_request(3, &[oid()])))
@@ -1337,6 +1055,115 @@ async fn command_only_tcp_discards_unmatched_response_while_get_is_in_progress()
 }
 
 #[tokio::test]
+async fn tcp_session_wait_leaves_udp_commands_and_notifications_available() {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let entered = Arc::new(AtomicUsize::new(0));
+    let prefix = oid!(1, 3, 6, 1, 4, 1, 99999);
+    let (observer, observations) = TransportObserver::channel(16).unwrap();
+    let tcp = TcpListenerSource::bind("127.0.0.1:0")
+        .observer(observer)
+        .session_options(TcpOptions {
+            max_application_in_flight: 1,
+            ..Default::default()
+        });
+    let mut service = agent(b"tcp-session-wait")
+        .listener(ListenerSource::Tcp(tcp))
+        .listener(ListenerSource::udp("127.0.0.1:0"))
+        .notifications(crate::NotificationRoleConfig::new().max_processing(1))
+        .read_handler(
+            prefix.clone(),
+            Arc::new(GateHandler(gate.clone(), entered.clone())),
+        )
+        .spawn()
+        .await
+        .unwrap();
+    let mut events = service.take_notifications().unwrap();
+    let mut stream = TcpStream::connect(service.bound_addresses()[0].local_addr)
+        .await
+        .unwrap();
+    stream
+        .write_all(&community(crate::Pdu::get_request(1, &[prefix.child(1)])))
+        .await
+        .unwrap();
+    until(|| entered.load(Ordering::SeqCst) == 1).await;
+    stream
+        .write_all(&community(crate::Pdu::inform_request(
+            2,
+            1,
+            &trap(),
+            vec![],
+        )))
+        .await
+        .unwrap();
+    until(|| observations.stats().received_messages == 2).await;
+
+    let udp = udp_client(service.bound_addresses()[1].local_addr).await;
+    udp.get(&oid()).await.unwrap();
+    udp.send_inform(&trap(), 1, vec![]).await.unwrap();
+    assert_eq!(
+        events.recv().await.unwrap().receive_info.transport(),
+        TransportKind::Udp
+    );
+
+    gate.add_permits(1);
+    read(&mut stream).await;
+    read(&mut stream).await;
+    assert_eq!(
+        events.recv().await.unwrap().wire_identity.request_id,
+        Some(2)
+    );
+    service.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn tcp_delivery_wait_preserves_udp_commands_and_limits_notification_processing() {
+    let admissions = Arc::new(AtomicUsize::new(0));
+    let calls = admissions.clone();
+    let role = crate::NotificationRoleConfig::new()
+        .max_processing(1)
+        .queue_capacity(1)
+        .admission_policy(move |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            crate::NotificationAdmissionDecision::Admit
+        });
+    let mut service = agent(b"tcp-delivery-wait")
+        .listener(ListenerSource::tcp("127.0.0.1:0"))
+        .listener(ListenerSource::udp("127.0.0.1:0"))
+        .notifications(role)
+        .spawn()
+        .await
+        .unwrap();
+    let mut events = service.take_notifications().unwrap();
+    let mut stream = TcpStream::connect(service.bound_addresses()[0].local_addr)
+        .await
+        .unwrap();
+    let inform = |id| community(crate::Pdu::inform_request(id, 1, &trap(), vec![]));
+    stream.write_all(&inform(1)).await.unwrap();
+    read(&mut stream).await;
+    stream.write_all(&inform(2)).await.unwrap();
+    until(|| admissions.load(Ordering::SeqCst) == 2).await;
+
+    let udp = udp_client(service.bound_addresses()[1].local_addr).await;
+    udp.get(&oid()).await.unwrap();
+    // The waiting Inform still counts against the service-wide notification limit.
+    udp.send_trap(&trap(), 1, vec![]).await.unwrap();
+    let control = events.control();
+    until(|| control.overload_drops() == 1).await;
+    assert_eq!(admissions.load(Ordering::SeqCst), 2);
+
+    assert_eq!(
+        events.recv().await.unwrap().wire_identity.request_id,
+        Some(1)
+    );
+    read(&mut stream).await;
+    assert_eq!(
+        events.recv().await.unwrap().wire_identity.request_id,
+        Some(2)
+    );
+    service.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn commands_and_notifications_share_tcp_session_admission() {
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     let entered = Arc::new(AtomicUsize::new(0));
@@ -1349,9 +1176,8 @@ async fn commands_and_notifications_share_tcp_session_admission() {
         .community("public")
         .allow_all_access()
         .listener(ListenerSource::Tcp(source))
-        .shared_port(crate::SharedPort::ManagerAndNotifications(
-            crate::NotificationRoleConfig::new().community("public"),
-        ))
+        .overload_timeout(Duration::from_millis(100))
+        .notifications(crate::NotificationRoleConfig::new().community("public"))
         .read_handler(
             prefix.clone(),
             Arc::new(GateHandler(gate.clone(), entered.clone())),
@@ -1379,7 +1205,7 @@ async fn commands_and_notifications_share_tcp_session_admission() {
         )))
         .await
         .unwrap();
-    until(|| session.control().is_shutdown()).await;
+    until(|| session.is_shutdown()).await;
     assert_eq!(notifications.control().overload_drops(), 1);
 
     gate.add_permits(1);
@@ -1391,12 +1217,12 @@ async fn closing_command_role_resumes_paused_session_notifications() {
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     let entered = Arc::new(AtomicUsize::new(0));
     let request_oid = oid!(1, 3, 6, 1, 4, 1, 99999, 1, 0);
+    let (observer, observations) = TransportObserver::channel(16).unwrap();
     let mut service = agent(b"pause-close-commands")
-        .shared_port(crate::SharedPort::Notifications(
-            crate::NotificationRoleConfig::new().admit_all_notifications(),
-        ))
         .max_concurrent_requests(1)
-        .listener(ListenerSource::tcp("127.0.0.1:0"))
+        .listener(ListenerSource::Tcp(
+            TcpListenerSource::bind("127.0.0.1:0").observer(observer),
+        ))
         .read_handler(
             oid!(1, 3, 6, 1, 4, 1, 99999),
             Arc::new(GateHandler(gate.clone(), entered.clone())),
@@ -1420,7 +1246,7 @@ async fn closing_command_role_resumes_paused_session_notifications() {
         .write_all(&community(crate::Pdu::get_request(2, &[request_oid])))
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    until(|| observations.stats().received_messages == 2).await;
     service.close_commands();
     stream
         .write_all(&community(crate::Pdu::inform_request(
@@ -1448,120 +1274,81 @@ async fn closing_command_role_resumes_paused_session_notifications() {
 }
 
 #[tokio::test]
-async fn mixed_session_survives_command_closure_during_admission() {
-    use super::ingress::ApplicationIngress;
-    use std::sync::{Mutex, atomic::AtomicU64};
-    use tokio::sync::{Semaphore, mpsc};
-    use tokio_util::sync::CancellationToken;
-
-    // Close after the initial enabled check, at each failing admission boundary.
-    // The final cases keep admission open and exercise both overload timers.
-    for mode in 0..5 {
-        let (sender, receiver) = mpsc::channel(1);
-        let receiver = Arc::new(Mutex::new(Some(receiver)));
-        let disabled = CancellationToken::new();
-        let hook_token = disabled.clone();
-        let hook_receiver = receiver.clone();
-        let ingress = ApplicationIngress {
-            admission_hook: Some(Arc::new(move |limit, before_send| {
-                if before_send != (mode == 2) {
-                    return;
-                }
-                match mode {
-                    0 => hook_token.cancel(),
-                    1 => {
-                        hook_token.cancel();
-                        limit.forget_permits(limit.available_permits());
-                    }
-                    2 => {
-                        hook_receiver.lock().unwrap().take();
-                    }
-                    4 => {
-                        // The outer timer starts before this hook. The inner
-                        // admission timer starts after the hook returns.
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
-                    _ => {}
-                }
-            })),
-            sender,
-            disabled,
-            capacity: Arc::new(Semaphore::new(if matches!(mode, 0 | 3 | 4) {
-                0
-            } else {
-                1
-            })),
-            budget: Arc::new(super::framing::BufferBudget::new(32 * 1024 * 1024)),
-            drops: Arc::new(AtomicU64::new(0)),
-        };
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut peer = TcpStream::connect(listener.local_addr().unwrap())
-            .await
-            .unwrap();
-        let (stream, _) = listener.accept().await.unwrap();
-        let (observer, mut observations) = TransportObserver::channel(16).unwrap();
-        let prepared = TcpTransport::builder()
-            .from_stream(stream)
-            .observer(observer)
-            .managed(
-                super::TcpServiceSettings {
-                    budget: ingress.budget.clone(),
-                    overload_timeout: if mode == 4 {
-                        Duration::from_millis(10)
-                    } else {
-                        Duration::from_secs(2)
-                    },
-                },
-                EndpointId::new(),
+async fn command_admission_recovers_or_closes_with_one_overload_disposition() {
+    for recover in [true, false] {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let entered = Arc::new(AtomicUsize::new(0));
+        let prefix = oid!(1, 3, 6, 1, 4, 1, 99999);
+        let (observer, mut events) = TransportObserver::channel(16).unwrap();
+        let service = agent(b"tcp-command-overload")
+            .max_concurrent_requests(1)
+            .overload_timeout(Duration::from_millis(150))
+            .listener(ListenerSource::Tcp(
+                TcpListenerSource::bind("127.0.0.1:0").observer(observer.clone()),
+            ))
+            .read_handler(
+                prefix.clone(),
+                Arc::new(GateHandler(gate.clone(), entered.clone())),
             )
-            .prepare()
+            .spawn()
             .await
             .unwrap();
-        let (transport, runner) = prepared.into_parts();
-        transport.configure_dispatch(Arc::new(dispatch::ListenerDispatch::mixed(
-            dispatch::DispatchRoles::new(Some(ingress), None, Default::default(), mode != 4, 1),
-        )));
-        let task = tokio::spawn(runner.run());
-        peer.write_all(&community(crate::Pdu::get_request(1, &[oid()])))
+        let mut stream = TcpStream::connect(service.bound_addresses()[0].local_addr)
             .await
             .unwrap();
-        let disposition = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if let Some(ObservationEvent::Disposition { disposition, .. }) =
-                    observations.recv().await
-                {
-                    break disposition;
-                }
-            }
-        })
-        .await
-        .unwrap();
-        if matches!(mode, 3 | 4) {
-            assert_eq!(disposition, MessageDisposition::Overloaded);
-            let error = task.await.unwrap().unwrap_err();
-            if mode == 4 {
-                assert!(error.to_string().contains("admission overload deadline"));
-            }
-            assert!(
-                !std::iter::from_fn(|| observations.try_recv().ok())
-                    .any(|event| matches!(event, ObservationEvent::Disposition { .. }))
-            );
-            continue;
-        }
-        assert_eq!(disposition, MessageDisposition::Disabled, "mode {mode}");
-        let request = community(crate::Pdu::get_request(41, &[oid()]));
-        let exchange = transport.request_with(request.clone(), registration(41), |_| {
-            Ok(Candidate::Accept(()))
-        });
-        let remote = async {
-            assert_eq!(read(&mut peer).await, request);
-            peer.write_all(&community(crate::Pdu::response(41, 0, 0, vec![])))
+        let session = accepted(&service).await;
+        for id in [1, 2] {
+            stream
+                .write_all(&community(crate::Pdu::get_request(id, &[prefix.child(1)])))
                 .await
                 .unwrap();
-        };
-        let (result, ()) = tokio::join!(exchange, remote);
-        result.unwrap();
-        transport.control().shutdown().await;
-        task.await.unwrap().unwrap();
+        }
+        until(|| entered.load(Ordering::SeqCst) == 1 && observer.stats().received_messages == 2)
+            .await;
+        if recover {
+            gate.add_permits(1);
+            let mut ids = Vec::new();
+            for _ in 0..2 {
+                let response = crate::message::CommunityMessage::decode(
+                    read(&mut stream).await,
+                    crate::DecodeConfig::DEFAULT,
+                )
+                .unwrap()
+                .value;
+                ids.push(response.pdu().standard().unwrap().request_id());
+            }
+            ids.sort_unstable();
+            assert_eq!(ids, [1, 2]);
+            assert!(!session.is_shutdown());
+        } else {
+            let error = tokio::time::timeout(Duration::from_secs(2), session.join())
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("admission overload deadline"),
+                "{error}"
+            );
+            assert_eq!(entered.load(Ordering::SeqCst), 1);
+            gate.add_permits(1);
+        }
+        let dispositions: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                ObservationEvent::Disposition { disposition, .. } => Some(disposition),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            dispositions,
+            [
+                MessageDisposition::ApplicationQueued,
+                if recover {
+                    MessageDisposition::ApplicationQueued
+                } else {
+                    MessageDisposition::Overloaded
+                }
+            ]
+        );
+        service.shutdown().await.unwrap();
     }
 }

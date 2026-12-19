@@ -101,8 +101,8 @@ and required features.
 - [TCP](examples/tcp_client.rs)
 - [runtime transport selection](examples/runtime_transport.rs)
 - [transport observation](examples/transport_observation.rs)
-- [shared UDP](examples/shared_udp_roles.rs) and [shared TCP](examples/shared_tcp_roles.rs)
-  for polling and receiving notifications on the same endpoint
+- [sending Informs from an agent's UDP port](examples/shared_udp_roles.rs)
+- [serving commands and receiving notifications on one TCP connection](examples/shared_tcp_roles.rs)
 - [a lightweight single-threaded runtime](examples/lightweight_runtime.rs)
 - [value extraction](examples/value_extraction.rs)
 - [trap and inform sending](examples/notification_sender.rs) and
@@ -270,17 +270,25 @@ shutdown token. Use `NotificationSender::builder(engine)` for an independent
 lifetime. SNMPv3 Traps use the sender's persisted engine and Informs discover
 the receiver's authoritative engine.
 
-To originate an Inform from the command port, opt in with
-`Agent::builder().shared_port(SharedPort::Manager)`, obtain the bound UDP
-endpoint, and pass a handle for the destination to the sender. To receive
-notifications alongside commands, attach a `NotificationRoleConfig` through
-`SharedPort::ManagerAndNotifications(role)`. The service uses one reader and can
-route encrypted v3 traffic using its outstanding manager exchanges and USM
-context. An agent with USM needs an explicit notification admission policy.
-After `spawn()`, take and retain `RunningAgent::take_notifications()` to
-consume events. A notification-only service opts in to locally initiated
-exchanges with `NotificationReceiver::builder().shared_port()`.
-[Shared command port](examples/shared_udp_roles.rs) · [Shared TCP sessions](examples/shared_tcp_roles.rs)
+To poll or send Informs from the command UDP port, call
+`Agent::builder().udp_manager()`, obtain the bound UDP endpoint, and pass a
+handle for the destination to the client or sender. A standalone receiver
+can do the same with `NotificationReceiver::builder().udp_manager()`.
+[Shared UDP example](examples/shared_udp_roles.rs)
+
+To receive notifications alongside commands on every UDP and TCP source,
+call `AgentBuilder::notifications(role)` with a `NotificationRoleConfig`.
+An agent with USM needs an explicit notification admission policy. After
+`spawn()`, call `RunningAgent::take_notifications()` and retain the consumer.
+This works independently of `udp_manager()`.
+
+Managed TCP sessions serve inbound transactions and send replies on the same
+connection, including when the service connects through `ListenerSource::Session`.
+A full queue pauses admission until capacity returns or the overload deadline
+closes that session. Use `tcp_sessions()` to inspect or close connections.
+For outbound commands, Traps or Informs, use a separate `TcpTransport` with
+`connect` or supply a stream with `TcpTransport::builder().from_stream(stream)`.
+[Combined TCP listener example](examples/shared_tcp_roles.rs)
 
 Managed Inform acknowledgement defaults to `Automatic`: the local attempt
 finishes before delivery. `inform_ack` is an enum, replacing the former optional

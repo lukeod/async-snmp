@@ -1,6 +1,6 @@
 //! Shared ownership and supervision of concrete application endpoints.
 use super::udp_error::UdpRecvErrorBackoff;
-use super::{BoundListener, TcpTransport, UdpEndpoint, listener::PreparedListener};
+use super::{BoundListener, TcpControl, TcpTransport, UdpEndpoint, listener::PreparedListener};
 use crate::{Error, Result};
 use std::{
     collections::HashMap,
@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 pub(crate) struct NetworkState {
     pub(crate) bound: Vec<BoundListener>,
     pub(crate) udp: Vec<UdpEndpoint>,
-    pub(crate) sessions: Mutex<HashMap<crate::SessionId, TcpTransport>>,
+    pub(crate) sessions: Mutex<HashMap<crate::SessionId, TcpControl>>,
     connections: Arc<Semaphore>,
     pub(crate) stop: CancellationToken,
 }
@@ -46,7 +46,7 @@ impl NetworkState {
                     .iter()
                     .filter_map(|source| match source {
                         PreparedListener::Session { transport, .. } => {
-                            Some((transport.session_id(), transport.clone()))
+                            Some((transport.session_id(), transport.control()))
                         }
                         _ => None,
                     })
@@ -62,7 +62,7 @@ impl NetworkState {
             endpoint.control().request_shutdown();
         }
         for (_, session) in self.sessions.lock().unwrap().drain() {
-            session.control().request_shutdown();
+            session.request_shutdown();
         }
     }
     pub(crate) fn run_source(
@@ -112,7 +112,7 @@ impl Drop for SessionGuard {
             self.network.connections.add_permits(1);
         }
         if let Some(session) = self.network.sessions.lock().unwrap().remove(&self.id) {
-            session.control().request_shutdown();
+            session.request_shutdown();
         }
     }
 }
@@ -164,15 +164,15 @@ async fn run_tcp_listener(
                         Ok(prepared) => prepared,
                         Err(error) => { tracing::debug!(%error, "accepted TCP session preparation failed"); continue; }
                     };
-                    let (transport, runner) = prepared.into_parts();
-                    if let Some(roles) = &roles { transport.configure_dispatch(roles.clone()); }
+                    let (transport, mut runner) = prepared.into_parts();
+                    runner.dispatch = roles.clone();
                     let id = transport.session_id();
                     {
                         let mut active = network.sessions.lock().unwrap();
                         if network.stop.is_cancelled() {
                             continue;
                         }
-                        active.insert(id, transport);
+                        active.insert(id, transport.control());
                     }
                     let network = network.clone();
                     let guard = SessionGuard { network, id, configured: false };

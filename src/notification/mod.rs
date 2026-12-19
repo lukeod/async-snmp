@@ -36,8 +36,7 @@
 //! task. Their owner requests shutdown on drop. Delivery is bounded (256 events
 //! by default), with at most 64 concurrent protocol tasks and bounded
 //! UDP input. A full UDP delivery queue drops deliverable Informs before
-//! acknowledgement. On TCP, [session admission](#shared-endpoint-client-exchanges)
-//! determines whether the session waits for capacity or closes.
+//! acknowledgement. TCP waits for capacity until the [admission deadline](#tcp-sessions).
 //! In application-controlled mode, events carry [`PendingInformAck`]. Persist or
 //! process the event, then call its `acknowledge()` method. At most 256 Informs
 //! remain outstanding by default, including dequeued events; their default
@@ -155,9 +154,9 @@
 //! # }
 //! ```
 //!
-//! # Shared endpoint client exchanges
+//! # Shared UDP endpoints
 //!
-//! Set [`NotificationReceiverBuilder::shared_port`] before preparation to
+//! Set [`NotificationReceiverBuilder::udp_manager`] before preparation to
 //! enable follow-up polling or Informs through `receiver.udp_endpoint(id)` and
 //! its per-target handles. The receiver's existing runner owns all reception;
 //! a full event queue does not consume the response-processing allowance.
@@ -171,39 +170,41 @@
 //! to change this limit. Waiting for a slot counts against the exchange deadline
 //! and ends when the endpoint shuts down.
 //!
-//! With the agent feature, `SharedPort::Notifications` attaches this consumer
+//! With the agent feature, `AgentBuilder::notifications` attaches this consumer
 //! to the agent's command listeners and configured command sessions. Configure
-//! those sources, the shared engine, users, and client exchange capability on
+//! those sources, the shared engine, users, and UDP manager capability on
 //! the agent. Set an explicit notification admission policy when the agent has
 //! USM users or an explicit USM security context. The attached receiver lists the
 //! command listeners and sessions. Closing the attached consumer or shutting down
 //! its control permanently disables notification delivery for that service
 //! instance. Standalone control shutdown stops the endpoint service.
 //!
+//! # TCP sessions
+//!
 //! Configure `.listener(ListenerSource::udp(...))` and
 //! `.listener(ListenerSource::tcp(...))` for multiple sources, or
 //! `.listener(ListenerSource::Session(TcpTransport::builder().target(peer)))` for an explicitly connected
 //! session. A supplied `TcpStream` uses the same builder's `from_stream` method.
 //! Explicit sources replace the default UDP bind. `bound_addresses()` identifies
-//! each endpoint; `tcp_sessions()` snapshots exact live sessions without reconnecting.
-//! Both accepted and connected sessions support the configured roles. Starting
-//! transactions over a reverse-direction connection requires explicit peer support.
+//! each endpoint. [`NotificationReceiver::tcp_sessions`] returns controls for
+//! accepted and configured sessions. Both handle inbound transactions and
+//! reply on the original connection. Use a separate [`crate::TcpTransport`]
+//! for outbound requests and notification senders.
 //!
 //! TCP defaults to 128 service connections, 64 MiB aggregate transport buffering,
 //! 32 MiB per session and 10 MiB frame/send capacity. One frame may be queued for
 //! classification per session, in addition to the active classifier and framer.
-//! Each budget reserves the largest applicable send capacity for output. Frame,
-//! dispatch and parked-candidate input use only the remainder, so input saturation
+//! Each budget reserves the largest applicable send capacity for output. Frame
+//! and dispatch input use only the remainder, so input saturation
 //! cannot block replies. Writes retain their output permits through completion;
 //! UDP response reserves remain separate. Session application concurrency defaults
 //! to 16, with service notification processing limited by `max_processing`.
 //! Decoded delivery retains at most `queue_capacity` events and is separate from
 //! the transport byte budgets. Each event is bounded by its receiving frame limit.
-//! Inbound-only TCP sessions pause for capacity for at most five seconds; this
-//! local pause excludes header/body progress deadlines. Sessions configured with
-//! client exchanges close on application/delivery exhaustion even with no pending
-//! exchange. Separate endpoints/sessions continue independently. TCP ordering still
-//! permits head-of-line blocking; shared connections do not promise response isolation.
+//! TCP admission waits for processing and delivery capacity under one
+//! [`NotificationReceiverBuilder::overload_timeout`] (default five seconds).
+//! The pause is separate from frame and write deadlines. It can delay later
+//! messages on this connection. Expiry closes only the affected session.
 //!
 //! # Mixed versions on one port
 //!
@@ -806,7 +807,7 @@ pub struct NotificationReceiverBuilder {
     max_connections: usize,
     tcp_buffered_bytes: usize,
     overload_timeout: Duration,
-    shared_port: bool,
+    udp_manager: bool,
     usm_users: Vec<UsmUserEntry>,
     discover_trap_engines: Option<bool>,
     security_context: Option<crate::UsmSecurityContext>,
@@ -818,7 +819,7 @@ pub struct NotificationReceiverBuilder {
 
 /// Notification filtering, delivery and Inform acknowledgement policies shared by
 /// standalone receivers and agents. Use [`NotificationReceiverBuilder::role`] for
-/// a standalone receiver and `SharedPort::Notifications` for an attached role.
+/// a standalone receiver and `AgentBuilder::notifications` for an attached role.
 /// A role inherits its endpoints and USM credentials from the hosting service.
 #[derive(Clone)]
 pub struct NotificationRoleConfig {
@@ -893,8 +894,11 @@ impl NotificationRoleConfig {
         self
     }
 
-    /// Bound concurrent protocol/response work. Default: 64 tasks. UDP overload
-    /// drops without blocking the reader; TCP follows its configured-role admission policy.
+    /// Bound concurrent notification processing across UDP and TCP (default 64).
+    /// TCP waits for a session slot before using this capacity and holds it
+    /// while waiting for delivery. UDP drops excess notifications without
+    /// blocking the reader. Mixed UDP listeners use the same limit for a
+    /// separate set of application dispatch slots.
     #[must_use]
     pub fn max_processing(mut self, limit: usize) -> Self {
         self.max_processing = limit;
@@ -1121,7 +1125,7 @@ impl NotificationReceiverBuilder {
             max_connections: 128,
             tcp_buffered_bytes: 64 * 1024 * 1024,
             overload_timeout: Duration::from_secs(5),
-            shared_port: false,
+            udp_manager: false,
             usm_users: Vec::new(),
             discover_trap_engines: None,
             security_context: None,
@@ -1162,17 +1166,17 @@ impl NotificationReceiverBuilder {
         self.tcp_buffered_bytes = limit;
         self
     }
-    /// Limit intentional inbound-only TCP admission pauses (default 5 seconds).
+    /// Limit TCP admission pauses (default 5 seconds).
     pub fn overload_timeout(mut self, timeout: Duration) -> Self {
         self.overload_timeout = timeout;
         self
     }
 
-    /// Enable locally initiated exchanges on every configured endpoint/session. UDP responses
-    /// have an independent bounded dispatch allowance from notification delivery.
+    /// Allow clients and Inform senders to use the receiver's UDP endpoints.
+    /// UDP responses have a separate dispatch allowance from notification delivery.
     #[must_use]
-    pub fn shared_port(mut self) -> Self {
-        self.shared_port = true;
+    pub fn udp_manager(mut self) -> Self {
+        self.udp_manager = true;
         self
     }
 
@@ -1471,7 +1475,7 @@ impl NotificationReceiverBuilder {
                 &mut listeners,
                 &local_engine,
             );
-        let enabled = self.shared_port;
+        let udp_manager = self.udp_manager && !network.udp.is_empty();
         let (receiver, processor, cleanup) = role.prepare(
             local_engine,
             security_context.clone(),
@@ -1480,7 +1484,7 @@ impl NotificationReceiverBuilder {
             capacity_registration,
         );
         use crate::transport::dispatch::{DispatchRoles, ListenerDispatch};
-        let roles = Arc::new(if enabled {
+        let roles = Arc::new(if udp_manager {
             ListenerDispatch::mixed(DispatchRoles::new(
                 None,
                 Some(processor.clone()),
@@ -1840,6 +1844,7 @@ impl ValidatedNotificationRole {
             acknowledgement_mode: role.acknowledgement_mode,
             pending_inform_timeout: role.pending_inform_timeout,
             max_processing: role.max_processing,
+            processing: Arc::new(tokio::sync::Semaphore::new(role.max_processing)),
             active: std::sync::atomic::AtomicUsize::new(0),
             idle: tokio::sync::Notify::new(),
             response_send_timeout: role.response_send_timeout,
@@ -1882,6 +1887,7 @@ impl ValidatedNotificationRole {
 struct ReceiverInner {
     protocol: NotificationProcessor,
     max_processing: usize,
+    processing: Arc<tokio::sync::Semaphore>,
     active: std::sync::atomic::AtomicUsize,
     idle: tokio::sync::Notify,
     #[cfg(test)]

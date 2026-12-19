@@ -35,11 +35,12 @@
 //! Forced runner termination closes network endpoints while admitted SET cleanup
 //! stays retained; use `AgentControl::drain_mutations` to observe completion.
 //!
-//! # Shared UDP roles
+//! # Sharing listeners
 //!
-//! Pass [`SharedPort`] to [`AgentBuilder::shared_port`] to enable manager
-//! exchanges on command listeners. Attach a [`crate::NotificationRoleConfig`]
-//! using [`SharedPort::ManagerAndNotifications`]. [`PreparedAgent::into_parts`] returns the unique
+//! Use [`AgentBuilder::udp_manager`] to enable outbound requests and Informs on
+//! command UDP endpoints. Independently, [`AgentBuilder::notifications`] attaches
+//! a notification receiver to all UDP and TCP sources.
+//! [`PreparedAgent::into_parts`] returns the unique
 //! consumer alongside the handle and runner. For a spawned agent, use
 //! [`RunningAgent::take_notifications`]. The notification role inherits the
 //! prepared engine, USM users, privacy sender state and message/security counters.
@@ -58,32 +59,38 @@
 //! 4 MiB response-input budget, retained through candidate validation. Each peer
 //! is limited to 1 MiB; at most 1,024 peer budgets are tracked. Each UDP endpoint
 //! admits at most 1,024 registered exchanges, including retained retry windows;
-//! admission waits within the exchange deadline. Application
-//! classification/notification processing uses 64 slots by default (the attached
-//! notification `max_processing` overrides this), and at most 4 MiB of input
-//! buffers. These bounds are shared across the agent's UDP endpoints. Existing
-//! command admission/buffering limits and notification delivery capacity remain
-//! additional bounds. Overload can drop a message before delivery or ordinary
+//! admission waits within the exchange deadline. UDP application dispatch
+//! shares 64 slots by default and at most 4 MiB of input buffers across UDP
+//! endpoints. An attached role's `max_processing` sets both the UDP dispatch
+//! slot count and a separate notification processing limit shared by UDP and
+//! TCP. TCP notification waits leave UDP dispatch slots available. Command
+//! admission, buffering and notification delivery limits still apply.
+//! Overload can drop a message before delivery or ordinary
 //! Inform acknowledgement. Classification of a colliding request transfers off
 //! the response allowance.
 //!
-//! Add `.listener(ListenerSource::Session(TcpTransport::builder().target(peer)))` to prepare an outbound
-//! connection with these same roles, or use `from_stream` for an owned connection.
-//! Explicit sources suppress the default UDP bind. `tcp_sessions()` returns exact
-//! live connections; their handles and controls retain the containing service.
-//! A closed handle never reconnects or selects a new connection by address.
-//! Both connection directions support locally initiated transactions when enabled;
-//! reverse-direction transactions require explicit deployment support from the peer.
-//! TCP frame, dispatch, parked candidate and write bytes share the configured
+//! # Managed TCP sessions
+//!
+//! Use [`crate::ListenerSource::Session`] to connect to a peer or adopt a stream.
+//! Like accepted connections, these sessions serve inbound transactions and
+//! send their replies on the original connection. Use a separate
+//! [`crate::TcpTransport`] to initiate commands, Traps or Informs.
+//! Explicit sources suppress the default UDP bind. [`Agent::tcp_sessions`]
+//! returns controls for live connections. Each control retains the containing
+//! service and always refers to the same connection.
+//!
+//! TCP frame, dispatch and write bytes share the configured
 //! session/service budgets (32/64 MiB by default). Each budget reserves the largest
 //! applicable send capacity for output so retained input cannot block replies.
 //! Each session has one queued
 //! classification frame, 16 concurrent application tasks and 32 queued writes by
 //! default; maximum frame/send size is 10 MiB. Notification delivery holds bounded
-//! decoded events separately. Inbound-only application admission may pause for the
-//! overload timeout (default five seconds), excluding framing progress deadlines.
-//! Sessions with client exchanges enabled close on application exhaustion, even
-//! when no exchange is pending. TCP ordering still permits head-of-line blocking.
+//! decoded events separately. Application admission can pause for up to the
+//! overload timeout (default five seconds), independently of framing and write
+//! deadlines. Expiry closes the affected session. A blocked message can delay
+//! other transactions on the same connection.
+//!
+//! # Message classification
 //!
 //! Encrypted classification does not publish Reports or security state. The
 //! selected application or exchange performs its own final checks. A shared USM
@@ -662,7 +669,8 @@ pub struct AgentBuilder {
     buffered_bytes: usize,
     overload_timeout: Duration,
 
-    shared_port: Option<SharedPort>,
+    udp_manager: bool,
+    notifications: Option<crate::NotificationRoleConfig>,
     communities: Vec<crate::Community>,
     usm_users: Vec<UsmUserEntry>,
     security_context: Option<crate::UsmSecurityContext>,
@@ -689,7 +697,7 @@ struct ValidatedAgentBuilder {
     max_connections: usize,
     buffer_budget: Arc<BufferBudget>,
     overload_timeout: Duration,
-    client_exchanges: bool,
+    udp_manager: bool,
     notifications: Option<crate::notification::ValidatedNotificationRole>,
     communities: Vec<crate::Community>,
     engine: ValidatedAuthoritativeEngine,
@@ -712,21 +720,20 @@ struct ValidatedAgentBuilder {
     des_salt_state: Option<DesSaltState>,
 }
 
-/// Additional roles served by the command listeners' existing readers.
-pub enum SharedPort {
-    /// Originate exchanges and correlate their responses on these listeners.
-    Manager,
-    /// Receive notifications with the command engine and USM context.
-    Notifications(crate::NotificationRoleConfig),
-    /// Originate exchanges and receive notifications on the command port.
-    ManagerAndNotifications(crate::NotificationRoleConfig),
-}
-
 impl AgentBuilder {
-    /// Enable explicitly composed roles on the command service's port.
+    /// Allow clients and Inform senders to use the agent's UDP endpoints.
+    /// TCP sessions always serve inbound transactions and their replies.
     #[must_use]
-    pub fn shared_port(mut self, roles: SharedPort) -> Self {
-        self.shared_port = Some(roles);
+    pub fn udp_manager(mut self) -> Self {
+        self.udp_manager = true;
+        self
+    }
+
+    /// Receive notifications on all command listeners and configured sessions.
+    /// The receiver shares the agent's engine and USM context.
+    #[must_use]
+    pub fn notifications(mut self, role: crate::NotificationRoleConfig) -> Self {
+        self.notifications = Some(role);
         self
     }
 
@@ -751,8 +758,8 @@ impl AgentBuilder {
     }
     /// Set the shared buffer budget for command listeners and sessions (default 64 MiB).
     /// The largest TCP send capacity is reserved for queued TCP writes. The
-    /// remaining budget covers TCP frame assembly, dispatch, processing, and
-    /// candidate validation, plus queued and active UDP command input. The
+    /// remaining budget covers TCP frame assembly, dispatch and processing,
+    /// plus queued and active UDP command input. The
     /// minimum input budget is the maximum of all configured TCP inbound partitions
     /// and one full datagram if UDP command listeners are configured.
     /// UDP application classification and notification processing share a separate
@@ -800,7 +807,8 @@ impl AgentBuilder {
             max_connections: 128,
             buffered_bytes: 64 * 1024 * 1024,
             overload_timeout: Duration::from_secs(5),
-            shared_port: None,
+            udp_manager: false,
+            notifications: None,
             communities: Vec::new(),
             usm_users: Vec::new(),
             security_context: None,
@@ -886,7 +894,7 @@ impl AgentBuilder {
     ///
     /// Authenticated entries use final keys bound to the local engine for
     /// commands and Informs, or to the sender's engine for Traps delivered
-    /// to an [attached receiver](SharedPort::Notifications). Distinct engines may
+    /// to an [attached receiver](AgentBuilder::notifications). Distinct engines may
     /// share a username. Preparation rejects duplicate bindings and validates
     /// entries as a managed [`crate::UsmSecurityContext`].
     /// Use [`Self::security_context`] to share a table or replace users at runtime.
@@ -1053,8 +1061,7 @@ impl AgentBuilder {
     /// Set the maximum number of requests that the agent processes concurrently.
     ///
     /// The default is 1000. UDP drops are counted when admission is full.
-    /// Inbound-only TCP sessions wait up to the overload deadline; sessions with
-    /// client exchanges enabled close when application capacity is exhausted.
+    /// TCP waits for capacity until the overload deadline, then closes that session.
     ///
     /// This controls memory usage under high load while still allowing
     /// parallel request processing.
@@ -1307,8 +1314,6 @@ impl AgentBuilder {
             overload_timeout: config.overload_timeout,
         };
         let ingress = crate::transport::ingress::ApplicationIngress {
-            #[cfg(test)]
-            admission_hook: None,
             sender,
             disabled: CancellationToken::new(),
             capacity,
@@ -1402,14 +1407,15 @@ impl AgentBuilder {
         };
         {
             use crate::transport::dispatch::{DispatchRoles, ListenerDispatch};
-            let dispatch = if config.client_exchanges || notification_role.is_some() {
+            let udp_manager = config.udp_manager && !network.udp.is_empty();
+            let dispatch = if udp_manager || notification_role.is_some() {
                 ListenerDispatch::mixed(DispatchRoles::new(
                     Some(ingress),
                     notification_role
                         .as_ref()
                         .map(|(processor, _)| processor.clone()),
                     inner.security_context.clone(),
-                    config.client_exchanges,
+                    udp_manager,
                     notification_role
                         .as_ref()
                         .map_or(64, |(processor, _)| processor.processing_limit()),
@@ -1441,13 +1447,8 @@ impl AgentBuilder {
         }
         let security_context_required =
             self.security_context.is_some() || !self.usm_users.is_empty();
-        let (client_exchanges, notifications) = match self.shared_port.take() {
-            None => (false, None),
-            Some(SharedPort::Manager) => (true, None),
-            Some(SharedPort::Notifications(role)) => (false, Some(role)),
-            Some(SharedPort::ManagerAndNotifications(role)) => (true, Some(role)),
-        };
-        let notifications = notifications
+        let notifications = self
+            .notifications
             .map(|role| role.validate(security_context_required))
             .transpose()?;
         crate::transport::checked_deadline(self.response_send_timeout, "response send timeout")?;
@@ -1577,7 +1578,7 @@ impl AgentBuilder {
             max_connections: self.max_connections,
             buffer_budget,
             overload_timeout: self.overload_timeout,
-            client_exchanges,
+            udp_manager: self.udp_manager,
             notifications,
             communities: self.communities,
             engine,
@@ -1728,8 +1729,9 @@ impl Agent {
             .cloned()
             .map(|endpoint| endpoint.with_service_lease(self.lease.clone()))
     }
-    /// Snapshot handles selecting live accepted and configured TCP sessions.
-    pub fn tcp_sessions(&self) -> Vec<crate::TcpTransport> {
+    /// Inspect or close live accepted and configured TCP sessions.
+    /// Controls retain the service. Use a separate [`crate::TcpTransport`] for outbound work.
+    pub fn tcp_sessions(&self) -> Vec<crate::TcpControl> {
         self.network
             .sessions
             .lock()

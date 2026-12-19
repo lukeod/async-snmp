@@ -859,7 +859,7 @@ async fn agent_v2c_trap_to_sink() {
         .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
         .community(b"public")
         .allow_all_access()
-        .shared_port(async_snmp::SharedPort::Manager)
+        .udp_manager()
         .spawn()
         .await
         .unwrap();
@@ -907,7 +907,7 @@ async fn agent_trap_send_timeout_is_bounded_and_reported() {
         .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
         .community(b"public")
         .allow_all_access()
-        .shared_port(async_snmp::SharedPort::Manager)
+        .udp_manager()
         .spawn()
         .await
         .unwrap();
@@ -949,7 +949,7 @@ async fn agent_trap_send_timeout_is_bounded_and_reported() {
 async fn agent_rejects_unrepresentable_trap_send_timeout() {
     let agent = Agent::builder()
         .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
-        .shared_port(async_snmp::SharedPort::Manager)
+        .udp_manager()
         .spawn()
         .await
         .unwrap();
@@ -975,7 +975,7 @@ async fn agent_v2c_inform_to_sink() {
         .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
         .community(b"public")
         .allow_all_access()
-        .shared_port(async_snmp::SharedPort::Manager)
+        .udp_manager()
         .spawn()
         .await
         .unwrap();
@@ -1022,7 +1022,7 @@ async fn agent_inform_senders_share_source_endpoint() {
     let agent = Agent::builder()
         .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
         .allow_all_access()
-        .shared_port(async_snmp::SharedPort::Manager)
+        .udp_manager()
         .spawn()
         .await
         .unwrap();
@@ -1101,7 +1101,7 @@ async fn agent_v3_trap_to_sink() {
                 .unwrap(),
         ))
         .allow_all_access()
-        .shared_port(async_snmp::SharedPort::Manager)
+        .udp_manager()
         .spawn()
         .await
         .unwrap();
@@ -1191,7 +1191,7 @@ async fn agent_v1_trap_to_sink_from_wildcard_bind() {
         .listener(async_snmp::ListenerSource::udp("0.0.0.0:0"))
         .community(b"public")
         .allow_all_access()
-        .shared_port(async_snmp::SharedPort::Manager)
+        .udp_manager()
         .spawn()
         .await
         .unwrap();
@@ -1238,7 +1238,7 @@ async fn agent_preserves_non_utf8_sink_id_octets() {
     let id = NotificationSinkId::try_from(&b"binary\x00\xff"[..]).unwrap();
     let agent = Agent::builder()
         .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
-        .shared_port(async_snmp::SharedPort::Manager)
+        .udp_manager()
         .spawn()
         .await
         .unwrap();
@@ -1265,7 +1265,7 @@ async fn sink_outcomes_preserve_public_configuration_and_redact_credentials() {
     let agent = Agent::builder()
         .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
         .authoritative_engine(no_op_authoritative_engine(b"sink-summary-engine"))
-        .shared_port(async_snmp::SharedPort::Manager)
+        .udp_manager()
         .spawn()
         .await
         .unwrap();
@@ -1329,7 +1329,7 @@ async fn agent_inform_reports_failing_sink() {
         .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
         .community(b"public")
         .allow_all_access()
-        .shared_port(async_snmp::SharedPort::Manager)
+        .udp_manager()
         .spawn()
         .await
         .unwrap();
@@ -1392,7 +1392,7 @@ async fn pinned_inform_rejects_a_different_discovered_engine() {
             b"pinned-inform-originator".to_vec(),
         ))
         .allow_all_access()
-        .shared_port(async_snmp::SharedPort::Manager)
+        .udp_manager()
         .spawn()
         .await
         .unwrap();
@@ -1500,7 +1500,7 @@ async fn agent_failed_v3_inform_exposes_accepted_exchange_metadata() {
         .community(b"public")
         .authoritative_engine(no_op_authoritative_engine(b"agent-inform-metadata"))
         .allow_all_access()
-        .shared_port(async_snmp::SharedPort::Manager)
+        .udp_manager()
         .spawn()
         .await
         .unwrap();
@@ -1598,7 +1598,7 @@ async fn agent_malformed_v3_inform_acknowledgement_retains_metadata_once() {
         .community(b"public")
         .authoritative_engine(no_op_authoritative_engine(b"agent-malformed-inform"))
         .allow_all_access()
-        .shared_port(async_snmp::SharedPort::Manager)
+        .udp_manager()
         .spawn()
         .await
         .unwrap();
@@ -1671,7 +1671,7 @@ async fn agent_reports_v1_trap_conversion_failure() {
         .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
         .community(b"public")
         .allow_all_access()
-        .shared_port(async_snmp::SharedPort::Manager)
+        .udp_manager()
         .spawn()
         .await
         .unwrap();
@@ -1713,7 +1713,7 @@ async fn agent_v1_inform_is_explicitly_skipped() {
         .listener(async_snmp::ListenerSource::udp("127.0.0.1:0"))
         .community(b"public")
         .allow_all_access()
-        .shared_port(async_snmp::SharedPort::Manager)
+        .udp_manager()
         .spawn()
         .await
         .unwrap();

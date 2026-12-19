@@ -62,7 +62,9 @@ pub struct BoundListener {
 pub enum ListenerSource {
     Udp(UdpListenerSource),
     Tcp(TcpListenerSource),
-    /// An explicitly connected session, prepared before execution.
+    /// Connect or adopt a stream before execution to serve inbound transactions.
+    /// As with accepted sessions, the service can only send replies on this stream.
+    /// Use a separate [`super::TcpTransport`] to initiate transactions.
     Session(super::TcpTransportBuilder),
 }
 impl ListenerSource {
@@ -365,7 +367,7 @@ impl PreparedListener {
     ) {
         match self {
             Self::Udp { endpoint, .. } => endpoint.configure_dispatch(dispatch),
-            Self::Session { transport, .. } => transport.configure_dispatch(dispatch),
+            Self::Session { runner, .. } => runner.dispatch = Some(dispatch),
             Self::Tcp { roles, .. } => *roles = Some(dispatch),
         }
     }

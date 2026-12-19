@@ -54,8 +54,8 @@ pub struct TcpOptions {
     pub receive_capacity: usize,
     /// Maximum exact outgoing message size; default 10 MiB.
     pub send_capacity: usize,
-    /// Concurrent locally initiated exchanges; default 64. Waiting consumes the
-    /// exchange's ordinary absolute deadline.
+    /// Concurrent exchanges on a standalone manager connection (default 64).
+    /// Waiting consumes the exchange deadline. Listener sessions never initiate exchanges.
     pub max_in_flight: usize,
     /// Inbound application tasks per accepted/configured session; default 16.
     pub max_application_in_flight: usize,
@@ -369,7 +369,16 @@ impl TcpTransportBuilder {
             local_addr,
             receive_limits: limits,
             options: self.options.clone(),
-            core: Arc::new(UdpCore::for_stream().with_observation(self.observation)),
+            role: match self.service {
+                Some(service) => SessionRole::Listener(TcpSessionSettings {
+                    service,
+                    application: Arc::new(Semaphore::new(self.options.max_application_in_flight)),
+                }),
+                None => SessionRole::Manager {
+                    core: Arc::new(UdpCore::for_stream().with_observation(self.observation)),
+                    in_flight: Semaphore::new(self.options.max_in_flight),
+                },
+            },
             shutdown: CancellationToken::new(),
             complete: CancellationToken::new(),
             admission: Mutex::new(SessionAdmission {
@@ -378,18 +387,11 @@ impl TcpTransportBuilder {
             }),
             status: Mutex::new(TcpStatus::Prepared),
             terminal_error: Mutex::new(None),
-            in_flight: Arc::new(Semaphore::new(self.options.max_in_flight)),
             budget,
             #[cfg(test)]
             stall_write_after: Default::default(),
-            dispatch: Mutex::new(None),
-            managed: self.service.map(|service| TcpSessionSettings {
-                service,
-                application: Arc::new(Semaphore::new(self.options.max_application_in_flight)),
-            }),
         });
         let transport = TcpTransport {
-            service_lease: None,
             inner: Arc::new(TcpTransportInner {
                 _lease: state.shutdown.clone().drop_guard(),
                 state: state.clone(),
@@ -405,6 +407,7 @@ impl TcpTransportBuilder {
                 writes: receiver,
                 cleanup: SessionCleanup(state),
                 transport: weak_transport,
+                dispatch: None,
             },
         })
     }
@@ -435,7 +438,6 @@ impl TcpTransportBuilder {
 /// A closed handle never connects again or selects another session by address.
 #[derive(Clone)]
 pub struct TcpTransport {
-    service_lease: Option<Arc<dyn Send + Sync>>,
     inner: Arc<TcpTransportInner>,
 }
 struct TcpTransportInner {
@@ -446,24 +448,29 @@ struct TcpTransportInner {
 }
 struct SessionState {
     observation: super::observation::Observation,
-    dispatch: Mutex<Option<Arc<super::dispatch::ListenerDispatch>>>,
     endpoint_id: crate::EndpointId,
     session_id: crate::SessionId,
     target: SocketAddr,
     local_addr: SocketAddr,
     receive_limits: ReceiveLimits,
     options: TcpOptions,
-    core: Arc<UdpCore>,
+    role: SessionRole,
     shutdown: CancellationToken,
     complete: CancellationToken,
     admission: Mutex<SessionAdmission>,
     status: Mutex<TcpStatus>,
     terminal_error: Mutex<Option<Arc<Error>>>,
-    in_flight: Arc<Semaphore>,
     budget: Arc<BufferBudget>,
     #[cfg(test)]
     stall_write_after: std::sync::OnceLock<usize>,
-    managed: Option<TcpSessionSettings>,
+}
+
+enum SessionRole {
+    Manager {
+        core: Arc<UdpCore>,
+        in_flight: Semaphore,
+    },
+    Listener(TcpSessionSettings),
 }
 
 struct SessionAdmission {
@@ -479,7 +486,9 @@ impl SessionState {
             drop(admission.receive_capacity.take());
         }
         self.shutdown.cancel();
-        self.core.close();
+        if let SessionRole::Manager { core, .. } = &self.role {
+            core.close();
+        }
     }
     fn closed_error(&self) -> Box<Error> {
         self.terminal_failure().unwrap_or_else(|| {
@@ -589,6 +598,7 @@ pub struct TcpRunner {
     writes: mpsc::Receiver<WriteCommand>,
     cleanup: SessionCleanup,
     transport: std::sync::Weak<TcpTransportInner>,
+    pub(super) dispatch: Option<Arc<super::dispatch::ListenerDispatch>>,
 }
 impl TcpRunner {
     // A configured session can close independently of its supervising service.
@@ -606,6 +616,7 @@ impl TcpRunner {
             writes,
             cleanup,
             transport,
+            dispatch,
         } = self;
         let state = &cleanup.0;
         *state.status.lock().unwrap() = TcpStatus::Running;
@@ -613,7 +624,7 @@ impl TcpRunner {
         let result = tokio::select! {
             biased;
             () = state.shutdown.cancelled() => Ok(()),
-            result = read_loop(read, state, transport) => result,
+            result = read_loop(read, state, transport, dispatch) => result,
             result = write_loop(write, writes, state) => result,
         };
         match result {
@@ -689,8 +700,54 @@ impl RunningTcpSession {
 #[derive(Clone)]
 pub struct TcpControl {
     transport: TcpTransport,
+    service_lease: Option<Arc<dyn Send + Sync>>,
 }
 impl TcpControl {
+    pub(crate) fn with_service_lease(mut self, lease: Arc<dyn Send + Sync>) -> Self {
+        self.service_lease = Some(lease);
+        self
+    }
+
+    /// Identity of this connection, unique within the process.
+    pub fn session_id(&self) -> crate::SessionId {
+        self.transport.session_id()
+    }
+
+    /// Identity of the listener or configured endpoint.
+    pub fn endpoint_id(&self) -> crate::EndpointId {
+        self.transport.endpoint_id()
+    }
+
+    /// Local address of this connection.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.transport.local_addr()
+    }
+
+    /// Remote address of this connection.
+    pub fn peer_addr(&self) -> SocketAddr {
+        self.transport.peer_addr()
+    }
+
+    /// Advertised and accepted input sizes.
+    pub fn receive_limits(&self) -> ReceiveLimits {
+        self.transport.receive_limits()
+    }
+
+    /// Maximum encoded message size for writes.
+    pub fn send_capacity(&self) -> usize {
+        self.transport.send_capacity()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_stall_write_after(&self, bytes: usize) {
+        self.transport
+            .inner
+            .state
+            .stall_write_after
+            .set(bytes)
+            .unwrap();
+    }
+
     /// Request terminal shutdown without waiting for an unpolled runner.
     pub fn request_shutdown(&self) {
         self.transport.inner.state.close();
@@ -769,13 +826,6 @@ impl TcpTransport {
     pub(crate) fn observation(&self) -> &super::observation::Observation {
         &self.inner.state.observation
     }
-    pub(crate) fn with_service_lease(mut self, lease: Arc<dyn Send + Sync>) -> Self {
-        self.service_lease = Some(lease);
-        self
-    }
-    pub(crate) fn configure_dispatch(&self, roles: Arc<super::dispatch::ListenerDispatch>) {
-        *self.inner.state.dispatch.lock().unwrap() = Some(roles);
-    }
     /// Configure a session from an outbound target or an owned stream.
     pub fn builder() -> TcpTransportBuilder {
         TcpTransportBuilder::new()
@@ -818,12 +868,8 @@ impl TcpTransport {
     pub fn control(&self) -> TcpControl {
         TcpControl {
             transport: self.clone(),
+            service_lease: None,
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_stall_write_after(&self, bytes: usize) {
-        self.inner.state.stall_write_after.set(bytes).unwrap();
     }
 
     async fn before<T>(
@@ -869,7 +915,7 @@ impl TcpTransport {
                 .acquire_many_owned(data.len() as u32)
                 .await
                 .map_err(|_| state.closed_error())?;
-            let shared = if let Some(session) = &state.managed {
+            let shared = if let SessionRole::Listener(session) = &state.role {
                 Some(
                     session
                         .service
@@ -945,18 +991,15 @@ impl RequestTransport for TcpTransport {
         let result = async {
             let state = &self.inner.state;
             crate::message_size::enforce_outbound_size(data.len(), state.options.send_capacity)?;
-            if let Some(roles) = state.dispatch.lock().unwrap().as_ref() {
-                roles.validate_registration(&registration)?;
-            }
+            let SessionRole::Manager { core, in_flight } = &state.role else {
+                return Err(
+                    Error::Config("TCP listener sessions cannot initiate requests".into()).boxed(),
+                );
+            };
             let deadline = registration.send_deadline;
             let _permit = self
                 .before(deadline, async {
-                    state
-                        .in_flight
-                        .clone()
-                        .acquire_owned()
-                        .await
-                        .map_err(|_| state.closed_error())
+                    in_flight.acquire().await.map_err(|_| state.closed_error())
                 })
                 .await?;
             let registration = {
@@ -964,13 +1007,12 @@ impl RequestTransport for TcpTransport {
                 if !admission.open || state.shutdown.is_cancelled() {
                     return Err(state.closed_error());
                 }
-                state.core.register(registration, state.target, true)?
+                core.register(registration, state.target, true)?
             };
             self.write_before(data, deadline).await?;
             // The core offers queued complete responses before closure, permitting a
             // final response followed immediately by EOF or a read failure to complete.
-            let result = state
-                .core
+            let result = core
                 .wait_for_response_with(&registration, state.target, validate)
                 .await;
             result.map_err(|error| {
@@ -1021,6 +1063,7 @@ async fn read_loop(
     read: tokio::net::tcp::OwnedReadHalf,
     state: &SessionState,
     transport: std::sync::Weak<TcpTransportInner>,
+    roles: Option<Arc<super::dispatch::ListenerDispatch>>,
 ) -> Result<()> {
     let mut read = super::observation::ObservedRead {
         inner: read,
@@ -1032,23 +1075,19 @@ async fn read_loop(
         state.options.body_timeout,
         state.budget.inbound.clone(),
     );
-    if let Some(session) = &state.managed {
-        framer = framer.with_shared_budget(
-            session.service.budget.inbound.clone(),
-            session.service.overload_timeout,
-        );
-    }
-    let roles = state.dispatch.lock().unwrap().clone();
     // One queued complete frame, one classifier and one frame under construction.
     // All retain the original session/global byte permits. Protocol work runs
     // in an owned worker, independently from the framing reader and writer.
     let mut workers = tokio::task::JoinSet::new();
-    let dispatch = if let Some(session) = &state.managed {
+    let dispatch = if let SessionRole::Listener(session) = &state.role {
+        framer = framer.with_shared_budget(
+            session.service.budget.inbound.clone(),
+            session.service.overload_timeout,
+        );
         let roles = roles.ok_or_else(|| {
             Error::Config("managed TCP dispatch is not configured".into()).boxed()
         })?;
         let session = session.clone();
-        let core = state.core.clone();
         let (sender, mut receiver) =
             mpsc::channel::<(super::ReceivedMessage, super::framing::BufferPermits)>(1);
         workers.spawn(async move {
@@ -1061,7 +1100,7 @@ async fn read_loop(
                     },
                     message = receiver.recv() => {
                         let Some((message, permit)) = message else { break; };
-                        roles.dispatch_tcp(message, permit, core.clone(), &session, &mut tasks).await?;
+                        roles.dispatch_tcp(message, permit, &session, &mut tasks).await?;
                     }
                 }
             }
@@ -1100,37 +1139,31 @@ async fn read_loop(
             let Some(inner) = transport.upgrade() else {
                 return Ok(());
             };
-            let message = super::ReceivedMessage::tcp(
-                frame,
-                info,
-                TcpTransport {
-                    inner,
-                    service_lease: None,
-                },
-            );
+            let message = super::ReceivedMessage::tcp(frame, info, TcpTransport { inner });
             tokio::select! { biased;
                 joined = workers.join_next() => return dispatch_result(joined),
                 sent = dispatch.send((message, permit)) => { if sent.is_err() { return dispatch_result(workers.join_next().await); } }
             }
-        } else if let Some(envelope) = CorrelationEnvelope::parse(&frame)
-            && let Some(id) = envelope.request_id(&frame)
-        {
-            state.core.deliver_parsed_buffered(
-                id,
-                envelope,
-                crate::ReceivedPacket::new(frame, info),
-                permit,
-            );
-        } else {
-            state
-                .observation
-                .disposition(info, super::MessageDisposition::Malformed);
-            state.core.note_malformed();
-            super::trace_missing_correlation_identity(&frame, info);
+        } else if let SessionRole::Manager { core, .. } = &state.role {
+            if let Some(envelope) = CorrelationEnvelope::parse(&frame)
+                && let Some(id) = envelope.request_id(&frame)
+            {
+                core.deliver_parsed_buffered(
+                    id,
+                    envelope,
+                    crate::ReceivedPacket::new(frame, info),
+                    permit,
+                );
+            } else {
+                state
+                    .observation
+                    .disposition(info, super::MessageDisposition::Malformed);
+                core.note_malformed();
+                super::trace_missing_correlation_identity(&frame, info);
+            }
         }
     };
-    // Let already-read responses enter their exchange queues before reporting
-    // EOF or a framing failure and closing those queues.
+    // Drain complete listener frames before closing the session.
     drop(dispatch);
     if workers.is_empty() {
         return read_result;

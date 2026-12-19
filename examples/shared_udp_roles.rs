@@ -2,7 +2,7 @@
 //! Run with `cargo run --example shared_udp_roles --features agent`.
 use async_snmp::{
     Agent, Auth, Client, ListenerSource, NotificationCredentials, NotificationReceiver,
-    NotificationRequest, NotificationSender, NotificationSinkId, SharedPort, oid,
+    NotificationRequest, NotificationSender, NotificationSinkId, oid,
 };
 
 #[tokio::main]
@@ -16,7 +16,7 @@ async fn main() -> async_snmp::Result<()> {
         .listener(ListenerSource::udp("127.0.0.1:0"))
         .community(b"public")
         .allow_all_access()
-        .shared_port(SharedPort::Manager)
+        .udp_manager()
         .spawn()
         .await?;
     let bound = device.bound_addresses()[0];

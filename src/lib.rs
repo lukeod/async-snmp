@@ -18,8 +18,10 @@
 //! `spawn` / `spawn_on`. Replies use the receiving UDP socket or TCP session.
 //! Bind a UDP listener per local IP when peers require an exact source address.
 //! On wildcard binds the kernel selects the source IP. Opt into
-//! a shared command port with `AgentBuilder::shared_port`.
-//! Each `NotificationSender` uses one peer on that port or on a separate transport.
+//! UDP manager exchanges with `AgentBuilder::udp_manager`.
+//! Attach a receiver with `AgentBuilder::notifications` on UDP and TCP.
+//! Managed TCP sessions serve inbound transactions. Use a separate [`TcpTransport`]
+//! for polling or sending notifications.
 //!
 //! [`NotificationProcessor`] accepts complete [`ProcessingInput`] messages
 //! synchronously, without runtime, sockets or tasks. Its [`InformResponse`] is
@@ -666,7 +668,7 @@ pub use agent::{
     CommandControl, CommandProcessor, CommandProcessorBuilder, CommandResponse,
     DuplicateVacmAccessEntry, NotificationCredentials, NotificationRequest, NotificationSender,
     NotificationSenderBuilder, NotificationSinkId, NotificationSinkIdError,
-    NotificationSinkSummary, NotificationUsm, PreparedAgent, RunningAgent, SharedPort, SinkOutcome,
+    NotificationSinkSummary, NotificationUsm, PreparedAgent, RunningAgent, SinkOutcome,
     SinkSkipReason, SinkStatus, VacmAccessIndex, VacmBuilder, VacmConfig, VacmSecurityModel, View,
 };
 pub use client::{
