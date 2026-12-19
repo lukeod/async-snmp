@@ -191,9 +191,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `NotificationPdu::to_v1_trap` takes `TrapV1Address::Originator(local_ipv4)`
   or `TrapV1Address::Proxy`. Proxy translation reads `snmpTrapAddress.0` or
   uses `0.0.0.0`. High-level client and agent senders use the selected local
-  IPv4 address and preserve `snmpTrapAddress.0` as a varbind. Library-bound
-  wildcard UDP sockets look up the route to their target. Adopted wildcard
-  UDP sockets use `0.0.0.0` for the header. Use
+  IPv4 address and preserve `snmpTrapAddress.0` as a varbind. For a concrete
+  UDP bind, the caller supplies the local unicast address used in the header.
+  High-level senders reject multicast and limited broadcast addresses.
+  Callers must avoid directed broadcast addresses.
+  Library-bound wildcard UDP sockets look up the route to their target.
+  Adopted wildcard UDP sockets use `0.0.0.0` for the header. Use
   `Client::send_v1_trap` with a `TrapV1Notification` to set explicit header
   fields.
 

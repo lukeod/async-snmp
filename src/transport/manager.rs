@@ -29,7 +29,7 @@ pub trait MessageIo: Send + Sync {
     fn receive(&self) -> impl Future<Output = Result<(Bytes, SocketAddr)>> + Send;
 
     /// Select the local IPv4 originator for a high-level SNMPv1 Trap to this peer.
-    /// Return a verified local unicast address, or `0.0.0.0` for a non-IPv4 transport.
+    /// Return the local unicast address to encode, or `0.0.0.0` for a non-IPv4 transport.
     /// The default requires the caller to specify the header via [`crate::Client::send_v1_trap`].
     fn notification_source_ipv4(&self, _peer: SocketAddr) -> Result<Ipv4Addr> {
         Err(Error::Config(
@@ -280,13 +280,7 @@ impl<I: MessageIo> RequestTransport for MessagePeer<I> {
         self.inner.local
     }
     fn notification_source_ipv4(&self) -> Result<Ipv4Addr> {
-        let source = self.io()?.notification_source_ipv4(self.target)?;
-        if source.is_multicast() || source.is_broadcast() {
-            return Err(
-                Error::Config("SNMPv1 Trap originator cannot be a group address".into()).boxed(),
-            );
-        }
-        Ok(source)
+        self.io()?.notification_source_ipv4(self.target)
     }
     fn is_reliable(&self) -> bool {
         self.inner.session.is_some()

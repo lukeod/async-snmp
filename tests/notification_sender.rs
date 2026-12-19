@@ -1147,21 +1147,18 @@ async fn agent_v3_trap_to_sink() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn v1_sender_reports_a_directed_broadcast_bind_as_a_sink_failure() {
+async fn v1_sender_rejects_a_multicast_bind_before_writing() {
     let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let agent = Agent::builder()
-        .listener(async_snmp::ListenerSource::udp("127.255.255.255:0"))
-        .community("public")
-        .allow_all_access()
-        .shared_port(async_snmp::SharedPort::Manager)
+    let endpoint = async_snmp::UdpEndpoint::builder()
+        .bind("239.1.2.3:0")
         .spawn()
         .await
         .unwrap();
-    let sender = agent
-        .notification_sender()
+    let engine = async_snmp::LocalEngine::new(no_op_authoritative_engine(b"trap-sender")).unwrap();
+    let sender = async_snmp::NotificationSender::builder(engine)
         .build(
             NotificationSinkId::new("v1").unwrap(),
-            command_peer(&agent, receiver.local_addr().unwrap()),
+            endpoint.handle(receiver.local_addr().unwrap()).unwrap(),
             async_snmp::NotificationCredentials::v1("public"),
         )
         .unwrap();
@@ -1173,12 +1170,14 @@ async fn v1_sender_reports_a_directed_broadcast_bind_as_a_sink_failure() {
         ))
         .await;
     assert!(matches!(
-        &outcome.status,
-        SinkStatus::Failed(error)
-            if matches!(&**error, async_snmp::Error::Network { source, .. }
-                if source.kind() == std::io::ErrorKind::AddrNotAvailable)
+        outcome.status,
+        SinkStatus::Failed(error) if error.kind() == async_snmp::ErrorKind::Config
     ));
-    agent.shutdown().await.unwrap();
+    assert_eq!(
+        receiver.try_recv_from(&mut [0; 512]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    endpoint.shutdown().await.unwrap();
 }
 
 #[tokio::test]

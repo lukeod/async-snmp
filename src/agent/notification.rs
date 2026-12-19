@@ -16,7 +16,7 @@ use crate::error::{Error, Result};
 use crate::handler::SecurityModel;
 use crate::message::{CommunityMessage, SecurityLevel};
 use crate::oid::Oid;
-use crate::pdu::{NotificationPdu, TrapV1Address, TrapV1Notification};
+use crate::pdu::{NotificationPdu, TrapV1Notification};
 use crate::transport::BuiltinTransport;
 use crate::transport::RequestTransport;
 use crate::v3::{LocalizedUsmKeys, UsmConfig};
@@ -633,8 +633,10 @@ impl NotificationSender {
     ///
     /// For SNMPv1, the sender converts the notification using RFC 3584 section
     /// 3.2. It uses the peer's local IPv4 address for `agent-addr` and copies a
-    /// supplied `snmpTrapAddress.0` as a varbind. Library-bound wildcard UDP
-    /// sockets perform a best-effort route lookup. See
+    /// supplied `snmpTrapAddress.0` as a varbind. Supply a local unicast address
+    /// for concrete UDP binds. Multicast and limited broadcast addresses are
+    /// rejected. Library-bound wildcard UDP sockets perform a best-effort route
+    /// lookup. See
     /// [`UdpEndpointBuilder::from_socket`](crate::UdpEndpointBuilder::from_socket)
     /// for source selection on adopted sockets. If no IPv4 address is available,
     /// the field is `0.0.0.0`.
@@ -819,7 +821,7 @@ impl NotificationSender {
                 version: CommunityVersion::V1,
                 community,
             } => {
-                let address = TrapV1Address::Originator(self.peer.notification_source_ipv4()?);
+                let address = self.peer.trap_v1_address()?;
                 let trap = TrapV1Notification::from_notification_fields(
                     &request.trap_oid,
                     request.uptime,

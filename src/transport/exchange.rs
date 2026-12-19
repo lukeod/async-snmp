@@ -104,6 +104,17 @@ pub(crate) trait RequestTransport: Send + Sync {
         })
     }
 
+    /// Check the selected originator without probing local interfaces or routes.
+    fn trap_v1_address(&self) -> Result<crate::TrapV1Address> {
+        let source = self.notification_source_ipv4()?;
+        if source.is_multicast() || source.is_broadcast() {
+            return Err(
+                Error::Config("SNMPv1 Trap originator cannot be a group address".into()).boxed(),
+            );
+        }
+        Ok(crate::TrapV1Address::Originator(source))
+    }
+
     /// Allocate the next request ID.
     ///
     /// Default uses the global allocator for process-wide uniqueness.

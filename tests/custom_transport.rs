@@ -45,25 +45,23 @@ impl MessageIo for ChannelIo {
 
 #[tokio::test]
 async fn v1_trap_does_not_infer_an_originator_from_the_adapter_bind() {
-    for bind in ["239.1.2.3:162", "127.255.255.255:162"] {
-        let mut endpoint = TestEndpoint::new(bind.parse().unwrap());
-        let peer = endpoint
-            .manager
-            .peer("127.0.0.1:1162".parse().unwrap())
-            .unwrap();
-        let client = ClientBuilder::new(Auth::v1("public"))
-            .with_peer(peer)
-            .unwrap();
-        let error = client
-            .send_trap(&async_snmp::notification::oids::cold_start(), 0, vec![])
-            .await
-            .unwrap_err();
-        assert_eq!(error.kind(), async_snmp::ErrorKind::Config);
-        assert!(matches!(
-            endpoint.requests.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
-    }
+    let mut endpoint = TestEndpoint::new("127.0.0.1:162".parse().unwrap());
+    let peer = endpoint
+        .manager
+        .peer("127.0.0.1:1162".parse().unwrap())
+        .unwrap();
+    let client = ClientBuilder::new(Auth::v1("public"))
+        .with_peer(peer)
+        .unwrap();
+    let error = client
+        .send_trap(&async_snmp::notification::oids::cold_start(), 0, vec![])
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), async_snmp::ErrorKind::Config);
+    assert!(matches!(
+        endpoint.requests.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
 }
 
 #[tokio::test]
@@ -89,37 +87,44 @@ async fn v1_trap_encodes_the_originator_selected_by_the_adapter() {
         }
     }
     let target = "127.0.0.1:1162".parse().unwrap();
-    let local = "239.1.2.3:162".parse().unwrap();
-    let source = Ipv4Addr::new(192, 0, 2, 1);
-    let (wire, mut frames) = mpsc::channel(1);
-    let (manager, _driver) = MessageManager::datagrams(
-        TrapIo {
-            peer: target,
-            source,
-            wire,
-        },
-        local,
-        ProcessingLimits::UDP,
-        1,
-    )
-    .unwrap();
-    let client = ClientBuilder::new(Auth::v1("public"))
-        .with_peer(manager.peer(target).unwrap())
+    let local = "0.0.0.0:162".parse().unwrap();
+    let unicast = Ipv4Addr::new(192, 0, 2, 1);
+    for source in [unicast, Ipv4Addr::new(239, 1, 2, 3), Ipv4Addr::BROADCAST] {
+        let (wire, mut frames) = mpsc::channel(1);
+        let (manager, _driver) = MessageManager::datagrams(
+            TrapIo {
+                peer: target,
+                source,
+                wire,
+            },
+            local,
+            ProcessingLimits::UDP,
+            1,
+        )
         .unwrap();
-    client
-        .send_trap(&async_snmp::notification::oids::cold_start(), 0, vec![])
-        .await
-        .unwrap();
-    let message = async_snmp::message::CommunityMessage::decode(
-        frames.try_recv().unwrap(),
-        async_snmp::DecodeConfig::STRICT,
-    )
-    .unwrap()
-    .value;
-    assert_eq!(
-        message.pdu().trap_v1().unwrap().agent_addr(),
-        source.octets()
-    );
+        let client = ClientBuilder::new(Auth::v1("public"))
+            .with_peer(manager.peer(target).unwrap())
+            .unwrap();
+        let result = client
+            .send_trap(&async_snmp::notification::oids::cold_start(), 0, vec![])
+            .await;
+        if source != unicast {
+            assert_eq!(result.unwrap_err().kind(), async_snmp::ErrorKind::Config);
+            assert!(frames.try_recv().is_err());
+            continue;
+        }
+        result.unwrap();
+        let message = async_snmp::message::CommunityMessage::decode(
+            frames.try_recv().unwrap(),
+            async_snmp::DecodeConfig::STRICT,
+        )
+        .unwrap()
+        .value;
+        assert_eq!(
+            message.pdu().trap_v1().unwrap().agent_addr(),
+            source.octets()
+        );
+    }
 }
 
 #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]

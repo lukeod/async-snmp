@@ -81,8 +81,7 @@ use crate::error::{Error, ErrorStatus, InformEchoMismatch, Result, SnmpErrorLoca
 use crate::message::{CommunityMessage, Message, SecurityLevel};
 use crate::oid::Oid;
 use crate::pdu::{
-    ErrorIndex, GetBulkPdu, NotificationPdu, Pdu, PduType, RequestPdu, TrapV1Address,
-    TrapV1Notification,
+    ErrorIndex, GetBulkPdu, NotificationPdu, Pdu, PduType, RequestPdu, TrapV1Notification,
 };
 #[cfg(test)]
 use crate::transport::RequestTransport;
@@ -1296,12 +1295,14 @@ impl<T: crate::ManagerPeer> Client<T> {
     /// For V1 clients: constructs a `TrapV1` PDU. The `trap_oid` is reverse-mapped
     /// to v1 `generic_trap/specific_trap/enterprise` fields per RFC 3584 Section 3.2.
     /// The transport selects the local IPv4 address for `agent_addr`. A
-    /// concrete IPv4 UDP bind must be verifiable as a local unicast address.
+    /// concrete IPv4 UDP bind must supply a local unicast address. Multicast
+    /// and limited broadcast addresses are rejected. The caller is responsible
+    /// for avoiding directed broadcast addresses.
     /// Library-bound wildcard UDP sockets look up the route and use `0.0.0.0`
     /// when the ordinary local address is unknown. See
     /// [`UdpEndpointBuilder::from_socket`](crate::UdpEndpointBuilder::from_socket)
     /// for source selection on adopted sockets. A supplied `snmpTrapAddress.0`
-    /// is copied as a varbind. Caller-owned I/O supplies its verified source
+    /// is copied as a varbind. Caller-owned I/O selects its own source
     /// through [`MessageIo::notification_source_ipv4`](crate::MessageIo::notification_source_ipv4).
     /// Use [`send_v1_trap`](Self::send_v1_trap) for explicit control over v1 fields.
     ///
@@ -1324,8 +1325,7 @@ impl<T: crate::ManagerPeer> Client<T> {
         varbinds: Vec<VarBind>,
     ) -> Result<()> {
         if self.inner.config.version() == Version::V1 {
-            let address =
-                TrapV1Address::Originator(self.inner.transport.notification_source_ipv4()?);
+            let address = self.inner.transport.trap_v1_address()?;
             let trap =
                 TrapV1Notification::from_notification_fields(trap_oid, uptime, varbinds, address)?;
             return self.send_v1_trap(trap).await;

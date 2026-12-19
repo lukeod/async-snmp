@@ -634,11 +634,8 @@ impl UdpEndpointBuilder {
     /// rejects builder bind and kernel buffer options for a supplied socket and
     /// uses peer-only reception for polling.
     ///
-    /// High-level SNMPv1 Traps use a verified concrete IPv4 bind for the
-    /// `agent-addr` field. If the bind cannot be verified as a local unicast
-    /// address, sending the Trap returns an error. A wildcard bind uses
-    /// `0.0.0.0` for this field because the supplied socket may have its own
-    /// routing policy.
+    /// For high-level SNMPv1 Traps, bind a local unicast IPv4 address to use it
+    /// as `agent-addr`. An adopted wildcard socket uses `0.0.0.0` for this field.
     ///
     /// Give the endpoint runner exclusive access to incoming datagrams after
     /// handoff. Keep the socket's original Tokio I/O runtime running, including
@@ -1158,13 +1155,7 @@ impl RequestTransport for UdpHandle {
 
     fn notification_source_ipv4(&self) -> Result<Ipv4Addr> {
         match self.inner.local_addr.ip().to_canonical() {
-            IpAddr::V4(address) if !address.is_unspecified() => {
-                verify_trap_originator(address).map_err(|source| Error::Network {
-                    target: self.target,
-                    source,
-                })?;
-                return Ok(address);
-            }
+            IpAddr::V4(address) if !address.is_unspecified() => return Ok(address),
             IpAddr::V6(address) if !address.is_unspecified() => return Ok(Ipv4Addr::UNSPECIFIED),
             _ => {}
         }
@@ -1278,36 +1269,6 @@ fn udp_route_ipv4(target: Ipv4Addr, port: u16) -> Option<Ipv4Addr> {
     }
 }
 
-fn verify_trap_originator(address: Ipv4Addr) -> std::io::Result<()> {
-    let unavailable = || {
-        std::io::Error::new(
-            std::io::ErrorKind::AddrNotAvailable,
-            "no verified unicast IPv4 Trap originator address",
-        )
-    };
-    if address.is_multicast() || address.is_broadcast() {
-        return Err(unavailable());
-    }
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        // IP_MULTICAST_IF validates an address against the local unicast
-        // routing table, including implicit 127/8 aliases. UDP bind alone
-        // also accepts directed broadcast addresses.
-        let probe = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)?;
-        probe.set_multicast_if_v4(&address)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    {
-        // A route back to a local unicast IP can select that IP as its source.
-        // A directed broadcast is never the ordinary source of such a route.
-        if udp_route_ipv4(address, 161) == Some(address) {
-            Ok(())
-        } else {
-            Err(unavailable())
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1333,66 +1294,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn adopted_wildcard_socket_leaves_an_unknown_trap_source_unspecified() {
-        let sender = UdpSocket::bind("0.0.0.0:0").await.unwrap();
-        let (endpoint, _runner) = crate::UdpEndpointBuilder::from_socket(sender, 1472, 1472)
-            .prepare()
-            .await
-            .unwrap()
-            .into_parts();
-        let handle = endpoint.handle("127.0.0.1:162".parse().unwrap()).unwrap();
-        assert_eq!(
-            handle.notification_source_ipv4().unwrap(),
-            Ipv4Addr::UNSPECIFIED
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn v1_trap_distinguishes_a_directed_broadcast_bind_from_a_loopback_alias() {
-        let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        for address in [
-            Ipv4Addr::new(127, 255, 255, 255),
-            Ipv4Addr::new(127, 0, 0, 2),
-        ] {
+    async fn adopted_socket_uses_its_bound_ipv4_address_for_v1_traps() {
+        for address in [Ipv4Addr::LOCALHOST, Ipv4Addr::UNSPECIFIED] {
             let socket = UdpSocket::bind((address, 0)).await.unwrap();
-            let endpoint = crate::UdpEndpointBuilder::from_socket(socket, 1472, 1472)
-                .spawn()
+            let (endpoint, _runner) = crate::UdpEndpointBuilder::from_socket(socket, 1472, 1472)
+                .prepare()
                 .await
-                .unwrap();
-            let client = Client::builder(receiver.local_addr().unwrap(), Auth::v1("public"))
-                .build_with(&endpoint)
-                .await
-                .unwrap();
-            let sent = client
-                .send_trap(&crate::notification::oids::cold_start(), 0, vec![])
-                .await;
-            let mut buffer = [0; 512];
-            if address == Ipv4Addr::new(127, 255, 255, 255) {
-                assert!(
-                    matches!(*sent.unwrap_err(), Error::Network { source, .. } if source.kind() == std::io::ErrorKind::AddrNotAvailable)
-                );
-                assert_eq!(
-                    receiver.try_recv_from(&mut buffer).unwrap_err().kind(),
-                    std::io::ErrorKind::WouldBlock
-                );
-            } else {
-                sent.unwrap();
-                let (n, peer) =
-                    tokio::time::timeout(Duration::from_secs(1), receiver.recv_from(&mut buffer))
-                        .await
-                        .unwrap()
-                        .unwrap();
-                assert_eq!(peer.ip(), IpAddr::V4(address));
-                let trap = crate::message::CommunityMessage::decode(
-                    Bytes::copy_from_slice(&buffer[..n]),
-                    crate::DecodeConfig::STRICT,
-                )
                 .unwrap()
-                .value;
-                assert_eq!(trap.pdu().trap_v1().unwrap().agent_addr(), address.octets());
-            }
-            endpoint.shutdown().await.unwrap();
+                .into_parts();
+            let peer = endpoint.handle("192.0.2.1:162".parse().unwrap()).unwrap();
+            assert_eq!(peer.notification_source_ipv4().unwrap(), address);
         }
     }
 
