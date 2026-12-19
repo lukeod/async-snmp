@@ -8,12 +8,9 @@ use std::time::Duration;
 
 /// Maximum number of timeout retransmissions for one exchange.
 ///
-/// Each SNMPv3 retransmission adds one retained correlation alias. The limit
-/// therefore bounds one active request to 17 registered message IDs (one
-/// current ID plus 16 aliases), while remaining well above conventional SNMP
-/// retry counts. For an application concurrency limit of `C`, a shared UDP
-/// endpoint therefore retains at most `17 * C` correlation keys for these
-/// exchanges; the application remains responsible for selecting `C`.
+/// SNMPv3 retransmissions use fresh message IDs. All IDs for one retry
+/// window share one registration and response queue. With at most `C`
+/// concurrent exchanges, a UDP endpoint retains at most `17 * C` IDs.
 pub const MAX_RETRIES: u32 = 16;
 
 /// Wait for backoff and report whether the exchange still has time to retry.

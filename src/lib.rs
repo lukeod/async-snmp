@@ -424,6 +424,7 @@
 //! | `snmp.target` | Target address for outgoing requests |
 //! | `snmp.source` | Source address of incoming messages |
 //! | `snmp.request_id` | SNMP request identifier |
+//! | `snmp.message_id` | SNMPv3 message identifier for the current transmission |
 //! | `snmp.attempt` | Current retry attempt number |
 //! | `snmp.elapsed_ms` | Request duration in milliseconds |
 //! | `snmp.pdu_type` | PDU type (Get, `GetNext`, etc.) |

@@ -27,6 +27,10 @@ pub trait MessageIo: Send + Sync {
     /// The manager stops polling a pending send on timeout, shutdown or reader
     /// failure. The adapter owns any I/O that outlives the send future. A cancelled
     /// send can leave the outcome of a remote SET unknown.
+    ///
+    /// During a datagram retry, the manager waits for the send to complete
+    /// before validating queued replies to earlier attempts. A blocked retry
+    /// can time out with a reply queued or resend a SET the peer already applied.
     fn send(&self, peer: SocketAddr, bytes: Bytes) -> impl Future<Output = Result<()>> + Send;
 
     /// Receive a complete message and its actual peer address.
@@ -90,6 +94,9 @@ impl<I> Clone for MessagePeer<I> {
 
 impl<I: MessageIo> MessageManager<I> {
     /// Prepare an unconnected message endpoint. Each receive supplies the actual peer.
+    ///
+    /// An SNMPv3 exchange uses one of the `max_inflight` slots across timeout
+    /// retries and backoff. A protocol correction starts a new exchange.
     pub fn datagrams(
         io: I,
         local: SocketAddr,
@@ -322,7 +329,6 @@ impl<I: MessageIo> RequestTransport for MessagePeer<I> {
             core: &self.inner.core,
             requests: &self.inner.requests,
             closed: &self.inner.closed,
-            endpoint: self.inner.endpoint,
             target: self.target,
             strict: self.strict,
         }
@@ -341,7 +347,6 @@ pub(super) struct Exchange<'a> {
     pub core: &'a Arc<UdpCore>,
     pub requests: &'a Arc<Semaphore>,
     pub closed: &'a CancellationToken,
-    pub endpoint: EndpointId,
     pub target: SocketAddr,
     pub strict: bool,
 }
@@ -349,44 +354,32 @@ pub(super) struct Exchange<'a> {
 impl Exchange<'_> {
     pub async fn send_registered(
         &self,
-        mut request: RequestRegistration,
+        request: RequestRegistration,
         send: impl Future<Output = Result<()>>,
     ) -> Result<UdpRegistration> {
         let started = Instant::now();
         let deadline = request.send_deadline;
-        let acquire = async {
-            let take = || async {
-                Arc::new(
-                    self.requests
-                        .clone()
-                        .acquire_owned()
-                        .await
-                        .expect("request admission stays open"),
-                )
-            };
-            if let Some(window) = request.correlation_window() {
-                let mut permits = window.udp_admission.lock().await;
-                if let Some(permit) = permits.get(&self.endpoint) {
-                    return permit.clone();
+        let permit = if request
+            .correlation_window
+            .as_ref()
+            .is_some_and(|window| window.is_registered())
+        {
+            None
+        } else {
+            Some(tokio::select! {
+                biased;
+                () = self.closed.cancelled() => {
+                    return Err(Error::Closed { target: self.target }.boxed());
                 }
-                let permit = take().await;
-                permits.insert(self.endpoint, permit.clone());
-                permit
-            } else {
-                take().await
-            }
+                () = tokio::time::sleep_until(deadline) => {
+                    return Err(Error::Timeout(crate::Timeout::new(self.target, started.elapsed(), 0)).boxed());
+                }
+                permit = self.requests.clone().acquire_owned() => permit.expect("request admission stays open"),
+            })
         };
-        request.udp_admission = Some(tokio::select! {
-            biased;
-            () = self.closed.cancelled() => {
-                return Err(Error::Closed { target: self.target }.boxed());
-            }
-            () = tokio::time::sleep_until(deadline) => {
-                return Err(Error::Timeout(crate::Timeout::new(self.target, started.elapsed(), 0)).boxed());
-            }
-            permit = acquire => permit,
-        });
-        let slot = self.core.register(request, self.target, self.strict)?;
+        let slot = self
+            .core
+            .register_admitted(request, self.target, self.strict, permit)?;
         let send = super::exchange::send_before_deadline(deadline, send, || {
             slot.timeout_error(self.target)
         });

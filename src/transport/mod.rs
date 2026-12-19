@@ -76,11 +76,10 @@ use crate::error::Result;
 use crate::message_size::ReceiveLimits;
 use crate::version::{CommunityVersion, Version};
 use bytes::Bytes;
-use std::collections::BTreeSet;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 /// Global request ID counter, initialized with a cryptographically random seed.
@@ -91,63 +90,7 @@ use std::time::{Duration, Instant};
 static REQUEST_ID_COUNTER: LazyLock<AtomicI32> =
     LazyLock::new(|| AtomicI32::new(request_id_seed_with(getrandom::fill)));
 
-static CORRELATION_WINDOW_ID: AtomicU64 = AtomicU64::new(1);
-
-/// Exchange-lifetime ownership for a sequence of V3 retry registrations.
-pub(crate) struct CorrelationWindow {
-    id: u64,
-    udp_cores: Mutex<Vec<Weak<udp_core::UdpCore>>>,
-    udp_admission: tokio::sync::Mutex<
-        std::collections::HashMap<EndpointId, Arc<tokio::sync::OwnedSemaphorePermit>>,
-    >,
-}
-
-impl CorrelationWindow {
-    pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self {
-            id: CORRELATION_WINDOW_ID.fetch_add(1, Ordering::Relaxed),
-            udp_cores: Mutex::new(Vec::new()),
-            udp_admission: tokio::sync::Mutex::new(std::collections::HashMap::new()),
-        })
-    }
-
-    pub(crate) const fn id(&self) -> u64 {
-        self.id
-    }
-
-    pub(crate) fn register_udp_core(&self, core: &Arc<udp_core::UdpCore>) {
-        let mut cores = self
-            .udp_cores
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        cores.retain(|registered| registered.strong_count() > 0);
-        let weak = Arc::downgrade(core);
-        if !cores.iter().any(|registered| registered.ptr_eq(&weak)) {
-            cores.push(weak);
-        }
-    }
-}
-
-impl std::fmt::Debug for CorrelationWindow {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("CorrelationWindow")
-            .field("id", &self.id)
-            .finish_non_exhaustive()
-    }
-}
-
-impl Drop for CorrelationWindow {
-    fn drop(&mut self) {
-        let cores = self
-            .udp_cores
-            .get_mut()
-            .unwrap_or_else(|error| error.into_inner());
-        for core in cores.iter().filter_map(Weak::upgrade) {
-            core.remove_window(self.id);
-        }
-    }
-}
+pub(crate) use udp_core::CorrelationWindow;
 
 fn request_id_seed_with(
     mut fill: impl FnMut(&mut [u8]) -> std::result::Result<(), getrandom::Error>,
@@ -221,7 +164,6 @@ pub(crate) enum ResponseCorrelation {
 /// Response identity, timeout and retry-window membership for an in-flight request.
 #[derive(Debug, Clone)]
 pub(crate) struct RequestRegistration {
-    udp_admission: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     pub(crate) classification_security: Option<Arc<ResponseSecurityContext>>,
     /// Request ID (v1/v2c) or msgID (v3).
     request_id: i32,
@@ -233,8 +175,6 @@ pub(crate) struct RequestRegistration {
     correlation: ResponseCorrelation,
     /// Decode configuration snapshot used by correlation and validation.
     decode_config: DecodeConfig,
-    /// Prior transmission IDs that may still receive a response for this operation.
-    aliases: BTreeSet<i32>,
     /// Internal lifetime shared by registrations in one V3 retry window.
     correlation_window: Option<Arc<CorrelationWindow>>,
 }
@@ -267,9 +207,7 @@ impl RequestRegistration {
                 policy,
             },
             decode_config: DecodeConfig::DEFAULT,
-            aliases: BTreeSet::new(),
             correlation_window: None,
-            udp_admission: None,
             classification_security: None,
         }
     }
@@ -283,9 +221,7 @@ impl RequestRegistration {
             response_deadline: deadline,
             correlation: ResponseCorrelation::V3,
             decode_config: DecodeConfig::DEFAULT,
-            aliases: BTreeSet::new(),
             correlation_window: None,
-            udp_admission: None,
             classification_security: None,
         }
     }
@@ -301,9 +237,7 @@ impl RequestRegistration {
             response_deadline: deadline,
             correlation: ResponseCorrelation::Unchecked,
             decode_config: DecodeConfig::DEFAULT,
-            aliases: BTreeSet::new(),
             correlation_window: None,
-            udp_admission: None,
             classification_security: None,
         }
     }
@@ -318,29 +252,6 @@ impl RequestRegistration {
             engine_id,
         }));
         self
-    }
-
-    /// Attach prior transmission IDs to this registration.
-    ///
-    /// The primary ID and duplicate aliases are omitted so transports can
-    /// reserve and correlate one coherent set of IDs.
-    pub fn with_aliases(mut self, aliases: impl IntoIterator<Item = i32>) -> Result<Self> {
-        let aliases: BTreeSet<_> = aliases
-            .into_iter()
-            .filter(|alias| *alias != self.request_id)
-            .collect();
-        if aliases.len() > crate::client::MAX_RETRIES as usize {
-            return Err(Error::Config(
-                format!(
-                    "request aliases exceed retry limit {}",
-                    crate::client::MAX_RETRIES
-                )
-                .into(),
-            )
-            .boxed());
-        }
-        self.aliases = aliases;
-        Ok(self)
     }
 
     /// Attach the decode configuration snapshot used for this exchange.
@@ -362,12 +273,11 @@ impl RequestRegistration {
         self
     }
 
-    pub(crate) fn correlation_window(&self) -> Option<&Arc<CorrelationWindow>> {
-        self.correlation_window.as_ref()
-    }
-
-    pub(crate) fn clear_correlation_window(&mut self) {
-        self.correlation_window = None;
+    #[cfg(test)]
+    pub(crate) fn register_scripted(&self) {
+        if let Some(window) = &self.correlation_window {
+            window.record_scripted(self.request_id);
+        }
     }
 
     /// Primary request ID (v1/v2c) or message ID (v3).
@@ -380,12 +290,6 @@ impl RequestRegistration {
         debug_assert!(deadline >= self.send_deadline);
         self.response_deadline = deadline;
         self
-    }
-
-    /// Prior transmission IDs accepted for this operation.
-    #[must_use]
-    pub fn aliases(&self) -> &BTreeSet<i32> {
-        &self.aliases
     }
 
     /// Evaluate transport-level response identity without consuming the exchange.
@@ -403,7 +307,7 @@ impl RequestRegistration {
     #[must_use]
     #[cfg(test)]
     fn evaluate_response_identity(&self, data: &[u8], matches: bool) -> ResponseIdentity {
-        self.evaluate_with_envelope(data, None, matches)
+        self.evaluate_with_envelope(data, None, matches, self.request_id)
     }
 
     fn evaluate_with_envelope(
@@ -411,6 +315,7 @@ impl RequestRegistration {
         data: &[u8],
         envelope: Option<CorrelationEnvelope>,
         source_is_target: bool,
+        registered_id: i32,
     ) -> ResponseIdentity {
         #[cfg(test)]
         if envelope.is_none() && matches!(self.correlation, ResponseCorrelation::Unchecked) {
@@ -425,7 +330,12 @@ impl RequestRegistration {
         let Some(response_id) = envelope.request_id(data) else {
             return ResponseIdentity::Reject(CorrelationRejection::MissingIdentifier);
         };
-        if response_id != self.request_id && !self.aliases.contains(&response_id) {
+        if response_id != registered_id
+            && !self
+                .correlation_window
+                .as_ref()
+                .is_some_and(|w| w.contains(response_id))
+        {
             return ResponseIdentity::Reject(CorrelationRejection::IdentifierMismatch);
         }
 
@@ -641,6 +551,7 @@ where
 
     // Install the script before sending so resources it owns are cleaned up if
     // the request is cancelled during the write.
+    registration.register_scripted();
     let candidates = script(registration.clone());
     tokio::pin!(candidates);
     tokio::select! {

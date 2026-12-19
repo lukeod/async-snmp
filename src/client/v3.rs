@@ -19,7 +19,6 @@ use crate::v3::{
 };
 use crate::{ScopedContext, Version};
 use bytes::Bytes;
-use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -82,12 +81,15 @@ impl EncodedV3Request {
 
 struct V3RequestWindow {
     authoritative_engine_id: Bytes,
-    msg_ids: BTreeSet<i32>,
     transport_window: Arc<CorrelationWindow>,
 }
 
 impl V3RequestWindow {
-    fn select<'a>(window: &'a mut Option<Self>, authoritative_engine_id: &Bytes) -> &'a mut Self {
+    fn select<'a>(
+        window: &'a mut Option<Self>,
+        authoritative_engine_id: &Bytes,
+        deadline: Option<tokio::time::Instant>,
+    ) -> &'a mut Self {
         if window
             .as_ref()
             .is_some_and(|previous| previous.authoritative_engine_id != *authoritative_engine_id)
@@ -96,8 +98,7 @@ impl V3RequestWindow {
         }
         window.get_or_insert_with(|| Self {
             authoritative_engine_id: authoritative_engine_id.clone(),
-            msg_ids: BTreeSet::new(),
-            transport_window: CorrelationWindow::new(),
+            transport_window: CorrelationWindow::new(deadline),
         })
     }
 }
@@ -548,8 +549,7 @@ impl<T: crate::ManagerPeer> Client<T> {
         };
 
         let mut discovery_opt: Option<DiscoveryResponse> = None;
-        let mut msg_id_window = BTreeSet::new();
-        let correlation_window = CorrelationWindow::new();
+        let correlation_window = CorrelationWindow::new(Some(deadline));
 
         'discovery: for attempt in 0..=max_attempts {
             let msg_id = self.next_request_id();
@@ -579,9 +579,7 @@ impl<T: crate::ManagerPeer> Client<T> {
                     None,
                 )
                 .with_decode_config(self.inner.config.decode_config)
-                .with_correlation_window(Arc::clone(&correlation_window))
-                .with_aliases(msg_id_window.iter().copied())?;
-            msg_id_window.insert(msg_id);
+                .with_correlation_window(Arc::clone(&correlation_window));
             if tokio::time::Instant::now() >= attempt_deadline {
                 break;
             }
@@ -608,7 +606,7 @@ impl<T: crate::ManagerPeer> Client<T> {
                             .and_then(|decoded| {
                                 self.validate_discovery_response(
                                     decoded,
-                                    &msg_id_window,
+                                    &correlation_window,
                                     info,
                                     prepared,
                                 )
@@ -678,7 +676,7 @@ impl<T: crate::ManagerPeer> Client<T> {
     fn validate_discovery_response(
         &self,
         decoded: crate::message::DecodeOutcome<RawV3Message>,
-        msg_id_window: &BTreeSet<i32>,
+        window: &CorrelationWindow,
         info: crate::ReceivedMessageInfo,
         mut prepared: Option<Box<crate::v3::prepared::PreparedV3>>,
     ) -> ValidationResult<DiscoveryResponse> {
@@ -741,7 +739,7 @@ impl<T: crate::ManagerPeer> Client<T> {
 
         // Bind the Internal-class Report to a transmitted discovery msgID only
         // after Security Model processing and scoped-PDU parsing.
-        if !msg_id_window.contains(&response.global_data.msg_id) {
+        if !window.contains(response.global_data.msg_id) {
             return Err(reject(RejectionReason::UnexpectedMessageId));
         }
 
@@ -1093,7 +1091,7 @@ impl<T: crate::ManagerPeer> Client<T> {
     fn validate_v3_candidate(
         &self,
         packet: crate::ReceivedPacket,
-        msg_ids: &BTreeSet<i32>,
+        window: &CorrelationWindow,
         request: &EncodedV3Request,
         expected_level: SecurityLevel,
         allow_unauthenticated_time_correction: bool,
@@ -1193,7 +1191,7 @@ impl<T: crate::ManagerPeer> Client<T> {
             let scoped_pdu = scoped_outcome.value;
 
             let reject = |reason| ValidationFailure::Reject(RejectionStage::Correlation, reason);
-            if !msg_ids.contains(&raw.global_data.msg_id) {
+            if !window.contains(raw.global_data.msg_id) {
                 return Err(reject(RejectionReason::UnexpectedMessageId));
             }
 
@@ -1349,8 +1347,15 @@ impl<T: crate::ManagerPeer> Client<T> {
                 None => attempt_deadline,
             };
             let starts_correction = correction_used && request_window.is_none();
-            let window =
-                V3RequestWindow::select(&mut request_window, &request.authoritative_engine_id);
+            let window = V3RequestWindow::select(
+                &mut request_window,
+                &request.authoritative_engine_id,
+                if can_timeout_retry {
+                    exchange_deadline
+                } else {
+                    Some(attempt_deadline)
+                },
+            );
             let registration = RequestRegistration::v3(msg_id, attempt_deadline)
                 .with_response_deadline(registration_deadline)
                 .with_classification_usm(
@@ -1361,10 +1366,7 @@ impl<T: crate::ManagerPeer> Client<T> {
                     Some(request.authoritative_engine_id.clone()),
                 )
                 .with_decode_config(self.inner.config.decode_config)
-                .with_correlation_window(Arc::clone(&window.transport_window))
-                .with_aliases(window.msg_ids.iter().copied())
-                .map_err(|error| error.with_prior_response_metadata(&exchange_metadata))?;
-            window.msg_ids.insert(msg_id);
+                .with_correlation_window(Arc::clone(&window.transport_window));
             if tokio::time::Instant::now() >= attempt_deadline {
                 break;
             }
@@ -1395,7 +1397,7 @@ impl<T: crate::ManagerPeer> Client<T> {
                     |packet| {
                         self.validate_v3_candidate(
                             packet,
-                            &window.msg_ids,
+                            &window.transport_window,
                             &request,
                             security_level,
                             allow_unauthenticated_time_correction && !correction_used,
@@ -1915,10 +1917,12 @@ mod tests {
                 });
                 let mut packet = crate::ReceivedPacket::new(wire.clone(), info);
                 packet.prepared = Some(Box::new(prepared));
+                let window = CorrelationWindow::new(None);
+                window.record_scripted(9);
                 client
                     .validate_v3_candidate(
                         packet,
-                        &BTreeSet::from([9]),
+                        &window,
                         &request,
                         SecurityLevel::AuthPriv,
                         false,
@@ -2537,19 +2541,19 @@ mod tests {
         let second_engine = Bytes::from_static(b"receiver-engine-b");
         let mut window = None;
 
-        let initial = V3RequestWindow::select(&mut window, &first_engine);
-        initial.msg_ids.insert(10);
+        let initial = V3RequestWindow::select(&mut window, &first_engine, None);
+        initial.transport_window.record_scripted(10);
         let initial_transport = Arc::clone(&initial.transport_window);
 
-        let same_authority = V3RequestWindow::select(&mut window, &first_engine);
-        assert_eq!(same_authority.msg_ids, BTreeSet::from([10]));
+        let same_authority = V3RequestWindow::select(&mut window, &first_engine, None);
+        assert!(same_authority.transport_window.contains(10));
         assert!(Arc::ptr_eq(
             &same_authority.transport_window,
             &initial_transport
         ));
 
-        let new_authority = V3RequestWindow::select(&mut window, &second_engine);
-        assert!(new_authority.msg_ids.is_empty());
+        let new_authority = V3RequestWindow::select(&mut window, &second_engine, None);
+        assert!(!new_authority.transport_window.contains(10));
         assert!(!Arc::ptr_eq(
             &new_authority.transport_window,
             &initial_transport
@@ -2834,6 +2838,7 @@ mod tests {
                 .await
                 .expect("test release remains open")
                 .forget();
+            registration.register_scripted();
             let mut response =
                 build_discovery_response(self.engine_id, registration.request_id()).to_vec();
             response.push(0xff);
@@ -4355,13 +4360,14 @@ mod response_validation_tests {
         async fn request_with<U, F>(
             &self,
             data: bytes::Bytes,
-            _registration: RequestRegistration,
+            registration: RequestRegistration,
             mut validate: F,
         ) -> Result<U>
         where
             U: Send,
             F: FnMut(crate::ReceivedPacket) -> Result<Candidate<U>> + Send,
         {
+            registration.register_scripted();
             let response_number = self.response_number.fetch_add(1, Ordering::SeqCst);
             let response = build_deferred_update_response(&data, response_number);
             let info = crate::ReceivedMessageInfo::udp(
@@ -4428,13 +4434,14 @@ mod response_validation_tests {
         async fn request_with<U, F>(
             &self,
             data: bytes::Bytes,
-            _registration: RequestRegistration,
+            registration: RequestRegistration,
             mut validate: F,
         ) -> Result<U>
         where
             U: Send,
             F: FnMut(crate::ReceivedPacket) -> Result<Candidate<U>> + Send,
         {
+            registration.register_scripted();
             let request = V3Message::decode(
                 Bytes::copy_from_slice(&data),
                 crate::DecodeConfig::default(),

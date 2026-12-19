@@ -19,6 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Built-in UDP polling uses peer-only reception and preserves scoped IPv6
   target addresses. Built-in TCP accepts a final response received before EOF.
   IPv6 peer matching preserves meaningful zones and ignores flow information.
+- SNMPv3 discovery and request retries share one registration and response
+  queue per exchange. Cleanup visits only that exchange's message IDs.
+  `UdpStats::expired_registrations` counts a retry window at most once.
 - **Breaking.** Configure command and notification listeners with
   `ListenerSource`. Managed UDP listeners advertise 1,472 bytes by default
   and can send 65,507. Adopt a UDP listener with explicit receive and send

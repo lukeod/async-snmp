@@ -1136,7 +1136,6 @@ impl RequestTransport for UdpHandle {
             core: &self.inner.core,
             requests: &self.inner.request_admission,
             closed: self.inner.responder.shutdown_token(),
-            endpoint: self.inner.endpoint_id,
             target: self.target,
             strict: self.strict_source,
         }
@@ -1233,8 +1232,8 @@ impl UdpHandle {
     where
         F: FnMut(crate::ReceivedPacket) -> Result<Candidate<T>>,
     {
-        let request_id = registration.request_id();
-        tracing::trace!(target: "async_snmp::transport", { snmp.target = %self.target, snmp.request_id = request_id }, "UDP recv waiting");
+        let (request_id, message_id) = registration.diagnostic_ids();
+        tracing::trace!(target: "async_snmp::transport", { snmp.target = %self.target, snmp.request_id = request_id, snmp.message_id = message_id }, "UDP recv waiting");
 
         let result = self
             .inner
@@ -1252,7 +1251,7 @@ impl UdpHandle {
             .await;
 
         if result.is_err() {
-            tracing::trace!(target: "async_snmp::transport", { snmp.target = %self.target, snmp.request_id = request_id }, "UDP recv failed");
+            tracing::trace!(target: "async_snmp::transport", { snmp.target = %self.target, snmp.request_id = request_id, snmp.message_id = message_id }, "UDP recv failed");
         }
         result
     }
@@ -1317,7 +1316,7 @@ mod tests {
             .unwrap();
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let handle = service.handle(peer.local_addr().unwrap()).unwrap();
-        let window = super::super::CorrelationWindow::new();
+        let window = super::super::CorrelationWindow::new(None);
         let first = RequestRegistration::v3(1, deadline_after(Duration::from_secs(3)))
             .with_correlation_window(window.clone());
         let mut pending = Box::pin(handle.request_with(
@@ -1343,9 +1342,7 @@ mod tests {
         assert!(matches!(*error, Error::Timeout(_)));
         assert_eq!(service.inner.core.pending_counts(), (1, 0));
         let retry = RequestRegistration::v3(3, deadline_after(Duration::from_secs(3)))
-            .with_correlation_window(window.clone())
-            .with_aliases([1])
-            .unwrap();
+            .with_correlation_window(window.clone());
         let mut retrying = Box::pin(handle.request_with(
             bytes::Bytes::from_static(b"retry"),
             retry,
@@ -1356,11 +1353,43 @@ mod tests {
             result = tokio::time::timeout(Duration::from_secs(1), peer.recv(&mut buffer)) => result.unwrap().unwrap(),
         };
         assert_eq!(&buffer[..n], b"retry");
+        assert_eq!(service.inner.core.pending_counts(), (1, 1));
         drop(retrying);
         drop(window);
         assert_eq!(service.inner.request_admission.available_permits(), 1);
         assert_eq!(service.inner.core.pending_counts(), (0, 0));
         service.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn v3_retry_traces_use_the_current_message_id() {
+        let (log, _guard) = crate::util::capture_traces();
+        let endpoint = UdpEndpoint::spawn("127.0.0.1:0").await.unwrap();
+        let target = "127.0.0.1:161".parse().unwrap();
+        let handle = endpoint.handle(target).unwrap();
+        let window = super::super::CorrelationWindow::new(None);
+        let attempt = |id| {
+            endpoint
+                .inner
+                .core
+                .register(
+                    RequestRegistration::v3(id, tokio::time::Instant::now())
+                        .with_correlation_window(window.clone()),
+                    target,
+                    false,
+                )
+                .unwrap()
+        };
+        drop(attempt(101));
+        let error = handle.recv_registered(&attempt(102)).await.unwrap_err();
+        assert!(matches!(*error, Error::Timeout(_)));
+        let output = std::fs::read_to_string(log.path()).unwrap();
+        for event in ["UDP recv waiting", "transport timeout", "UDP recv failed"] {
+            let line = output.lines().find(|line| line.contains(event)).unwrap();
+            assert!(line.contains("message_id=102"), "{line}");
+            assert!(!line.contains("request_id="), "{line}");
+        }
+        endpoint.shutdown().await.unwrap();
     }
 
     fn deadline_after(timeout: Duration) -> tokio::time::Instant {
@@ -2363,9 +2392,7 @@ mod tests {
 
         let request_id = 55;
         let registration =
-            RequestRegistration::v3(request_id, deadline_after(Duration::from_secs(30)))
-                .with_aliases([53, 54])
-                .unwrap();
+            RequestRegistration::v3(request_id, deadline_after(Duration::from_secs(30)));
 
         let oversized = vec![0u8; 1473];
         let err = handle
@@ -2409,9 +2436,7 @@ mod tests {
         let error = handle
             .request_with(
                 bytes::Bytes::from_static(b"must not be sent"),
-                RequestRegistration::v3(61, deadline_after(Duration::from_secs(30)))
-                    .with_aliases([60])
-                    .unwrap(),
+                RequestRegistration::v3(60, deadline_after(Duration::from_secs(30))),
                 |packet| {
                     let (data, source) = packet.into_parts();
                     Ok(Candidate::Accept((data, source.peer_addr())))
@@ -2435,9 +2460,7 @@ mod tests {
     async fn dropping_unpolled_request_does_not_register() {
         let transport = UdpEndpoint::spawn("127.0.0.1:0").await.unwrap();
         let handle = transport.handle("127.0.0.1:9".parse().unwrap()).unwrap();
-        let registration = RequestRegistration::v3(70, deadline_after(Duration::from_secs(300)))
-            .with_aliases([68, 69])
-            .unwrap();
+        let registration = RequestRegistration::v3(70, deadline_after(Duration::from_secs(300)));
 
         let request = handle.request_with(
             bytes::Bytes::from_static(b"request"),
@@ -2462,10 +2485,23 @@ mod tests {
 
         for iteration in 0..20 {
             let request_id = 1_000 + iteration;
+            let window = super::super::CorrelationWindow::new(None);
+            let deadline = deadline_after(Duration::from_secs(300));
+            for id in [2_000 + iteration * 2, 2_001 + iteration * 2] {
+                let registration =
+                    RequestRegistration::v3(id, deadline).with_correlation_window(window.clone());
+                let mut attempt = Box::pin(handle.request_with(
+                    Bytes::from_static(b"retry"),
+                    registration,
+                    |_| Ok(Candidate::Accept(())),
+                ));
+                tokio::select! {
+                    result = &mut attempt => panic!("unexpected response: {result:?}"),
+                    result = listener.recv_from(&mut datagram) => { result.unwrap(); }
+                }
+            }
             let registration =
-                RequestRegistration::v3(request_id, deadline_after(Duration::from_secs(300)))
-                    .with_aliases([2_000 + iteration * 2, 2_001 + iteration * 2])
-                    .unwrap();
+                RequestRegistration::v3(request_id, deadline).with_correlation_window(window);
             let request_handle = handle.clone();
             let task = tokio::spawn(async move {
                 request_handle
@@ -2538,9 +2574,10 @@ mod tests {
             "public",
             super::super::CommunityResponsePolicy::Exact,
         );
-        let v3 = RequestRegistration::v3(44, deadline)
-            .with_aliases([43])
-            .unwrap();
+        let window = super::super::CorrelationWindow::new(None);
+        let first = RequestRegistration::v3(44, deadline).with_correlation_window(window.clone());
+        drop(transport.inner.core.register(first, target, false).unwrap());
+        let v3 = RequestRegistration::v3(43, deadline).with_correlation_window(window);
         for (registration, wire_id, packet) in
             [(v2c, 42, response_packet(42)), (v3, 43, v3_identity(43))]
         {

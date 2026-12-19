@@ -201,7 +201,7 @@ async fn queued_response_survives_read_failure_after_observed_write_completion()
 
 #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
 #[tokio::test(start_paused = true)]
-async fn active_reader_accepts_a_late_v3_response_after_retry() {
+async fn active_reader_accepts_a_late_v3_response_after_two_retries() {
     use super::{CapturedV3Request, TestV3Engine, V3ReplyBuilder};
     let local = "127.0.0.1:1161".parse().unwrap();
     let peer = "127.0.0.1:161".parse().unwrap();
@@ -222,7 +222,7 @@ async fn active_reader_accepts_a_late_v3_response_after_retry() {
     let client = ClientBuilder::new(async_snmp::UsmConfig::new("user"))
         .engine_cache(std::sync::Arc::new(cache))
         .request_timeout(Duration::from_secs(1))
-        .retry(async_snmp::Retry::fixed(1, Duration::ZERO).unwrap())
+        .retry(async_snmp::Retry::fixed(2, Duration::ZERO).unwrap())
         .with_peer(manager.peer(peer).unwrap())
         .unwrap();
     let oid = oid!(1, 3, 6);
@@ -232,16 +232,23 @@ async fn active_reader_accepts_a_late_v3_response_after_retry() {
     let (first, complete) = pending.try_recv().unwrap();
     complete.send(()).unwrap();
     assert!(futures::poll!(get.as_mut()).is_pending());
-    tokio::time::advance(Duration::from_secs(1)).await;
-    assert!(futures::poll!(get.as_mut()).is_pending());
-    assert!(futures::poll!(get.as_mut()).is_pending());
-    let (retry, complete) = pending.try_recv().unwrap();
-    complete.send(()).unwrap();
-    assert!(futures::poll!(get.as_mut()).is_pending());
-
     let original = CapturedV3Request::decode(first, local, None, &engine).unwrap();
-    let retry = CapturedV3Request::decode(retry, local, None, &engine).unwrap();
-    assert_ne!(original.global_data.msg_id(), retry.global_data.msg_id());
+    let mut ids = vec![original.global_data.msg_id()];
+    for _ in 0..2 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(futures::poll!(get.as_mut()).is_pending());
+        assert!(futures::poll!(get.as_mut()).is_pending());
+        let (retry, complete) = pending.try_recv().unwrap();
+        complete.send(()).unwrap();
+        assert!(futures::poll!(get.as_mut()).is_pending());
+        let retry = CapturedV3Request::decode(retry, local, None, &engine).unwrap();
+        assert!(!ids.contains(&retry.global_data.msg_id()));
+        ids.push(retry.global_data.msg_id());
+    }
+
+    // The first transmission's response deadline has passed. Its msgID is
+    // still valid under the final attempt's deadline.
+    tokio::time::advance(Duration::from_millis(500)).await;
     let response = V3ReplyBuilder::response_to(&original, &engine)
         .varbinds(vec![async_snmp::VarBind::new(
             oid.clone(),

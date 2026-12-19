@@ -439,34 +439,6 @@ async fn tcp_skips_stale_id_then_accepts_primary_id() {
 }
 
 #[tokio::test]
-async fn tcp_accepts_each_registered_alias_id() {
-    for accepted_alias in [101, 102] {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = [0u8; 31];
-            stream.read_exact(&mut request).await.unwrap();
-            stream
-                .write_all(&build_response_with_id(accepted_alias))
-                .await
-                .unwrap();
-        });
-
-        let transport = TcpTransport::connect(addr).await.unwrap();
-        let registration = RequestRegistration::test_unchecked(100, Duration::from_secs(2))
-            .with_aliases([101, 102])
-            .unwrap();
-        let (response, _) = transport
-            .request(&build_request_with_id(100), registration)
-            .await
-            .unwrap();
-        assert_eq!(extract_request_id(&response), Some(accepted_alias));
-        server.await.unwrap();
-    }
-}
-
-#[tokio::test]
 async fn stale_frames_do_not_extend_deadline_or_close_session() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

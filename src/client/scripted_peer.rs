@@ -83,6 +83,7 @@ impl RequestTransport for ScriptedTransport {
         T: Send,
         F: FnMut(async_snmp::ReceivedPacket) -> async_snmp::Result<crate::transport::Candidate<T>> + Send,
     {
+        registration.register_scripted();
         let request_id = registration.request_id();
         let (request, step) = self
             .0

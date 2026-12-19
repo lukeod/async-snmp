@@ -65,23 +65,12 @@ pub(crate) trait RequestTransport: Send + Sync {
 
     /// Send owned encoded request data and wait until the validator accepts a response.
     ///
-    /// This is the required complete request/response extension hook. The
-    /// implementation must install the primary identity and every alias before
-    /// sending, finish admission and writing by the send deadline,
-    /// retain candidates through the registration’s response deadline, and remove all registration
-    /// state on every completion or cancellation path. Identity-correlated
-    /// candidates must pass through `validate` as a [`ReceivedPacket`] retaining
-    /// their original bytes and receive metadata; `packet.info().received_len()`
-    /// must equal `packet.bytes().len()`. Capture the timestamp
-    /// at complete-message receipt, before correlation or validation. Construct
-    /// receive metadata once per input and preserve its reception identity when
-    /// passing the same candidate through different processing stages. Custom
-    /// transports construct [`ReceivedMessageInfo`] and wrap the original bytes
-    /// with [`ReceivedPacket::new`], without internal reply capabilities.
-    /// Validators may use [`ReceivedPacket::into_parts`] to take both values.
-    /// Rejection continues under the
-    /// same deadline. Reliable transports must retain independent framing
-    /// ownership when a caller is cancelled. A started write must finish its
+    /// Register this transmission's ID before writing and finish admission
+    /// and writing by the send deadline. SNMPv3 retries share one registration
+    /// and bounded queue until validation succeeds or the window is dropped.
+    /// Preserve each candidate's bytes and original receive metadata. Rejection
+    /// continues under the same response deadline. Reliable transports own
+    /// framing independently of this wait. A started write must finish its
     /// frame under its existing deadline or make the connection unusable.
     fn request_with<T, F>(
         &self,

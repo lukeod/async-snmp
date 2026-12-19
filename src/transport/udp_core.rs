@@ -3,18 +3,18 @@
 //! Provides a sharded pending request map with per-request wakeup.
 
 use bytes::Bytes;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use smallvec::SmallVec;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OwnedSemaphorePermit};
 use tokio::time::Instant;
 
 use super::{
-    Candidate, CorrelationEnvelope, CorrelationRejection, CorrelationWindow, MessageDisposition,
-    RequestRegistration, ResponseIdentity, correlation_ids, diagnostic_ids,
-    trace_correlation_rejection,
+    Candidate, CorrelationEnvelope, CorrelationRejection, MessageDisposition, RequestRegistration,
+    ResponseIdentity, correlation_ids, diagnostic_ids, trace_correlation_rejection,
 };
 use crate::error::{Error, Result};
 
@@ -39,7 +39,8 @@ pub struct UdpCore {
 struct CoreStats {
     /// Datagrams successfully correlated and queued for a pending request.
     correlated_datagrams: AtomicU64,
-    /// Requests that timed out without receiving a response.
+    /// Registrations that encountered a send or response timeout. An SNMPv3
+    /// retry window counts at most once, even if a later attempt succeeds.
     expired_registrations: AtomicU64,
     /// Datagrams discarded because they were late, duplicate, unregistered,
     /// over queue capacity, or rejected by source/community correlation.
@@ -57,7 +58,8 @@ struct CoreStats {
 pub struct UdpStats {
     /// Datagrams successfully correlated and queued for a pending request.
     pub correlated_datagrams: u64,
-    /// Requests that timed out without receiving a response.
+    /// Registrations that encountered a send or response timeout. An SNMPv3
+    /// retry window counts at most once, even if a later attempt succeeds.
     pub expired_registrations: u64,
     /// Datagrams discarded because they were late, duplicate, unregistered,
     /// over queue capacity, or rejected by source/community correlation.
@@ -73,15 +75,20 @@ struct Shard {
 struct RegistrationOwner {
     /// Timing remains available after periodic cleanup removes map entries.
     registered_at: Instant,
-    deadline: Instant,
-    retries: u32,
+    // Only the end of the whole exchange permits ID reuse. The per-attempt
+    // response deadline can move when a retry starts. Without an overall
+    // deadline, the window retains its IDs until acceptance or drop.
+    expires_at: Option<Instant>,
     expired: AtomicBool,
     notify: Arc<Notify>,
-    correlation_window_id: Option<u64>,
     registration: RequestRegistration,
 }
 
 impl RegistrationOwner {
+    fn expired_at(&self, now: Instant) -> bool {
+        self.expires_at.is_some_and(|deadline| deadline <= now)
+    }
+
     fn note_expired(&self, stats: &CoreStats) {
         if !self.expired.swap(true, Ordering::AcqRel) {
             stats.expired_registrations.fetch_add(1, Ordering::Relaxed);
@@ -115,6 +122,8 @@ enum Delivery {
 }
 
 struct ResponseSlot {
+    /// Current attempt's response deadline, including any retry backoff.
+    deadline: Instant,
     responses: VecDeque<ResponseCandidate>,
     owner: Arc<RegistrationOwner>,
     /// Configured target, used by conditional community rewrite policy.
@@ -123,8 +132,17 @@ struct ResponseSlot {
     strict_source: bool,
 }
 
+impl ResponseSlot {
+    // A retry can still use these IDs after the queue's retention deadline.
+    fn discard_expired_responses(&mut self, now: Instant, stats: &CoreStats) {
+        if self.deadline <= now && !self.responses.is_empty() {
+            self.responses.clear();
+            self.owner.note_expired(stats);
+        }
+    }
+}
+
 /// A shallow identity check bound to one input and immutable registration owner.
-/// Classification may retain this snapshot without cloning its alias tree.
 pub(crate) struct CandidateRegistration {
     primary: i32,
     request_id: i32,
@@ -151,8 +169,7 @@ impl CandidateRegistration {
 
 enum PendingEntry {
     Slot(ResponseSlot),
-    /// Retransmission window alias: datagrams keyed by a prior attempt's
-    /// msgID are delivered to the current attempt's slot.
+    /// Each retry's msgID points to the first transmission's queue.
     Alias {
         primary: i32,
         owner: Arc<RegistrationOwner>,
@@ -168,35 +185,138 @@ impl PendingEntry {
     }
 }
 
-/// Owns one UDP correlation registration.
-///
-/// Standalone registrations remove their entries on drop. Retry-window
-/// registrations remain available for atomic handoff and are removed when the
-/// exchange-lifetime [`CorrelationWindow`] is dropped.
+/// One SNMPv3 exchange on a single prepared peer. The client retains this
+/// across attempts, including the gap between dropping and starting waits.
+pub(crate) struct CorrelationWindow {
+    expires_at: Option<Instant>,
+    state: Mutex<WindowState>,
+}
+
+#[derive(Default)]
+struct WindowState {
+    binding: Option<WindowBinding>,
+    ids: SmallVec<[i32; 4]>,
+}
+
+struct WindowBinding {
+    core: Weak<UdpCore>,
+    owner: Arc<RegistrationOwner>,
+    _permit: Option<OwnedSemaphorePermit>,
+}
+
+impl WindowBinding {
+    fn add_retry(
+        &self,
+        core: &Arc<UdpCore>,
+        request: &RequestRegistration,
+        target: SocketAddr,
+        strict: bool,
+    ) -> Result<()> {
+        if !self.core.ptr_eq(&Arc::downgrade(core)) {
+            return Err(Error::Config("retry changed manager endpoint".into()).boxed());
+        }
+        let primary = self.owner.registration.request_id();
+        // Release the queue's shard before locking the new ID's shard.
+        {
+            let mut pending = core.shard(primary).pending.lock().unwrap();
+            let Some(PendingEntry::Slot(slot)) = pending
+                .get_mut(&primary)
+                .filter(|entry| Arc::ptr_eq(entry.owner(), &self.owner))
+            else {
+                let elapsed = self.owner.elapsed(Instant::now());
+                return Err(Error::Timeout(crate::Timeout::new(target, elapsed, 0)).boxed());
+            };
+            if slot.target_source != target || slot.strict_source != strict {
+                return Err(Error::Config("retry changed manager peer".into()).boxed());
+            }
+            // MessageManager has no periodic cleanup. Check the old deadline
+            // before extending the queue's lifetime on every transport.
+            slot.discard_expired_responses(Instant::now(), &core.stats);
+            slot.deadline = request.response_deadline;
+        }
+        core.install(
+            request.request_id(),
+            PendingEntry::Alias {
+                primary,
+                owner: self.owner.clone(),
+            },
+            target,
+        )
+    }
+}
+
+impl CorrelationWindow {
+    pub(crate) fn new(expires_at: Option<Instant>) -> Arc<Self> {
+        Arc::new(Self {
+            expires_at,
+            state: Mutex::default(),
+        })
+    }
+
+    pub(super) fn is_registered(&self) -> bool {
+        self.state.lock().unwrap().binding.is_some()
+    }
+
+    fn finish(&self) {
+        // Retire all IDs on acceptance even if the caller still holds the
+        // window while processing a Report. Cancellation drops the same state.
+        let state = std::mem::take(&mut *self.state.lock().unwrap());
+        drop(state);
+    }
+
+    pub(crate) fn contains(&self, id: i32) -> bool {
+        self.state.lock().unwrap().ids.contains(&id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_scripted(&self, id: i32) {
+        self.state.lock().unwrap().ids.push(id);
+    }
+}
+
+impl std::fmt::Debug for CorrelationWindow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CorrelationWindow").finish_non_exhaustive()
+    }
+}
+
+impl Drop for WindowState {
+    fn drop(&mut self) {
+        if let Some(binding) = &self.binding
+            && let Some(core) = binding.core.upgrade()
+        {
+            for &id in &self.ids {
+                core.remove_owned(id, &binding.owner);
+            }
+        }
+    }
+}
+
+/// One attempt's wait. A window owns its entries and permit across retries.
 pub(crate) struct UdpRegistration {
     core: Arc<UdpCore>,
-    primary: i32,
-    aliases: BTreeSet<i32>,
+    /// This transmission's wire ID. The owner holds the shared queue key.
+    wire_id: i32,
+    deadline: Instant,
     owner: Arc<RegistrationOwner>,
     correlation_window: Option<Arc<CorrelationWindow>>,
+    _permit: Option<OwnedSemaphorePermit>,
     #[cfg(test)]
     after_empty_lookup: Option<fn(&UdpCore)>,
 }
 
 impl UdpRegistration {
-    pub(crate) fn request_id(&self) -> i32 {
-        self.primary
+    pub(super) fn diagnostic_ids(&self) -> (Option<i32>, Option<i32>) {
+        match self.owner.registration.correlation {
+            super::ResponseCorrelation::V3 => (None, Some(self.wire_id)),
+            _ => (Some(self.wire_id), None),
+        }
     }
 
     pub(crate) fn timeout_error(&self, target: SocketAddr) -> Box<Error> {
         let now = Instant::now();
         self.owner.note_expired(&self.core.stats);
-        Error::Timeout(crate::Timeout::new(
-            target,
-            self.owner.elapsed(now),
-            self.owner.retries,
-        ))
-        .boxed()
+        Error::Timeout(crate::Timeout::new(target, self.owner.elapsed(now), 0)).boxed()
     }
 }
 
@@ -205,10 +325,7 @@ impl Drop for UdpRegistration {
         if self.correlation_window.is_some() {
             return;
         }
-        self.core.remove_owned(self.primary, &self.owner);
-        for alias in &self.aliases {
-            self.core.remove_owned(*alias, &self.owner);
-        }
+        self.core.remove_owned(self.wire_id, &self.owner);
     }
 }
 
@@ -282,199 +399,97 @@ impl UdpCore {
         &self.shards[Self::shard_index(request_id)]
     }
 
-    /// Atomically reserve a primary request ID and all of its unique aliases.
     pub fn register(
         self: &Arc<Self>,
         registration: RequestRegistration,
         target_source: SocketAddr,
         strict_source: bool,
     ) -> Result<UdpRegistration> {
-        if self.closed.load(Ordering::Acquire) {
-            return Err(Error::Closed {
-                target: target_source,
-            }
-            .boxed());
-        }
+        self.register_admitted(registration, target_source, strict_source, None)
+    }
 
-        let primary = registration.request_id();
-        let now = Instant::now();
+    pub(super) fn register_admitted(
+        self: &Arc<Self>,
+        mut registration: RequestRegistration,
+        target_source: SocketAddr,
+        strict_source: bool,
+        mut permit: Option<OwnedSemaphorePermit>,
+    ) -> Result<UdpRegistration> {
+        let id = registration.request_id();
         let deadline = registration.response_deadline;
-        let aliases = registration.aliases().clone();
-        let correlation_window = registration.correlation_window().cloned();
-        let correlation_window_id = correlation_window.as_deref().map(CorrelationWindow::id);
-
-        let mut ids = Vec::with_capacity(1 + aliases.len());
-        ids.push(primary);
-        ids.extend(aliases.iter().copied());
-
-        // Hold every involved shard in ascending order so no observer can see
-        // a partially installed alias set.
-        let mut shard_indices: Vec<_> = ids.iter().map(|id| Self::shard_index(*id)).collect();
-        shard_indices.sort_unstable();
-        shard_indices.dedup();
-        let mut guards: Vec<_> = shard_indices
-            .iter()
-            .map(|index| (*index, self.shards[*index].pending.lock().unwrap()))
-            .collect();
-
-        // Synchronize with `close()`: once it has marked the core closed, no
-        // registration may be installed, even if this call began just before
-        // cancellation and was waiting for a shard lock.
-        if self.closed.load(Ordering::Acquire) {
-            return Err(Error::Closed {
-                target: target_source,
+        // The immutable owner can outlive the client while dispatch classifies
+        // a frame. Never let it retain the window or its admission permit.
+        let window = registration.correlation_window.take();
+        let mut state = window.as_ref().map(|w| w.state.lock().unwrap());
+        let owner = if let Some(state) = state.as_deref()
+            && let Some(binding) = &state.binding
+        {
+            if state.ids.len() > crate::client::MAX_RETRIES as usize {
+                return Err(Error::Config("too many SNMPv3 transmissions".into()).boxed());
             }
-            .boxed());
-        }
-
-        let mut expired_owners = Vec::new();
-        let mut collision = None;
-        let mut replaced_owners = Vec::new();
-        for id in &ids {
-            let shard_index = Self::shard_index(*id);
-            let guard_index = guards
-                .binary_search_by_key(&shard_index, |(index, _)| *index)
-                .unwrap();
-            let pending = &mut guards[guard_index].1;
-            if let Some(entry) = pending.get(id) {
-                if entry.owner().deadline <= now {
-                    let owner = entry.owner().clone();
-                    pending.remove(id);
-                    expired_owners.push(owner);
-                } else if correlation_window_id.is_some()
-                    && entry.owner().correlation_window_id == correlation_window_id
-                {
-                    if !replaced_owners
-                        .iter()
-                        .any(|owner| Arc::ptr_eq(owner, entry.owner()))
-                    {
-                        replaced_owners.push(entry.owner().clone());
-                    }
-                } else {
-                    collision = Some(*id);
-                    break;
-                }
-            }
-        }
-
-        if let Some(request_id) = collision {
-            drop(guards);
-            for owner in expired_owners {
-                owner.note_expired(&self.stats);
-                owner.notify.notify_one();
-            }
-            return Err(Error::RequestIdInUse { request_id }.boxed());
-        }
-
-        // A datagram may arrive after the prior attempt future is dropped but
-        // before this handoff installs its successor. Move such candidates to
-        // the new slot while all involved shards remain locked.
-        let mut carried_responses = VecDeque::new();
-        if correlation_window_id.is_some() {
-            for id in &ids {
-                let shard_index = Self::shard_index(*id);
-                let guard_index = guards
-                    .binary_search_by_key(&shard_index, |(index, _)| *index)
-                    .unwrap();
-                if let Some(PendingEntry::Slot(slot)) = guards[guard_index].1.get_mut(id)
-                    && slot.owner.correlation_window_id == correlation_window_id
-                {
-                    while carried_responses.len() < MAX_PARKED_CANDIDATES {
-                        let Some(response) = slot.responses.pop_front() else {
-                            break;
-                        };
-                        carried_responses.push_back(response);
-                    }
-                }
-            }
-        }
-
-        let mut registration = registration;
-        registration.clear_correlation_window();
-        let owner = Arc::new(RegistrationOwner {
-            registered_at: now,
-            deadline,
-            retries: 0,
-            expired: AtomicBool::new(false),
-            notify: Arc::new(Notify::new()),
-            correlation_window_id,
-            registration,
-        });
-        let slot = ResponseSlot {
-            responses: carried_responses,
-            owner: owner.clone(),
-            target_source,
-            strict_source,
-        };
-
-        let primary_shard = Self::shard_index(primary);
-        let primary_guard = guards
-            .binary_search_by_key(&primary_shard, |(index, _)| *index)
-            .unwrap();
-        guards[primary_guard]
-            .1
-            .insert(primary, PendingEntry::Slot(slot));
-        for alias in &aliases {
-            let shard_index = Self::shard_index(*alias);
-            let guard_index = guards
-                .binary_search_by_key(&shard_index, |(index, _)| *index)
-                .unwrap();
-            guards[guard_index].1.insert(
-                *alias,
-                PendingEntry::Alias {
-                    primary,
+            binding.add_retry(self, &registration, target_source, strict_source)?;
+            binding.owner.clone()
+        } else {
+            let owner = Arc::new(RegistrationOwner {
+                registered_at: Instant::now(),
+                expires_at: window.as_ref().map_or(Some(deadline), |w| w.expires_at),
+                expired: AtomicBool::new(false),
+                notify: Arc::new(Notify::new()),
+                registration,
+            });
+            self.install(
+                id,
+                PendingEntry::Slot(ResponseSlot {
+                    deadline,
+                    responses: VecDeque::new(),
                     owner: owner.clone(),
-                },
-            );
+                    target_source,
+                    strict_source,
+                }),
+                target_source,
+            )?;
+            if let Some(state) = &mut state {
+                state.binding = Some(WindowBinding {
+                    core: Arc::downgrade(self),
+                    owner: owner.clone(),
+                    _permit: permit.take(),
+                });
+            }
+            owner
+        };
+        if let Some(state) = &mut state {
+            state.ids.push(id);
         }
-        drop(guards);
-
-        for expired_owner in expired_owners {
-            expired_owner.note_expired(&self.stats);
-            expired_owner.notify.notify_one();
-        }
-        for replaced_owner in replaced_owners {
-            replaced_owner.notify.notify_one();
-        }
-        if let Some(window) = &correlation_window {
-            window.register_udp_core(self);
-        }
-
+        drop(state);
         Ok(UdpRegistration {
             core: self.clone(),
-            primary,
-            aliases,
+            wire_id: id,
+            deadline,
             owner,
-            correlation_window,
+            correlation_window: window,
+            _permit: permit,
             #[cfg(test)]
             after_empty_lookup: None,
         })
     }
 
-    /// Remove every registration retained by an exchange-lifetime V3 window.
-    pub(crate) fn remove_window(&self, window_id: u64) {
-        let mut guards: Vec<_> = self
-            .shards
-            .iter()
-            .map(|shard| shard.pending.lock().unwrap())
-            .collect();
-        let mut owners = Vec::new();
-        for pending in &mut guards {
-            pending.retain(|_, entry| {
-                if entry.owner().correlation_window_id == Some(window_id) {
-                    if !owners.iter().any(|owner| Arc::ptr_eq(owner, entry.owner())) {
-                        owners.push(entry.owner().clone());
-                    }
-                    false
-                } else {
-                    true
-                }
-            });
+    fn install(&self, id: i32, entry: PendingEntry, target: SocketAddr) -> Result<()> {
+        let mut pending = self.shard(id).pending.lock().unwrap();
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Error::Closed { target }.boxed());
         }
-        drop(guards);
-        for owner in owners {
-            owner.notify.notify_one();
+        if let Some(existing) = pending.get(&id)
+            && !existing.owner().expired_at(Instant::now())
+        {
+            return Err(Error::RequestIdInUse { request_id: id }.boxed());
         }
+        let expired = pending.insert(id, entry);
+        drop(pending);
+        if let Some(expired) = expired {
+            expired.owner().note_expired(&self.stats);
+            expired.owner().notify.notify_one();
+        }
+        Ok(())
     }
 
     /// Deliver a response to its waiting request.
@@ -542,8 +557,7 @@ impl UdpCore {
         )
     }
 
-    /// Complete a shared dispatch lookup. The usual path takes just the final
-    /// queue lock; only a retry handoff resolves and checks the identity again.
+    /// A classified input stays bound to its original queue across retries.
     pub(crate) fn deliver_candidate(
         &self,
         token: CandidateRegistration,
@@ -566,38 +580,11 @@ impl UdpCore {
 
     fn deliver_candidate_inner(
         &self,
-        mut token: CandidateRegistration,
+        token: CandidateRegistration,
         packet: crate::ReceivedPacket,
         permit: super::framing::BufferPermits,
     ) -> Delivery {
-        let mut pending = self.shard(token.primary).pending.lock().unwrap();
-        if !matches!(pending.get(&token.primary), Some(PendingEntry::Slot(slot)) if Arc::ptr_eq(&token.owner, &slot.owner))
-        {
-            // A delayed classified response may belong to a newer attempt in
-            // this same exchange. A new unrelated owner cannot inherit proof
-            // from the previous registration, even if it reuses the same ID.
-            drop(pending);
-            let current = self
-                .candidate_registration(
-                    token.request_id,
-                    packet.bytes(),
-                    token.envelope,
-                    packet.info(),
-                )
-                .ok()
-                .flatten();
-            let Some(current) = current.filter(|current| {
-                token.owner.correlation_window_id.is_some()
-                    && token.owner.correlation_window_id == current.owner.correlation_window_id
-            }) else {
-                self.stats
-                    .discarded_datagrams
-                    .fetch_add(1, Ordering::Relaxed);
-                return Delivery::Unmatched;
-            };
-            token = current;
-            pending = self.shard(token.primary).pending.lock().unwrap();
-        }
+        let pending = self.shard(token.primary).pending.lock().unwrap();
         let (data, info, prepared) = packet.into_prepared();
         self.deliver_locked(
             pending,
@@ -623,16 +610,33 @@ impl UdpCore {
         envelope: Option<CorrelationEnvelope>,
         candidate: ResponseCandidate,
     ) -> bool {
-        let (target_id, owner) = {
-            let pending = self.shard(request_id).pending.lock().unwrap();
-            match pending.get(&request_id) {
-                Some(PendingEntry::Slot(slot)) => (request_id, Some(slot.owner.clone())),
-                Some(PendingEntry::Alias { primary, owner, .. }) => (*primary, Some(owner.clone())),
-                None => (request_id, None),
-            }
-        };
+        let pending = self.shard(request_id).pending.lock().unwrap();
+        // Only a retry ID needs a second lookup. Check the original owner
+        // again after releasing the alias shard in case the ID was reused.
+        let (pending, primary, owner) =
+            if let Some(PendingEntry::Alias { primary, owner }) = pending.get(&request_id) {
+                let (primary, owner) = (*primary, owner.clone());
+                drop(pending);
+                (
+                    self.shard(primary).pending.lock().unwrap(),
+                    primary,
+                    Some(owner),
+                )
+            } else {
+                (pending, request_id, None)
+            };
         let info = candidate.info;
-        let delivered = self.deliver_to(target_id, owner.as_ref(), request_id, envelope, candidate);
+        let delivered = self.deliver_locked(
+            pending,
+            primary,
+            owner.as_ref(),
+            CandidateIdentity {
+                request_id,
+                envelope,
+                checked: None,
+            },
+            candidate,
+        );
         self.observe_delivery(info, envelope, request_id, delivered)
     }
 
@@ -666,28 +670,6 @@ impl UdpCore {
         }
     }
 
-    fn deliver_to(
-        &self,
-        target_id: i32,
-        expected_owner: Option<&Arc<RegistrationOwner>>,
-        request_id: i32,
-        envelope: Option<CorrelationEnvelope>,
-        candidate: ResponseCandidate,
-    ) -> Delivery {
-        let pending = self.shard(target_id).pending.lock().unwrap();
-        self.deliver_locked(
-            pending,
-            target_id,
-            expected_owner,
-            CandidateIdentity {
-                request_id,
-                envelope,
-                checked: None,
-            },
-            candidate,
-        )
-    }
-
     fn deliver_locked(
         &self,
         mut pending: MutexGuard<'_, HashMap<i32, PendingEntry>>,
@@ -712,7 +694,7 @@ impl UdpCore {
         if let Some(PendingEntry::Slot(slot)) = pending.get_mut(&target_id)
             && expected_owner.is_none_or(|owner| Arc::ptr_eq(owner, &slot.owner))
         {
-            if slot.owner.deadline <= Instant::now() {
+            if slot.deadline <= Instant::now() {
                 let owner = slot.owner.clone();
                 drop(pending);
                 owner.note_expired(&self.stats);
@@ -733,9 +715,12 @@ impl UdpCore {
                 return Delivery::Rejected(CorrelationRejection::SourceMismatch);
             }
             let identity = checked_identity.unwrap_or_else(|| {
-                slot.owner
-                    .registration
-                    .evaluate_with_envelope(&data, envelope, source_is_target)
+                slot.owner.registration.evaluate_with_envelope(
+                    &data,
+                    envelope,
+                    source_is_target,
+                    request_id,
+                )
             });
             if let ResponseIdentity::Reject(reason) = identity {
                 drop(pending);
@@ -823,17 +808,19 @@ impl UdpCore {
         info: crate::ReceivedMessageInfo,
     ) -> std::result::Result<Option<CandidateRegistration>, CorrelationRejection> {
         let source = info.peer_addr();
-        if slot.owner.deadline <= Instant::now() {
+        if slot.deadline <= Instant::now() {
             return Ok(None);
         }
         let source_is_target = info.peer_matches(slot.target_source);
         if slot.strict_source && !source_is_target {
             return Err(CorrelationRejection::SourceMismatch);
         }
-        let identity =
-            slot.owner
-                .registration
-                .evaluate_with_envelope(data, Some(envelope), source_is_target);
+        let identity = slot.owner.registration.evaluate_with_envelope(
+            data,
+            Some(envelope),
+            source_is_target,
+            id,
+        );
         if let ResponseIdentity::Reject(reason) = identity {
             return Err(reason);
         }
@@ -873,24 +860,20 @@ impl UdpCore {
     where
         F: FnMut(crate::ReceivedPacket) -> Result<Candidate<T>>,
     {
-        let request_id = registration.primary;
-        let shard = self.shard(request_id);
+        let primary = registration.owner.registration.request_id();
+        let shard = self.shard(primary);
+        let (request_id, message_id) = registration.diagnostic_ids();
 
         loop {
             // Enforce the absolute deadline before offering even an already
             // parked candidate to the validator. In particular, a zero timeout
             // is an immediate timeout rather than a race with response delivery.
             let now = Instant::now();
-            if now >= registration.owner.deadline {
+            if now >= registration.deadline {
                 registration.owner.note_expired(&self.stats);
                 let elapsed = registration.owner.elapsed(now);
-                tracing::trace!(target: "async_snmp::transport", { request_id, %target, ?elapsed }, "transport timeout");
-                return Err(Error::Timeout(crate::Timeout::new(
-                    target,
-                    elapsed,
-                    registration.owner.retries,
-                ))
-                .boxed());
+                tracing::trace!(target: "async_snmp::transport", { request_id, message_id, %target, ?elapsed }, "transport timeout");
+                return Err(Error::Timeout(crate::Timeout::new(target, elapsed, 0)).boxed());
             }
 
             // Take a parked candidate without removing the registration. This
@@ -898,7 +881,7 @@ impl UdpCore {
             // original deadline.
             let response = {
                 let mut pending = shard.pending.lock().unwrap();
-                if let Some(PendingEntry::Slot(slot)) = pending.get_mut(&request_id)
+                if let Some(PendingEntry::Slot(slot)) = pending.get_mut(&primary)
                     && Arc::ptr_eq(&slot.owner, &registration.owner)
                 {
                     // Decide closure while holding the queue lock. Once we
@@ -906,24 +889,19 @@ impl UdpCore {
                     // before we wait. Either event leaves a notify permit.
                     if slot.responses.is_empty() && self.closed.load(Ordering::Acquire) {
                         drop(pending);
-                        tracing::trace!(target: "async_snmp::transport", { request_id, %target }, "transport shut down");
+                        tracing::trace!(target: "async_snmp::transport", { request_id, message_id, %target }, "transport shut down");
                         return Err(Error::Closed { target }.boxed());
                     }
                     slot.responses.pop_front()
                 } else if self.closed.load(Ordering::Acquire) {
-                    tracing::trace!(target: "async_snmp::transport", { request_id, %target }, "transport shut down (slot missing)");
+                    tracing::trace!(target: "async_snmp::transport", { request_id, message_id, %target }, "transport shut down (slot missing)");
                     return Err(Error::Closed { target }.boxed());
                 } else {
                     let now = Instant::now();
                     registration.owner.note_expired(&self.stats);
                     let elapsed = registration.owner.elapsed(now);
-                    tracing::trace!(target: "async_snmp::transport", { request_id, %target, ?elapsed }, "transport timeout (slot missing)");
-                    return Err(Error::Timeout(crate::Timeout::new(
-                        target,
-                        elapsed,
-                        registration.owner.retries,
-                    ))
-                    .boxed());
+                    tracing::trace!(target: "async_snmp::transport", { request_id, message_id, %target, ?elapsed }, "transport timeout (slot missing)");
+                    return Err(Error::Timeout(crate::Timeout::new(target, elapsed, 0)).boxed());
                 }
             };
 
@@ -943,7 +921,11 @@ impl UdpCore {
                     Ok(Candidate::Accept(value)) => {
                         self.observation
                             .disposition(info, MessageDisposition::CandidateValidated);
-                        self.remove_owned(request_id, &registration.owner);
+                        if let Some(window) = &registration.correlation_window {
+                            window.finish();
+                        } else {
+                            self.remove_owned(primary, &registration.owner);
+                        }
                         return Ok(value);
                     }
                     Ok(Candidate::Reject) => {
@@ -970,7 +952,7 @@ impl UdpCore {
 
             tokio::select! {
                 () = registration.owner.notify.notified() => {}
-                () = tokio::time::sleep_until(registration.owner.deadline) => {}
+                () = tokio::time::sleep_until(registration.deadline) => {}
             }
         }
     }
@@ -1000,14 +982,10 @@ impl UdpCore {
 
     fn remove_owned(&self, request_id: i32, owner: &Arc<RegistrationOwner>) {
         let mut pending = self.shard(request_id).pending.lock().unwrap();
-        let matches = match pending.get(&request_id) {
-            Some(PendingEntry::Slot(slot)) => Arc::ptr_eq(&slot.owner, owner),
-            Some(PendingEntry::Alias {
-                owner: alias_owner, ..
-            }) => Arc::ptr_eq(alias_owner, owner),
-            None => false,
-        };
-        if matches {
+        if pending
+            .get(&request_id)
+            .is_some_and(|entry| Arc::ptr_eq(entry.owner(), owner))
+        {
             pending.remove(&request_id);
         }
     }
@@ -1025,19 +1003,19 @@ impl UdpCore {
         })
     }
 
-    /// Remove all expired request slots.
-    ///
-    /// Should be called periodically to clean up slots that timed out
-    /// but were never waited on.
+    /// Release expired responses even when the waiter has not resumed.
+    /// Keep the IDs until their exchange ends.
     pub fn cleanup_expired(&self) {
         let now = Instant::now();
         let mut expired_owners = Vec::new();
         for shard in self.shards.iter() {
             let mut pending = shard.pending.lock().unwrap();
             pending.retain(|_, entry| {
-                let keep = entry.owner().deadline > now;
+                let keep = !entry.owner().expired_at(now);
                 if !keep {
                     expired_owners.push(entry.owner().clone());
+                } else if let PendingEntry::Slot(slot) = entry {
+                    slot.discard_expired_responses(now, &self.stats);
                 }
                 keep
             });
@@ -1162,13 +1140,7 @@ mod tests {
     async fn candidate_token_shares_registration_and_retains_queue_checks() {
         let core = Arc::new(UdpCore::new());
         let registration = core
-            .register(
-                community_registration(30, b"public")
-                    .with_aliases([20, 21])
-                    .unwrap(),
-                test_addr(),
-                true,
-            )
+            .register(community_registration(30, b"public"), test_addr(), true)
             .unwrap();
         let bytes = community_packet(30, b"public");
         for attempt in 0..=MAX_PARKED_CANDIDATES {
@@ -1294,83 +1266,44 @@ mod tests {
         assert_eq!(core.stats().correlated_datagrams, 0);
     }
 
+    fn retry(
+        core: &Arc<UdpCore>,
+        window: &Arc<CorrelationWindow>,
+        id: i32,
+    ) -> Result<UdpRegistration> {
+        core.register(
+            RequestRegistration::v3(id, deadline_after(Duration::from_secs(30)))
+                .with_correlation_window(window.clone()),
+            test_addr(),
+            true,
+        )
+    }
+
+    fn v3_packet(id: u8) -> Bytes {
+        Bytes::from(vec![
+            0x30, 0x08, 0x02, 0x01, 0x03, 0x30, 0x03, 0x02, 0x01, id,
+        ])
+    }
+
     #[tokio::test]
-    async fn candidate_token_follows_primary_and_alias_retry_handoffs() {
+    async fn candidate_classified_before_retry_reaches_the_same_queue() {
         for incoming in [9, 10] {
             let core = Arc::new(UdpCore::new());
-            let window = CorrelationWindow::new();
-            let first = core
-                .register(
-                    community_registration(10, b"public")
-                        .with_aliases([9])
-                        .unwrap()
-                        .with_correlation_window(window.clone()),
-                    test_addr(),
-                    true,
-                )
-                .unwrap();
-            let packet = received_packet(community_packet(incoming, b"public"), test_addr());
+            let window = CorrelationWindow::new(None);
+            drop(retry(&core, &window, 9).unwrap());
+            drop(retry(&core, &window, 10).unwrap());
+            let packet = received_packet(v3_packet(incoming), test_addr());
             let info = packet.info();
             let token = lookup_candidate(&core, &packet);
-            drop(first);
-            let second = core
-                .register(
-                    community_registration(11, b"public")
-                        .with_aliases([9, 10])
-                        .unwrap()
-                        .with_correlation_window(window.clone()),
-                    test_addr(),
-                    true,
-                )
-                .unwrap();
+            let next = retry(&core, &window, 11).unwrap();
             assert!(deliver_candidate(&core, token, packet));
             let received = core
-                .wait_for_response_with(&second, test_addr(), |packet| {
+                .wait_for_response_with(&next, test_addr(), |packet| {
                     Ok(Candidate::Accept(packet.info()))
                 })
                 .await
                 .unwrap();
             assert_eq!(received, info);
-        }
-    }
-
-    #[test]
-    fn candidate_token_retry_handoff_rechecks_source_community_and_decode_policy() {
-        for policy in ["source", "community", "decode"] {
-            let core = Arc::new(UdpCore::new());
-            let window = CorrelationWindow::new();
-            let source = "127.0.0.2:161".parse().unwrap();
-            let first = core
-                .register(
-                    community_registration(10, b"public").with_correlation_window(window.clone()),
-                    test_addr(),
-                    false,
-                )
-                .unwrap();
-            let mut bytes = community_packet(10, b"public").to_vec();
-            bytes.extend_from_slice(b"suffix");
-            let packet = received_packet(Bytes::from(bytes), source);
-            let token = lookup_candidate(&core, &packet);
-            drop(first);
-            let mut next = community_registration(
-                11,
-                if policy == "community" {
-                    b"private"
-                } else {
-                    b"public"
-                },
-            )
-            .with_aliases([10])
-            .unwrap()
-            .with_correlation_window(window.clone());
-            if policy == "decode" {
-                next = next.with_decode_config(crate::DecodeConfig::STRICT);
-            }
-            let _second = core
-                .register(next, test_addr(), policy == "source")
-                .unwrap();
-            assert!(!deliver_candidate(&core, token, packet), "{policy}");
-            assert_eq!(core.stats().correlated_datagrams, 0);
         }
     }
 
@@ -1398,43 +1331,79 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn correlation_window_carries_gap_candidate_across_retry_handoff() {
+    async fn window_queues_late_response_between_attempts() {
         let core = Arc::new(UdpCore::new());
-        let target = test_addr();
-        let window = CorrelationWindow::new();
-        let first = core
-            .register(
-                RequestRegistration::test_unchecked(10, Duration::from_secs(30))
-                    .with_correlation_window(Arc::clone(&window)),
-                target,
-                false,
-            )
-            .unwrap();
+        let window = CorrelationWindow::new(None);
+        drop(retry(&core, &window, 10).unwrap());
+        assert!(core.deliver(10, v3_packet(10), test_addr()));
 
-        drop(first);
-        assert_eq!(core.pending_counts(), (1, 0));
-        let delayed = Bytes::from_static(b"delayed prior response");
-        assert!(core.deliver(10, delayed.clone(), target));
-
-        let second = core
-            .register(
-                RequestRegistration::test_unchecked(11, Duration::from_secs(30))
-                    .with_correlation_window(Arc::clone(&window))
-                    .with_aliases([10])
-                    .unwrap(),
-                target,
-                false,
-            )
-            .unwrap();
-        assert_eq!(core.pending_counts(), (1, 1));
-        let (accepted, source) = core.wait_for_response(&second, target).await.unwrap();
-        assert_eq!(accepted, delayed);
-        assert_eq!(source, target);
-
-        drop(second);
-        assert_eq!(core.pending_counts(), (0, 1));
-        drop(window);
+        let second = retry(&core, &window, 11).unwrap();
+        let (accepted, source) = core.wait_for_response(&second, test_addr()).await.unwrap();
+        assert_eq!(accepted, v3_packet(10));
+        assert_eq!(source, test_addr());
         assert_eq!(core.pending_counts(), (0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cleanup_releases_expired_response_buffers_while_window_stays_open() {
+        let core = Arc::new(UdpCore::new());
+        let window = CorrelationWindow::new(None);
+        let first = retry(&core, &window, 10).unwrap();
+        let packet = received_packet(v3_packet(10), test_addr());
+        let token = lookup_candidate(&core, &packet);
+        let budget = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = budget.clone().try_acquire_owned().unwrap();
+        assert!(core.deliver_candidate(token, packet, permit.into()));
+
+        tokio::time::advance(Duration::from_secs(30)).await;
+        core.cleanup_expired();
+        assert_eq!(budget.available_permits(), 1);
+        drop(first);
+
+        let second = retry(&core, &window, 11).unwrap();
+        assert!(core.deliver(10, v3_packet(10), test_addr()));
+        core.wait_for_response(&second, test_addr()).await.unwrap();
+        assert_eq!(core.stats().expired_registrations, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_does_not_revive_expired_responses_without_periodic_cleanup() {
+        let core = Arc::new(UdpCore::new());
+        let window = CorrelationWindow::new(None);
+        let first = retry(&core, &window, 10).unwrap();
+        assert!(core.deliver(10, v3_packet(10), test_addr()));
+        tokio::time::advance(Duration::from_secs(31)).await;
+        drop(first);
+
+        let second = retry(&core, &window, 11).unwrap();
+        assert!(core.deliver(11, v3_packet(11), test_addr()));
+        let (accepted, _) = core.wait_for_response(&second, test_addr()).await.unwrap();
+        assert_eq!(accepted, v3_packet(11));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_updates_response_deadline_and_counts_expiry_once() {
+        let core = Arc::new(UdpCore::new());
+        let window = CorrelationWindow::new(None);
+        let first = retry(&core, &window, 10).unwrap();
+        let error = core
+            .wait_for_response(&first, test_addr())
+            .await
+            .unwrap_err();
+        assert!(matches!(*error, Error::Timeout(_)));
+        drop(first);
+        let second = retry(&core, &window, 11).unwrap();
+        tokio::time::advance(Duration::from_secs(20)).await;
+        core.cleanup_expired();
+        assert!(core.deliver(10, v3_packet(10), test_addr()));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert!(!core.deliver(11, v3_packet(11), test_addr()));
+        let error = core
+            .wait_for_response(&second, test_addr())
+            .await
+            .unwrap_err();
+        assert!(matches!(*error, Error::Timeout(_)));
+        assert_eq!(core.stats().expired_registrations, 1);
     }
 
     #[tokio::test]
@@ -1497,135 +1466,66 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn alias_routes_delivery_to_owned_primary() {
+    async fn all_transmissions_share_one_bounded_queue() {
         let core = Arc::new(UdpCore::new());
-        let target = test_addr();
-        let registration = core
-            .register(
-                RequestRegistration::test_unchecked(2, Duration::from_secs(5))
-                    .with_aliases([1])
-                    .unwrap(),
-                target,
-                false,
-            )
-            .unwrap();
-        assert_eq!(core.pending_counts(), (1, 1));
-        assert!(core.deliver(1, Bytes::from_static(b"late"), target));
-        let (data, source) = core.wait_for_response(&registration, target).await.unwrap();
-        assert_eq!(data.as_ref(), b"late");
-        assert_eq!(source, target);
-        drop(registration);
-        assert_eq!(core.pending_counts(), (0, 0));
-    }
-
-    #[test]
-    fn guard_drop_removes_primary_and_all_aliases() {
-        let core = Arc::new(UdpCore::new());
-        let registration = core
-            .register(
-                RequestRegistration::v3(30, deadline_after(Duration::from_secs(300)))
-                    .with_aliases([10, 20, 25])
-                    .unwrap(),
-                test_addr(),
-                false,
-            )
-            .unwrap();
-        assert_eq!(core.pending_counts(), (1, 3));
-        drop(registration);
+        let window = CorrelationWindow::new(None);
+        for id in 1..=MAX_PARKED_CANDIDATES as i32 {
+            drop(retry(&core, &window, id).unwrap());
+            assert!(core.deliver(id, v3_packet(id as u8), test_addr()));
+        }
+        let last = MAX_PARKED_CANDIDATES as i32 + 1;
+        let attempt = retry(&core, &window, last).unwrap();
+        assert!(!core.deliver(last, v3_packet(last as u8), test_addr()));
+        let (first, _) = core.wait_for_response(&attempt, test_addr()).await.unwrap();
+        assert_eq!(first, v3_packet(1));
         assert_eq!(core.pending_counts(), (0, 0));
     }
 
     #[tokio::test]
-    async fn collisions_do_not_modify_the_first_owner() {
+    async fn failed_retry_does_not_claim_or_remove_another_windows_id() {
         let core = Arc::new(UdpCore::new());
-        let target = test_addr();
-        let first = core
-            .register(
-                RequestRegistration::test_unchecked(20, Duration::from_secs(30))
-                    .with_aliases([10, 11])
-                    .unwrap(),
-                target,
-                false,
-            )
-            .unwrap();
-
-        for registration in [
-            RequestRegistration::v3(20, deadline_after(Duration::from_secs(30))),
-            RequestRegistration::v3(10, deadline_after(Duration::from_secs(30))),
-            RequestRegistration::v3(30, deadline_after(Duration::from_secs(30)))
-                .with_aliases([11])
-                .unwrap(),
-        ] {
-            let error = core
-                .register(registration, target, false)
-                .err()
-                .expect("live primary or alias collision must fail");
-            assert!(matches!(*error, Error::RequestIdInUse { .. }));
-            assert_eq!(core.pending_counts(), (1, 2));
+        let first = CorrelationWindow::new(None);
+        let other = CorrelationWindow::new(None);
+        drop(retry(&core, &first, 10).unwrap());
+        drop(retry(&core, &first, 11).unwrap());
+        let live = retry(&core, &other, 12).unwrap();
+        for id in [10, 11] {
+            let error = retry(&core, &other, id).err().unwrap();
+            assert!(matches!(*error, Error::RequestIdInUse { request_id } if request_id == id));
+            assert!(!other.contains(id));
         }
-
-        assert!(core.deliver(10, Bytes::from_static(b"first"), target));
-        let (data, _) = core.wait_for_response(&first, target).await.unwrap();
-        assert_eq!(data.as_ref(), b"first");
+        let error = retry(&core, &first, 12).err().unwrap();
+        assert!(matches!(*error, Error::RequestIdInUse { request_id: 12 }));
+        assert!(!first.contains(12));
+        drop(first);
+        assert_eq!(core.pending_counts(), (1, 0));
+        assert!(core.deliver(12, v3_packet(12), test_addr()));
+        assert_eq!(
+            core.wait_for_response(&live, test_addr()).await.unwrap().0,
+            v3_packet(12)
+        );
     }
 
     #[test]
     fn concurrent_collisions_allow_exactly_one_owner() {
-        let target = test_addr();
-        for (left, right) in [
-            (
-                RequestRegistration::v3(100, deadline_after(Duration::from_secs(30))),
-                RequestRegistration::v3(100, deadline_after(Duration::from_secs(30))),
-            ),
-            (
-                RequestRegistration::v3(100, deadline_after(Duration::from_secs(30)))
-                    .with_aliases([90])
-                    .unwrap(),
-                RequestRegistration::v3(90, deadline_after(Duration::from_secs(30))),
-            ),
-            (
-                RequestRegistration::v3(100, deadline_after(Duration::from_secs(30)))
-                    .with_aliases([90])
-                    .unwrap(),
-                RequestRegistration::v3(200, deadline_after(Duration::from_secs(30)))
-                    .with_aliases([90])
-                    .unwrap(),
-            ),
-        ] {
-            let core = Arc::new(UdpCore::new());
-            let barrier = Arc::new(std::sync::Barrier::new(2));
-            let spawn = |registration| {
-                let core = core.clone();
-                let barrier = barrier.clone();
-                std::thread::spawn(move || {
-                    barrier.wait();
-                    core.register(registration, target, false)
-                })
-            };
-            let left_task = spawn(left);
-            let right_task = spawn(right);
-            let left = left_task.join().unwrap();
-            let right = right_task.join().unwrap();
-            assert_ne!(left.is_ok(), right.is_ok());
-            let error = left.err().or_else(|| right.err()).unwrap();
-            assert!(matches!(*error, Error::RequestIdInUse { .. }));
-        }
-    }
-
-    #[test]
-    fn duplicate_aliases_are_reserved_once() {
         let core = Arc::new(UdpCore::new());
-        let registration = core
-            .register(
-                RequestRegistration::v3(30, deadline_after(Duration::from_secs(30)))
-                    .with_aliases([10, 10, 30, 11, 10, 11])
-                    .unwrap(),
-                test_addr(),
-                false,
-            )
-            .unwrap();
-        assert_eq!(registration.aliases, BTreeSet::from([10, 11]));
-        assert_eq!(core.pending_counts(), (1, 2));
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let spawn = || {
+            let core = core.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                let window = CorrelationWindow::new(None);
+                barrier.wait();
+                retry(&core, &window, 100)
+            })
+        };
+        let left = spawn();
+        let right = spawn();
+        let left = left.join().unwrap();
+        let right = right.join().unwrap();
+        assert_ne!(left.is_ok(), right.is_ok());
+        let error = left.err().or_else(|| right.err()).unwrap();
+        assert!(matches!(*error, Error::RequestIdInUse { .. }));
     }
 
     #[tokio::test]
@@ -1652,13 +1552,16 @@ mod tests {
     }
 
     #[test]
-    fn over_maximum_aliases_are_rejected_before_registration() {
+    fn retry_window_limits_the_number_of_registered_ids() {
         let core = Arc::new(UdpCore::new());
-        let aliases = 0..=crate::client::MAX_RETRIES as i32;
-        let error = RequestRegistration::v3(50, deadline_after(Duration::from_secs(1)))
-            .with_aliases(aliases)
-            .unwrap_err();
+        let window = CorrelationWindow::new(None);
+        for id in 0..=crate::client::MAX_RETRIES as i32 {
+            drop(retry(&core, &window, id).unwrap());
+        }
+        let error = retry(&core, &window, 100).err().unwrap();
         assert!(matches!(*error, Error::Config(_)));
+        assert!(!window.contains(100));
+        drop(window);
         assert_eq!(core.pending_counts(), (0, 0));
     }
 
@@ -1705,23 +1608,27 @@ mod tests {
         assert_eq!(core.stats().expired_registrations, 1);
     }
 
-    #[test]
-    fn expired_alias_cleanup_does_not_remove_live_primary() {
+    #[tokio::test(start_paused = true)]
+    async fn dropping_expired_window_preserves_reused_primary_and_retry_ids() {
         let core = Arc::new(UdpCore::new());
-        let target = test_addr();
-        let registration = core
-            .register(
-                RequestRegistration::v3(2, tokio::time::Instant::now())
-                    .with_aliases([1])
-                    .unwrap(),
-                target,
-                false,
-            )
-            .unwrap();
+        let expired = CorrelationWindow::new(Some(deadline_after(Duration::from_secs(30))));
+        for id in [1, 2, 3] {
+            drop(retry(&core, &expired, id).unwrap());
+        }
+        tokio::time::advance(Duration::from_secs(31)).await;
+        let live = CorrelationWindow::new(None);
+        for id in [2, 1] {
+            drop(retry(&core, &live, id).unwrap());
+        }
+        drop(expired);
         core.cleanup_expired();
-        assert_eq!(core.pending_counts(), (0, 0));
+        assert_eq!(core.pending_counts(), (1, 1));
         assert_eq!(core.stats().expired_registrations, 1);
-        drop(registration);
+        for id in [1, 2] {
+            assert!(core.deliver(id, v3_packet(id as u8), test_addr()));
+        }
+        drop(live);
+        assert_eq!(core.pending_counts(), (0, 0));
     }
 
     #[tokio::test]
@@ -1748,7 +1655,7 @@ mod tests {
             let PendingEntry::Slot(slot) = pending.get(&request_id).unwrap() else {
                 panic!("expected pending slot");
             };
-            (slot.owner.notify.clone(), slot.owner.deadline)
+            (slot.owner.notify.clone(), slot.deadline)
         };
 
         assert!(!core.deliver(request_id, community_packet(request_id, b"wrong"), other,));
@@ -1762,7 +1669,7 @@ mod tests {
             let PendingEntry::Slot(slot) = pending.get(&request_id).unwrap() else {
                 panic!("expected retained pending slot");
             };
-            assert_eq!(slot.owner.deadline, original_deadline);
+            assert_eq!(slot.deadline, original_deadline);
             assert!(slot.responses.is_empty());
         }
 
@@ -1784,8 +1691,7 @@ mod tests {
             UdpCore::new().with_observation(super::super::observation::Observation(Some(observer))),
         );
         let target = test_addr();
-        let request_id = 501;
-        let prior_request_id = 500;
+        let request_id = 500;
         let registration = core
             .register(
                 RequestRegistration::community(
@@ -1795,22 +1701,20 @@ mod tests {
                     Bytes::from_static(b"public"),
                     CommunityResponsePolicy::Exact,
                 )
-                .with_decode_config(crate::DecodeConfig::STRICT)
-                .with_aliases([prior_request_id])
-                .unwrap(),
+                .with_decode_config(crate::DecodeConfig::STRICT),
                 target,
                 false,
             )
             .unwrap();
-        let original_deadline = registration.owner.deadline;
+        let original_deadline = registration.deadline;
         let clean = community_packet(request_id, b"public");
-        let mut suffixed = community_packet(prior_request_id, b"public").to_vec();
+        let mut suffixed = community_packet(request_id, b"public").to_vec();
         suffixed.extend_from_slice(b"suffix");
 
         let packet = received_packet(Bytes::from(suffixed), target);
         let info = packet.info();
         let envelope = CorrelationEnvelope::parse(packet.bytes()).unwrap();
-        assert!(!core.deliver_parsed(prior_request_id, envelope, packet.into_parts().0, info));
+        assert!(!core.deliver_parsed(request_id, envelope, packet.into_parts().0, info));
         assert!(
             matches!(events.try_recv().unwrap(), crate::ObservationEvent::Disposition {
             info: observed, disposition: MessageDisposition::CorrelationRejected(CorrelationRejection::TrailingBytes),
@@ -1835,20 +1739,9 @@ mod tests {
                 panic!("expected retained pending slot");
             };
             assert!(Arc::ptr_eq(&slot.owner, &registration.owner));
-            assert_eq!(slot.owner.deadline, original_deadline);
+            assert_eq!(slot.deadline, original_deadline);
             assert!(slot.responses.is_empty());
         }
-        {
-            let pending = core.shard(prior_request_id).pending.lock().unwrap();
-            let PendingEntry::Alias { primary, owner } = pending.get(&prior_request_id).unwrap()
-            else {
-                panic!("expected retained retry alias");
-            };
-            assert_eq!(*primary, request_id);
-            assert!(Arc::ptr_eq(owner, &registration.owner));
-            assert_eq!(owner.deadline, original_deadline);
-        }
-        assert_eq!(core.pending_counts(), (1, 1));
         assert_eq!(core.stats().discarded_datagrams, 1);
         assert_eq!(core.stats().expired_registrations, 0);
 
@@ -1856,7 +1749,6 @@ mod tests {
         let (accepted, source) = core.wait_for_response(&registration, target).await.unwrap();
         assert_eq!(accepted, clean);
         assert_eq!(source, target);
-        assert_eq!(core.pending_counts(), (0, 1));
         assert_eq!(core.stats().correlated_datagrams, 1);
         assert_eq!(core.stats().expired_registrations, 0);
         drop(registration);
@@ -1864,7 +1756,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn accepted_community_rewrite_warns_with_actual_peer_and_alias() {
+    async fn accepted_community_rewrite_warns_with_actual_peer_and_request_id() {
         let (log, _guard) = crate::util::capture_traces();
         let core = Arc::new(UdpCore::new());
         let target = test_addr();
@@ -1872,14 +1764,12 @@ mod tests {
         let registration = core
             .register(
                 RequestRegistration::community(
-                    71,
+                    70,
                     deadline_after(Duration::from_secs(1)),
                     crate::CommunityVersion::V2c,
                     "request-community-secret",
                     CommunityResponsePolicy::AllowMismatchFromAnySource,
-                )
-                .with_aliases([70])
-                .unwrap(),
+                ),
                 target,
                 false,
             )
