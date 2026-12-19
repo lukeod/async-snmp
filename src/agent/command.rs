@@ -148,8 +148,7 @@ impl CommandProcessorBuilder {
     }
 
     /// Prepare shared command application state without network or task creation.
-    /// Register caller-owned endpoint capacities on [`crate::LocalEngine`] before
-    /// processing; no UDP capacity is inferred for a socketless application.
+    /// Use [`CommandProcessor::endpoint`] for each caller-owned transport.
     pub fn build(self) -> Result<CommandProcessor> {
         let has_security_context = self.security_context.is_some();
         validate_authorization(
@@ -226,7 +225,9 @@ impl CommandProcessorBuilder {
 /// Socketless v1/v2c/v3 command responder sharing the managed Agent's handlers,
 /// VACM, security processing and exact response finalization.
 ///
-/// Clones share the command gate, admission limit and tracked request registry.
+/// Create a [`CommandEndpoint`] with [`Self::endpoint`] for each transport.
+/// All endpoints and processor clones share the command gate, admission limit
+/// and tracked request registry.
 /// Concurrent retrievals may wait for a SET to complete.
 /// Each admitted request runs in an owned Tokio task. Dropping its caller future,
 /// reaching a deadline or requesting shutdown signals cancellation but retains
@@ -285,8 +286,7 @@ impl CommandProcessor {
         CommandProcessorBuilder::default()
     }
 
-    /// Shared local engine. Keep one receive-capacity registration per
-    /// caller-owned endpoint while it serves this application.
+    /// Shared local engine reporting the minimum registered receive capacity.
     pub fn local_engine(&self) -> crate::LocalEngine {
         self.core.inner.state.local_engine.clone()
     }
@@ -299,39 +299,78 @@ impl CommandProcessor {
         }
     }
 
-    /// Process one input on the current Tokio runtime, returning a Response or
-    /// Report when applicable. Requires an active runtime; build does not.
+    /// Register a caller-owned endpoint with fixed receive and send limits.
     ///
-    /// Register each custom endpoint with [`crate::LocalEngine::register_receive_capacity`]
-    /// and retain its registration while the endpoint serves this engine.
-    /// Admission checks the live declarations for the engine as a whole. It
-    /// requires at least one live declaration and an input advertisement at
-    /// or above their minimum. Each admitted request keeps its input capacity
-    /// registered through completion even if the endpoint registration is
-    /// dropped meanwhile.
+    /// Use the same ID when constructing [`crate::ReceivedMessageInfo`] for
+    /// packets from this endpoint. Create a new endpoint when its limits change.
+    /// Registration needs no runtime and creates no sockets or tasks.
+    pub fn endpoint(
+        &self,
+        id: crate::EndpointId,
+        limits: crate::ProcessingLimits,
+    ) -> CommandEndpoint {
+        let capacity = self
+            .local_engine()
+            .register_receive_capacity(limits.receive().advertised());
+        CommandEndpoint {
+            processor: self.clone(),
+            id,
+            limits,
+            capacity: std::sync::Mutex::new(Some(Arc::new(capacity))),
+        }
+    }
+}
+
+/// One caller-owned transport serving a [`CommandProcessor`].
+///
+/// Share this handle across requests. Dropping it or calling [`Self::close`]
+/// closes admission for this endpoint alone. Admitted work retains the
+/// registration through cleanup, including after caller cancellation.
+#[must_use = "retain the endpoint while serving commands"]
+pub struct CommandEndpoint {
+    processor: CommandProcessor,
+    id: crate::EndpointId,
+    limits: crate::ProcessingLimits,
+    capacity: std::sync::Mutex<Option<Arc<crate::ReceiveCapacityRegistration>>>,
+}
+
+impl CommandEndpoint {
+    /// Identity to use in receive metadata for this endpoint.
+    pub fn endpoint_id(&self) -> crate::EndpointId {
+        self.id
+    }
+
+    /// Stop admitting requests without cancelling admitted work. A caller
+    /// already waiting for a permit rechecks closure when the permit arrives.
+    pub fn close(&self) {
+        self.capacity.lock().unwrap().take();
+    }
+
+    /// Process one complete packet on the current Tokio runtime. The packet
+    /// must identify this endpoint and fit its receive limits. Metadata is
+    /// supplied by the caller and does not authenticate the sender.
     ///
-    /// `None` means the input did not require a response or was rejected.
-    /// Caller cancellation/deadline/shutdown can return before owned cleanup
-    /// completes. Use control's drain methods to observe completion separately.
-    pub async fn process(&self, input: crate::ProcessingInput) -> Result<Option<CommandResponse>> {
+    /// Returns a Response or Report for the caller to send, or `None` if the
+    /// packet requires no response or was rejected. Cancellation, a deadline
+    /// or shutdown can return before cleanup completes. Use [`CommandControl`]
+    /// to observe completion separately.
+    pub async fn process(&self, packet: crate::ReceivedPacket) -> Result<Option<CommandResponse>> {
         tokio::runtime::Handle::try_current().map_err(|_| {
             Error::Config("command processing requires an active Tokio runtime".into()).boxed()
         })?;
-        let info = input.info();
-        let limits = input.limits();
-        let engine = self.local_engine();
-        if engine
-            .declared_receive_capacity()
-            .is_none_or(|registered| registered > limits.receive().advertised())
-        {
-            return Err(Error::Config(
-                "register the caller-owned endpoint receive capacity before command processing"
-                    .into(),
-            )
-            .boxed());
+        let info = packet.info();
+        if info.endpoint_id() != self.id {
+            return Err(
+                Error::Config("packet belongs to a different command endpoint".into()).boxed(),
+            );
         }
-        let deadline = self
-            .core
+        let input = crate::ProcessingInput::new(packet, self.limits)?;
+        let endpoint_closed = || Error::Config("command endpoint is closed".into()).boxed();
+        if self.capacity.lock().unwrap().is_none() {
+            return Err(endpoint_closed());
+        }
+        let core = &self.processor.core;
+        let deadline = core
             .inner
             .request_deadline
             .map(|timeout| {
@@ -351,28 +390,35 @@ impl CommandProcessor {
         let closed = || Error::Config("command application admission is closed".into()).boxed();
         let permit = if let Some(deadline) = deadline {
             tokio::select! { biased;
-                () = self.core.inner.command_stop.cancelled() => return Err(closed()),
+                () = core.inner.command_stop.cancelled() => return Err(closed()),
                 () = tokio::time::sleep_until(deadline) => return Err(timeout()),
-                permit = self.core.inner.concurrency_limit.clone().acquire_owned() => permit.map_err(|_| closed())?,
+                permit = core.inner.concurrency_limit.clone().acquire_owned() => permit.map_err(|_| closed())?,
             }
         } else {
             tokio::select! { biased;
-                () = self.core.inner.command_stop.cancelled() => return Err(closed()),
-                permit = self.core.inner.concurrency_limit.clone().acquire_owned() => permit.map_err(|_| closed())?,
+                () = core.inner.command_stop.cancelled() => return Err(closed()),
+                permit = core.inner.concurrency_limit.clone().acquire_owned() => permit.map_err(|_| closed())?,
             }
         };
-        let cancellation = self.core.inner.cancel.child_token();
-        let mut tasks = RequestTasks::new(cancellation.clone(), self.core.inner.clone());
+        let cancellation = core.inner.cancel.child_token();
+        let mut tasks = RequestTasks::new(cancellation.clone(), core.inner.clone());
         let (sender, result) = tokio::sync::oneshot::channel();
         {
-            let _admission = self.core.inner.command_admission_gate.lock().unwrap();
-            if self.core.inner.command_stop.is_cancelled() {
+            let _admission = core.inner.command_admission_gate.lock().unwrap();
+            if core.inner.command_stop.is_cancelled() {
                 return Err(closed());
             }
             if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
                 return Err(timeout());
             }
-            let capacity = engine.register_processing_capacity(limits.receive().advertised())?;
+            // Take a share only after waiting. A retained request keeps the
+            // registration alive but cannot admit work after close().
+            let capacity = self
+                .capacity
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(endpoint_closed)?;
             let phase = Arc::new(AtomicU8::new(RequestTaskPhase::Unclassified as u8));
             let lifecycle = RequestLifecycle::new(
                 info.received_at(),
@@ -381,7 +427,7 @@ impl CommandProcessor {
                 cancellation.clone(),
                 phase.clone(),
             );
-            let core = self.core.clone();
+            let core = core.clone();
             let task_cancel = cancellation.clone();
             tasks.spawn(phase, async move {
                 let (_permit, _capacity) = (permit, capacity);
@@ -404,13 +450,13 @@ impl CommandProcessor {
         }
         let result = if let Some(deadline) = deadline {
             tokio::select! { biased;
-                () = self.core.inner.command_stop.cancelled() => return Err(closed()),
+                () = core.inner.command_stop.cancelled() => return Err(closed()),
                 () = tokio::time::sleep_until(deadline) => return Err(timeout()),
                 result = result => result,
             }
         } else {
             tokio::select! { biased;
-                () = self.core.inner.command_stop.cancelled() => return Err(closed()),
+                () = core.inner.command_stop.cancelled() => return Err(closed()),
                 result = result => result,
             }
         };

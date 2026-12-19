@@ -317,18 +317,19 @@ To upgrade from v0.18, see the [v0.19 migration guide].
   to share listeners with command handling and optionally enable client exchanges
   on the same endpoints. Command and notification admission can close independently.
 - `CommandProcessor` runs the Agent's command, security, and SET processing over
-  caller-owned I/O. Bounded request tasks retain SET cleanup after caller
-  cancellation or deadlines. `CommandControl` can close admission and drain
-  mutations or all requests.
+  caller-owned I/O. Call `processor.endpoint(id, limits)` once per transport,
+  then pass each `ReceivedPacket` to `CommandEndpoint::process`. Admitted tasks
+  retain the endpoint's capacity and SET cleanup after cancellation or deadlines.
+  `CommandControl` can close admission and drain mutations or all requests.
 - `NotificationProcessor` synchronously handles complete SNMPv1/v2c/v3 messages
   without a Tokio runtime. It returns USM Reports when applicable and gives
   accepted Informs an owned `InformResponse` for deferred encoding with current
   engine state and the original selected credentials.
 - `LocalEngine` shares authoritative identity, boots/time, persistence health,
   counters, and AES/DES sender state across agents, receivers, and clients.
-  Managed endpoints register their receive capacity for their serving lifetime.
-  Caller-owned endpoints can use `register_receive_capacity()`. The engine MIB
-  reports the minimum registered capacity.
+  Managed endpoints and `CommandEndpoint` register their receive capacity.
+  Other caller-owned endpoints can use `register_receive_capacity()`. The engine
+  MIB reports the minimum registered capacity.
 - `UsmSecurityContext` shares inbound credentials and bounded remote timeliness
   across roles. An exact engine and username match determines the credentials
   for that message. Explicit username defaults cover unmatched pairs. Atomic

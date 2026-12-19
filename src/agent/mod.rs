@@ -18,11 +18,11 @@
 //! engine, USM state, VACM configuration, readers and SET writer.
 //!
 //! For caller-owned I/O, [`CommandProcessor`] provides the same application,
-//! security and SET processing without listeners. `build()` requires no runtime
-//! and creates no tasks; `process()` requires Tokio and retains admitted requests
-//! in owned tasks. Supply original [`crate::ProcessingInput`] metadata and limits,
-//! retain a [`crate::ReceiveCapacityRegistration`] for each custom endpoint, and
-//! send returned Responses/Reports on the original UDP route or exact TCP session.
+//! security and SET processing without listeners. Call [`CommandProcessor::endpoint`]
+//! once per transport with its ID and [`crate::ProcessingLimits`]. Building and
+//! registering endpoints require no runtime. [`CommandEndpoint::process`] accepts
+//! a [`crate::ReceivedPacket`] and runs admitted requests in owned Tokio tasks.
+//! Send returned Responses and Reports on the original UDP route or TCP session.
 //! Metadata and pre-authentication context selectors do not establish identity.
 //! [`CommandControl`] closes admission and observes retained work independently
 //! of caller futures. Cancellation/deadline/shutdown may return before SET cleanup;
@@ -160,13 +160,10 @@
 //! }
 //! ```
 
-//! [`CommandProcessor`] uses the same application construction and command
-//! processing without owning network resources. Its dedicated builder creates
-//! no tasks; caller-owned inputs run in tracked Tokio request tasks. Custom
-//! endpoints declare receive capacities through [`crate::LocalEngine`].
-
 mod command;
-pub use command::{CommandControl, CommandProcessor, CommandProcessorBuilder, CommandResponse};
+pub use command::{
+    CommandControl, CommandEndpoint, CommandProcessor, CommandProcessorBuilder, CommandResponse,
+};
 mod lifecycle;
 pub use lifecycle::{AgentControl, AgentRunner, AgentStatus, PreparedAgent, RunningAgent};
 use lifecycle::{AgentLease, AgentNetwork};

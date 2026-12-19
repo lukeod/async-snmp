@@ -93,8 +93,6 @@ struct RegisteredCapacity {
         tokio_util::sync::CancellationToken,
     )>,
     advertised: MessageSize,
-    #[cfg(feature = "agent")]
-    endpoint: bool,
 }
 
 // Retain the allocator after removal so an independent same-epoch state cannot
@@ -392,15 +390,15 @@ impl LocalEngine {
         Ok(())
     }
 
-    /// Minimum advertised receive capacity of declared endpoints and retained
-    /// processing inputs. UDP endpoints and configured TCP sessions unregister
+    /// Minimum advertised receive capacity of registered endpoints.
+    /// UDP endpoints and configured TCP sessions unregister
     /// when they close. TCP listener registrations remain through service drain.
     /// A notification sender stops contributing when it is dropped or cancelled,
     /// or when its UDP endpoint or TCP session begins shutdown.
     /// Client registrations remain until their last clone is dropped.
-    /// Caller-owned command processing retains admitted input capacity through
-    /// cleanup. Returns `None` while no registrations remain. Per-message v3
-    /// advertisement uses the receiving endpoint's own capacity.
+    /// Caller-owned command endpoints stay registered until closed and all
+    /// admitted work finishes. Returns `None` while no registrations remain.
+    /// Per-message v3 advertisement uses the receiving endpoint's own capacity.
     pub fn receive_capacity(&self) -> Option<MessageSize> {
         let capacities = self.inner.capacities.lock().unwrap();
         let live = capacities.values();
@@ -414,31 +412,18 @@ impl LocalEngine {
         live.map(|entry| entry.advertised).min()
     }
 
-    #[cfg(feature = "agent")]
-    pub(crate) fn declared_receive_capacity(&self) -> Option<MessageSize> {
-        self.inner
-            .capacities
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|entry| entry.endpoint)
-            .map(|entry| entry.advertised)
-            .min()
-    }
-
     /// Register a caller-owned endpoint's advertised receive capacity.
     ///
-    /// Retain the returned registration while that endpoint serves this engine.
-    /// Register every endpoint; the engine MIB reports their minimum. Dropping
-    /// the registration removes that capacity. This creates no I/O or tasks.
+    /// Retain the registration while the endpoint serves this engine. Dropping
+    /// it removes that capacity. Registration creates no I/O or tasks.
+    /// `CommandProcessor::endpoint` registers automatically. Use this method
+    /// for other caller-owned endpoints, such as a notification receiver.
     pub fn register_receive_capacity(&self, capacity: MessageSize) -> ReceiveCapacityRegistration {
         let id = self.inner.next_capacity.fetch_add(1, Ordering::Relaxed);
         self.inner.capacities.lock().unwrap().insert(
             id,
             RegisteredCapacity {
                 advertised: capacity,
-                #[cfg(feature = "agent")]
-                endpoint: true,
                 #[cfg(feature = "agent")]
                 sender_lifetime: None,
             },
@@ -461,7 +446,6 @@ impl LocalEngine {
             id,
             RegisteredCapacity {
                 advertised: capacity,
-                endpoint: false,
                 sender_lifetime: Some((sender, endpoint)),
             },
         );
@@ -469,40 +453,6 @@ impl LocalEngine {
             engine: self.clone(),
             id,
         }
-    }
-
-    #[cfg(feature = "agent")]
-    pub(crate) fn register_processing_capacity(
-        &self,
-        capacity: MessageSize,
-    ) -> Result<ReceiveCapacityRegistration> {
-        let mut registered = self.inner.capacities.lock().unwrap();
-        if registered
-            .values()
-            .filter(|entry| entry.endpoint)
-            .map(|entry| entry.advertised)
-            .min()
-            .is_none_or(|minimum| minimum > capacity)
-        {
-            return Err(Error::Config(
-                "register the caller-owned endpoint receive capacity before command processing"
-                    .into(),
-            )
-            .boxed());
-        }
-        let id = self.inner.next_capacity.fetch_add(1, Ordering::Relaxed);
-        registered.insert(
-            id,
-            RegisteredCapacity {
-                advertised: capacity,
-                endpoint: false,
-                sender_lifetime: None,
-            },
-        );
-        Ok(ReceiveCapacityRegistration {
-            engine: self.clone(),
-            id,
-        })
     }
 }
 

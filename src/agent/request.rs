@@ -2276,20 +2276,20 @@ mod tests {
         }
     }
 
-    fn socketless_udp_input(bytes: Bytes, peer: SocketAddr) -> crate::ProcessingInput {
+    fn socketless_udp_input(
+        endpoint: &crate::CommandEndpoint,
+        bytes: Bytes,
+        peer: SocketAddr,
+    ) -> crate::ReceivedPacket {
         let info = crate::ReceivedMessageInfo::udp(
-            crate::EndpointId::new(),
+            endpoint.endpoint_id(),
             "127.0.0.1:1161".parse().unwrap(),
             peer,
             None,
             tokio::time::Instant::now(),
             bytes.len(),
         );
-        crate::ProcessingInput::new(
-            crate::ReceivedPacket::new(bytes, info),
-            crate::ProcessingLimits::UDP,
-        )
-        .unwrap()
+        crate::ReceivedPacket::new(bytes, info)
     }
 
     #[tokio::test]
@@ -2328,18 +2328,16 @@ mod tests {
             .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), Arc::new(FaultingReader))
             .build()
             .unwrap();
-        let _capacity = processor
-            .local_engine()
-            .register_receive_capacity(crate::UDP_RECEIVE_LIMITS.advertised());
+        let endpoint = processor.endpoint(crate::EndpointId::new(), crate::ProcessingLimits::UDP);
         let request = |last| {
             let pdu = Pdu::get_request(31, &[oid!(1, 3, 6, 1, 4, 1, 99999, last)]);
             let bytes = CommunityMessage::v2c("public", pdu)
                 .unwrap()
                 .encode()
                 .unwrap();
-            socketless_udp_input(bytes, "127.0.0.1:9999".parse().unwrap())
+            socketless_udp_input(&endpoint, bytes, "127.0.0.1:9999".parse().unwrap())
         };
-        let response = processor.process(request(1)).await.unwrap().unwrap();
+        let response = endpoint.process(request(1)).await.unwrap().unwrap();
         let pdu = CommunityMessage::decode(response.bytes, crate::DecodeConfig::STRICT)
             .unwrap()
             .value
@@ -2349,8 +2347,8 @@ mod tests {
             pdu.error_fields(),
             Some((crate::ErrorStatus::GenErr.as_i32(), 1))
         );
-        assert!(processor.process(request(2)).await.unwrap().is_none());
-        let panic = processor.process(request(3)).await.unwrap_err();
+        assert!(endpoint.process(request(2)).await.unwrap().is_none());
+        let panic = endpoint.process(request(3)).await.unwrap_err();
         assert!(panic.to_string().contains("command task panicked"));
         assert!(!format!("{panic:?}").contains("private-handler-panic"));
         let output = std::fs::read_to_string(log.path()).unwrap();
@@ -2397,9 +2395,7 @@ mod tests {
             .allow_all_access()
             .build()
             .unwrap();
-        let _capacity = processor
-            .local_engine()
-            .register_receive_capacity(crate::UDP_RECEIVE_LIMITS.advertised());
+        let endpoint = processor.endpoint(crate::EndpointId::new(), crate::ProcessingLimits::UDP);
         let set = Pdu::set_request(
             91,
             vec![VarBind::new(
@@ -2416,8 +2412,9 @@ mod tests {
             set,
             65507,
         );
-        let error = processor
+        let error = endpoint
             .process(socketless_udp_input(
+                &endpoint,
                 request,
                 "127.0.0.1:9999".parse().unwrap(),
             ))
@@ -2521,9 +2518,10 @@ mod tests {
             .allow_all_access()
             .build()
             .unwrap();
-        let _capacity = local.register_receive_capacity(crate::UDP_RECEIVE_LIMITS.advertised());
-        let error = processor
+        let endpoint = processor.endpoint(crate::EndpointId::new(), crate::ProcessingLimits::UDP);
+        let error = endpoint
             .process(socketless_udp_input(
+                &endpoint,
                 bytes,
                 "127.0.0.1:9999".parse().unwrap(),
             ))
@@ -2721,9 +2719,11 @@ mod tests {
                 .allow_all_access()
                 .build()
                 .unwrap();
-            let _capacity = local.register_receive_capacity(capacity);
-            let result = processor
+            let endpoint =
+                processor.endpoint(crate::EndpointId::new(), crate::ProcessingLimits::UDP);
+            let result = endpoint
                 .process(socketless_udp_input(
+                    &endpoint,
                     Bytes::copy_from_slice(&request),
                     source,
                 ))

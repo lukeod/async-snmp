@@ -128,16 +128,22 @@ and required features.
 | Caller-owned notification I/O | `NotificationProcessor` | Synchronous complete-message processing; caller owns I/O, concurrency and retained-response bounds |
 | Caller-owned command I/O | `CommandProcessor` (`agent` feature) | Caller owns I/O; processor retains bounded Tokio request tasks and SET cleanup |
 
-Processor `build()` creates no sockets, readers or background tasks and requires
-no Tokio runtime. `NotificationProcessor::process` is synchronous and runtime-free;
-`CommandProcessor::process` requires a running Tokio runtime for its owned tasks.
-Supply original complete-message bytes and `ReceivedMessageInfo` through
-`ProcessingInput`, with explicit receive/send `ProcessingLimits`. Metadata records
-provenance; peer addresses, context names and unauthenticated wire fields do not
-establish identity. Custom UDP/TCP endpoints also retain a
-`LocalEngine::register_receive_capacity` registration for their serving lifetime.
-The engine MIB reports the minimum registered capacity; per-message limits remain
-specific to the receiving endpoint.
+Both processors build without sockets, tasks or a Tokio runtime. Supply the
+original complete message and `ReceivedMessageInfo` in a `ReceivedPacket`.
+Receive metadata does not authenticate the sender.
+
+- For commands, call `processor.endpoint(id, limits)` once per transport.
+  Pass each packet with that ID to `endpoint.process(packet).await` on Tokio.
+  The endpoint registers its receive capacity and applies fixed `ProcessingLimits`.
+  Close it before replacing it if the limits change. Admitted work retains
+  the registration through cleanup.
+- For notifications, wrap the packet and limits in `ProcessingInput` and call
+  `NotificationProcessor::process` synchronously. For a notification-only
+  endpoint, retain a `LocalEngine::register_receive_capacity` registration
+  while it serves the engine.
+
+The engine MIB reports the minimum registered capacity. Each SNMPv3 response
+advertises the receiving endpoint's own capacity.
 
 SNMPv3 commands use the target's authoritative engine and an empty context name
 by default. Use `.command_context(CommandContext::authoritative("vlan100"))`
@@ -331,9 +337,15 @@ finishes. Keep the Tokio runtime driven and close admission with
 `CommandControl::request_shutdown()` before a bounded drain. `drain_mutations`
 waits for SET and unclassified work; `drain_requests` also waits for retrievals.
 A drain timeout reports incomplete work without aborting retained cleanup.
-`shutdown(timeout)` combines closing admission and full request drain. Dropping
-the last processor/control also closes admission. A drain returns an error if a
-classified SET task panics or runtime teardown interrupts it before completion.
+`shutdown(timeout)` combines closing admission and full request drain. A drain
+returns an error if a classified SET task panics or runtime teardown interrupts
+it before completion.
+
+Each `CommandEndpoint` keeps the application alive. Dropping the last handle
+across `CommandProcessor`, `CommandControl` and `CommandEndpoint` requests
+shutdown. Use `CommandEndpoint::close()` to stop admission on one endpoint
+without cancelling admitted requests.
+
 The caller sends each encoded command response and sets its send deadline.
 
 Response histories contain each accepted message's PDU kind, decode anomalies and

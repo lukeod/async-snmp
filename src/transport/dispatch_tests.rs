@@ -280,10 +280,9 @@ async fn shared_correlation_rejection_still_reaches_the_command_application() {
         .allow_all_access()
         .build()
         .unwrap();
-    let _capacity = processor
-        .local_engine()
-        .register_receive_capacity(input.limits().receive().advertised());
-    let response = processor.process(input).await.unwrap().unwrap();
+    let (packet, limits) = input.into_parts();
+    let endpoint = processor.endpoint(packet.info().endpoint_id(), limits);
+    let response = endpoint.process(packet).await.unwrap().unwrap();
     let pdu = CommunityMessage::decode(response.bytes, crate::DecodeConfig::STRICT)
         .unwrap()
         .value

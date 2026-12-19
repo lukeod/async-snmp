@@ -10,11 +10,12 @@ use async_snmp::message::{
 };
 use async_snmp::v3::UsmSecurityParams;
 use async_snmp::{
-    AuthoritativeEngine, BoxFuture, CommandProcessor, CommandProcessorBuilder, Error, GetBulkPdu,
-    GetNextResult, GetResult, HandlerResult, LocalEngine, MessageSize, MibHandler, NotificationPdu,
-    Oid, Pdu, ProcessingInput, ProcessingLimits, ReceiveLimits, ReceivedMessageInfo,
-    ReceivedPacket, RequestContext, RequestPdu, SecurityLevel, SetHandler, SetRequest, SetResult,
-    SetValidationError, UsmSecurityContext, UsmUser, UsmUserEntry, Value, VarBind, Version, oid,
+    AuthoritativeEngine, BoxFuture, CommandEndpoint, CommandProcessor, CommandProcessorBuilder,
+    EndpointId, Error, GetBulkPdu, GetNextResult, GetResult, HandlerResult, LocalEngine,
+    MessageSize, MibHandler, NotificationPdu, Oid, Pdu, ProcessingLimits, ReceiveLimits,
+    ReceivedMessageInfo, ReceivedPacket, RequestContext, RequestPdu, SecurityLevel, SetHandler,
+    SetRequest, SetResult, SetValidationError, UsmSecurityContext, UsmUser, UsmUserEntry, Value,
+    VarBind, Version, oid,
 };
 use bytes::Bytes;
 use tokio::sync::Semaphore;
@@ -29,18 +30,21 @@ fn prefix() -> Oid {
 fn limits() -> ProcessingLimits {
     ProcessingLimits::new(ReceiveLimits::tcp(8192).unwrap(), 8192).unwrap()
 }
-fn received(bytes: Bytes, limits: ProcessingLimits) -> ProcessingInput {
+fn tcp_endpoint(processor: &CommandProcessor) -> Arc<CommandEndpoint> {
+    Arc::new(processor.endpoint(EndpointId::new(), limits()))
+}
+fn received(bytes: Bytes, endpoint: &CommandEndpoint) -> ReceivedPacket {
     let info = ReceivedMessageInfo::tcp(
-        async_snmp::EndpointId::new(),
+        endpoint.endpoint_id(),
         async_snmp::SessionId::new(),
         "127.0.0.1:161".parse().unwrap(),
         "127.0.0.1:40000".parse().unwrap(),
         tokio::time::Instant::now(),
         bytes.len(),
     );
-    ProcessingInput::new(ReceivedPacket::new(bytes, info), limits).unwrap()
+    ReceivedPacket::new(bytes, info)
 }
-fn community(version: Version, pdu: Pdu, limits: ProcessingLimits) -> ProcessingInput {
+fn community(version: Version, pdu: Pdu, endpoint: &CommandEndpoint) -> ReceivedPacket {
     let version = if version == Version::V1 {
         async_snmp::CommunityVersion::V1
     } else {
@@ -51,7 +55,7 @@ fn community(version: Version, pdu: Pdu, limits: ProcessingLimits) -> Processing
             .unwrap()
             .encode()
             .unwrap(),
-        limits,
+        endpoint,
     )
 }
 fn get(version: Version) -> Pdu {
@@ -247,12 +251,43 @@ fn application_build_and_capacity_declaration_require_no_runtime_or_network() {
     let processor = builder(Arc::new(State::default())).build().unwrap();
     let engine = processor.local_engine();
     assert!(engine.receive_capacity().is_none());
-    let registration = engine.register_receive_capacity(MessageSize::new(8192).unwrap());
+    let endpoint = tcp_endpoint(&processor);
     assert_eq!(engine.receive_capacity().unwrap().as_usize(), 8192);
-    drop(registration);
+    drop(endpoint);
     assert!(engine.receive_capacity().is_none());
     assert!(!processor.control().is_shutdown());
     assert!(tokio::runtime::Handle::try_current().is_err());
+}
+
+#[tokio::test]
+async fn command_endpoint_checks_packet_identity_and_lengths_before_admission() {
+    let state = Arc::new(State::default());
+    let processor = builder(state.clone()).build().unwrap();
+    let endpoint = tcp_endpoint(&processor);
+    let other = tcp_endpoint(&processor);
+    let packet = community(Version::V2c, get(Version::V2c), &other);
+    assert!(matches!(
+        *endpoint.process(packet).await.unwrap_err(),
+        Error::Config(_)
+    ));
+
+    let packet = community(Version::V2c, get(Version::V2c), &endpoint);
+    let truncated = ReceivedPacket::new(Bytes::new(), packet.info());
+    assert!(matches!(
+        *endpoint.process(truncated).await.unwrap_err(),
+        Error::InvalidMessage(_)
+    ));
+
+    let maximum = limits().receive().accepted();
+    let size = maximum + 1;
+    let oversized = received(Bytes::from(vec![0; size]), &endpoint);
+    assert!(matches!(
+        *endpoint.process(oversized).await.unwrap_err(),
+        Error::Decode(ref error)
+            if error.kind == async_snmp::DecodeErrorKind::MessageTooLarge { size, maximum }
+    ));
+    assert_eq!(state.gets.load(Ordering::SeqCst), 0);
+    assert_eq!(processor.control().outstanding_requests(), 0);
 }
 
 #[tokio::test]
@@ -260,20 +295,18 @@ async fn community_operations_share_handlers_and_original_input_metadata() {
     for version in [Version::V1, Version::V2c] {
         let state = Arc::new(State::default());
         let processor = builder(state.clone()).build().unwrap();
-        let _registration = processor
-            .local_engine()
-            .register_receive_capacity(limits().receive().advertised());
-        let input = community(version, get(version), limits());
+        let endpoint = tcp_endpoint(&processor);
+        let input = community(version, get(version), &endpoint);
         let info = input.info();
-        let reply = processor.process(input).await.unwrap().unwrap();
+        let reply = endpoint.process(input).await.unwrap().unwrap();
         assert_eq!(reply.receive_info, info);
         assert_eq!(*state.metadata.lock().unwrap(), Some(info));
         assert_eq!(decoded(reply.bytes).varbinds()[0].value, Value::Integer(42));
         let next = RequestPdu::get_next(version, 12, &[prefix()])
             .unwrap()
             .into_raw();
-        let response = processor
-            .process(community(version, next, limits()))
+        let response = endpoint
+            .process(community(version, next, &endpoint))
             .await
             .unwrap()
             .unwrap();
@@ -286,8 +319,8 @@ async fn community_operations_share_handlers_and_original_input_metadata() {
                 GetBulkPdu::new(version, 13, 0, 2, vec![VarBind::new(prefix(), Value::Null)])
                     .unwrap()
                     .into_raw();
-            let response = processor
-                .process(community(version, bulk, limits()))
+            let response = endpoint
+                .process(community(version, bulk, &endpoint))
                 .await
                 .unwrap()
                 .unwrap();
@@ -296,11 +329,11 @@ async fn community_operations_share_handlers_and_original_input_metadata() {
                 Value::Integer(42)
             );
         }
-        let response = processor
+        let response = endpoint
             .process(community(
                 version,
                 set(version, Value::Integer(77)),
-                limits(),
+                &endpoint,
             ))
             .await
             .unwrap()
@@ -331,11 +364,9 @@ async fn v2c_command_role_ignores_informs_with_read_only_vacm() {
         })
         .build()
         .unwrap();
-    let _registration = processor
-        .local_engine()
-        .register_receive_capacity(limits().receive().advertised());
-    let response = processor
-        .process(community(Version::V2c, get(Version::V2c), limits()))
+    let endpoint = tcp_endpoint(&processor);
+    let response = endpoint
+        .process(community(Version::V2c, get(Version::V2c), &endpoint))
         .await
         .unwrap()
         .unwrap();
@@ -344,24 +375,37 @@ async fn v2c_command_role_ignores_informs_with_read_only_vacm() {
         Value::Integer(42)
     );
     assert!(
-        processor
-            .process(community(Version::V2c, inform(Version::V2c), limits()))
+        endpoint
+            .process(community(Version::V2c, inform(Version::V2c), &endpoint))
             .await
             .unwrap()
             .is_none()
     );
 }
 
-fn v3_input(local: &LocalEngine, username: &str, request: Pdu) -> ProcessingInput {
-    v3_input_with_scope(local, username, local.engine_id(), Bytes::new(), request)
+fn v3_input(
+    endpoint: &CommandEndpoint,
+    local: &LocalEngine,
+    username: &str,
+    request: Pdu,
+) -> ReceivedPacket {
+    v3_input_with_scope(
+        endpoint,
+        local,
+        username,
+        local.engine_id(),
+        Bytes::new(),
+        request,
+    )
 }
 fn v3_input_with_scope(
+    endpoint: &CommandEndpoint,
     local: &LocalEngine,
     username: &str,
     context_engine: &[u8],
     context_name: Bytes,
     request: Pdu,
-) -> ProcessingInput {
+) -> ReceivedPacket {
     let (boots, time) = local.current_boots_time().unwrap();
     let usm = UsmSecurityParams::new(
         Bytes::copy_from_slice(local.engine_id()),
@@ -387,7 +431,7 @@ fn v3_input_with_scope(
     .unwrap()
     .encode()
     .unwrap();
-    received(wire, limits())
+    received(wire, endpoint)
 }
 fn v3_pdu(bytes: Bytes) -> Pdu {
     let message = V3Message::decode(bytes, async_snmp::DecodeConfig::DEFAULT)
@@ -402,7 +446,6 @@ fn v3_pdu(bytes: Bytes) -> Pdu {
 #[tokio::test]
 async fn v3_command_role_reports_unregistered_engine_and_pdu_type_after_usm() {
     let local = local_engine();
-    let _registration = local.register_receive_capacity(limits().receive().advertised());
     let context = UsmSecurityContext::new([UsmUserEntry::new(UsmUser::new("user"))]).unwrap();
     let processor = CommandProcessor::builder()
         .local_engine(local.clone())
@@ -410,6 +453,7 @@ async fn v3_command_role_reports_unregistered_engine_and_pdu_type_after_usm() {
         .allow_all_access()
         .build()
         .unwrap();
+    let endpoint = tcp_endpoint(&processor);
     let foreign_engine = b"foreign-context-engine";
     let pdu_handler_oid = oid!(1, 3, 6, 1, 6, 3, 11, 2, 1, 3, 0);
     for (counter, engine, request) in [
@@ -419,13 +463,14 @@ async fn v3_command_role_reports_unregistered_engine_and_pdu_type_after_usm() {
     ] {
         let request_id = request.request_id();
         let input = v3_input_with_scope(
+            &endpoint,
             &local,
             "user",
             engine,
             Bytes::from_static(b"unregistered"),
             request,
         );
-        let response = processor.process(input).await.unwrap().unwrap();
+        let response = endpoint.process(input).await.unwrap().unwrap();
         let decoded = V3Message::decode(response.bytes, async_snmp::DecodeConfig::DEFAULT)
             .unwrap()
             .value;
@@ -452,21 +497,22 @@ async fn v3_command_role_reports_unregistered_engine_and_pdu_type_after_usm() {
     .into_raw();
     // Even a reportableFlag set on an unconfirmed PDU cannot elicit a Report.
     assert!(
-        processor
-            .process(v3_input(&local, "user", trap))
+        endpoint
+            .process(v3_input(&endpoint, &local, "user", trap))
             .await
             .unwrap()
             .is_none()
     );
     assert_eq!(local.snmp_unknown_pdu_handlers(), 4);
     let unknown_user = v3_input_with_scope(
+        &endpoint,
         &local,
         "unknown",
         foreign_engine,
         Bytes::new(),
         inform(Version::V3),
     );
-    let response = processor.process(unknown_user).await.unwrap().unwrap();
+    let response = endpoint.process(unknown_user).await.unwrap().unwrap();
     assert_eq!(
         async_snmp::v3::classify_report(&v3_pdu(response.bytes)).unwrap(),
         async_snmp::v3::ReportStatus::UnknownUserName { counter: 1 }
@@ -476,8 +522,8 @@ async fn v3_command_role_reports_unregistered_engine_and_pdu_type_after_usm() {
     let read_counter = RequestPdu::get(Version::V3, 14, &[pdu_handler_oid])
         .unwrap()
         .into_raw();
-    let response = processor
-        .process(v3_input(&local, "user", read_counter))
+    let response = endpoint
+        .process(v3_input(&endpoint, &local, "user", read_counter))
         .await
         .unwrap()
         .unwrap();
@@ -493,7 +539,6 @@ async fn named_context_existence_precedes_vacm_and_set_preflight() {
 
     let state = Arc::new(State::default());
     let local = local_engine();
-    let _registration = local.register_receive_capacity(limits().receive().advertised());
     let context = UsmSecurityContext::new([
         UsmUserEntry::new(UsmUser::new("user")),
         UsmUserEntry::new(UsmUser::new("unmapped")),
@@ -524,8 +569,9 @@ async fn named_context_existence_precedes_vacm_and_set_preflight() {
         .build()
         .unwrap();
 
+    let endpoint = tcp_endpoint(&processor);
     let input = |user, name: Bytes, request| {
-        v3_input_with_scope(&local, user, local.engine_id(), name, request)
+        v3_input_with_scope(&endpoint, &local, user, local.engine_id(), name, request)
     };
     let unknown_oid = oid!(1, 3, 6, 1, 6, 3, 12, 1, 5, 0);
     for (counter, user, request) in [
@@ -537,7 +583,7 @@ async fn named_context_existence_precedes_vacm_and_set_preflight() {
         (2, "unmapped", get(Version::V3)),
     ] {
         let name = Bytes::from_static(b"tenants/undeclared");
-        let reply = processor
+        let reply = endpoint
             .process(input(user, name.clone(), request))
             .await
             .unwrap()
@@ -555,7 +601,7 @@ async fn named_context_existence_precedes_vacm_and_set_preflight() {
     }
     let name = Bytes::from_static(b"tenants/undeclared");
     let probe = || input("user", name.clone(), get(Version::V3));
-    let report = processor.process(probe()).await.unwrap().unwrap();
+    let report = endpoint.process(probe()).await.unwrap().unwrap();
     let decoded = V3Message::decode(report.bytes.clone(), async_snmp::DecodeConfig::DEFAULT)
         .unwrap()
         .value;
@@ -577,25 +623,32 @@ async fn named_context_existence_precedes_vacm_and_set_preflight() {
     .unwrap();
     let limit = fallback.len();
     assert!(report.bytes.len() > limit);
-    let (packet, limits) = probe().into_parts();
-    let capped = ProcessingInput::new(
-        packet,
-        ProcessingLimits::new(limits.receive(), limit).unwrap(),
-    )
-    .unwrap();
-    assert!(processor.process(capped).await.unwrap().is_none());
+    let capped = processor.endpoint(
+        EndpointId::new(),
+        ProcessingLimits::new(limits().receive(), limit).unwrap(),
+    );
+    let packet = v3_input_with_scope(
+        &capped,
+        &local,
+        "user",
+        local.engine_id(),
+        name.clone(),
+        get(Version::V3),
+    );
+    assert!(capped.process(packet).await.unwrap().is_none());
     assert_eq!(state.tests.load(Ordering::SeqCst), 0);
     assert_eq!(state.gets.load(Ordering::SeqCst), 0);
     let request = get(Version::V3);
     let request_id = request.request_id();
     let empty_engine = v3_input_with_scope(
+        &endpoint,
         &local,
         "user",
         b"",
         Bytes::from_static(b"tenants/known"),
         request,
     );
-    let report = processor.process(empty_engine).await.unwrap().unwrap();
+    let report = endpoint.process(empty_engine).await.unwrap().unwrap();
     let report = V3Message::decode(report.bytes, async_snmp::DecodeConfig::DEFAULT)
         .unwrap()
         .value;
@@ -609,7 +662,7 @@ async fn named_context_existence_precedes_vacm_and_set_preflight() {
         async_snmp::v3::ReportStatus::UnknownPduHandler { counter: 1 }
     );
     assert_eq!(state.gets.load(Ordering::SeqCst), 0);
-    let reply = processor
+    let reply = endpoint
         .process(input(
             "user",
             Bytes::from_static(b"tenants/known"),
@@ -638,7 +691,7 @@ async fn v3_commands_and_reports_use_selected_runtime_credentials() {
         .security_context(context.clone())
         .build()
         .unwrap();
-    let _registration = local.register_receive_capacity(limits().receive().advertised());
+    let endpoint = tcp_endpoint(&processor);
     for request in [
         get(Version::V3),
         RequestPdu::get_next(Version::V3, 12, &[prefix()])
@@ -655,8 +708,8 @@ async fn v3_commands_and_reports_use_selected_runtime_credentials() {
         .into_raw(),
         set(Version::V3, Value::Integer(77)),
     ] {
-        let response = processor
-            .process(v3_input(&local, "first", request))
+        let response = endpoint
+            .process(v3_input(&endpoint, &local, "first", request))
             .await
             .unwrap()
             .unwrap();
@@ -672,15 +725,15 @@ async fn v3_commands_and_reports_use_selected_runtime_credentials() {
         )
         .unwrap()])
         .unwrap();
-    let report = processor
-        .process(v3_input(&local, "first", get(Version::V3)))
+    let report = endpoint
+        .process(v3_input(&endpoint, &local, "first", get(Version::V3)))
         .await
         .unwrap()
         .unwrap();
     assert_eq!(v3_pdu(report.bytes).pdu_type(), async_snmp::PduType::Report);
     assert_eq!(local.usm_stats().unknown_usernames, 1);
-    let response = processor
-        .process(v3_input(&local, "second", get(Version::V3)))
+    let response = endpoint
+        .process(v3_input(&endpoint, &local, "second", get(Version::V3)))
         .await
         .unwrap()
         .unwrap();
@@ -699,11 +752,9 @@ async fn stream_sizes_and_set_preflight_use_exact_input_limits() {
     });
     let processor = builder(state.clone()).build().unwrap();
     let big = ProcessingLimits::new(ReceiveLimits::tcp(128 * 1024).unwrap(), 128 * 1024).unwrap();
-    let _registration = processor
-        .local_engine()
-        .register_receive_capacity(big.receive().advertised());
-    let response = processor
-        .process(community(Version::V2c, get(Version::V2c), big))
+    let endpoint = processor.endpoint(EndpointId::new(), big);
+    let response = endpoint
+        .process(community(Version::V2c, get(Version::V2c), &endpoint))
         .await
         .unwrap()
         .unwrap();
@@ -713,8 +764,9 @@ async fn stream_sizes_and_set_preflight_use_exact_input_limits() {
         Version::V2c,
         Value::OctetString(Bytes::from(vec![b'y'; 65_535])),
     );
-    let response = processor
-        .process(community(Version::V2c, request, small_send))
+    let capped = processor.endpoint(EndpointId::new(), small_send);
+    let response = capped
+        .process(community(Version::V2c, request, &capped))
         .await
         .unwrap()
         .unwrap();
@@ -733,17 +785,15 @@ async fn cancellation_retains_commit_cleanup_and_drain_visibility() {
     let state = Arc::new(State::default());
     state.block_commit.store(true, Ordering::SeqCst);
     let processor = builder(state.clone()).build().unwrap();
-    let _registration = processor
-        .local_engine()
-        .register_receive_capacity(limits().receive().advertised());
+    let endpoint = tcp_endpoint(&processor);
     let control = processor.control();
-    let request_processor = processor.clone();
+    let writer = endpoint.clone();
     let task = tokio::spawn(async move {
-        request_processor
+        writer
             .process(community(
                 Version::V2c,
                 set(Version::V2c, Value::Integer(91)),
-                limits(),
+                &writer,
             ))
             .await
     });
@@ -765,8 +815,8 @@ async fn cancellation_retains_commit_cleanup_and_drain_visibility() {
     assert_eq!(state.finalized.load(Ordering::SeqCst), 1);
     assert_eq!(control.outstanding_mutations(), 0);
     assert!(
-        processor
-            .process(community(Version::V2c, get(Version::V2c), limits()))
+        endpoint
+            .process(community(Version::V2c, get(Version::V2c), &endpoint))
             .await
             .is_err()
     );
@@ -780,16 +830,14 @@ async fn request_deadline_returns_while_commit_remains_owned() {
         .request_deadline(Some(Duration::from_secs(1)))
         .build()
         .unwrap();
-    let _registration = processor
-        .local_engine()
-        .register_receive_capacity(limits().receive().advertised());
+    let endpoint = tcp_endpoint(&processor);
     let control = processor.control();
-    let copy = processor.clone();
+    let copy = endpoint.clone();
     let task = tokio::spawn(async move {
         copy.process(community(
             Version::V2c,
             set(Version::V2c, Value::Integer(94)),
-            limits(),
+            &copy,
         ))
         .await
     });
@@ -814,27 +862,25 @@ async fn concurrent_sets_share_one_coordinator() {
         .max_concurrent_requests(2)
         .build()
         .unwrap();
-    let _registration = processor
-        .local_engine()
-        .register_receive_capacity(limits().receive().advertised());
-    let first = processor.clone();
+    let endpoint = tcp_endpoint(&processor);
+    let first = endpoint.clone();
     let first = tokio::spawn(async move {
         first
             .process(community(
                 Version::V2c,
                 set(Version::V2c, Value::Integer(1)),
-                limits(),
+                &first,
             ))
             .await
     });
     entered(&state.started).await;
-    let second = processor.clone();
+    let second = endpoint.clone();
     let second = tokio::spawn(async move {
         second
             .process(community(
                 Version::V2c,
                 set(Version::V2c, Value::Integer(2)),
-                limits(),
+                &second,
             ))
             .await
     });
@@ -862,12 +908,10 @@ async fn mutation_drain_wakes_when_registered_request_classifies_as_retrieval() 
     let state = Arc::new(State::default());
     state.block_get.store(true, Ordering::SeqCst);
     let processor = builder(state.clone()).build().unwrap();
-    let _registration = processor
-        .local_engine()
-        .register_receive_capacity(limits().receive().advertised());
+    let endpoint = tcp_endpoint(&processor);
     let control = processor.control();
     let mut request =
-        Box::pin(processor.process(community(Version::V2c, get(Version::V2c), limits())));
+        Box::pin(endpoint.process(community(Version::V2c, get(Version::V2c), &endpoint)));
 
     // Register the owned child without yielding to it, so drain sees Unclassified.
     assert!(futures_util::poll!(&mut request).is_pending());
@@ -895,7 +939,7 @@ async fn mutation_drain_wakes_when_registered_request_classifies_as_retrieval() 
 }
 
 #[tokio::test]
-async fn queued_admission_rechecks_endpoint_capacity_atomically() {
+async fn queued_admission_rechecks_closure_even_with_another_matching_endpoint() {
     let state = Arc::new(State::default());
     state.block_get.store(true, Ordering::SeqCst);
     let processor = builder(state.clone())
@@ -903,26 +947,28 @@ async fn queued_admission_rechecks_endpoint_capacity_atomically() {
         .build()
         .unwrap();
     let engine = processor.local_engine();
-    let registration = engine.register_receive_capacity(limits().receive().advertised());
-    let _larger = engine.register_receive_capacity(MessageSize::new(32768).unwrap());
-    let first = processor.clone();
+    let endpoint = tcp_endpoint(&processor);
+    let other = tcp_endpoint(&processor);
+    let first = endpoint.clone();
     let first = tokio::spawn(async move {
         first
-            .process(community(Version::V2c, get(Version::V2c), limits()))
+            .process(community(Version::V2c, get(Version::V2c), &first))
             .await
     });
     entered(&state.started).await;
-    let queued = processor.clone();
-    let queued_input = community(Version::V2c, get(Version::V2c), limits());
-    let mut queued = Box::pin(async move { queued.process(queued_input).await });
+    let queued_input = community(Version::V2c, get(Version::V2c), &endpoint);
+    let mut queued = Box::pin(endpoint.process(queued_input));
     assert!(futures_util::poll!(&mut queued).is_pending());
-    drop(registration);
+    endpoint.close();
     assert_eq!(engine.receive_capacity().unwrap().as_usize(), 8192);
+    state.block_get.store(false, Ordering::SeqCst);
     state.release.add_permits(1);
     first.await.unwrap().unwrap();
     assert!(matches!(*queued.await.unwrap_err(), Error::Config(_)));
-    assert_eq!(engine.receive_capacity().unwrap().as_usize(), 32768);
     assert_eq!(state.gets.load(Ordering::SeqCst), 1);
+    let packet = community(Version::V2c, get(Version::V2c), &other);
+    assert!(other.process(packet).await.unwrap().is_some());
+    assert_eq!(state.gets.load(Ordering::SeqCst), 2);
     processor.control().shutdown(WAIT).await.unwrap();
 }
 
@@ -932,16 +978,14 @@ async fn retained_mutation_panics_are_reported_by_concurrent_drains() {
     state.panic_commit.store(true, Ordering::SeqCst);
     state.block_commit.store(true, Ordering::SeqCst);
     let processor = builder(state.clone()).build().unwrap();
-    let _registration = processor
-        .local_engine()
-        .register_receive_capacity(limits().receive().advertised());
+    let endpoint = tcp_endpoint(&processor);
     let control = processor.control();
     let request = tokio::spawn(async move {
-        processor
+        endpoint
             .process(community(
                 Version::V2c,
                 set(Version::V2c, Value::Integer(9)),
-                limits(),
+                &endpoint,
             ))
             .await
     });
@@ -970,20 +1014,18 @@ async fn runtime_shutdown_interrupts_retained_mutation_drain() {
     let state = Arc::new(State::default());
     state.block_commit.store(true, Ordering::SeqCst);
     let processor = builder(state.clone()).build().unwrap();
-    let _registration = processor
-        .local_engine()
-        .register_receive_capacity(limits().receive().advertised());
+    let endpoint = tcp_endpoint(&processor);
     let control = processor.control();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .build()
         .unwrap();
     runtime.spawn(async move {
-        processor
+        endpoint
             .process(community(
                 Version::V2c,
                 set(Version::V2c, Value::Integer(9)),
-                limits(),
+                &endpoint,
             ))
             .await
     });
@@ -1007,9 +1049,7 @@ async fn runtime_shutdown_interrupts_retained_mutation_drain() {
 async fn spawning_on_a_stopped_runtime_leaves_no_retained_request() {
     let state = Arc::new(State::default());
     let processor = builder(state.clone()).build().unwrap();
-    let _registration = processor
-        .local_engine()
-        .register_receive_capacity(limits().receive().advertised());
+    let endpoint = tcp_endpoint(&processor);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
@@ -1017,7 +1057,7 @@ async fn spawning_on_a_stopped_runtime_leaves_no_retained_request() {
     runtime.shutdown_background();
 
     let mut request =
-        Box::pin(processor.process(community(Version::V2c, get(Version::V2c), limits())));
+        Box::pin(endpoint.process(community(Version::V2c, get(Version::V2c), &endpoint)));
     let first_poll = {
         let _enter = stopped.enter();
         futures_util::poll!(&mut request)
@@ -1046,21 +1086,22 @@ async fn in_flight_holds_do_not_authorize_departed_endpoint_admission() {
             .build()
             .unwrap();
         let engine = processor.local_engine();
-        let declared = engine.register_receive_capacity(limits().receive().advertised());
+        let endpoint = tcp_endpoint(&processor);
         let _larger = keep_larger_endpoint
             .then(|| engine.register_receive_capacity(MessageSize::new(32768).unwrap()));
-        let first = processor.clone();
+        let first = endpoint.clone();
         let task = tokio::spawn(async move {
             first
-                .process(community(Version::V2c, get(Version::V2c), limits()))
+                .process(community(Version::V2c, get(Version::V2c), &first))
                 .await
         });
         entered(&state.started).await;
-        drop(declared);
+        endpoint.close();
+        state.block_get.store(false, Ordering::SeqCst);
         assert_eq!(engine.receive_capacity().unwrap().as_usize(), 8192);
         assert!(
-            processor
-                .process(community(Version::V2c, get(Version::V2c), limits()))
+            endpoint
+                .process(community(Version::V2c, get(Version::V2c), &endpoint))
                 .await
                 .is_err()
         );
@@ -1081,78 +1122,70 @@ async fn cancelled_writer_retains_validation_cleanup() {
     let state = Arc::new(State::default());
     state.block_validation.store(true, Ordering::SeqCst);
     let processor = builder(state.clone()).build().unwrap();
-    let _registration = processor
-        .local_engine()
-        .register_receive_capacity(limits().receive().advertised());
+    let endpoint = tcp_endpoint(&processor);
     let control = processor.control();
-    let copy = processor.clone();
+    let copy = endpoint.clone();
     let task = tokio::spawn(async move {
         copy.process(community(
             Version::V2c,
             set(Version::V2c, Value::Integer(9)),
-            limits(),
+            &copy,
         ))
         .await
     });
     entered(&state.started).await;
     task.abort();
     task.await.unwrap_err();
+    drop(endpoint);
+    let engine = processor.local_engine();
+    assert_eq!(
+        engine.receive_capacity(),
+        Some(limits().receive().advertised())
+    );
     control.request_shutdown();
     assert_eq!(control.outstanding_mutations(), 1);
     state.release.add_permits(1);
     control.drain_mutations(WAIT).await.unwrap();
+    assert!(engine.receive_capacity().is_none());
     assert_eq!(state.released.load(Ordering::SeqCst), 1);
     assert_eq!(state.commits.load(Ordering::SeqCst), 0);
     assert_eq!(state.finalized.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
-async fn caller_capacity_declarations_determine_engine_mib_without_udp_fallback() {
+async fn engine_mib_reports_minimum_while_v3_advertises_receiving_endpoint_capacity() {
+    let engine = local_engine();
     let processor = CommandProcessor::builder()
-        .community("public")
+        .local_engine(engine.clone())
+        .security_context(
+            UsmSecurityContext::new([UsmUserEntry::new(UsmUser::new("user"))]).unwrap(),
+        )
         .allow_all_access()
         .build()
         .unwrap();
-    let engine = processor.local_engine();
-    let query = || {
-        RequestPdu::get(Version::V2c, 13, &[oid!(1, 3, 6, 1, 6, 3, 10, 2, 1, 4, 0)])
-            .unwrap()
-            .into_raw()
-    };
-    assert!(
-        processor
-            .process(community(Version::V2c, query(), limits()))
-            .await
-            .is_err()
-    );
-    let larger = engine.register_receive_capacity(MessageSize::new(32768).unwrap());
-    assert!(
-        processor
-            .process(community(Version::V2c, query(), limits()))
-            .await
-            .is_err()
-    );
-    let smaller = engine.register_receive_capacity(limits().receive().advertised());
-    let response = processor
-        .process(community(Version::V2c, query(), limits()))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        decoded(response.bytes).varbinds()[0].value,
-        Value::Integer(8192)
-    );
-    drop(smaller);
+    assert!(engine.receive_capacity().is_none());
     let big = ProcessingLimits::new(ReceiveLimits::tcp(32768).unwrap(), 32768).unwrap();
-    let response = processor
-        .process(community(Version::V2c, query(), big))
-        .await
+    let larger = processor.endpoint(EndpointId::new(), big);
+    let smaller = tcp_endpoint(&processor);
+    let query = RequestPdu::get(Version::V3, 13, &[oid!(1, 3, 6, 1, 6, 3, 10, 2, 1, 4, 0)])
         .unwrap()
-        .unwrap();
-    assert_eq!(
-        decoded(response.bytes).varbinds()[0].value,
-        Value::Integer(32768)
-    );
+        .into_raw();
+    for expected in [8192, 32768] {
+        let packet = v3_input(&larger, &engine, "user", query.clone());
+        let response = larger.process(packet).await.unwrap().unwrap();
+        let decoded = V3Message::decode(response.bytes, async_snmp::DecodeConfig::DEFAULT)
+            .unwrap()
+            .value;
+        assert_eq!(
+            decoded.global_data().msg_max_size(),
+            big.receive().advertised()
+        );
+        assert_eq!(
+            decoded.scoped_pdu().unwrap().pdu.varbinds()[0].value,
+            Value::Integer(expected)
+        );
+        smaller.close();
+    }
     drop(larger);
     assert!(engine.receive_capacity().is_none());
     processor.control().shutdown(WAIT).await.unwrap();
@@ -1357,12 +1390,17 @@ fn transaction_processor(handler: Arc<TransactionHandler>) -> CommandProcessor {
         .unwrap()
 }
 
-fn transaction_input(processor: &CommandProcessor, version: Version, pdu: Pdu) -> ProcessingInput {
+fn transaction_input(
+    endpoint: &CommandEndpoint,
+    processor: &CommandProcessor,
+    version: Version,
+    pdu: Pdu,
+) -> ReceivedPacket {
     if version == Version::V3 {
         let local = processor.local_engine();
-        v3_input_with_scope(&local, "user", local.engine_id(), Bytes::new(), pdu)
+        v3_input(endpoint, &local, "user", pdu)
     } else {
-        community(version, pdu, limits())
+        community(version, pdu, endpoint)
     }
 }
 
@@ -1399,14 +1437,17 @@ async fn socketless_set_outcomes_keep_backend_cause_and_version_mapping() {
         ] {
             let handler = Arc::new(TransactionHandler::new(mode));
             let processor = transaction_processor(handler.clone());
-            let _capacity = processor
-                .local_engine()
-                .register_receive_capacity(limits().receive().advertised());
+            let endpoint = tcp_endpoint(&processor);
             let request = RequestPdu::set(version, 12, transaction_bindings())
                 .unwrap()
                 .into_raw();
-            let response = processor
-                .process(transaction_input(&processor, version, request.clone()))
+            let response = endpoint
+                .process(transaction_input(
+                    &endpoint,
+                    &processor,
+                    version,
+                    request.clone(),
+                ))
                 .await
                 .unwrap()
                 .unwrap();
@@ -1466,14 +1507,12 @@ async fn socketless_set_outcomes_keep_backend_cause_and_version_mapping() {
             TransactionMode::LostCommitAcknowledgement,
         ));
         let processor = transaction_processor(handler.clone());
-        let _capacity = processor
-            .local_engine()
-            .register_receive_capacity(limits().receive().advertised());
+        let endpoint = tcp_endpoint(&processor);
         let request = RequestPdu::set(version, 14, transaction_bindings())
             .unwrap()
             .into_raw();
-        let error = processor
-            .process(transaction_input(&processor, version, request))
+        let error = endpoint
+            .process(transaction_input(&endpoint, &processor, version, request))
             .await
             .unwrap_err();
         assert!(matches!(&*error, Error::SetFailed {
@@ -1491,13 +1530,11 @@ async fn two_binding_set_commits_via_both_builders_and_retains_duplicate_positio
 
     let handler = Arc::new(TransactionHandler::new(TransactionMode::Commit));
     let processor = transaction_processor(handler.clone());
-    let _capacity = processor
-        .local_engine()
-        .register_receive_capacity(limits().receive().advertised());
+    let endpoint = tcp_endpoint(&processor);
     let version = Version::V2c;
     let empty = RequestPdu::set(version, 12, vec![]).unwrap().into_raw();
-    let response = processor
-        .process(transaction_input(&processor, version, empty))
+    let response = endpoint
+        .process(transaction_input(&endpoint, &processor, version, empty))
         .await
         .unwrap()
         .unwrap();
@@ -1507,8 +1544,8 @@ async fn two_binding_set_commits_via_both_builders_and_retains_duplicate_positio
     let request = RequestPdu::set(version, 13, transaction_bindings())
         .unwrap()
         .into_raw();
-    let response = processor
-        .process(transaction_input(&processor, version, request))
+    let response = endpoint
+        .process(transaction_input(&endpoint, &processor, version, request))
         .await
         .unwrap()
         .unwrap();
@@ -1528,8 +1565,8 @@ async fn two_binding_set_commits_via_both_builders_and_retains_duplicate_positio
     let request = RequestPdu::set(version, 14, duplicates.clone())
         .unwrap()
         .into_raw();
-    let response = processor
-        .process(transaction_input(&processor, version, request))
+    let response = endpoint
+        .process(transaction_input(&endpoint, &processor, version, request))
         .await
         .unwrap()
         .unwrap();
@@ -1609,9 +1646,7 @@ async fn retrieval_and_cancelled_writer_wait_for_rollback_cleanup() {
             ..TransactionHandler::new(mode)
         });
         let processor = transaction_processor(handler.clone());
-        let _capacity = processor
-            .local_engine()
-            .register_receive_capacity(limits().receive().advertised());
+        let endpoint = tcp_endpoint(&processor);
         let version = Version::V2c;
         let write = || {
             RequestPdu::set(version, 15, transaction_bindings())
@@ -1619,18 +1654,18 @@ async fn retrieval_and_cancelled_writer_wait_for_rollback_cleanup() {
                 .into_raw()
         };
 
-        let active = processor.clone();
-        let input = transaction_input(&active, version, write());
+        let active = endpoint.clone();
+        let input = transaction_input(&endpoint, &processor, version, write());
         let writer = tokio::spawn(async move { active.process(input).await });
         let (started, released) = handler.rollback_gate.as_ref().unwrap();
         entered(started).await;
         assert_eq!(*handler.values.lock().unwrap(), [30, 20]);
 
-        let pending = processor.clone();
-        let input = transaction_input(&pending, version, write());
+        let pending = endpoint.clone();
+        let input = transaction_input(&endpoint, &processor, version, write());
         let queued_writer = tokio::spawn(async move { pending.process(input).await });
-        let reader = processor.clone();
-        let input = transaction_input(&reader, version, get(version));
+        let reader = endpoint.clone();
+        let input = transaction_input(&endpoint, &processor, version, get(version));
         let retrieval = tokio::spawn(async move { reader.process(input).await });
         let control = processor.control();
         tokio::time::timeout(WAIT, async {
@@ -1731,14 +1766,17 @@ async fn vacm_denied_second_binding_never_reaches_writer() {
         })
         .build()
         .unwrap();
-    let _capacity = processor
-        .local_engine()
-        .register_receive_capacity(limits().receive().advertised());
+    let endpoint = tcp_endpoint(&processor);
     let request = RequestPdu::set(Version::V2c, 17, transaction_bindings())
         .unwrap()
         .into_raw();
-    let response = processor
-        .process(transaction_input(&processor, Version::V2c, request))
+    let response = endpoint
+        .process(transaction_input(
+            &endpoint,
+            &processor,
+            Version::V2c,
+            request,
+        ))
         .await
         .unwrap()
         .unwrap();
@@ -1770,9 +1808,7 @@ async fn read_only_set_reports_the_first_bindings_failure() {
             })
             .build()
             .unwrap();
-        let _capacity = processor
-            .local_engine()
-            .register_receive_capacity(limits().receive().advertised());
+        let endpoint = tcp_endpoint(&processor);
 
         let allowed_first = transaction_bindings();
         let mut denied_first = allowed_first.clone();
@@ -1784,8 +1820,8 @@ async fn read_only_set_reports_the_first_bindings_failure() {
             let request = RequestPdu::set(version, 17, bindings.clone())
                 .unwrap()
                 .into_raw();
-            let response = processor
-                .process(community(version, request, limits()))
+            let response = endpoint
+                .process(community(version, request, &endpoint))
                 .await
                 .unwrap()
                 .unwrap();
@@ -1808,15 +1844,13 @@ async fn socketless_rejects_undo_index_outside_request_even_when_wire_uses_zero(
 
     let handler = Arc::new(TransactionHandler::new(TransactionMode::InvalidUndoIndex));
     let processor = transaction_processor(handler);
-    let _capacity = processor
-        .local_engine()
-        .register_receive_capacity(limits().receive().advertised());
+    let endpoint = tcp_endpoint(&processor);
     for version in [Version::V2c, Version::V3] {
         let request = RequestPdu::set(version, 23, transaction_bindings())
             .unwrap()
             .into_raw();
-        let error = processor
-            .process(transaction_input(&processor, version, request))
+        let error = endpoint
+            .process(transaction_input(&endpoint, &processor, version, request))
             .await
             .unwrap_err();
         let Error::SetReply(reply) = error.as_ref() else {

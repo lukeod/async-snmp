@@ -6,8 +6,7 @@
 use std::time::Duration;
 
 use async_snmp::{
-    CommandProcessor, EndpointId, ProcessingInput, ProcessingLimits, ReceiveCapacityRegistration,
-    ReceivedMessageInfo, ReceivedPacket,
+    CommandProcessor, EndpointId, ProcessingLimits, ReceivedMessageInfo, ReceivedPacket,
 };
 use bytes::Bytes;
 use tokio::net::UdpSocket;
@@ -30,12 +29,9 @@ async fn serve(processor: CommandProcessor) -> Result<(), Box<dyn std::error::Er
     // ancillary data. This socket is the sole reader and the original reply path.
     let socket = UdpSocket::bind("127.0.0.1:1161").await?;
     let local = socket.local_addr()?;
-    let endpoint = EndpointId::new();
     // This ordinary socket keeps the OS defaults for its kernel queues.
     let limits = ProcessingLimits::new(async_snmp::ReceiveLimits::udp(1472)?, 1472)?;
-    let capacity: ReceiveCapacityRegistration = processor
-        .local_engine()
-        .register_receive_capacity(limits.receive().advertised());
+    let endpoint = processor.endpoint(EndpointId::new(), limits);
     let control = processor.control();
     let result: Result<(), Box<dyn std::error::Error>> = async {
         let stop = tokio::time::sleep(Duration::from_secs(60));
@@ -48,18 +44,15 @@ async fn serve(processor: CommandProcessor) -> Result<(), Box<dyn std::error::Er
                 input = socket.recv_from(&mut buffer) => input?,
             };
             let info = ReceivedMessageInfo::udp(
-                endpoint,
+                endpoint.endpoint_id(),
                 local,
                 peer,
                 None,
                 tokio::time::Instant::now(),
                 len,
             );
-            let input = ProcessingInput::new(
-                ReceivedPacket::new(Bytes::copy_from_slice(&buffer[..len]), info),
-                limits,
-            )?;
-            match processor.process(input).await {
+            let packet = ReceivedPacket::new(Bytes::copy_from_slice(&buffer[..len]), info);
+            match endpoint.process(packet).await {
                 Ok(Some(response)) => {
                     // Send on this input's endpoint, preserving its peer route.
                     tokio::time::timeout(
@@ -81,7 +74,7 @@ async fn serve(processor: CommandProcessor) -> Result<(), Box<dyn std::error::Er
     control.request_shutdown();
     let drained = control.drain_requests(Duration::from_secs(5)).await;
     drop(socket);
-    drop(capacity);
+    drop(endpoint);
     // On timeout this demonstration exits; runtime teardown cannot guarantee
     // remaining asynchronous cleanup. A long-lived host can keep driving it.
     drained?;
