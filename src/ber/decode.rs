@@ -492,21 +492,20 @@ impl<'a> Decoder<'a> {
                 canonical_arc_count: 0,
             });
         }
-        let bytes = self.read_bytes(len)?;
+        let allow_padding = self.config.leading_zero_oid_groups;
+        let bytes = self.read_slice(len)?;
         let (oid, padding) =
-            Oid::decode_ber(&bytes, self.config.leading_zero_oid_groups).map_err(|error| {
-                match *error {
-                    Error::Decode(mut error) => {
-                        error.offset = self
-                            .base_offset
-                            .saturating_add(self.offset.saturating_sub(len))
-                            .saturating_add(error.offset);
-                        error.origin = self.origin;
-                        error.peer = self.peer;
-                        Error::Decode(error).boxed()
-                    }
-                    other => Box::new(other),
+            Oid::decode_ber(bytes, allow_padding).map_err(|error| match *error {
+                Error::Decode(mut error) => {
+                    error.offset = self
+                        .base_offset
+                        .saturating_add(self.offset.saturating_sub(len))
+                        .saturating_add(error.offset);
+                    error.origin = self.origin;
+                    error.peer = self.peer;
+                    Error::Decode(error).boxed()
                 }
+                other => Box::new(other),
             })?;
         if padding != 0 {
             let canonical_length = len - padding;

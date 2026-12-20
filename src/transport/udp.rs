@@ -1103,6 +1103,10 @@ impl RequestTransport for UdpHandle {
         !self.strict_source
     }
 
+    fn needs_classification_usm(&self) -> bool {
+        self.inner.dispatch.get().is_some()
+    }
+
     async fn closed(&self) -> Box<Error> {
         self.inner.responder.shutdown_token().cancelled().await;
         Error::Closed {

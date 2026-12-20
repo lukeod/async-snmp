@@ -106,11 +106,20 @@ pub(crate) fn decode_varbind_list_with_smi_v2_limit(
 ) -> Result<Vec<VarBind>> {
     let mut seq = decoder.read_sequence()?;
 
-    // Estimate capacity: typical VarBind is 20-50 bytes, use 16 as conservative divisor
-    // to minimize reallocations while not over-allocating
-    let estimated_capacity = (seq.remaining() / 16).max(1);
-    let mut varbinds = Vec::with_capacity(estimated_capacity);
+    if seq.is_empty() {
+        return Ok(Vec::new());
+    }
 
+    // A single large value can occupy the whole list. Only estimate the
+    // binding count from wire size once we know there are multiple entries.
+    let list_len = seq.remaining();
+    let first = VarBind::decode_with_smi_v2_limit(&mut seq, smi_v2)?;
+    if seq.is_empty() {
+        return Ok(vec![first]);
+    }
+
+    let mut varbinds = Vec::with_capacity((list_len / 16).max(2));
+    varbinds.push(first);
     while !seq.is_empty() {
         varbinds.push(VarBind::decode_with_smi_v2_limit(&mut seq, smi_v2)?);
     }
@@ -334,11 +343,15 @@ mod tests {
         let decoded = decode_varbind_list(&mut decoder).unwrap();
 
         assert!(decoded.is_empty());
+        assert_eq!(decoded.capacity(), 0);
     }
 
     #[test]
     fn test_varbind_list_single() {
-        let varbinds = vec![VarBind::new(oid!(1, 3, 6, 1), Value::Integer(42))];
+        let varbinds = vec![VarBind::new(
+            oid!(1, 3, 6, 1, 2, 1, 1, 1, 0),
+            Value::OctetString(Bytes::from(vec![42; 4096])),
+        )];
 
         let mut buf = EncodeBuf::new();
         encode_varbind_list(&mut buf, &varbinds).unwrap();
@@ -348,6 +361,30 @@ mod tests {
         let decoded = decode_varbind_list(&mut decoder).unwrap();
 
         assert_eq!(varbinds, decoded);
+        assert_eq!(decoded.capacity(), 1);
+    }
+
+    #[test]
+    fn malformed_oid_preserves_context_in_first_and_later_bindings() {
+        let peer = "192.0.2.44:161".parse().unwrap();
+        let origin = crate::DecodeErrorOrigin::DecryptedScopedPdu;
+        let base = 23;
+        for index in [6, 9, 14, 17] {
+            let mut list = vec![
+                0x30, 16, // two bindings, each with an OID name and OID value
+                0x30, 6, 6, 1, 43, 6, 1, 44, 0x30, 6, 6, 1, 45, 6, 1, 46,
+            ];
+            list[index] = 0x81; // unterminated subidentifier
+            let mut decoder = Decoder::with_origin_context(list.into(), base, origin, Some(peer));
+            let error = decode_varbind_list(&mut decoder).unwrap_err();
+            let Error::Decode(error) = *error else {
+                panic!("expected an OID decode error");
+            };
+            assert_eq!(error.kind, crate::DecodeErrorKind::TruncatedData);
+            assert_eq!(error.offset, base + index + 1);
+            assert_eq!(error.origin, origin);
+            assert_eq!(error.peer, Some(peer));
+        }
     }
 
     #[test]

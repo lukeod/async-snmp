@@ -104,6 +104,13 @@ impl From<TcpTransport> for BuiltinTransport {
 }
 
 impl RequestTransport for BuiltinTransport {
+    fn needs_classification_usm(&self) -> bool {
+        match self {
+            Self::Udp(peer) => peer.needs_classification_usm(),
+            Self::Tcp(peer) => peer.needs_classification_usm(),
+        }
+    }
+
     fn allows_off_target_responses(&self) -> bool {
         match self {
             Self::Udp(peer) => peer.allows_off_target_responses(),
@@ -226,6 +233,7 @@ mod tests {
         assert_eq!(transport.peer_addr(), server_addr);
         assert_eq!(transport.local_addr(), expected_local);
         assert!(!transport.is_reliable());
+        assert!(!transport.needs_classification_usm());
         assert_eq!(transport.receive_limits().advertised().as_usize(), 4096);
         assert!(transport.alloc_request_id() > 0);
 
@@ -287,6 +295,7 @@ mod tests {
         assert_eq!(transport.peer_addr(), server_addr);
         assert_eq!(transport.local_addr(), expected_local);
         assert!(transport.is_reliable());
+        assert!(!transport.needs_classification_usm());
         assert_eq!(transport.receive_limits().advertised().as_usize(), 8192);
         assert!(transport.alloc_request_id() > 0);
 

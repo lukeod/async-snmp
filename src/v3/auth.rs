@@ -46,6 +46,9 @@ use super::crypto::{CryptoBackend, CryptoResult};
 /// [`CryptoError::PasswordTooShort`](super::CryptoError::PasswordTooShort).
 pub const MIN_PASSWORD_LENGTH: usize = 8;
 
+/// Zeroed authentication field up to the largest supported MAC (SHA-512).
+pub(super) static ZERO_MAC: [u8; 48] = [0; 48];
+
 /// Master authentication key (Ku) before engine localization.
 ///
 /// This is the intermediate result of the RFC 3414 password-to-key algorithm,
@@ -603,13 +606,9 @@ pub fn verify_message(
 ) -> CryptoResult<bool> {
     #[cfg(test)]
     crate::v3::prepared::test_counts::record(|counts| counts.auth += 1);
-    const MAX_MAC_LEN: usize = 48; // SHA-512
-
-    // No supported protocol produces a MAC longer than MAX_MAC_LEN; a larger
-    // auth_len can never verify and would overrun the zeros buffer below.
-    if auth_len > MAX_MAC_LEN {
+    let Some(zeros) = ZERO_MAC.get(..auth_len) else {
         return Ok(false);
-    }
+    };
     let end = match auth_offset.checked_add(auth_len) {
         Some(e) if e <= message.len() => e,
         _ => return Ok(false),
@@ -620,15 +619,12 @@ pub fn verify_message(
 
     // Compute HMAC over the message with zeros in the auth position,
     // feeding three slices to avoid copying the entire message.
-    let computed = {
-        let zeros: [u8; MAX_MAC_LEN] = [0u8; MAX_MAC_LEN];
-        compute_hmac_slices(
-            key.backend,
-            key.protocol,
-            key.as_bytes(),
-            &[&message[..auth_offset], &zeros[..auth_len], &message[end..]],
-        )?
-    };
+    let computed = compute_hmac_slices(
+        key.backend,
+        key.protocol,
+        key.as_bytes(),
+        &[&message[..auth_offset], zeros, &message[end..]],
+    )?;
 
     // Constant-time comparison
     if computed.len() != received_mac.len() {

@@ -156,12 +156,13 @@ impl BerFramer {
         peer: SocketAddr,
     ) -> Result<Option<ReceivedFrame>> {
         let mut header = [0u8; 2 + MAX_BER_LENGTH_OCTETS];
-        if reader
-            .read(&mut header[..1])
+        // Take both header bytes when available. A partial read starts the
+        // progress deadline even if the peer has only sent the tag.
+        let received = reader
+            .read(&mut header[..2])
             .await
-            .map_err(|source| network(peer, source))?
-            == 0
-        {
+            .map_err(|source| network(peer, source))?;
+        if received == 0 {
             return Ok(None);
         }
         if header[0] & 0x1f == 0x1f {
@@ -184,7 +185,7 @@ impl BerFramer {
             ));
         }
         let header_deadline = Instant::now() + self.header_timeout;
-        read_until(reader, &mut header[1..2], peer, header_deadline).await?;
+        read_until(reader, &mut header[received..2], peer, header_deadline).await?;
         let octets = length_octet_count(header[1]).map_err(|kind| decode(peer, 1, kind))?;
         let header_len = 2 + octets;
         read_until(reader, &mut header[2..header_len], peer, header_deadline).await?;
@@ -315,6 +316,26 @@ fn decode(peer: SocketAddr, offset: usize, kind: DecodeErrorKind) -> Box<Error> 
 mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn split_and_coalesced_headers_preserve_frame_boundaries() {
+        let peer = "127.0.0.1:161".parse().unwrap();
+        let wire = [0x30, 2, 5, 0, 0x30, 0x81, 2, 5, 0];
+        for split in 0..=wire.len() {
+            let mut reader = wire[..split].chain(&wire[split..]);
+            let mut framer = BerFramer::new(
+                1024,
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                Arc::new(Semaphore::new(1024)),
+            );
+            for expected in [&wire[..4], &wire[4..]] {
+                let frame = framer.next(&mut reader, peer).await.unwrap().unwrap();
+                assert_eq!(frame.bytes.as_ref(), expected, "split at {split}");
+            }
+            assert!(framer.next(&mut reader, peer).await.unwrap().is_none());
+        }
+    }
 
     #[tokio::test]
     async fn maximum_frame_size_includes_all_encoded_length_octets() {

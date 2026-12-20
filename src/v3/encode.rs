@@ -155,7 +155,9 @@ pub(crate) fn encode_v3_message_scoped(
         None
     };
 
-    let auth_params = auth_key.map_or_else(Bytes::new, |key| Bytes::from(vec![0; key.mac_len()]));
+    let auth_params = auth_key.map_or_else(Bytes::new, |key| {
+        super::usm::auth_placeholder(key.mac_len())
+    });
     let usm = super::usm::OutboundUsm::new(
         engine_id,
         engine_boots,
@@ -251,16 +253,27 @@ pub(crate) fn encode_v3_report(
         Some(key) => usm.with_auth_placeholder(key.mac_len())?,
         None => usm,
     };
-    let msg = V3Message::new(global, usm.encode()?, scoped)?;
+    finish_reply(
+        global,
+        usm,
+        V3MessageData::Plaintext(scoped),
+        auth_key,
+        target,
+    )
+}
 
-    match auth_key {
-        Some(key) => {
-            let mut bytes = msg.encode_vec()?;
-            sign_v3_message(key, &mut bytes, target)?;
-            Ok(Bytes::from(bytes))
-        }
-        None => msg.encode(),
+fn finish_reply(
+    global: MsgGlobalData,
+    usm: UsmSecurityParams,
+    data: V3MessageData,
+    auth_key: Option<&LocalizedKey>,
+    target: SocketAddr,
+) -> Result<Bytes> {
+    let mut bytes = V3Message::encode_reply(global, &usm, data)?;
+    if let Some(key) = auth_key {
+        sign_v3_message(key, &mut bytes, target)?;
     }
+    Ok(Bytes::from(bytes))
 }
 
 /// Size the response envelope from its structured fields without signing,
@@ -369,14 +382,12 @@ pub(crate) fn encode_v3_response(
     let global = MsgGlobalData::new(msg_id, msg_max_size, MsgFlags::new(security_level, false))?;
     let scoped = ScopedPdu::new(context_engine_id, context_name, response_pdu);
 
-    match security_level {
-        SecurityLevel::NoAuthNoPriv => V3Message::new(global, usm.encode()?, scoped)?.encode(),
+    let (usm, data, auth_key) = match security_level {
+        SecurityLevel::NoAuthNoPriv => (usm, V3MessageData::Plaintext(scoped), None),
         SecurityLevel::AuthNoPriv => {
             let (_, auth_key) = require_auth_key(derived_keys, target)?;
             let usm = usm.with_auth_placeholder(auth_key.mac_len())?;
-            let mut bytes = V3Message::new(global, usm.encode()?, scoped)?.encode_vec()?;
-            sign_v3_message(auth_key, &mut bytes, target)?;
-            Ok(Bytes::from(bytes))
+            (usm, V3MessageData::Plaintext(scoped), Some(auth_key))
         }
         SecurityLevel::AuthPriv => {
             let (keys, auth_key) = require_auth_key(derived_keys, target)?;
@@ -417,13 +428,10 @@ pub(crate) fn encode_v3_response(
             let usm = usm
                 .with_auth_placeholder(auth_key.mac_len())?
                 .with_priv_params(priv_params)?;
-            let mut bytes =
-                V3Message::new_with_opaque_encrypted_scoped_pdu(global, usm.encode()?, encrypted)?
-                    .encode_vec()?;
-            sign_v3_message(auth_key, &mut bytes, target)?;
-            Ok(Bytes::from(bytes))
+            (usm, V3MessageData::Encrypted(encrypted), Some(auth_key))
         }
-    }
+    };
+    finish_reply(global, usm, data, auth_key, target)
 }
 
 /// Validate `derived_keys` and return them along with the auth key.

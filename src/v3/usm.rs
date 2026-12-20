@@ -27,6 +27,14 @@ use crate::v3::validate_engine_id;
 /// Maximum length of `msgUserName`, per RFC 3414 Section 2.4 (SIZE(0..32)).
 const MAX_USER_NAME_LEN: usize = 32;
 
+/// The public builder also accepts lengths beyond the supported protocols.
+pub(super) fn auth_placeholder(mac_len: usize) -> Bytes {
+    match super::auth::ZERO_MAC.get(..mac_len) {
+        Some(zeros) => Bytes::from_static(zeros),
+        None => Bytes::from(vec![0; mac_len]),
+    }
+}
+
 /// USM security parameters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsmSecurityParams {
@@ -177,7 +185,7 @@ impl UsmSecurityParams {
 
     /// Create non-empty placeholder auth params for HMAC computation.
     pub fn with_auth_placeholder(self, mac_len: usize) -> Result<Self> {
-        self.with_auth_params(Bytes::from(vec![0u8; mac_len]))
+        self.with_auth_params(auth_placeholder(mac_len))
     }
 
     fn validate_fields(&self) -> Result<()> {
@@ -394,52 +402,37 @@ impl UsmSecurityParams {
     /// This is needed for HMAC computation: we need to know where to
     /// replace the placeholder zeros with the actual HMAC.
     ///
-    /// The walk runs through the central [`Decoder`], so every length field is
-    /// bounded by its enclosing input; any structural mismatch or truncation
-    /// yields `None`.
+    /// Each field must fit inside its enclosing BER value. A structural
+    /// mismatch or truncation on the path to the field yields `None`.
     #[must_use]
     pub fn find_auth_params_offset(encoded_msg: &[u8]) -> Option<(usize, usize)> {
-        use crate::ber::tag::universal::{OCTET_STRING, SEQUENCE};
+        use crate::ber::tag::universal::{INTEGER, OCTET_STRING, SEQUENCE};
+        use std::ops::Range;
 
-        // Message structure:
-        //   SEQUENCE {
-        //     INTEGER version
-        //     SEQUENCE msgGlobalData { ... }
-        //     OCTET STRING msgSecurityParameters {
-        //       SEQUENCE {
-        //         OCTET STRING engineID
-        //         INTEGER boots
-        //         INTEGER time
-        //         OCTET STRING username
-        //         OCTET STRING authParams  <-- we want this
-        //         OCTET STRING privParams
-        //       }
-        //     }
-        //     ...
-        //   }
-        //
-        // `expect_tag` consumes tag + length and leaves the cursor at the
-        // content, which for the wrapping constructed/octet-string types is the
-        // next element to walk. Because no sub-decoder is created, the cursor
-        // stays in absolute coordinates over `encoded_msg`.
-        let mut dec = Decoder::from_slice(encoded_msg);
+        // Keep absolute packet offsets while narrowing the input for each
+        // nested TLV. parse_ber_length checks both the length and the content.
+        let field = |parent: &mut Range<usize>, tag: u8| {
+            let (&actual, bytes) = encoded_msg.get(parent.clone())?.split_first()?;
+            if actual != tag {
+                return None;
+            }
+            let (len, consumed) = crate::ber::parse_ber_length(bytes)?;
+            let start = parent.start + 1 + consumed;
+            parent.start = start + len;
+            Some(start..parent.start)
+        };
 
-        dec.expect_tag(SEQUENCE).ok()?; // outer SEQUENCE
-        dec.skip_tlv().ok()?; // version INTEGER
-        dec.skip_tlv().ok()?; // msgGlobalData SEQUENCE
-        dec.expect_tag(OCTET_STRING).ok()?; // msgSecurityParameters wrapper
-        dec.expect_tag(SEQUENCE).ok()?; // USM params SEQUENCE
-        dec.skip_tlv().ok()?; // engineID
-        dec.skip_tlv().ok()?; // boots
-        dec.skip_tlv().ok()?; // time
-        dec.skip_tlv().ok()?; // username
-
-        // authParams OCTET STRING: record the content offset, then confirm the
-        // claimed extent fits by actually reading it.
-        let auth_len = dec.expect_tag(OCTET_STRING).ok()?;
-        let auth_start = dec.offset();
-        dec.read_bytes(auth_len).ok()?;
-        Some((auth_start, auth_len))
+        let mut message = field(&mut (0..encoded_msg.len()), SEQUENCE)?;
+        field(&mut message, INTEGER)?; // version
+        field(&mut message, SEQUENCE)?; // msgGlobalData
+        let mut security = field(&mut message, OCTET_STRING)?;
+        let mut usm = field(&mut security, SEQUENCE)?;
+        field(&mut usm, OCTET_STRING)?; // engine ID
+        field(&mut usm, INTEGER)?; // boots
+        field(&mut usm, INTEGER)?; // time
+        field(&mut usm, OCTET_STRING)?; // username
+        let auth = field(&mut usm, OCTET_STRING)?;
+        Some((auth.start, auth.len()))
     }
 }
 
@@ -604,13 +597,13 @@ mod tests {
 
     #[test]
     fn test_usm_params_with_placeholder() {
-        let params = UsmSecurityParams::new(b"engine".as_slice(), 100, 200, b"user".as_slice())
-            .unwrap()
-            .with_auth_placeholder(12)
-            .unwrap(); // HMAC-MD5-96 / HMAC-SHA-96
-
-        assert_eq!(params.auth_params.len(), 12);
-        assert!(params.auth_params.iter().all(|&b| b == 0));
+        let base = UsmSecurityParams::new("engine", 100, 200, "user").unwrap();
+        for len in [1, 12, 16, 24, 32, 48, 49] {
+            let params = base.clone().with_auth_placeholder(len).unwrap();
+            assert_eq!(params.auth_params.len(), len);
+            assert!(params.auth_params.iter().all(|&b| b == 0));
+        }
+        assert!(base.with_auth_placeholder(0).is_err());
     }
 
     #[test]
@@ -645,6 +638,38 @@ mod tests {
 
         // Verify the bytes at that offset are zeros
         assert!(encoded[offset..offset + len].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn auth_offset_respects_nested_lengths_and_ignores_packet_suffix() {
+        // Padded long-form lengths on the outer, security and auth fields.
+        let mut packet = vec![
+            0x30, 0x82, 0, 38, // message
+            0x02, 1, 3, 0x30, 0, // version and global header
+            0x04, 0x82, 0, 27, // security parameters
+            0x30, 0x81, 24, // USM sequence
+            0x04, 5, 1, 2, 3, 4, 5, // engine ID
+            0x02, 1, 1, 0x02, 1, 2, // boots and time
+            0x04, 1, b'u', // user
+            0x04, 0x82, 0, 2, 0xaa, 0xbb, // authentication
+            0x04, 0, 0x30, 0, // privacy and scoped data
+        ];
+        let lookup = UsmSecurityParams::find_auth_params_offset;
+        assert_eq!(lookup(&packet), Some((36, 2)));
+        for end in 0..packet.len() {
+            assert_eq!(lookup(&packet[..end]), None);
+        }
+        packet.extend_from_slice(&[0, 0, 0]);
+        assert_eq!(lookup(&packet), Some((36, 2)));
+
+        // Keep the auth bytes in the packet but outside an enclosing value.
+        for (index, length) in [(3, 33), (12, 24), (15, 21)] {
+            let mut short = packet.clone();
+            short[index] = length;
+            assert_eq!(lookup(&short), None);
+        }
+        packet[16] = 0x02; // engine ID must be an OCTET STRING
+        assert_eq!(lookup(&packet), None);
     }
 
     #[test]
@@ -786,7 +811,7 @@ mod tests {
         //   02 01 03       INTEGER version=3
         //   30 7f ...      SEQUENCE global with length=127 (but no real content)
         let msg: &[u8] = &[
-            0x30, 0x06, // outer SEQUENCE, length=6
+            0x30, 0x05, // outer SEQUENCE, length=5
             0x02, 0x01, 0x03, // INTEGER version=3
             0x30, 0x7f, // SEQUENCE global, length=127 - advances past buffer end
         ];

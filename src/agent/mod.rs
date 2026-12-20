@@ -183,6 +183,7 @@ pub use vacm::{
     ViewSubtree,
 };
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::SocketAddr;
@@ -554,7 +555,7 @@ impl RegisteredHandler {
 
     /// Search the owned gaps between direct child registrations.
     async fn successor(&self, ctx: &RequestContext, after: &Oid) -> HandlerResult<Option<VarBind>> {
-        let mut cursor = std::borrow::Cow::Borrowed(after);
+        let mut cursor = Cow::Borrowed(after);
         let first_child = self
             .child_prefixes
             .partition_point(|child| child < after && !after.starts_with(child));
@@ -567,7 +568,7 @@ impl RegisteredHandler {
             }
             // Advance past the whole child using its greatest wire OID
             // (RFC 2578 §3.5).
-            cursor = std::borrow::Cow::Owned(Oid::new(
+            cursor = Cow::Owned(Oid::new(
                 child.arcs().iter().copied().chain(
                     (child.len()..crate::oid::MAX_OID_LEN)
                         .map(|index| Self::max_wire_arc(child.arcs()[0], index)),
@@ -2413,11 +2414,6 @@ impl AgentProcessor {
         let mut current_size: usize = self.response_overhead(ctx);
         let max_size = self.effective_max_size(ctx);
 
-        // Helper to check if we can add a varbind
-        let can_add = |vb: &VarBind, current_size: usize| -> bool {
-            current_size + vb.encoded_size() <= max_size
-        };
-
         // Handle non-repeaters (first N varbinds get one GETNEXT each)
         for (index, vb) in pdu.varbinds.iter().take(non_repeaters).enumerate() {
             let next = match self.get_next_accessible_oid(ctx, &vb.oid).await {
@@ -2443,7 +2439,8 @@ impl AgentProcessor {
                 None => VarBind::new(vb.oid.clone(), Value::EndOfMibView),
             };
 
-            if !can_add(&next_vb, current_size) {
+            let next_size = current_size + next_vb.encoded_size();
+            if next_size > max_size {
                 if response_varbinds.is_empty() {
                     // The budget is deliberately conservative and therefore
                     // cannot determine whether the first binding fits. Keep it
@@ -2463,49 +2460,48 @@ impl AgentProcessor {
                 ));
             }
 
-            current_size += next_vb.encoded_size();
+            current_size = next_size;
             response_varbinds.push(next_vb);
         }
 
         // Handle repeaters
         if non_repeaters < pdu.varbinds.len() {
             let repeaters = &pdu.varbinds[non_repeaters..];
-            let mut current_oids: Vec<Oid> = repeaters.iter().map(|vb| vb.oid.clone()).collect();
-            let mut all_done = vec![false; repeaters.len()];
-
-            'outer: for _ in 0..max_repetitions {
-                let mut row_complete = true;
-                for (i, oid) in current_oids.iter_mut().enumerate() {
-                    let next_vb = if all_done[i] {
-                        VarBind::new(oid.clone(), Value::EndOfMibView)
+            'outer: for row in 0..max_repetitions {
+                let mut all_exhausted = true;
+                for (i, repeater) in repeaters.iter().enumerate() {
+                    // Truncation ends the walk, so each subsequent row has a
+                    // complete preceding row with one cursor per column.
+                    let cursor = if row == 0 {
+                        repeater
                     } else {
-                        let next = match self.get_next_accessible_oid(ctx, oid).await {
-                            Ok(next) => next,
-                            Err(err) if err.is_drop_request() => {
-                                log_handler_failure(ctx, non_repeaters + i + 1, true);
-                                return Ok(None);
-                            }
-                            Err(_) => {
-                                // error-index refers to the repeater's position
-                                // in the received request, whatever the
-                                // repetition it failed on (RFC 3416
-                                // Section 4.2.3).
-                                log_handler_failure(ctx, non_repeaters + i + 1, false);
-                                return Ok(Some(pdu.to_error_response(
-                                    ctx.version(),
-                                    ErrorStatus::GenErr,
-                                    non_repeaters + i + 1,
-                                )?));
-                            }
-                        };
-
-                        if let Some(next_vb) = next {
-                            *oid = next_vb.oid.clone();
-                            row_complete = false;
-                            next_vb
-                        } else {
-                            all_done[i] = true;
-                            VarBind::new(oid.clone(), Value::EndOfMibView)
+                        &response_varbinds[response_varbinds.len() - repeaters.len()]
+                    };
+                    let next = if row > 0 && matches!(cursor.value, Value::EndOfMibView) {
+                        Ok(None)
+                    } else {
+                        self.get_next_accessible_oid(ctx, &cursor.oid).await
+                    };
+                    let next_vb = match next {
+                        Ok(Some(vb)) => {
+                            all_exhausted = false;
+                            vb
+                        }
+                        Ok(None) => VarBind::new(cursor.oid.clone(), Value::EndOfMibView),
+                        Err(err) if err.is_drop_request() => {
+                            log_handler_failure(ctx, non_repeaters + i + 1, true);
+                            return Ok(None);
+                        }
+                        Err(_) => {
+                            // The error-index always names the request binding
+                            // regardless of repetition (RFC 3416 Section 4.2.3).
+                            let index = non_repeaters + i + 1;
+                            log_handler_failure(ctx, index, false);
+                            return Ok(Some(pdu.to_error_response(
+                                ctx.version(),
+                                ErrorStatus::GenErr,
+                                index,
+                            )?));
                         }
                     };
 
@@ -2513,18 +2509,19 @@ impl AgentProcessor {
                     // is the first binding, retain it so the exact envelope
                     // finalizer decides whether the candidate or empty success
                     // fits, or whether the response must be silently dropped.
-                    if !can_add(&next_vb, current_size) {
+                    let next_size = current_size + next_vb.encoded_size();
+                    if next_size > max_size {
                         if response_varbinds.is_empty() {
                             response_varbinds.push(next_vb);
                         }
                         break 'outer;
                     }
 
-                    current_size += next_vb.encoded_size();
+                    current_size = next_size;
                     response_varbinds.push(next_vb);
                 }
 
-                if row_complete {
+                if all_exhausted {
                     break;
                 }
             }
@@ -2600,26 +2597,20 @@ impl AgentProcessor {
         ctx: &RequestContext,
         from_oid: &Oid,
     ) -> HandlerResult<Option<VarBind>> {
-        let mut search_from = from_oid.clone();
+        let mut search_from = Cow::Borrowed(from_oid);
+        let vacm = self.inner.authorization.vacm();
         for _ in 0..MAX_GETNEXT_SKIP_ITERATIONS {
-            let candidate = self.get_next_oid(ctx, &search_from).await?;
-            match candidate {
-                None => return Ok(None),
-                Some(ref next_vb) => {
-                    if v1_rejects_counter64(ctx.version(), &next_vb.value) {
-                        search_from = next_vb.oid.clone();
-                        continue;
-                    }
-                    if let Some(vacm) = self.inner.authorization.vacm()
-                        && !vacm.check_access(ctx.read_view(), &next_vb.oid)
-                    {
-                        search_from = next_vb.oid.clone();
-                        continue;
-                    }
-                    validate_retrieval_value(ctx.version(), &next_vb.value)?;
-                    return Ok(candidate);
-                }
+            let Some(next_vb) = self.get_next_oid(ctx, &search_from).await? else {
+                return Ok(None);
+            };
+            if v1_rejects_counter64(ctx.version(), &next_vb.value)
+                || vacm.is_some_and(|vacm| !vacm.check_access(ctx.read_view(), &next_vb.oid))
+            {
+                search_from = Cow::Owned(next_vb.oid);
+                continue;
             }
+            validate_retrieval_value(ctx.version(), &next_vb.value)?;
+            return Ok(Some(next_vb));
         }
         tracing::trace!(
             target: "async_snmp::agent",
@@ -5685,6 +5676,65 @@ mod tests {
             Value::EndOfMibView,
             "GETNEXT should return EndOfMibView when all remaining OIDs are denied"
         );
+    }
+
+    #[tokio::test]
+    async fn getbulk_preserves_columns_after_one_repeater_ends() {
+        let root = oid!(1, 3, 6, 1, 4, 1, 99999);
+        let (agent, _runner, _) = Agent::builder()
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
+            .community("public")
+            .without_builtin_handlers()
+            .read_handler(root.clone(), Arc::new(ThreeOidHandler))
+            .allow_all_access()
+            .prepare()
+            .await
+            .unwrap()
+            .into_parts();
+        let processor = agent.processor();
+        let mut ctx = crate::test_support::request_context(PduType::GetBulkRequest);
+        let instance = |n| root.child(n).child(0);
+        let request = Pdu::get_bulk(
+            1,
+            1,
+            10,
+            vec![
+                VarBind::null(instance(1)),
+                VarBind::null(instance(2)),
+                VarBind::null(root.clone()),
+            ],
+        )
+        .unwrap();
+        let value = |n| VarBind::new(instance(n), Value::Integer(n as i32));
+        let end = || VarBind::new(instance(3), Value::EndOfMibView);
+        let expected = [
+            value(2), // non-repeater
+            value(3),
+            value(1),
+            end(),
+            value(2),
+            end(),
+            value(3),
+            end(),
+            end(),
+        ];
+        let response = processor
+            .dispatch_request(&ctx, &request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.varbinds, expected);
+
+        // A budget ending mid-row must retain exactly the admitted prefix.
+        let prefix = &expected[..6];
+        ctx.endpoint_limits.send = processor.response_overhead(&ctx)
+            + prefix.iter().map(VarBind::encoded_size).sum::<usize>();
+        let response = processor
+            .dispatch_request(&ctx, &request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.varbinds, prefix);
     }
 
     #[tokio::test]

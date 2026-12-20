@@ -96,6 +96,12 @@ pub(crate) trait RequestTransport: Send + Sync {
         false
     }
 
+    /// A shared listener may need client credentials to classify inbound
+    /// SNMPv3 messages before handing candidates to the exchange validator.
+    fn needs_classification_usm(&self) -> bool {
+        false
+    }
+
     /// Local bind address.
     fn local_addr(&self) -> SocketAddr;
 

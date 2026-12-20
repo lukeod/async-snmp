@@ -335,7 +335,6 @@ impl ScopedPdu {
 
     /// Encode to buffer after applying SNMPv3 outbound PDU validation.
     pub fn encode(&self, buf: &mut EncodeBuf) -> Result<()> {
-        self.validate_outbound()?;
         buf.push_sequence(|buf| {
             self.pdu
                 .encode_for(buf, crate::Version::V3, self.pdu.outbound_direction())?;
@@ -580,10 +579,10 @@ impl V3Message {
             self.security_params.clone(),
             DecodeConfig::STRICT,
         )?;
-        self.validate_decoded_inbound_envelope(&usm.value)
+        self.validate_usm_security_level(&usm.value)
     }
 
-    fn validate_decoded_inbound_envelope(&self, usm: &crate::v3::UsmSecurityParams) -> Result<()> {
+    fn validate_usm_security_level(&self, usm: &crate::v3::UsmSecurityParams) -> Result<()> {
         usm.validate_for_security_level(self.global_data.msg_flags.security_level)
             .map_err(|error| Error::InvalidMessage(error.to_string().into()).boxed())
     }
@@ -639,16 +638,26 @@ impl V3Message {
     /// 2. Compute HMAC over the entire encoded message
     /// 3. Replace the placeholder with the actual HMAC
     pub fn encode(&self) -> Result<Bytes> {
-        Ok(self.encode_buf()?.finish())
-    }
-
-    pub(crate) fn encode_vec(&self) -> Result<Vec<u8>> {
-        Ok(self.encode_buf()?.finish_vec())
-    }
-
-    fn encode_buf(&self) -> Result<EncodeBuf> {
         self.validate_outbound()?;
-        self.encode_fields()
+        Ok(self.encode_fields()?.finish())
+    }
+
+    /// Responses and Reports carry a local authority. Check the structured
+    /// parameters directly before writing the envelope, retaining the same
+    /// identity and security-level checks as the public constructors.
+    pub(crate) fn encode_reply(
+        global_data: MsgGlobalData,
+        usm: &crate::v3::UsmSecurityParams,
+        data: V3MessageData,
+    ) -> Result<Vec<u8>> {
+        let msg = Self {
+            global_data,
+            security_params: usm.encode()?,
+            data,
+        };
+        msg.validate_header_and_data()?;
+        msg.validate_usm_security_level(usm)?;
+        Ok(msg.encode_fields()?.finish_vec())
     }
 
     /// Encode USM fields for an admitted authority at this header's security level.
@@ -752,7 +761,7 @@ impl V3Message {
             security_params,
             data,
         };
-        value.validate_decoded_inbound_envelope(&usm)?;
+        value.validate_usm_security_level(&usm)?;
         Ok(value)
     }
 
@@ -1204,6 +1213,45 @@ mod tests {
     }
 
     #[test]
+    fn structured_reply_matches_public_encoder_and_checks_usm_level() {
+        let size = crate::MessageSize::new(1472).unwrap();
+        let scoped = ScopedPdu::new("engine", "ctx", Pdu::response(42, 0, 0, vec![]));
+        let base = crate::v3::UsmSecurityParams::new("engine", 1, 2, "user").unwrap();
+        for level in [
+            SecurityLevel::NoAuthNoPriv,
+            SecurityLevel::AuthNoPriv,
+            SecurityLevel::AuthPriv,
+        ] {
+            let global = MsgGlobalData::new(7, size, MsgFlags::new(level, false)).unwrap();
+            let mut usm = base.clone();
+            if level.requires_auth() {
+                usm = usm.with_auth_placeholder(24).unwrap();
+            }
+            let msg = if level.requires_priv() {
+                usm = usm.with_priv_params(Bytes::from_static(&[1; 8])).unwrap();
+                V3Message::new_with_opaque_encrypted_scoped_pdu(
+                    global.clone(),
+                    usm.encode().unwrap(),
+                    Bytes::from_static(b"encrypted"),
+                )
+            } else {
+                V3Message::new(global.clone(), usm.encode().unwrap(), scoped.clone())
+            }
+            .unwrap();
+            let encoded = V3Message::encode_reply(global.clone(), &usm, msg.data.clone()).unwrap();
+            assert_eq!(encoded, msg.encode().unwrap());
+
+            let contradictory = if level.requires_auth() {
+                base.clone()
+            } else {
+                base.clone().with_auth_placeholder(24).unwrap()
+            };
+            let err = V3Message::encode_reply(global, &contradictory, msg.data).unwrap_err();
+            assert!(matches!(*err, Error::InvalidMessage(_)));
+        }
+    }
+
+    #[test]
     fn structured_v3_envelopes_reject_nonempty_too_big_response() {
         let too_big = Pdu::response(
             1,
@@ -1213,6 +1261,10 @@ mod tests {
         );
         let scoped = ScopedPdu::new(b"engine".as_slice(), Bytes::new(), too_big);
         assert!(scoped.encode_to_bytes().is_err());
+        let mut buf = EncodeBuf::new();
+        buf.push_null();
+        assert!(scoped.encode(&mut buf).is_err());
+        assert_eq!(buf.finish().as_ref(), &[5, 0]);
 
         let global = MsgGlobalData::new(
             1,
@@ -2119,7 +2171,6 @@ mod tests {
         let scoped = ScopedPdu::with_empty_context(pdu);
         let msg = V3Message::new(global, no_auth_security_params(), scoped).unwrap();
 
-        assert_eq!(msg.encode_vec().unwrap(), msg.encode().unwrap());
         let encoded = msg.encode().unwrap();
         let decoded = V3Message::decode(encoded, DecodeConfig::default())
             .unwrap()
@@ -2148,7 +2199,6 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(msg.encode_vec().unwrap(), msg.encode().unwrap());
         let encoded = msg.encode().unwrap();
         let decoded = V3Message::decode(encoded, DecodeConfig::default())
             .unwrap()

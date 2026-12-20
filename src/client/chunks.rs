@@ -1,6 +1,5 @@
 //! Lazy streams for chunked fixed-cardinality operations.
 
-use std::collections::VecDeque;
 use std::future::Future;
 use std::ops::Range;
 use std::pin::Pin;
@@ -79,7 +78,9 @@ pub struct FixedCardinalityChunkStream<T: crate::ManagerPeer> {
     client: Client<T>,
     oids: Arc<[Oid]>,
     operation: FixedCardinalityOperation,
-    ranges: VecDeque<Range<usize>>,
+    // Leaves run left to right, so completed_request_count is always the
+    // next start. Only bisected requests need explicit end positions.
+    split_ends: Vec<usize>,
     active_range: Option<Range<usize>>,
     pending: Option<PendingResponse>,
     completed_request_count: usize,
@@ -98,17 +99,11 @@ impl<T: crate::ManagerPeer + 'static> FixedCardinalityChunkStream<T> {
             oid.validate_for_wire()?;
         }
 
-        let max_per_request = client.inner.config.max_oids_per_request;
-        let ranges = (0..oids.len())
-            .step_by(max_per_request)
-            .map(|start| start..(start + max_per_request).min(oids.len()))
-            .collect();
-
         Ok(Self {
             client: client.clone(),
             oids: Arc::from(oids),
             operation,
-            ranges,
+            split_ends: Vec::new(),
             active_range: None,
             pending: None,
             completed_request_count: 0,
@@ -162,10 +157,17 @@ impl<T: crate::ManagerPeer + 'static> FixedCardinalityChunkStream<T> {
     }
 
     fn start_next_request(&mut self) -> bool {
-        let Some(range) = self.ranges.pop_front() else {
+        let start = self.completed_request_count;
+        if start == self.oids.len() {
             self.done = true;
             return false;
-        };
+        }
+        let end = self.split_ends.pop().unwrap_or_else(|| {
+            start
+                .saturating_add(self.client.inner.config.max_oids_per_request)
+                .min(self.oids.len())
+        });
+        let range = start..end;
         let client = self.client.clone();
         let oids = Arc::clone(&self.oids);
         let operation = self.operation;
@@ -198,7 +200,7 @@ impl<T: crate::ManagerPeer + 'static> FixedCardinalityChunkStream<T> {
         source = source.with_prior_response_metadata(&self.deferred_metadata);
         self.deferred_metadata = super::ResponseMetadata::default();
         self.done = true;
-        self.ranges.clear();
+        self.split_ends.clear();
         FixedCardinalityChunkError {
             operation: self.operation,
             completed_request_count: self.completed_request_count,
@@ -317,8 +319,9 @@ impl<T: crate::ManagerPeer + 'static> Stream for FixedCardinalityChunkStream<T> 
                     if let Some(metadata) = source.response_metadata().cloned() {
                         this.deferred_metadata.append(metadata);
                     }
-                    this.ranges.push_front(middle..request_range.end);
-                    this.ranges.push_front(request_range.start..middle);
+                    // Pop the left child before its right sibling.
+                    this.split_ends.push(request_range.end);
+                    this.split_ends.push(middle);
                 }
             }
         }
@@ -334,6 +337,7 @@ mod tests {
     use crate::value::Value;
     use crate::varbind::VarBind;
     use bytes::Bytes;
+    use std::collections::VecDeque;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -587,6 +591,36 @@ mod tests {
         assert_eq!(second.request_range, 2..4);
         assert_eq!(transport.sends.load(Ordering::Relaxed), 2);
         assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn nested_splits_finish_before_the_next_batch() {
+        let transport = ScriptTransport::new([
+            Action::TooBig, // 0..5
+            Action::TooBig, // 0..2
+            Action::Echo,
+            Action::Echo,
+            Action::Echo,
+            Action::Echo,
+            Action::Echo,
+        ]);
+        let client = client(transport.clone(), 5, ResponseShapePolicy::Compatible);
+        let oids = test_oids(12);
+        let mut stream = client.get_many_chunks(&oids).unwrap();
+        for range in [0..1, 1..2, 2..5, 5..10, 10..12] {
+            let chunk = stream.next().await.unwrap().unwrap();
+            assert_eq!(chunk.request_range, range);
+            assert_eq!(chunk.response_range, range);
+        }
+        assert!(stream.next().await.is_none());
+        assert_eq!(
+            transport
+                .records()
+                .into_iter()
+                .map(|r| r.oids)
+                .collect::<Vec<_>>(),
+            [0..5, 0..2, 0..1, 1..2, 2..5, 5..10, 10..12].map(|range| oids[range].to_vec())
+        );
     }
 
     #[tokio::test]

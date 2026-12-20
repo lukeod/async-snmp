@@ -557,6 +557,26 @@ impl<T: crate::ManagerPeer> Client<T> {
         Ok(metadata)
     }
 
+    fn v3_registration(
+        &self,
+        msg_id: i32,
+        deadline: tokio::time::Instant,
+        engine_id: Option<&Bytes>,
+    ) -> RequestRegistration {
+        let registration = RequestRegistration::v3(msg_id, deadline)
+            .with_decode_config(self.inner.config.decode_config);
+        if self.inner.transport.needs_classification_usm() {
+            let security = self
+                .inner
+                .config
+                .usm_config()
+                .expect("V3 client requires USM");
+            registration.with_classification_usm(security.clone(), engine_id.cloned())
+        } else {
+            registration
+        }
+    }
+
     async fn discover_engine_response(
         &self,
         deadline: tokio::time::Instant,
@@ -595,16 +615,9 @@ impl<T: crate::ManagerPeer> Client<T> {
                     .min(deadline),
                 None => attempt_deadline,
             };
-            let registration = RequestRegistration::v3(msg_id, attempt_deadline)
+            let registration = self
+                .v3_registration(msg_id, attempt_deadline, None)
                 .with_response_deadline(registration_deadline)
-                .with_classification_usm(
-                    match &self.inner.config.auth {
-                        crate::Auth::Usm(config) => config.clone(),
-                        _ => unreachable!(),
-                    },
-                    None,
-                )
-                .with_decode_config(self.inner.config.decode_config)
                 .with_correlation_window(Arc::clone(&correlation_window));
             if tokio::time::Instant::now() >= attempt_deadline {
                 break;
@@ -1381,16 +1394,13 @@ impl<T: crate::ManagerPeer> Client<T> {
                     Some(attempt_deadline)
                 },
             );
-            let registration = RequestRegistration::v3(msg_id, attempt_deadline)
-                .with_response_deadline(registration_deadline)
-                .with_classification_usm(
-                    match &self.inner.config.auth {
-                        crate::Auth::Usm(config) => config.clone(),
-                        _ => unreachable!(),
-                    },
-                    Some(request.authoritative_engine_id.clone()),
+            let registration = self
+                .v3_registration(
+                    msg_id,
+                    attempt_deadline,
+                    Some(&request.authoritative_engine_id),
                 )
-                .with_decode_config(self.inner.config.decode_config)
+                .with_response_deadline(registration_deadline)
                 .with_correlation_window(Arc::clone(&window.transport_window));
             if tokio::time::Instant::now() >= attempt_deadline {
                 break;
@@ -2063,6 +2073,41 @@ mod tests {
 
         fn send_capacity(&self) -> usize {
             usize::MAX
+        }
+    }
+
+    #[tokio::test]
+    async fn only_shared_udp_registrations_retain_classification_credentials() {
+        use crate::transport::dispatch::{DispatchRoles, ListenerDispatch};
+
+        let target = SocketAddr::from((Ipv4Addr::LOCALHOST, 161));
+        let engine = Bytes::from_static(b"remote-engine");
+        for shared in [false, true] {
+            let (endpoint, _runner) = crate::UdpEndpoint::builder()
+                .bind("127.0.0.1:0")
+                .prepare()
+                .await
+                .unwrap()
+                .into_parts();
+            if shared {
+                let roles = DispatchRoles::new(None, None, Default::default(), true, 1);
+                endpoint.configure_dispatch(Arc::new(ListenerDispatch::mixed(roles)));
+            }
+            let peer = crate::BuiltinTransport::from(endpoint.handle(target).unwrap());
+            let client = crate::ClientBuilder::new(UsmConfig::new("user"))
+                .with_peer(peer)
+                .unwrap();
+            for authority in [None, Some(&engine)] {
+                let registration =
+                    client.v3_registration(1, tokio::time::Instant::now(), authority);
+                if shared {
+                    let security = registration.classification_security.unwrap();
+                    assert_eq!(security.usm.username().as_ref(), b"user");
+                    assert_eq!(security.engine_id.as_ref(), authority);
+                } else {
+                    assert!(registration.classification_security.is_none());
+                }
+            }
         }
     }
 
