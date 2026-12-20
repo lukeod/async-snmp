@@ -743,17 +743,7 @@ impl Pdu {
 
         match pdu_type {
             PduType::GetRequest | PduType::GetNextRequest | PduType::GetBulkRequest => {}
-            PduType::SetRequest => {
-                if self
-                    .varbinds
-                    .iter()
-                    .any(|varbind| varbind.value == Value::Null || varbind.value.is_exception())
-                {
-                    return Err(invalid_outbound(
-                        "SET request variable bindings require concrete values",
-                    ));
-                }
-            }
+            PduType::SetRequest => validate_set_values(&self.varbinds)?,
             PduType::InformRequest | PduType::TrapV2 => {
                 let [uptime, trap_oid, rest @ ..] = self.varbinds.as_slice() else {
                     return Err(invalid_outbound(
@@ -1147,11 +1137,10 @@ impl Pdu {
     }
 }
 
-fn validate_request_values(kind: StandardPduType, varbinds: &[VarBind]) -> Result<()> {
-    if kind == StandardPduType::SetRequest
-        && varbinds
-            .iter()
-            .any(|varbind| varbind.value == Value::Null || varbind.value.is_exception())
+fn validate_set_values(varbinds: &[VarBind]) -> Result<()> {
+    if varbinds
+        .iter()
+        .any(|varbind| varbind.value == Value::Null || varbind.value.is_exception())
     {
         return Err(invalid_outbound(
             "SET request variable bindings require concrete values",
@@ -1175,8 +1164,6 @@ impl RequestPdu {
         ) {
             return Err(invalid_outbound("PDU type is not an ordinary request"));
         }
-        validate_outbound_values(version, PduDirection::Request, &varbinds)?;
-        validate_request_values(kind, &varbinds)?;
         let pdu = Pdu::standard(kind, request_id, 0, 0, varbinds);
         pdu.validate_outbound(version, PduDirection::Request)?;
         Ok(Self { version, pdu })
@@ -1215,7 +1202,10 @@ impl RequestPdu {
                 return Err(invalid_outbound("GETBULK requires GetBulkPdu"));
             }
         };
-        validate_request_values(kind, &pdu.varbinds)?;
+        // Raw conversion reports non-concrete SET values before other wire errors.
+        if kind == StandardPduType::SetRequest {
+            validate_set_values(&pdu.varbinds)?;
+        }
         pdu.validate_outbound(version, PduDirection::Request)?;
         if !matches!(
             kind,
@@ -2546,6 +2536,17 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn set_construction_and_raw_conversion_preserve_error_order() {
+        let varbinds = vec![VarBind::null(Oid::empty())];
+        let error = RequestPdu::set(Version::V2c, 1, varbinds.clone()).unwrap_err();
+        assert!(matches!(*error, Error::InvalidOid(_)));
+
+        let raw = Pdu::set_request(1, varbinds);
+        let error = RequestPdu::try_from_raw(Version::V2c, raw).unwrap_err();
+        assert!(matches!(*error, Error::InvalidMessage(_)));
     }
 
     #[test]

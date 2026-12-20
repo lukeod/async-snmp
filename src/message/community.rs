@@ -83,28 +83,6 @@ fn invalid_message(reason: impl Into<Box<str>>) -> Box<Error> {
     Error::InvalidMessage(reason.into()).boxed()
 }
 
-fn validate_community_message(version: Version, pdu: &CommunityPdu) -> Result<()> {
-    if version == Version::V3 {
-        return Err(invalid_message(
-            "community messages only support SNMPv1 and SNMPv2c",
-        ));
-    }
-
-    match pdu {
-        CommunityPdu::Standard(pdu) => {
-            pdu.validate_outbound(version, pdu.outbound_direction())?;
-        }
-        CommunityPdu::TrapV1(trap) => {
-            if version != Version::V1 {
-                return Err(invalid_message("TrapV1 PDU is only valid in SNMPv1"));
-            }
-            trap.validate_outbound()?;
-        }
-    }
-
-    Ok(())
-}
-
 /// Community-based SNMP message (v1/v2c).
 ///
 /// Represents an SNMPv1 or v2c message. These versions share the same message
@@ -174,8 +152,26 @@ impl CommunityMessage {
         Ok(message)
     }
 
+    fn validate_envelope(&self) -> Result<()> {
+        if self.version == Version::V3 {
+            return Err(invalid_message(
+                "community messages only support SNMPv1 and SNMPv2c",
+            ));
+        }
+        if self.version != Version::V1 && matches!(self.pdu, CommunityPdu::TrapV1(_)) {
+            return Err(invalid_message("TrapV1 PDU is only valid in SNMPv1"));
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Result<()> {
-        validate_community_message(self.version, &self.pdu)
+        self.validate_envelope()?;
+        match &self.pdu {
+            CommunityPdu::Standard(pdu) => {
+                pdu.validate_outbound(self.version, pdu.outbound_direction())
+            }
+            CommunityPdu::TrapV1(trap) => trap.validate_outbound(),
+        }
     }
 
     /// Return the SNMP version.
@@ -204,10 +200,11 @@ impl CommunityMessage {
 
     /// Encode to BER after validating the complete outbound envelope.
     pub fn encode(&self) -> Result<Bytes> {
-        self.validate()?;
+        self.validate_envelope()?;
         let mut buf = EncodeBuf::new();
 
         buf.push_sequence(|buf| {
+            // Both PDU encoders validate outbound contents before writing.
             self.pdu.encode(buf, self.version)?;
             buf.push_octet_string(self.community.as_bytes())?;
             buf.push_integer(self.version.as_i32());
@@ -699,6 +696,11 @@ mod tests {
             }),
         );
         invalid_messages.extend([
+            CommunityMessage {
+                version: Version::V2c,
+                community: Community::from(Bytes::from_static(b"public")),
+                pdu: CommunityPdu::TrapV1(trap_v1(vec![])),
+            },
             CommunityMessage {
                 version: Version::V3,
                 community: Community::from(Bytes::from_static(b"public")),
