@@ -76,7 +76,11 @@ impl ResponseMetadata {
     }
 
     pub(crate) fn append(&mut self, mut other: Self) {
-        self.received_messages.append(&mut other.received_messages);
+        if self.received_messages.capacity() == 0 {
+            self.received_messages = other.received_messages;
+        } else {
+            self.received_messages.append(&mut other.received_messages);
+        }
     }
 }
 

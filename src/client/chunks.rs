@@ -126,7 +126,11 @@ impl<T: crate::ManagerPeer + 'static> FixedCardinalityChunkStream<T> {
     }
 
     pub(crate) async fn collect_response(mut self) -> Result<FixedCardinalityResponse> {
-        let mut response = FixedCardinalityResponse::empty(self.operation);
+        let mut response = match self.next().await {
+            Some(Ok(chunk)) => chunk.response,
+            Some(Err(error)) => return Err(error.source),
+            None => return Ok(FixedCardinalityResponse::empty(self.operation)),
+        };
 
         while let Some(item) = self.next().await {
             match item {
@@ -978,6 +982,27 @@ mod tests {
         assert_eq!(aggregate.operation, FixedCardinalityOperation::Get);
         assert!(aggregate.varbinds.is_empty());
         assert!(aggregate.anomalies.is_empty());
+    }
+
+    #[tokio::test]
+    async fn aggregate_retains_diagnostics_from_an_empty_first_chunk() {
+        let oids = test_oids(2);
+        let transport = ScriptTransport::new([Action::Response(vec![]), Action::Echo]);
+        let client = client(transport, 1, ResponseShapePolicy::Compatible);
+
+        let response = client.get_many(&oids).await.unwrap();
+        assert_eq!(response.varbinds.len(), 1);
+        assert_eq!(response.varbinds[0].oid, oids[1]);
+        assert_eq!(response.metadata.received_messages.len(), 2);
+        assert!(matches!(
+            response.anomalies.as_slice(),
+            [ResponseShapeAnomaly::Truncated {
+                request_range,
+                response_range,
+                expected: 1,
+                actual: 0,
+            }] if request_range == &(0..1) && response_range == &(0..0)
+        ));
     }
 
     #[tokio::test]
