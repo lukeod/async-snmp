@@ -39,8 +39,7 @@ pub struct UdpCore {
 struct CoreStats {
     /// Datagrams successfully correlated and queued for a pending request.
     correlated_datagrams: AtomicU64,
-    /// Registrations that encountered a send or response timeout. An SNMPv3
-    /// retry window counts at most once, even if a later attempt succeeds.
+    /// Counted once per registration by `RegistrationOwner::note_expired`.
     expired_registrations: AtomicU64,
     /// Datagrams discarded because they were late, duplicate, unregistered,
     /// over queue capacity, or rejected by source/community correlation.
@@ -58,8 +57,13 @@ struct CoreStats {
 pub struct UdpStats {
     /// Datagrams successfully correlated and queued for a pending request.
     pub correlated_datagrams: u64,
-    /// Registrations that encountered a send or response timeout. An SNMPv3
-    /// retry window counts at most once, even if a later attempt succeeds.
+    /// Registrations whose send or response deadline expired at the transport.
+    /// SNMPv3 retries share a registration, which counts at most once.
+    /// If the client times out waiting for a reply while the registration
+    /// still accepts responses, that attempt timeout leaves the count unchanged.
+    ///
+    /// To count retry attempts, use `tracker.snapshot().timeout_retries.started`
+    /// with an [`AttemptTracker`](crate::AttemptTracker).
     pub expired_registrations: u64,
     /// Datagrams discarded because they were late, duplicate, unregistered,
     /// over queue capacity, or rejected by source/community correlation.

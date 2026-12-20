@@ -4320,6 +4320,7 @@ async fn v3_auth_client_rejects_unauthenticated_response() {
     );
     peer.finish().await.unwrap();
     assert_eq!(observer.stats().received_messages, 2);
+    assert_eq!(client.stats().expired_registrations, 1);
     assert_eq!(err.response_metadata().unwrap().received_messages.len(), 1);
     let mut rejected = 0;
     while let Ok(event) = events.try_recv() {
@@ -4478,8 +4479,10 @@ async fn v3_scripted_udp_timeout_retry_count() {
     )
     .await;
     let log = peer.log();
+    let tracker = crate::AttemptTracker::default();
 
     let client = Client::builder(peer.addr(), auth_for(level))
+        .track_attempts(tracker.clone())
         .request_timeout(LOOPBACK_TIMEOUT)
         .retry(Retry::fixed(2, Duration::ZERO).unwrap())
         .connect()
@@ -4487,6 +4490,8 @@ async fn v3_scripted_udp_timeout_retry_count() {
         .unwrap();
     let result = client.get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)).await.unwrap();
     assert_eq!(result.varbinds[0].value.as_str(), Some("after retries"));
+    assert_eq!(tracker.snapshot().timeout_retries.started, 2);
+    assert_eq!(client.stats().expired_registrations, 0);
 
     peer.finish().await.unwrap();
     let requests = log.snapshot();

@@ -51,6 +51,8 @@ See the [0.20 migration guide](docs/migrations/0.20.md) for changes since 0.19.
 - SNMPv3 discovery and request retries share one registration and response
   queue per exchange. Cleanup visits only that exchange's message IDs.
   `UdpStats::expired_registrations` counts a retry window at most once.
+  A client can retry while the registration still accepts replies without
+  increasing this counter. Use `AttemptTracker` to count retries.
 - **Breaking.** Configure command and notification listeners with
   `ListenerSource`. Use `max_response_size` in place of `max_message_size`
   for command and notification response limits. Managed UDP listeners now
