@@ -552,7 +552,8 @@ impl TargetClientBuilder {
     /// drops off-target datagrams while leaving the request pending for a
     /// response from the configured target. TCP is inherently connected to one
     /// peer. For SNMPv3, strict clients also skip cached identities learned
-    /// from off-target discovery Reports.
+    /// from off-target discovery Reports. If the target reports a different
+    /// engine ID, see [`EngineCache`] for conflict handling and recovery.
     #[must_use]
     pub fn strict_source(mut self, strict: bool) -> Self {
         self.strict_source = strict;

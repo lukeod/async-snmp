@@ -431,13 +431,28 @@ async fn unpolled_runner_drop_is_terminal_and_final_public_handle_stops_runner()
 }
 
 #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
+async fn bind_tcp_and_udp() -> std::io::Result<(TcpListener, UdpSocket)> {
+    // An ephemeral TCP port may already be in use by a UDP socket.
+    let mut retries = 8;
+    loop {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        match UdpSocket::bind(listener.local_addr()?).await {
+            Ok(socket) => return Ok((listener, socket)),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse && retries > 0 => {
+                retries -= 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
 #[tokio::test]
 async fn v3_discovery_authentication_and_privacy_across_udp_tcp() {
     use async_snmp::{AuthProtocol, PrivProtocol, UsmConfig};
     // Both transports reach the same engine but advertise different capacities.
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (listener, socket) = bind_tcp_and_udp().await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let socket = UdpSocket::bind(addr).await.unwrap();
     let agent = Agent::builder()
         .authoritative_engine(engine())
         .allow_all_access()

@@ -204,7 +204,9 @@ impl<T: crate::ManagerPeer> Client<T> {
     fn admit_cached_engine(&self, state: &EngineState) -> Result<()> {
         if state.off_target_discovery && !self.inner.transport.allows_off_target_responses() {
             return Err(Error::Config(
-                "cached engine discovery came from a different peer address".into(),
+                "strict source policy rejects the cached engine ID learned from another peer. \
+                 Call rediscover_engine() to replace the mapping if the change is expected"
+                    .into(),
             )
             .boxed());
         }
@@ -468,6 +470,11 @@ impl<T: crate::ManagerPeer> Client<T> {
     /// validation under the configured [decode policy](crate::DecodeConfig)
     /// and replacement keys have been derived. A failed or cancelled
     /// rediscovery therefore leaves the previous generation intact.
+    ///
+    /// A new strict-source client can also use this method when the target
+    /// reports a different engine ID from an unexpired off-target cache entry.
+    /// Ordinary discovery returns [`Error::Config`] before sending the command.
+    /// Confirm the identity change before replacing the shared mapping.
     ///
     /// Client clones share a successful replacement because they share the
     /// same live engine state. Independently constructed clients retain their

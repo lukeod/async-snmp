@@ -692,8 +692,14 @@ pub(crate) enum TimelinessPublicationOutcome {
 /// not count toward [`len`](Self::len), capacity, or identity TTL.
 ///
 /// Strict-source clients and connected sessions skip cached identities learned
-/// from off-target UDP Reports. A Report from the target can populate the cache
-/// for either policy. Callers supplying a mapping via [`insert_discovered`](Self::insert_discovered)
+/// from off-target UDP Reports. A Report from the target with the same engine
+/// ID makes the entry reusable under either policy. If the target reports a
+/// different ID while the off-target entry is active, strict discovery returns
+/// [`Error::Config`] and preserves the mapping. Use
+/// [`Client::rediscover_engine`](crate::Client::rediscover_engine) for an
+/// intentional replacement, even on a newly constructed client.
+///
+/// Callers supplying a mapping via [`insert_discovered`](Self::insert_discovered)
 /// or [`seed_authenticated`](Self::seed_authenticated) choose the target explicitly.
 /// Use separate caches when the same address can refer to different devices
 /// across networks.

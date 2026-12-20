@@ -97,6 +97,12 @@ fn discovery_step(engine: TestV3Engine) -> ScriptStep {
     })
 }
 
+fn off_target_discovery_step(engine: TestV3Engine) -> ScriptStep {
+    ScriptStep::reply_from_other_source(move |request| {
+        V3ReplyBuilder::report_to(request, &engine, report_oids::unknown_engine_ids(), 1).build()
+    })
+}
+
 fn response_step(engine: TestV3Engine, value: &'static str) -> ScriptStep {
     ScriptStep::reply(move |request| {
         let oid = request.scoped_pdu.as_ref().unwrap().pdu.varbinds()[0]
@@ -1979,16 +1985,13 @@ async fn v3_udp_discovery_source_policy_is_builder_configurable() {
 async fn v3_strict_discovery_skips_off_target_reports_in_flight_and_in_cache() {
     let level = SecurityLevel::NoAuthNoPriv;
     let engine = engine_for(level);
-    let alternate = || {
-        let engine = engine.clone();
-        ScriptStep::reply_from_other_source(move |request| {
-            V3ReplyBuilder::report_to(request, &engine, report_oids::unknown_engine_ids(), 1)
-                .build()
-        })
-    };
     let peer = ScriptedV3Peer::udp(
         engine.clone(),
-        vec![alternate(), alternate(), discovery_step(engine)],
+        vec![
+            off_target_discovery_step(engine.clone()),
+            off_target_discovery_step(engine.clone()),
+            discovery_step(engine),
+        ],
     )
     .await;
     let cache = Arc::new(EngineCache::new());
@@ -2030,6 +2033,55 @@ async fn v3_strict_discovery_skips_off_target_reports_in_flight_and_in_cache() {
         .ensure_engine_discovered()
         .await
         .unwrap();
+    peer.finish().await.unwrap();
+}
+
+#[tokio::test]
+async fn v3_strict_discovery_requires_explicit_replacement_of_conflicting_off_target_identity() {
+    let level = SecurityLevel::NoAuthNoPriv;
+    let replacement = TestV3Engine::new("replacement-engine").user(user_for(level));
+    let replacement_id = replacement.engine_id.clone();
+    let peer = ScriptedV3Peer::udp(
+        replacement.clone(),
+        vec![
+            off_target_discovery_step(engine_for(level)),
+            discovery_step(replacement.clone()),
+            discovery_step(replacement.clone()),
+            response_step(replacement, "after"),
+        ],
+    )
+    .await;
+    let cache = Arc::new(EngineCache::new());
+    let target = (TransportKind::Udp, peer.addr());
+    let builder = Client::builder(peer.addr(), auth_for(level))
+        .engine_cache(cache.clone())
+        .retry(Retry::none())
+        .request_timeout(LOOPBACK_TIMEOUT);
+    let permissive = builder.clone().connect().await.unwrap();
+    permissive.ensure_engine_discovered().await.unwrap();
+    let strict = builder.strict_source(true).connect().await.unwrap();
+    let oid = oid!(1, 3, 6, 1, 2, 1, 1, 1, 0);
+
+    let error = strict.get(&oid).await.unwrap_err();
+    assert!(matches!(
+        error.exchange_source(),
+        Error::Config(message) if message.contains("rediscover_engine")
+    ));
+    let history = &error.response_metadata().unwrap().received_messages;
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].info.peer_addr(), peer.addr());
+    assert_eq!(cache.get(target).unwrap().engine_id().as_ref(), ENGINE_ID);
+    assert_eq!(peer.log().len(), 2, "only discovery probes should be sent");
+
+    strict.rediscover_engine().await.unwrap();
+    assert_eq!(cache.get(target).unwrap().engine_id(), &replacement_id);
+    assert_eq!(
+        strict.get(&oid).await.unwrap().varbinds[0].value.as_str(),
+        Some("after")
+    );
+    let requests = peer.log().snapshot();
+    assert!(requests[..3].iter().all(|r| r.usm.engine_id().is_empty()));
+    assert_eq!(requests[3].usm.engine_id(), &replacement_id);
     peer.finish().await.unwrap();
 }
 
