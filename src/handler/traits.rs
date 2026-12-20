@@ -61,8 +61,9 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 ///   greater than the exclusive cursor and below any exclusive upper bound
 /// - The agent sets the bounds to exclude nested registrations and handles VACM filtering
 /// - GETBULK uses GETNEXT repeatedly, so efficient implementation matters
-/// - The agent probes up to 16 registered handlers concurrently for each step;
-///   multiple registrations of the same handler may therefore overlap
+/// - Calls can overlap, including for multiple registrations of the same handler.
+///   The agent may stop once it knows the successor. Call count, order and
+///   which other registrations it consults are unspecified.
 /// - Use [`OidTable`](super::OidTable) to simplify sorted OID management
 ///
 /// The command processor holds read access across GET, GETNEXT, and GETBULK
@@ -80,14 +81,12 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// the failing variable binding (RFC 3416 Section 4.2.1) and logs the failure
 /// category. The application message is never sent to the manager.
 ///
-/// Simulators and test agents may return
-/// [`HandlerError::drop_request`](super::HandlerError::drop_request) to suppress
-/// the entire GET, GETNEXT, or GETBULK response for any SNMP version, including
-/// results collected before the marker. GETNEXT/GETBULK probe registrations
-/// that can follow the cursor before filtering candidate OIDs for access, so
-/// a handler outside the accessible subtree can still suppress the request.
-/// Earlier errors, access checks, or walk truncation may prevent later handler
-/// calls; returning the marker does not guarantee that other handlers run.
+/// To simulate packet loss, return
+/// [`HandlerError::drop_request`](super::HandlerError::drop_request) from the
+/// handler serving the simulated failure. A walk may skip unrelated subtrees
+/// or consult a handler before checking access to its candidate. If another
+/// handler returns an ordinary error during the same successor search, the
+/// agent may reply with `genErr`. Error precedence is unspecified.
 ///
 /// See [`SetHandler`](super::SetHandler) for whole-request writes.
 ///
@@ -187,12 +186,11 @@ pub trait MibHandler: Send + Sync + 'static {
     /// A result outside the range causes `genErr`.
     ///
     /// Return an ordinary `Err(`[`HandlerError`](super::HandlerError)`)` when the
-    /// handler failed to determine an answer; the agent then responds to the
-    /// whole request (including GETBULK) with `genErr` per RFC 3416
-    /// Sections 4.2.2 and 4.2.3.
-    /// For simulator silence, return
-    /// [`HandlerError::drop_request`](super::HandlerError::drop_request) instead;
-    /// this suppresses the whole request even if another handler offers a value.
+    /// handler failed to determine an answer. The agent normally responds to
+    /// the whole request (including GETBULK) with `genErr` per RFC 3416
+    /// Sections 4.2.2 and 4.2.3. To request silence, return
+    /// [`HandlerError::drop_request`](super::HandlerError::drop_request).
+    /// Suppression discards all bindings collected for the request.
     fn get_next<'a>(
         &'a self,
         ctx: &'a RequestContext,

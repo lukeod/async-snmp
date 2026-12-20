@@ -13,8 +13,8 @@ struct ScriptedTransportInner {
     wait_after_rejection: bool,
 }
 
-/// A custom transport that deliberately returns the next scripted bytes
-/// without filtering them by the `request_id` argument.
+/// Check each outgoing registration, then pass scripted replies to the
+/// client validator without filtering them by message ID.
 #[derive(Clone)]
 pub struct ScriptedTransport(Arc<ScriptedTransportInner>);
 
@@ -88,13 +88,9 @@ impl RequestTransport for ScriptedTransport {
         let (request, step) = self
             .0
             .state
-            .handle_request(
-                Bytes::copy_from_slice(&data),
-                self.0.local,
-                Some(request_id),
-                &self.0.engine,
-            )
+            .handle_request(data, self.0.local, &self.0.engine)
             .map_err(|error| Error::Config(error.into()).boxed())?;
+        assert_eq!(request_id, request.global_data.msg_id());
         let step =
             step.ok_or_else(|| Error::Config("scripted transport exhausted".into()).boxed())?;
         match step

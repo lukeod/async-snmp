@@ -2730,23 +2730,8 @@ async fn time_correction_resets_candidate_evidence_but_retains_reports() {
 async fn time_correction_at_deadline_keeps_evidence_if_corrected_attempt_never_starts() {
     let level = SecurityLevel::AuthNoPriv;
     let budget = Duration::from_millis(20);
-    // Keep callsite interest registration aware of multiple dispatchers when
-    // another test first reaches the timeout callsite without a subscriber.
-    let _inactive = tracing::Dispatch::new(
-        tracing_subscriber::fmt()
-            .with_max_level(tracing::level_filters::LevelFilter::OFF)
-            .finish(),
-    );
     for correction_level in [level, SecurityLevel::NoAuthNoPriv] {
-        let log_output = tempfile::NamedTempFile::new().unwrap();
-        let _guard = tracing::subscriber::set_default(
-            tracing_subscriber::fmt()
-                .without_time()
-                .with_ansi(false)
-                .with_max_level(tracing::Level::DEBUG)
-                .with_writer(log_output.reopen().unwrap())
-                .finish(),
-        );
+        let (log_output, _guard) = crate::util::capture_traces();
         let engine = engine_for(level);
         let reply_engine = engine.clone();
         let report_engine = engine.clone();
@@ -3170,111 +3155,6 @@ async fn v3_udp_compatibility_respects_strict_source_policy() {
 }
 
 #[tokio::test]
-async fn v3_tcp_unauthenticated_time_report_compatibility_succeeds() {
-    let level = SecurityLevel::AuthNoPriv;
-    let engine = engine_for(level);
-    let report_engine = engine.clone();
-    let response_engine = engine.clone();
-    let peer = ScriptedV3Peer::tcp(
-        engine,
-        vec![
-            discovery_step(report_engine.clone()),
-            ScriptStep::reply(move |request| {
-                V3ReplyBuilder::report_to(
-                    request,
-                    &report_engine,
-                    report_oids::not_in_time_windows(),
-                    2,
-                )
-                .engine_boots(7)
-                .engine_time(100)
-                .build()
-            }),
-            response_step(response_engine, "TCP compatibility response"),
-        ],
-    )
-    .await;
-    let log = peer.log();
-
-    let client = Client::builder(peer.addr(), auth_for(level))
-        .request_timeout(LOOPBACK_TIMEOUT)
-        .retry(Retry::none())
-        .allow_unauthenticated_v3_time_correction(true)
-        .connect_tcp()
-        .await
-        .unwrap();
-    let response = client.get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)).await.unwrap();
-    assert_eq!(
-        response.varbinds[0].value.as_str(),
-        Some("TCP compatibility response")
-    );
-
-    peer.finish().await.unwrap();
-    let requests = log.snapshot();
-    assert_eq!(requests.len(), 3);
-    assert_eq!(
-        (
-            requests[2].usm.engine_boots(),
-            requests[2].usm.engine_time()
-        ),
-        (7, 100)
-    );
-    assert_eq!(requests[2].authentication_valid, Some(true));
-}
-
-#[tokio::test]
-async fn v3_reliable_custom_transport_allows_packet_local_compatibility() {
-    let level = SecurityLevel::AuthNoPriv;
-    let engine = engine_for(level);
-    let report_engine = engine.clone();
-    let response_engine = engine.clone();
-    let transport = ScriptedTransport::new(
-        engine.clone(),
-        vec![
-            discovery_step(engine),
-            ScriptStep::reply(move |request| {
-                V3ReplyBuilder::report_to(
-                    request,
-                    &report_engine,
-                    report_oids::not_in_time_windows(),
-                    3,
-                )
-                .engine_boots(7)
-                .engine_time(100)
-                .build()
-            }),
-            response_step(response_engine, "custom compatibility response"),
-        ],
-        183,
-        true,
-    );
-    let log = transport.log();
-    let client = custom_client_with_compatibility(transport, level, None, true);
-
-    let response = client.get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)).await.unwrap();
-    assert_eq!(
-        response.varbinds[0].value.as_str(),
-        Some("custom compatibility response")
-    );
-    let requests = log.snapshot();
-    assert_eq!(requests.len(), 3);
-    assert_eq!(
-        (
-            requests[2].usm.engine_boots(),
-            requests[2].usm.engine_time()
-        ),
-        (7, 100)
-    );
-    assert_eq!(requests[2].authentication_valid, Some(true));
-    for request in requests {
-        assert_eq!(
-            request.transport_request_id,
-            Some(request.global_data.msg_id())
-        );
-    }
-}
-
-#[tokio::test]
 async fn v3_failed_packet_local_correction_preserves_authenticated_time() {
     let level = SecurityLevel::AuthNoPriv;
     let engine = engine_for(level);
@@ -3528,105 +3408,66 @@ async fn v3_authenticated_compatibility_reply_publishes_time_before_correlation(
 
 #[tokio::test]
 async fn v3_tcp_time_window_report_gets_one_protocol_correction() {
-    let level = SecurityLevel::AuthPriv;
-    let engine = engine_for(level);
-    let report_engine = engine.clone();
-    let response_engine = engine.clone().boots_time(8, 20);
-    let peer = ScriptedV3Peer::tcp(
-        engine,
-        vec![
-            discovery_step(report_engine.clone()),
-            ScriptStep::reply(move |request| {
-                V3ReplyBuilder::report_to(
-                    request,
-                    &report_engine,
-                    report_oids::not_in_time_windows(),
-                    2,
-                )
-                .security_level(SecurityLevel::AuthNoPriv)
-                .engine_boots(8)
-                .engine_time(20)
-                .build()
-            }),
-            response_step(response_engine, "TCP corrected response"),
-        ],
-    )
-    .await;
-    let log = peer.log();
+    use SecurityLevel::{AuthNoPriv, AuthPriv, NoAuthNoPriv};
 
-    let client = Client::builder(peer.addr(), auth_for(level))
-        .request_timeout(LOOPBACK_TIMEOUT)
-        .retry(Retry::none())
-        .connect_tcp()
-        .await
-        .unwrap();
-    let result = client.get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)).await.unwrap();
-    assert_eq!(
-        result.varbinds[0].value.as_str(),
-        Some("TCP corrected response")
-    );
-
-    peer.finish().await.unwrap();
-    let requests = log.snapshot();
-    assert_eq!(requests.len(), 3);
-    assert_ne!(
-        requests[1].global_data.msg_id(),
-        requests[2].global_data.msg_id()
-    );
-    assert_ne!(
-        requests[1].scoped_pdu.as_ref().unwrap().pdu.request_id(),
-        requests[2].scoped_pdu.as_ref().unwrap().pdu.request_id()
-    );
-}
-
-#[tokio::test]
-async fn v3_reliable_custom_transport_allows_protocol_correction() {
-    let level = SecurityLevel::AuthNoPriv;
-    let engine = engine_for(level);
-    let report_engine = engine.clone();
-    let response_engine = engine.clone().boots_time(8, 30);
-    let transport = ScriptedTransport::new(
-        engine.clone(),
-        vec![
-            discovery_step(engine),
-            ScriptStep::reply(move |request| {
-                V3ReplyBuilder::report_to(
-                    request,
-                    &report_engine,
-                    report_oids::not_in_time_windows(),
-                    3,
-                )
-                .security_level(level)
-                .engine_boots(8)
-                .engine_time(30)
-                .build()
-            }),
-            response_step(response_engine, "custom corrected response"),
-        ],
-        200,
-        true,
-    );
-    let log = transport.log();
-    let client = custom_client(transport, level, None);
-
-    let result = client.get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)).await.unwrap();
-    assert_eq!(
-        result.varbinds[0].value.as_str(),
-        Some("custom corrected response")
-    );
-
-    let requests = log.snapshot();
-    assert_eq!(requests.len(), 3);
-    for request in &requests {
+    for (level, report_level) in [(AuthPriv, AuthNoPriv), (AuthNoPriv, NoAuthNoPriv)] {
+        let engine = engine_for(level);
+        let report_engine = engine.clone().boots_time(8, 20);
+        let response_engine = report_engine.clone();
+        let peer = ScriptedV3Peer::tcp(
+            engine.clone(),
+            vec![
+                discovery_step(engine),
+                ScriptStep::reply(move |request| {
+                    V3ReplyBuilder::report_to(
+                        request,
+                        &report_engine,
+                        report_oids::not_in_time_windows(),
+                        2,
+                    )
+                    .security_level(report_level)
+                    .build()
+                }),
+                response_step(response_engine, "TCP corrected response"),
+            ],
+        )
+        .await;
+        let log = peer.log();
+        let client = Client::builder(peer.addr(), auth_for(level))
+            .request_timeout(LOOPBACK_TIMEOUT)
+            .retry(Retry::none())
+            .allow_unauthenticated_v3_time_correction(report_level == NoAuthNoPriv)
+            .connect_tcp()
+            .await
+            .unwrap();
+        let result = client.get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)).await.unwrap();
         assert_eq!(
-            request.transport_request_id,
-            Some(request.global_data.msg_id())
+            result.varbinds[0].value.as_str(),
+            Some("TCP corrected response")
+        );
+
+        peer.finish().await.unwrap();
+        let requests = log.snapshot();
+        let [_, original, corrected] = requests.as_slice() else {
+            panic!("expected discovery, request and one correction for {report_level:?}");
+        };
+        assert_eq!(corrected.usm.engine_boots(), 8);
+        if report_level == NoAuthNoPriv {
+            assert_eq!(corrected.usm.engine_time(), 20);
+        } else {
+            assert!(corrected.usm.engine_time() >= 20);
+        }
+        assert_eq!(corrected.authentication_valid, Some(true));
+        assert_eq!(corrected.global_data.msg_flags().security_level, level);
+        assert_ne!(
+            original.global_data.msg_id(),
+            corrected.global_data.msg_id()
+        );
+        assert_ne!(
+            original.scoped_pdu.as_ref().unwrap().pdu.request_id(),
+            corrected.scoped_pdu.as_ref().unwrap().pdu.request_id()
         );
     }
-    assert_ne!(
-        requests[1].scoped_pdu.as_ref().unwrap().pdu.request_id(),
-        requests[2].scoped_pdu.as_ref().unwrap().pdu.request_id()
-    );
 }
 
 #[tokio::test]
@@ -4856,7 +4697,7 @@ async fn scripted_transport_returns_arbitrary_bytes_without_id_filtering() {
         &transport,
         request.clone(),
         crate::transport::RequestRegistration::v3(
-            999,
+            41,
             tokio::time::Instant::now() + Duration::from_secs(5),
         ),
         |packet| Ok(crate::transport::Candidate::Accept(packet.into_parts())),
@@ -4869,7 +4710,6 @@ async fn scripted_transport_returns_arbitrary_bytes_without_id_filtering() {
     let requests = log.snapshot();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].global_data.msg_id(), 41);
-    assert_eq!(requests[0].transport_request_id, Some(999));
 }
 
 #[tokio::test]

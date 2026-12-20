@@ -7,12 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+See the [0.20 migration guide](docs/migrations/0.20.md) for changes since 0.19.
+
+### Added
+
+- Share an `AttemptTracker` through `ClientBuilder::track_attempts` to count
+  initial requests, discovery and protocol corrections separately from timeout
+  retries. Its snapshot includes completed and cancelled attempts and elapsed time.
+
 ### Changed
 
+- **Breaking.** Pass a socket address, string or host/port tuple to
+  `Client::builder` in place of `Target::Address` or `Target::HostPort`.
+  Use `IntoTarget` in generic bounds. Parsing a standalone `Target` requires
+  an explicit port. Client builders still default to port 161.
+- **Breaking.** Replace `UdpEndpoint::builder().from_socket(socket)` with
+  `UdpEndpointBuilder::from_socket(socket, receive_capacity, send_capacity)`.
+  Replace the UDP builder's `max_message_size(n)` with
+  `receive_capacity(n).send_capacity(n)`.
+- **Breaking.** Rename `TcpTransportBuilder::max_message_size(n)` to
+  `receive_capacity(n)` and `TcpOptions::max_message_size` to
+  `TcpOptions::receive_capacity`. Both set the incoming frame limit and
+  SNMPv3 receive advertisement. TCP send capacity remains independent.
 - **Breaking.** Custom manager I/O implements `MessageIo` for complete
   sends and receives. `MessageManager` and each client own registration,
   discovery, validation, retries and cancellation. Build a client on a
-  prepared peer with `ClientBuilder::with_peer`. On shutdown or read failure,
+  prepared peer with `ClientBuilder::with_peer` in place of `build_with_transport`.
+  Replace `RequestTransport` bounds with `ManagerPeer`. On shutdown or read failure,
   the manager stops polling pending adapter sends. A request already waiting
   for a reply can still validate a queued response. If the send was pending,
   `Error::Closed` can leave the outcome of a SET unknown.
@@ -23,14 +44,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   queue per exchange. Cleanup visits only that exchange's message IDs.
   `UdpStats::expired_registrations` counts a retry window at most once.
 - **Breaking.** Configure command and notification listeners with
-  `ListenerSource`. Managed UDP listeners advertise 1,472 bytes by default
-  and can send 65,507. Adopt a UDP listener with explicit receive and send
-  capacities and provision its kernel queues before handoff. UDP replies use
-  the receiving socket and port, including Inform ACKs. On a wildcard
-  bind the kernel chooses the source IP. Bind one listener per local unicast
-  IP for peers that require replies from the address they contacted. Managed
-  UDP reports the bound address and peer. Applications that need per-datagram
-  destination or ingress interface information can retain socket ownership and
+  `ListenerSource`. Use `max_response_size` in place of `max_message_size`
+  for command and notification response limits. Managed UDP listeners now
+  advertise 1,472 bytes by default and allow sends up to 65,507 bytes.
+  The agent's default response limit remains 1,472 bytes. Adopt a UDP listener
+  with explicit capacities and provision its kernel queues before handoff.
+  UDP replies use the receiving socket and port, including Inform ACKs.
+  On a wildcard bind the kernel chooses the source IP. Bind one listener per
+  local unicast IP for the matching reply source required by SNMPv1 and strict
+  managers. Managed UDP reports the bound address and peer. For per-datagram
+  destination or ingress interface information, retain socket ownership and
   use the command or notification processor. TCP ACKs use the receiving session.
   Standalone UDP and TCP listeners discard recognizable unmatched SNMPv1
   and v2c Responses before command or notification admission. All managed
@@ -40,6 +63,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the single-datagram minimum on OpenBSD. To retain the 4 MiB request, use
   `ListenerSource::Udp(UdpListenerSource::bind(addr).recv_buffer_size(4 * 1024 * 1024))`.
   The agent's implicit UDP listener still requests 4 MiB.
+- **Breaking.** Replace `CommandProcessor::process(ProcessingInput)` with
+  `processor.endpoint(id, limits)` once per caller-owned transport and
+  `endpoint.process(packet)` for each `ReceivedPacket`. The endpoint registers
+  its receive capacity. Replace it when limits change. Closing admission
+  retains that registration through cleanup of admitted requests.
+  `NotificationProcessor` still takes `ProcessingInput`.
 - Agent startup uses one deadline after configuration validation.
   `Error::AgentConstructionTimeout { elapsed }` reports the total time spent
   preparing listeners and local state.
@@ -99,7 +128,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   downstream data through an SNMPv3 proxy. USM discovery, authentication
   and time synchronization use the gateway. The command-line tools accept
   `-E/--context-engine-id` (hex) and `-n/--context-name`.
-  Rename `NotificationScope` to `ScopedContext` for explicit Informs.
 
 - **Breaking:** V2c/v3 Trap and Inform receivers now default to
   `NotificationVarbindValidation::NamedIdentity`. Both policies consume a valid
@@ -158,6 +186,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   identifies a failed correlation check. On shared UDP listeners, match the
   reception ID to the subsequent application disposition or discarded response.
   Transport DEBUG logs use the same `reception_id` across these stages.
+  `ResponseIdentity` is now private. Instrument custom `MessageIo` adapters
+  directly. `MessageManager` has no observer registration.
   Observers distinguish a candidate rejection that keeps the exchange open
   from a terminal validator error. Socketless notification processing exposes
   `NotificationProcessResult::Rejected(reason)`.
@@ -174,7 +204,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before fetching a value. GET, GETNEXT and GETBULK use the most specific
   registration. Preparation rejects duplicate prefixes and prefixes that cannot
   contain a wire-valid OID. Disable a built-in group before registering a
-  replacement at its prefix.
+  replacement at its prefix. GETNEXT and GETBULK may stop once the successor
+  is known. Handler call count and order are unspecified.
+  `HandlerError::drop_request` requests suppression of the entire response,
+  including earlier GETBULK repetitions. If another handler fails during the
+  same successor search, either silence or `genErr` is possible.
 - SET completion precedes reply construction. Retrievals may wait for the
   writer to finish. A write survives a subsequent reply failure, and
   socketless processing reports the outcome and original construction error.
@@ -220,10 +254,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   using the receiver's authoritative engine for USM. Standalone clients must
   supply `ScopedContext` to `send_inform_with_scope` or configure a local
   engine. SNMPv2c clients reject explicit wire scope. Pass
-  `NotificationRequest::new(oid, uptime, varbinds)` to NotificationSender
-  send methods. Select a named context with `with_context_name` in place of the
-  former `send_*_in_context` methods. The context applies to notify VACM for
-  every target and to the SNMPv3 scoped PDU alongside the Agent's engine ID.
+  `NotificationRequest::new(oid, uptime, varbinds)` to `NotificationSender`
+  send methods. Select a named context with `NotificationRequest::with_context_name`.
+  The sender uses that name for VACM notify checks for every version and
+  includes it alongside the originator's engine ID in the SNMPv3 scoped PDU.
 
 - `NotificationPdu::to_v1_trap` takes `TrapV1Address::Originator(local_ipv4)`
   or `TrapV1Address::Proxy`. Proxy translation reads `snmpTrapAddress.0` or
@@ -317,19 +351,18 @@ To upgrade from v0.18, see the [v0.19 migration guide].
   to share listeners with command handling and optionally enable client exchanges
   on the same endpoints. Command and notification admission can close independently.
 - `CommandProcessor` runs the Agent's command, security, and SET processing over
-  caller-owned I/O. Call `processor.endpoint(id, limits)` once per transport,
-  then pass each `ReceivedPacket` to `CommandEndpoint::process`. Admitted tasks
-  retain the endpoint's capacity and SET cleanup after cancellation or deadlines.
-  `CommandControl` can close admission and drain mutations or all requests.
+  caller-owned I/O. Bounded request tasks retain SET cleanup after caller
+  cancellation or deadlines. `CommandControl` can close admission and drain
+  mutations or all requests.
 - `NotificationProcessor` synchronously handles complete SNMPv1/v2c/v3 messages
   without a Tokio runtime. It returns USM Reports when applicable and gives
   accepted Informs an owned `InformResponse` for deferred encoding with current
   engine state and the original selected credentials.
 - `LocalEngine` shares authoritative identity, boots/time, persistence health,
   counters, and AES/DES sender state across agents, receivers, and clients.
-  Managed endpoints and `CommandEndpoint` register their receive capacity.
-  Other caller-owned endpoints can use `register_receive_capacity()`. The engine
-  MIB reports the minimum registered capacity.
+  Managed endpoints register their receive capacity for their serving lifetime.
+  Caller-owned endpoints can use `register_receive_capacity()`. The engine MIB
+  reports the minimum registered capacity.
 - `UsmSecurityContext` shares inbound credentials and bounded remote timeliness
   across roles. An exact engine and username match determines the credentials
   for that message. Explicit username defaults cover unmatched pairs. Atomic

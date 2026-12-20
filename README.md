@@ -14,7 +14,8 @@ This crate is pre-1.0, so its API can change between releases. This README
 describes the `main` branch, which can differ from published crate versions.
 For version-specific API documentation, see
 [async-snmp on docs.rs](https://docs.rs/async-snmp/latest/async_snmp/).
-For changes since v0.19.1, see the [changelog](CHANGELOG.md#unreleased).
+For changes since v0.19.1, see the [0.20 migration guide](docs/migrations/0.20.md)
+and the [changelog](CHANGELOG.md#unreleased).
 Earlier changes are in the
 [0.19 migration guide](docs/migrations/0.19.md).
 
@@ -264,7 +265,9 @@ and response limits. Managed UDP listeners advertise 1,472 bytes by default and 
 single-datagram capacity. Managed UDP reports the peer and the socket's bound
 address. Replies use the receiving socket and port. On a wildcard bind, the
 kernel chooses the source IP, which can differ from the IP the peer contacted.
-If peers require an exact source, configure one listener per local unicast IP.
+For SNMPv1 or managers that check the reply source, configure one listener per
+local unicast IP. On a multihomed host a wildcard listener cannot guarantee
+the matching source IP required by [RFC 1157 §4.1](https://www.rfc-editor.org/rfc/rfc1157#section-4.1).
 For a single wildcard socket that needs the destination or ingress interface of
 each datagram, keep ownership of I/O and use `CommandProcessor` or
 `NotificationProcessor`. If that socket also originates requests, the application
@@ -330,6 +333,21 @@ Your application bounds outstanding work, sets deadlines and handles shutdown.
 For TCP it also manages connections, frames incoming BER messages and writes
 complete replies.
 
+### Serve GETNEXT and GETBULK
+
+Register each subtree with `read_handler(prefix, handler)`. In `get_next`,
+find the smallest OID under that prefix strictly after the cursor and below
+the optional upper bound. Check both bounds before reading the value.
+The agent handles nested registrations and VACM filtering.
+[Writable agent example](examples/agent_with_set.rs)
+
+Calls can overlap, and the agent can skip subtrees once it knows the successor.
+Keep handlers independent of call count and order. To simulate packet loss,
+return `HandlerError::drop_request` from a handler serving the request.
+If another handler fails during the same successor search, the agent may
+return `genErr`. Suppression discards the entire response, including earlier
+GETBULK repetitions.
+
 ### Drain command processing
 
 Command cancellation, deadline or shutdown can return before SET undo/free
@@ -389,7 +407,8 @@ If capacity runs out before classification, it records `Overloaded`.
 Join these events by `info.reception_id()` or use the `reception_id` field in
 transport DEBUG logs.
 Only candidates rejected by the client validator contribute to
-`Timeout::rejections()`.
+`Timeout::rejections()`. For custom I/O, instrument the adapter directly.
+`MessageManager` has no observer registration.
 
 ## Command-line tools
 

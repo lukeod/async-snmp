@@ -3856,84 +3856,6 @@ mod tests {
         assert!(next.is_end_of_mib_view());
     }
 
-    struct SerialProbeHandler {
-        id: &'static str,
-        candidates: Vec<Oid>,
-        error: Option<&'static str>,
-        calls: Arc<std::sync::atomic::AtomicUsize>,
-        order: Arc<std::sync::Mutex<Vec<&'static str>>>,
-        release: Option<Arc<tokio::sync::Notify>>,
-        dropped: Option<Arc<std::sync::atomic::AtomicBool>>,
-    }
-
-    impl MibHandler for SerialProbeHandler {
-        fn get<'a>(
-            &'a self,
-            _ctx: &'a RequestContext,
-            _oid: &'a Oid,
-        ) -> BoxFuture<'a, HandlerResult<GetResult>> {
-            Box::pin(async { Ok(GetResult::NoSuchObject) })
-        }
-
-        fn get_next<'a>(
-            &'a self,
-            _ctx: &'a RequestContext,
-            prefix: &'a Oid,
-            oid: &'a Oid,
-            before: Option<&'a Oid>,
-        ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
-            Box::pin(async move {
-                struct DropSignal(Option<Arc<std::sync::atomic::AtomicBool>>);
-
-                impl Drop for DropSignal {
-                    fn drop(&mut self) {
-                        if let Some(dropped) = &self.0 {
-                            dropped.store(true, std::sync::atomic::Ordering::SeqCst);
-                        }
-                    }
-                }
-
-                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                self.order.lock().unwrap().push(self.id);
-                let _drop_signal = DropSignal(self.dropped.clone());
-                if let Some(release) = &self.release {
-                    release.notified().await;
-                }
-                if let Some(message) = self.error {
-                    return Err(HandlerError::new(message));
-                }
-                Ok(self
-                    .candidates
-                    .iter()
-                    .find(|candidate| {
-                        *candidate > oid
-                            && candidate.starts_with(prefix)
-                            && before.is_none_or(|bound| *candidate < bound)
-                    })
-                    .cloned()
-                    .map(|next| GetNextResult::Value(VarBind::new(next, Value::Integer(1))))
-                    .unwrap_or(GetNextResult::EndOfMibView))
-            })
-        }
-    }
-
-    fn serial_probe(
-        id: &'static str,
-        candidates: Vec<Oid>,
-        calls: Arc<std::sync::atomic::AtomicUsize>,
-        order: Arc<std::sync::Mutex<Vec<&'static str>>>,
-    ) -> SerialProbeHandler {
-        SerialProbeHandler {
-            id,
-            candidates,
-            error: None,
-            calls,
-            order,
-            release: None,
-            dropped: None,
-        }
-    }
-
     struct TableReader(crate::handler::OidTable<Value>);
 
     impl MibHandler for TableReader {
@@ -4205,13 +4127,7 @@ mod tests {
             .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .without_builtin_handlers()
-            .read_handler(
-                failure.child(0),
-                Arc::new(SerialProbeHandler {
-                    error: Some("unexpected call"),
-                    ..serial_probe("failure", Vec::new(), calls.clone(), Default::default())
-                }),
-            )
+            .read_handler(failure.child(0), Arc::new(FailingBackendHandler))
             .read_handler(drop, Arc::new(CountingDropHandler(calls.clone())))
             .read_handler(
                 sibling,
@@ -4338,184 +4254,64 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_next_starts_independent_probes_and_selects_errors_in_handler_order() {
-        use std::sync::atomic::Ordering;
-
-        let prefix = oid!(1, 3, 6, 1, 4, 1, 200);
-        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let first_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let later_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let release = Arc::new(tokio::sync::Notify::new());
-        let first = SerialProbeHandler {
-            release: Some(release.clone()),
-            error: Some("first failure"),
-            ..serial_probe(
-                "first",
-                vec![prefix.child(1)],
-                first_calls.clone(),
-                order.clone(),
-            )
-        };
-        let later = SerialProbeHandler {
-            error: Some("later failure"),
-            ..serial_probe("later", Vec::new(), later_calls.clone(), order.clone())
-        };
-        let (agent, _runner, _) = Agent::builder()
+    async fn get_next_finds_a_successor_beyond_many_empty_subtrees() {
+        let root = oid!(1, 3, 6, 1, 4, 1, 300);
+        let last = MAX_CONCURRENT_GETNEXT_PROBES as u32;
+        let next = root.child(last).child(0);
+        let reader = Arc::new(TableReader(
+            [(next.clone(), Value::Integer(42))].into_iter().collect(),
+        ));
+        let mut builder = Agent::builder()
             .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .without_builtin_handlers()
-            .read_handler(prefix.child(1), Arc::new(first))
-            .read_handler(prefix.child(2), Arc::new(later))
-            .allow_all_access()
-            .prepare()
-            .await
-            .unwrap()
-            .into_parts();
-        let task =
-            tokio::spawn(async move { agent.processor().get_next_oid(&test_ctx(), &prefix).await });
+            .allow_all_access();
+        for index in 0..=last {
+            builder = builder.read_handler(root.child(index), reader.clone());
+        }
+        let (agent, _runner, _) = builder.prepare().await.unwrap().into_parts();
+        let ctx = crate::test_support::request_context(PduType::GetNextRequest);
+        let result = agent.processor().get_next_oid(&ctx, &root).await.unwrap();
+        assert_eq!(result, Some(VarBind::new(next, Value::Integer(42))));
+    }
 
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while first_calls.load(Ordering::SeqCst) == 0 || later_calls.load(Ordering::SeqCst) == 0
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(first_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(later_calls.load(Ordering::SeqCst), 1);
-        assert!(!task.is_finished());
+    struct PendingReader(tokio::sync::Semaphore);
 
-        release.notify_waiters();
-        let error = task.await.unwrap().unwrap_err();
-        assert_eq!(error.message(), "first failure");
-        assert_eq!(order.lock().unwrap().len(), 2);
+    impl MibHandler for PendingReader {
+        fn get<'a>(
+            &'a self,
+            _ctx: &'a RequestContext,
+            _oid: &'a Oid,
+        ) -> BoxFuture<'a, HandlerResult<GetResult>> {
+            unreachable!("GETBULK uses get_next")
+        }
+
+        fn get_next<'a>(
+            &'a self,
+            _ctx: &'a RequestContext,
+            _prefix: &'a Oid,
+            _after: &'a Oid,
+            _before: Option<&'a Oid>,
+        ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
+            Box::pin(async move {
+                let _permit = self.0.try_acquire().expect("too many concurrent probes");
+                std::future::pending().await
+            })
+        }
     }
 
     #[tokio::test]
-    async fn get_next_returns_deterministic_error_without_waiting_for_later_probe() {
-        use std::sync::atomic::Ordering;
-
-        let prefix = oid!(1, 3, 6, 1, 4, 1, 250);
-        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let first_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let later_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let first_release = Arc::new(tokio::sync::Notify::new());
-        let later_release = Arc::new(tokio::sync::Notify::new());
-        let later_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let first = SerialProbeHandler {
-            release: Some(first_release.clone()),
-            error: Some("first failure"),
-            ..serial_probe("first", Vec::new(), first_calls.clone(), order.clone())
-        };
-        let later = SerialProbeHandler {
-            release: Some(later_release),
-            dropped: Some(later_dropped.clone()),
-            ..serial_probe("later", Vec::new(), later_calls.clone(), order.clone())
-        };
-        let (agent, _runner, _) = Agent::builder()
-            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
-            .community(b"public")
-            .without_builtin_handlers()
-            .read_handler(prefix.child(1), Arc::new(first))
-            .read_handler(prefix.child(2), Arc::new(later))
-            .allow_all_access()
-            .prepare()
-            .await
-            .unwrap()
-            .into_parts();
-        let task =
-            tokio::spawn(async move { agent.processor().get_next_oid(&test_ctx(), &prefix).await });
-
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while first_calls.load(Ordering::SeqCst) == 0 || later_calls.load(Ordering::SeqCst) == 0
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        first_release.notify_waiters();
-
-        let error = tokio::time::timeout(Duration::from_secs(1), task)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap_err();
-        assert_eq!(error.message(), "first failure");
-        assert!(later_dropped.load(Ordering::SeqCst));
-    }
-
-    #[tokio::test]
-    async fn cancelled_get_bulk_drops_all_in_flight_probes() {
-        use std::sync::atomic::Ordering;
-
+    async fn get_bulk_bounds_concurrent_probes_and_drops_them_on_cancellation() {
         let prefix = oid!(1, 3, 6, 1, 4, 1, 300);
-        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let first_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let later_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let first_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let later_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let release = Arc::new(tokio::sync::Notify::new());
-        let first = SerialProbeHandler {
-            release: Some(release.clone()),
-            dropped: Some(first_dropped.clone()),
-            ..serial_probe("first", Vec::new(), first_calls.clone(), order.clone())
-        };
-        let later = SerialProbeHandler {
-            release: Some(release),
-            dropped: Some(later_dropped.clone()),
-            ..serial_probe("later", Vec::new(), later_calls.clone(), order.clone())
-        };
-        let (agent, _runner, _) = Agent::builder()
-            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
-            .community(b"public")
-            .without_builtin_handlers()
-            .read_handler(prefix.child(1), Arc::new(first))
-            .read_handler(prefix.child(2), Arc::new(later))
-            .allow_all_access()
-            .prepare()
-            .await
-            .unwrap()
-            .into_parts();
-        let ctx = crate::test_support::request_context(PduType::GetBulkRequest);
-        let pdu = Pdu::get_bulk(9, 0, 2, vec![VarBind::new(prefix, Value::Null)]).unwrap();
-
-        assert!(
-            tokio::time::timeout(
-                Duration::from_millis(20),
-                agent.processor().dispatch_request(&ctx, &pdu)
-            )
-            .await
-            .is_err()
-        );
-        assert_eq!(first_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(later_calls.load(Ordering::SeqCst), 1);
-        assert!(first_dropped.load(Ordering::SeqCst));
-        assert!(later_dropped.load(Ordering::SeqCst));
-        assert_eq!(order.lock().unwrap().len(), 2);
-    }
-
-    #[tokio::test]
-    async fn get_next_probe_concurrency_is_bounded() {
-        use std::sync::atomic::Ordering;
-
-        let prefix = oid!(1, 3, 6, 1, 4, 1, 350);
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let release = Arc::new(tokio::sync::Notify::new());
+        let reader = Arc::new(PendingReader(tokio::sync::Semaphore::new(
+            MAX_CONCURRENT_GETNEXT_PROBES,
+        )));
         let mut builder = Agent::builder()
             .listener(crate::ListenerSource::udp("127.0.0.1:0"))
             .community(b"public")
             .without_builtin_handlers();
         for index in 0..=MAX_CONCURRENT_GETNEXT_PROBES {
-            builder = builder.read_handler(
-                prefix.child(index as u32),
-                Arc::new(SerialProbeHandler {
-                    release: Some(release.clone()),
-                    ..serial_probe("probe", Vec::new(), calls.clone(), order.clone())
-                }),
-            );
+            builder = builder.read_handler(prefix.child(index as u32), reader.clone());
         }
         let (agent, _runner, _) = builder
             .allow_all_access()
@@ -4523,96 +4319,16 @@ mod tests {
             .await
             .unwrap()
             .into_parts();
-        let task =
-            tokio::spawn(async move { agent.processor().get_next_oid(&test_ctx(), &prefix).await });
-
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while calls.load(Ordering::SeqCst) < MAX_CONCURRENT_GETNEXT_PROBES {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), MAX_CONCURRENT_GETNEXT_PROBES);
-
-        release.notify_waiters();
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while calls.load(Ordering::SeqCst) <= MAX_CONCURRENT_GETNEXT_PROBES {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            MAX_CONCURRENT_GETNEXT_PROBES + 1
-        );
-        task.abort();
-        assert!(task.await.unwrap_err().is_cancelled());
-    }
-
-    #[tokio::test]
-    async fn get_next_refills_probe_window_without_batch_barriers() {
-        use std::sync::atomic::Ordering;
-
-        let prefix = oid!(1, 3, 6, 1, 4, 1, 375);
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let first_release = Arc::new(tokio::sync::Notify::new());
-        let last_release = Arc::new(tokio::sync::Notify::new());
-        let mut builder = Agent::builder()
-            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
-            .community(b"public")
-            .without_builtin_handlers()
-            .read_handler(
-                prefix.child(0),
-                Arc::new(SerialProbeHandler {
-                    release: Some(first_release),
-                    ..serial_probe("first", Vec::new(), calls.clone(), order.clone())
-                }),
-            );
-        for index in 1..MAX_CONCURRENT_GETNEXT_PROBES {
-            builder = builder.read_handler(
-                prefix.child(index as u32),
-                Arc::new(serial_probe(
-                    "fast",
-                    Vec::new(),
-                    calls.clone(),
-                    order.clone(),
-                )),
-            );
+        let processor = agent.processor();
+        let ctx = crate::test_support::request_context(PduType::GetBulkRequest);
+        let pdu = Pdu::get_bulk(9, 0, 2, vec![VarBind::new(prefix, Value::Null)]).unwrap();
+        {
+            let request = processor.dispatch_request(&ctx, &pdu);
+            tokio::pin!(request);
+            assert!(futures::poll!(request).is_pending());
+            assert!(reader.0.available_permits() < MAX_CONCURRENT_GETNEXT_PROBES);
         }
-        builder = builder.read_handler(
-            prefix.child(MAX_CONCURRENT_GETNEXT_PROBES as u32),
-            Arc::new(SerialProbeHandler {
-                release: Some(last_release),
-                ..serial_probe("last", Vec::new(), calls.clone(), order.clone())
-            }),
-        );
-        let (agent, _runner, _) = builder
-            .allow_all_access()
-            .prepare()
-            .await
-            .unwrap()
-            .into_parts();
-        let task =
-            tokio::spawn(async move { agent.processor().get_next_oid(&test_ctx(), &prefix).await });
-
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while calls.load(Ordering::SeqCst) <= MAX_CONCURRENT_GETNEXT_PROBES {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            MAX_CONCURRENT_GETNEXT_PROBES + 1
-        );
-        assert!(!task.is_finished());
-
-        task.abort();
-        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(reader.0.available_permits(), MAX_CONCURRENT_GETNEXT_PROBES);
     }
 
     // Serves .99999.1.0 and fails everything past it, simulating a backing
@@ -5080,14 +4796,11 @@ mod tests {
         let mut buf = [0u8; 4096];
         for version in [Version::V1, Version::V2c] {
             let requests = [
-                (Pdu::get_request(1, &[first.clone(), first.child(1)]), 2),
-                (Pdu::get_next_request(2, std::slice::from_ref(&first)), 1),
-                (
-                    Pdu::get_bulk(3, 0, 2, vec![VarBind::new(root.clone(), Value::Null)]).unwrap(),
-                    2,
-                ),
+                Pdu::get_request(1, &[first.clone(), first.child(1)]),
+                Pdu::get_next_request(2, std::slice::from_ref(&first)),
+                Pdu::get_bulk(3, 0, 2, vec![VarBind::new(root.clone(), Value::Null)]).unwrap(),
             ];
-            for (request, expected_calls) in requests {
+            for request in requests {
                 if version == Version::V1 && request.pdu_type() == PduType::GetBulkRequest {
                     continue;
                 }
@@ -5102,9 +4815,7 @@ mod tests {
                 socket.send_to(&msg, agent.local_addr()).await.unwrap();
                 // Observe dispatch and task completion before checking for silence.
                 tokio::time::timeout(Duration::from_secs(1), async {
-                    while calls.load(Ordering::Relaxed) < expected_calls
-                        || agent.active_request_count() != 0
-                    {
+                    while calls.load(Ordering::Relaxed) == 0 || agent.active_request_count() != 0 {
                         tokio::task::yield_now().await;
                     }
                 })
@@ -5225,91 +4936,65 @@ mod tests {
                 assert_eq!(calls.load(Ordering::Relaxed), 0);
             } else {
                 assert!(response.is_none());
-                assert_eq!(
-                    calls.load(Ordering::Relaxed),
-                    2,
-                    "denied candidate then marker"
-                );
+                assert!(calls.load(Ordering::Relaxed) > 0);
             }
         }
     }
 
     #[tokio::test]
-    async fn handler_drop_from_unrelated_registration_suppresses_walk() {
+    async fn handler_drop_discards_earlier_walk_bindings() {
         let root = oid!(1, 3, 6, 1, 4, 1, 99999);
-        let cursor = root.child(1).child(0);
-        for drop_first in [false, true] {
-            let calls = Arc::new(AtomicUsize::new(0));
-            // Prefix length controls registration processing order.
-            let drop_prefix = if drop_first {
-                oid!(1, 3, 6, 1, 4, 1, 100000, 1)
-            } else {
-                oid!(1, 3, 6, 1, 4, 100000)
-            };
-            let (agent, _runner, _) = Agent::builder()
-                .listener(crate::ListenerSource::udp("127.0.0.1:0"))
-                .community(b"public")
-                .without_builtin_handlers()
-                .allow_all_access()
-                .read_handler(root.clone(), Arc::new(FiveOidHandler))
-                .read_handler(drop_prefix, Arc::new(CountingDropHandler(calls.clone())))
-                .prepare()
-                .await
-                .unwrap()
-                .into_parts();
-            for version in [Version::V1, Version::V2c, Version::V3] {
-                calls.store(0, Ordering::Relaxed);
-                let ctx =
-                    crate::test_support::request_context_for_version(version, PduType::GetRequest);
-                // GET only uses the matching handler and succeeds.
-                assert!(
-                    agent
-                        .processor()
-                        .dispatch_request(&ctx, &Pdu::get_request(1, std::slice::from_ref(&cursor)))
-                        .await
-                        .unwrap()
-                        .is_some()
-                );
-                assert_eq!(
-                    calls.load(Ordering::Relaxed),
+        let first = root.child(1).child(0);
+        let (agent, _runner, _) = Agent::builder()
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
+            .community(b"public")
+            .without_builtin_handlers()
+            .allow_all_access()
+            .read_handler(root.clone(), Arc::new(DropBackendHandler))
+            .prepare()
+            .await
+            .unwrap()
+            .into_parts();
+        let processor = agent.processor();
+        for version in [Version::V1, Version::V2c, Version::V3] {
+            let next = |oids: &[Oid]| Pdu::get_next_request(1, oids);
+            let bulk = |repetitions| {
+                Pdu::get_bulk(
+                    2,
                     0,
-                    "GET must use only its matching handler"
-                );
-                let ctx = crate::test_support::request_context_for_version(
-                    version,
-                    PduType::GetNextRequest,
+                    repetitions,
+                    vec![VarBind::new(root.clone(), Value::Null)],
+                )
+                .unwrap()
+            };
+            // The same successful prefix must disappear when a later binding
+            // (GETNEXT) or repetition (GETBULK) requests silence.
+            let mut cases = vec![(
+                next(std::slice::from_ref(&root)),
+                next(&[root.clone(), first.clone()]),
+            )];
+            if version != Version::V1 {
+                cases.push((bulk(1), bulk(2)));
+            }
+            for (short, long) in cases {
+                let ctx =
+                    crate::test_support::request_context_for_version(version, short.pdu_type());
+                let response = processor
+                    .dispatch_request(&ctx, &short)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    response.varbinds,
+                    [VarBind::new(first.clone(), Value::Integer(1))]
                 );
                 assert!(
-                    agent
-                        .processor()
-                        .dispatch_request(
-                            &ctx,
-                            &Pdu::get_next_request(2, std::slice::from_ref(&cursor))
-                        )
+                    processor
+                        .dispatch_request(&ctx, &long)
                         .await
                         .unwrap()
                         .is_none()
                 );
-                assert_eq!(calls.load(Ordering::Relaxed), 1);
-                if version != Version::V1 {
-                    calls.store(0, Ordering::Relaxed);
-                    let ctx = crate::test_support::request_context_for_version(
-                        version,
-                        PduType::GetBulkRequest,
-                    );
-                    let request =
-                        Pdu::get_bulk(3, 0, 2, vec![VarBind::new(cursor.clone(), Value::Null)])
-                            .unwrap();
-                    assert!(
-                        agent
-                            .processor()
-                            .dispatch_request(&ctx, &request)
-                            .await
-                            .unwrap()
-                            .is_none()
-                    );
-                    assert_eq!(calls.load(Ordering::Relaxed), 1);
-                }
             }
         }
     }
@@ -5377,49 +5062,42 @@ mod tests {
                 .connect()
                 .await
                 .unwrap();
-            calls.store(0, Ordering::Relaxed);
             // Establish discovery, time synchronization, and a working good path first.
             assert_eq!(
                 client.get(&first).await.unwrap().varbinds[0].value,
                 Value::Integer(1)
             );
-            let results = [
-                client
-                    .get_many(&[first.clone(), first.child(1)])
-                    .await
-                    .map(|_| ()),
-                client.get_next(&first).await.map(|_| ()),
-                client
-                    .get_bulk(std::slice::from_ref(&first), 1, 2)
-                    .await
-                    .map(|_| ()),
-                client
-                    .get_bulk(std::slice::from_ref(&first), 0, 2)
-                    .await
-                    .map(|_| ()),
-                client
-                    .get_bulk(std::slice::from_ref(&root), 0, 2)
-                    .await
-                    .map(|_| ()),
-            ];
-            for result in results {
-                let error = result.unwrap_err();
+            calls.store(0, Ordering::Relaxed);
+            let expect_silence = |error: Box<crate::Error>| {
                 assert_eq!(
                     error.kind(),
                     crate::ErrorKind::Timeout,
                     "{level:?}: {error:?}"
                 );
-            }
-            assert_eq!(
-                calls.load(Ordering::Relaxed),
-                8,
-                "{level:?}: all drop cases dispatched"
+                assert!(
+                    calls.swap(0, Ordering::Relaxed) > 0,
+                    "{level:?}: request never dispatched"
+                );
+            };
+            expect_silence(
+                client
+                    .get_many(&[first.clone(), first.child(1)])
+                    .await
+                    .unwrap_err(),
             );
+            expect_silence(client.get_next(&first).await.unwrap_err());
+            for (cursor, non_repeaters) in [(&first, 1), (&first, 0), (&root, 0)] {
+                expect_silence(
+                    client
+                        .get_bulk(std::slice::from_ref(cursor), non_repeaters, 2)
+                        .await
+                        .unwrap_err(),
+                );
+            }
             assert_eq!(
                 client.get(&first).await.unwrap().varbinds[0].value,
                 Value::Integer(1)
             );
-            assert_eq!(calls.load(Ordering::Relaxed), 9);
         }
         agent.cancellation_token().cancel();
         tokio::time::timeout(Duration::from_secs(1), task)

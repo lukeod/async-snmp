@@ -35,8 +35,8 @@ use crate::varbind::VarBind;
 /// handler outcome. The application message and source are available through
 /// this error's accessors.
 ///
-/// [`HandlerError::drop_request`] instead suppresses the entire SNMPv1/v2c/v3
-/// GET, GETNEXT, or GETBULK response, including any results already collected.
+/// [`HandlerError::drop_request`] requests silence for the entire SNMPv1/v2c/v3
+/// GET, GETNEXT, or GETBULK request.
 ///
 /// # Construction
 ///
@@ -80,18 +80,19 @@ impl HandlerError {
         }
     }
 
-    /// Suppress the entire retrieval response for any SNMP version.
+    /// Ask the agent to suppress the entire retrieval response for any SNMP version.
     ///
     /// Intended for simulators and test agents modeling an unresponsive device.
     /// Return this from [`MibHandler::get`](super::MibHandler::get) or
-    /// [`MibHandler::get_next`](super::MibHandler::get_next). All results already
-    /// collected for the GET, GETNEXT, or GETBULK request are discarded, including
-    /// earlier GETBULK repetitions. The agent logs response suppression at
-    /// debug level.
+    /// [`MibHandler::get_next`](super::MibHandler::get_next). When the agent
+    /// suppresses a response, it discards all results already collected,
+    /// including earlier GETBULK repetitions, and logs suppression at debug level.
     ///
-    /// GETNEXT and GETBULK skip registrations whose subtrees cannot follow the
-    /// cursor. A probed handler can suppress a response even when another handler
-    /// offers an accessible value.
+    /// GETNEXT and GETBULK may skip subtrees once the successor is known.
+    /// If one handler requests silence and another returns an ordinary error
+    /// during the same successor search, the agent may send `genErr` or suppress
+    /// the response. Error precedence is unspecified.
+    ///
     /// SET and INFORM processing are unaffected. SNMPv3 discovery and security
     /// processing occur before handler dispatch and may still generate Reports.
     ///
@@ -163,8 +164,8 @@ impl<E: std::error::Error + Send + Sync + 'static> From<E> for HandlerError {
 /// Result type returned by [`MibHandler::get`](super::MibHandler::get) and
 /// [`MibHandler::get_next`](super::MibHandler::get_next).
 ///
-/// Ordinary errors produce `genErr`; [`HandlerError::drop_request`] explicitly
-/// suppresses the entire retrieval response for any SNMP version.
+/// Ordinary errors normally produce `genErr`. [`HandlerError::drop_request`]
+/// requests silence for the entire retrieval.
 pub type HandlerResult<T> = Result<T, HandlerError>;
 
 /// Result of a GET operation on a specific OID (RFC 3416).

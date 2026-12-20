@@ -20,8 +20,8 @@
 //! including the "doesn't exist" exception values — while `Err` means the
 //! handler failed to produce one (e.g. its backing store was unreachable) and
 //! normally makes the agent answer with `genErr` (RFC 3416 Section 4.2.1).
-//! For simulators and test agents, [`HandlerError::drop_request`] instead
-//! suppresses the entire retrieval response for every SNMP version.
+//! Simulators and test agents can use [`HandlerError::drop_request`] to
+//! request silence for the whole retrieval in any SNMP version.
 //!
 //! # Basic handler example
 //!

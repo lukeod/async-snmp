@@ -232,7 +232,7 @@ async fn active_reader_accepts_a_late_v3_response_after_two_retries() {
     let (first, complete) = pending.try_recv().unwrap();
     complete.send(()).unwrap();
     assert!(futures::poll!(get.as_mut()).is_pending());
-    let original = CapturedV3Request::decode(first, local, None, &engine).unwrap();
+    let original = CapturedV3Request::decode(first, local, &engine).unwrap();
     let mut ids = vec![original.global_data.msg_id()];
     for _ in 0..2 {
         tokio::time::advance(Duration::from_secs(1)).await;
@@ -241,7 +241,7 @@ async fn active_reader_accepts_a_late_v3_response_after_two_retries() {
         let (retry, complete) = pending.try_recv().unwrap();
         complete.send(()).unwrap();
         assert!(futures::poll!(get.as_mut()).is_pending());
-        let retry = CapturedV3Request::decode(retry, local, None, &engine).unwrap();
+        let retry = CapturedV3Request::decode(retry, local, &engine).unwrap();
         assert!(!ids.contains(&retry.global_data.msg_id()));
         ids.push(retry.global_data.msg_id());
     }

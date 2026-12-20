@@ -172,7 +172,7 @@ async fn concurrent_v3_exchanges_retain_registration_across_rejection_and_cancel
     assert_eq!(peer, active);
     let engine =
         TestV3Engine::new(Bytes::from_static(b"\x80\x00\x7e\xd9\x05test")).user(credentials);
-    let probe = CapturedV3Request::decode(bytes, local, None, &engine).unwrap();
+    let probe = CapturedV3Request::decode(bytes, local, &engine).unwrap();
     let report = V3ReplyBuilder::report_to(
         &probe,
         &engine,
@@ -187,7 +187,7 @@ async fn concurrent_v3_exchanges_retain_registration_across_rejection_and_cancel
     assert_eq!(peer, active);
     cancelled.abort();
     assert!(cancelled.await.unwrap_err().is_cancelled());
-    let request = CapturedV3Request::decode(bytes, local, None, &engine).unwrap();
+    let request = CapturedV3Request::decode(bytes, local, &engine).unwrap();
     assert_eq!(request.authentication_valid, Some(true));
     assert_eq!(
         request.global_data.msg_flags().security_level,

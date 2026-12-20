@@ -4,8 +4,8 @@
 //! For link-local IPv6, include the interface, e.g. `fe80::1%eth0` or `[fe80::1%eth0]:1161`.
 
 use async_snmp::{
-    Auth, Client, DEFAULT_OBSERVATION_CAPACITY, ResponseShapePolicy, Retry, TransportObserver,
-    UdpEndpoint, oid,
+    Auth, Client, DEFAULT_OBSERVATION_CAPACITY, MessageDisposition, ObservationEvent,
+    ResponseShapePolicy, Retry, TransportObserver, UdpEndpoint, oid,
 };
 use std::time::Duration;
 
@@ -39,7 +39,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let result = client.get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)).await;
     let shutdown = endpoint.shutdown().await;
     while let Ok(event) = events.try_recv() {
-        println!("{event:?}");
+        match event {
+            ObservationEvent::Disposition { info, disposition } => {
+                // A shared listener can report several stages for one reception.
+                let id = info.reception_id();
+                match disposition {
+                    MessageDisposition::CorrelationRejected(reason) => {
+                        // This happens before client validation and is absent
+                        // from Timeout::rejections().
+                        println!(
+                            "{id:?} rejected during correlation from {} ({reason:?})",
+                            info.peer_addr()
+                        );
+                    }
+                    other => println!("{id:?} {other:?}"),
+                }
+            }
+            other => println!("{other:?}"),
+        }
     }
     println!("Counters: {:?}", observer.stats());
     shutdown?;

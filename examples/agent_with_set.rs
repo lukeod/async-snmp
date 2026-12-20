@@ -98,13 +98,14 @@ impl MibHandler for ConfigHandler {
         &'a self,
         _ctx: &'a RequestContext,
         prefix: &'a Oid,
-        oid: &'a Oid,
+        after: &'a Oid,
         before: Option<&'a Oid>,
     ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
         Box::pin(async move {
-            // Find the first OID strictly greater than the requested one.
+            // Each call supplies its own search range. Check ownership before
+            // reading a value, even when another registration uses this handler.
             for candidate in Self::all_oids() {
-                if &candidate > oid
+                if &candidate > after
                     && candidate.starts_with(prefix)
                     && before.is_none_or(|bound| &candidate < bound)
                     && let GetResult::Value(v) = self.get_value(&candidate)

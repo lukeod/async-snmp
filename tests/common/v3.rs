@@ -63,8 +63,6 @@ impl TestV3Engine {
 #[derive(Clone, Debug)]
 pub struct CapturedV3Request {
     pub source: SocketAddr,
-    /// The ID passed to `RequestTransport::request_with`; network peers leave this unset.
-    pub transport_request_id: Option<i32>,
     pub global_data: MsgGlobalData,
     pub usm: UsmSecurityParams,
     pub wire_data: V3MessageData,
@@ -74,12 +72,7 @@ pub struct CapturedV3Request {
 }
 
 impl CapturedV3Request {
-    pub fn decode(
-        raw: Bytes,
-        source: SocketAddr,
-        transport_request_id: Option<i32>,
-        engine: &TestV3Engine,
-    ) -> Result<Self, String> {
+    pub fn decode(raw: Bytes, source: SocketAddr, engine: &TestV3Engine) -> Result<Self, String> {
         let (global_data, security_params, wire_data) =
             if engine.engine_id.len() < async_snmp::v3::MIN_ENGINE_ID_LEN {
                 // The structured public decoder enforces the standard ID length.
@@ -164,7 +157,6 @@ impl CapturedV3Request {
 
         Ok(Self {
             source,
-            transport_request_id,
             global_data,
             usm,
             wire_data,
@@ -790,10 +782,9 @@ impl PeerState {
         &self,
         raw: Bytes,
         source: SocketAddr,
-        transport_request_id: Option<i32>,
         engine: &TestV3Engine,
     ) -> Result<(CapturedV3Request, Option<ScriptStep>), String> {
-        let request = CapturedV3Request::decode(raw, source, transport_request_id, engine)?;
+        let request = CapturedV3Request::decode(raw, source, engine)?;
         self.log.push(request.clone());
         let step = self.steps.lock().unwrap().pop_front();
         Ok((request, step))
@@ -831,7 +822,7 @@ impl ScriptedV3Peer {
                     }
                 };
                 let raw = Bytes::copy_from_slice(&buffer[..len]);
-                let (request, step) = match task_state.handle_request(raw, source, None, &engine) {
+                let (request, step) = match task_state.handle_request(raw, source, &engine) {
                     Ok(result) => result,
                     Err(error) => {
                         task_state.set_error(format!("request decode failed: {error}"));
@@ -937,7 +928,7 @@ impl ScriptedV3Peer {
                         break;
                     }
                 };
-                let (request, step) = match task_state.handle_request(raw, source, None, &engine) {
+                let (request, step) = match task_state.handle_request(raw, source, &engine) {
                     Ok(result) => result,
                     Err(error) => {
                         task_state.set_error(format!("request decode failed: {error}"));
