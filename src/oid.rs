@@ -6,6 +6,7 @@
 //! non-wire-valid values may exist in memory. Every outbound BER encoder validates
 //! OIDs and returns [`crate::Error::InvalidOid`] rather than emitting invalid bytes.
 
+use crate::ber::EncodeBuf;
 use crate::error::internal::DecodeErrorKind;
 use crate::error::{DecodeError, Error, Result};
 use smallvec::SmallVec;
@@ -440,31 +441,12 @@ impl Oid {
         self.validate_all()
     }
 
-    /// Encode to BER format, returning bytes in a stack-allocated buffer.
-    ///
-    /// Uses `SmallVec` to avoid heap allocation for OIDs with up to ~20 arcs.
-    /// This is the optimized version used internally by encoding routines.
-    ///
-    /// OID encoding (X.690 Section 8.19):
-    /// - First two arcs encoded as (arc1 * 40) + arc2 using base-128
-    /// - Remaining arcs encoded as base-128 variable length
-    pub(crate) fn to_ber_smallvec(&self) -> SmallVec<[u8; 64]> {
-        let mut bytes = SmallVec::new();
-
-        if self.arcs.is_empty() {
-            return bytes;
+    /// Prepend the content of a wire-validated OID to the reverse buffer.
+    pub(crate) fn push_validated_ber_content(&self, buf: &mut EncodeBuf) {
+        for &arc in self.arcs[2..].iter().rev() {
+            push_subidentifier(buf, u64::from(arc));
         }
-
-        // The combined first subidentifier can exceed u32::MAX by up to 80.
-        // Later subidentifiers remain u32 values.
-        encode_first_subidentifier(&mut bytes, first_subidentifier(&self.arcs));
-
-        // Remaining arcs
-        for &arc in self.arcs.iter().skip(2) {
-            encode_subidentifier_smallvec(&mut bytes, arc);
-        }
-
-        bytes
+        push_subidentifier(buf, first_subidentifier(&self.arcs));
     }
 
     /// Encode to BER content bytes after enforcing outbound wire validity.
@@ -474,7 +456,9 @@ impl Oid {
     /// non-round-trippable values.
     pub fn to_ber(&self) -> Result<Vec<u8>> {
         self.validate_for_wire()?;
-        Ok(self.to_ber_smallvec().to_vec())
+        let mut buf = EncodeBuf::with_capacity(self.ber_content_size());
+        self.push_validated_ber_content(&mut buf);
+        Ok(buf.finish_vec())
     }
 
     /// Returns the BER content size (excluding tag and length bytes).
@@ -605,51 +589,13 @@ fn base128_len_u64(mut value: u64) -> usize {
     len
 }
 
-/// Encode the combined first subidentifier in base-128 variable length.
+/// Emit the final base-128 group first. Every preceding group continues.
 #[inline]
-fn encode_first_subidentifier(bytes: &mut SmallVec<[u8; 64]>, value: u64) {
-    if value == 0 {
-        bytes.push(0);
-        return;
-    }
-
-    let mut temp = value;
-    let mut count = 0;
-    while temp > 0 {
-        count += 1;
-        temp >>= 7;
-    }
-
-    for i in (0..count).rev() {
-        let mut byte = ((value >> (i * 7)) & 0x7F) as u8;
-        if i > 0 {
-            byte |= 0x80;
-        }
-        bytes.push(byte);
-    }
-}
-
-/// Encode a later u32 subidentifier in base-128 variable length.
-#[inline]
-fn encode_subidentifier_smallvec(bytes: &mut SmallVec<[u8; 64]>, value: u32) {
-    if value == 0 {
-        bytes.push(0);
-        return;
-    }
-
-    let mut temp = value;
-    let mut count = 0;
-    while temp > 0 {
-        count += 1;
-        temp >>= 7;
-    }
-
-    for i in (0..count).rev() {
-        let mut byte = ((value >> (i * 7)) & 0x7F) as u8;
-        if i > 0 {
-            byte |= 0x80;
-        }
-        bytes.push(byte);
+fn push_subidentifier(buf: &mut EncodeBuf, mut value: u64) {
+    buf.push_byte((value & 0x7f) as u8);
+    while value >= 0x80 {
+        value >>= 7;
+        buf.push_byte((value & 0x7f) as u8 | 0x80);
     }
 }
 

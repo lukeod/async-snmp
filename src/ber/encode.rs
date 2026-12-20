@@ -166,9 +166,9 @@ impl EncodeBuf {
     /// Validation occurs before the buffer is modified.
     pub fn push_oid(&mut self, oid: &crate::oid::Oid) -> Result<()> {
         oid.validate_for_wire()?;
-        let ber = oid.to_ber_smallvec();
-        self.push_bytes(&ber);
-        self.push_length(ber.len())?;
+        let start_len = self.len();
+        oid.push_validated_ber_content(self);
+        self.push_length(self.len() - start_len)?;
         self.push_tag(tag::universal::OBJECT_IDENTIFIER);
         Ok(())
     }
@@ -397,6 +397,58 @@ mod tests {
             &bytes[..],
             &[0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02]
         );
+    }
+
+    #[test]
+    fn push_oid_encodes_base128_boundaries() {
+        let oid = crate::oid::Oid::new([
+            2,
+            u32::MAX,
+            0,
+            127,
+            128,
+            16_383,
+            16_384,
+            2_097_151,
+            2_097_152,
+            268_435_455,
+            268_435_456,
+            u32::MAX,
+        ]);
+        let content = [
+            0x90, 0x80, 0x80, 0x80, 0x4f, // 2.u32::MAX
+            0x00, 0x7f, 0x81, 0x00, // 0, 127, 128
+            0xff, 0x7f, 0x81, 0x80, 0x00, // 14 bits
+            0xff, 0xff, 0x7f, 0x81, 0x80, 0x80, 0x00, // 21 bits
+            0xff, 0xff, 0xff, 0x7f, 0x81, 0x80, 0x80, 0x80, 0x00, // 28 bits
+            0x8f, 0xff, 0xff, 0xff, 0x7f, // u32::MAX
+        ];
+        assert_eq!(oid.to_ber().unwrap(), content);
+
+        let mut buf = EncodeBuf::new();
+        buf.push_null();
+        buf.push_oid(&oid).unwrap();
+        let mut expected = vec![0x06, content.len() as u8];
+        expected.extend(content);
+        expected.extend([0x05, 0x00]);
+        assert_eq!(buf.finish_vec(), expected);
+    }
+
+    #[test]
+    fn push_oid_encodes_maximum_length() {
+        let mut arcs = [u32::MAX; crate::oid::MAX_OID_LEN];
+        arcs[0] = 2;
+        let oid = crate::oid::Oid::new(arcs);
+        let mut buf = EncodeBuf::new();
+        buf.push_oid(&oid).unwrap();
+
+        // 127 five-byte subidentifiers occupy 635 content octets.
+        let mut expected = vec![0x06, 0x82, 0x02, 0x7b, 0x90, 0x80, 0x80, 0x80, 0x4f];
+        for _ in &arcs[2..] {
+            expected.extend([0x8f, 0xff, 0xff, 0xff, 0x7f]);
+        }
+        assert_eq!(buf.finish_vec(), expected);
+        assert_eq!(oid.to_ber().unwrap(), &expected[4..]);
     }
 
     #[test]
