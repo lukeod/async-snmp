@@ -1364,6 +1364,52 @@ async fn proxy_command_scope_survives_retries_and_shares_gateway_state() {
 }
 
 #[tokio::test]
+async fn v3_live_client_uses_shared_clock_after_transport_mapping_eviction() {
+    let level = SecurityLevel::AuthNoPriv;
+    let engine = engine_for(level);
+    let transport = ScriptedTransport::new(
+        engine.clone(),
+        vec![
+            discovery_step(engine.clone()),
+            response_step(engine.clone(), "before"),
+            response_step(engine.boots_time(8, 200), "after"),
+        ],
+        100,
+        false,
+    );
+    let cache = Arc::new(EngineCache::new().with_max_capacity(1));
+    let client = Client::with_engine_cache(
+        transport.clone(),
+        client_config(auth_for(level), Retry::none(), false),
+        cache.clone(),
+    )
+    .unwrap();
+    let oid = oid!(1, 3, 6, 1, 2, 1, 1, 1, 0);
+    client.get(&oid).await.unwrap();
+    let peer = transport.peer_addr();
+    let udp = (TransportKind::Udp, peer);
+    let udp_limit = cache.get(udp).unwrap().msg_max_size();
+
+    // TCP learns of a reboot and evicts the UDP mapping for the same engine.
+    let tcp = DiscoveredEngine::new(ENGINE_ID, crate::MessageSize::new(484).unwrap()).unwrap();
+    assert_ne!(udp_limit, tcp.msg_max_size());
+    cache
+        .seed_authenticated((TransportKind::Tcp, peer), tcp, 8, 200)
+        .unwrap();
+    assert!(cache.get(udp).is_none());
+    client.get(&oid).await.unwrap();
+    assert_eq!(cache.get(udp).unwrap().msg_max_size(), udp_limit);
+
+    let requests = transport.log().snapshot();
+    let [_, _, after] = requests.as_slice() else {
+        panic!("expected one discovery and two GETs");
+    };
+    assert_eq!(after.authentication_valid, Some(true));
+    assert_eq!(after.usm.engine_boots(), 8);
+    assert!(after.usm.engine_time() >= 200);
+}
+
+#[tokio::test]
 async fn v3_discovery_advertises_active_transport_receive_limit() {
     let level = SecurityLevel::NoAuthNoPriv;
     let engine = engine_for(level);

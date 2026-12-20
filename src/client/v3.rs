@@ -800,16 +800,13 @@ impl<T: crate::ManagerPeer> Client<T> {
         let Some(cache) = &self.inner.engine_cache else {
             return Ok(());
         };
-        let Some(cached_state) = cache.get(self.cache_target()) else {
-            return Ok(());
-        };
         let mut engine = self
             .inner
             .engine
             .write()
             .map_err(|_| Error::Config("engine lock poisoned".into()).boxed())?;
         if let Some(engine) = engine.as_mut() {
-            engine.state.merge_from(&cached_state);
+            cache.refresh_live_state(self.cache_target(), &mut engine.state);
         }
         Ok(())
     }

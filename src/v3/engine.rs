@@ -521,32 +521,27 @@ impl EngineState {
         }
     }
 
-    /// Merge only a newer authenticated notion from another clone of this identity.
+    fn merge_capacity(&mut self, other: &DiscoveredEngine, off_target: bool) {
+        // An off-target Report cannot constrain an on-target discovery.
+        if self.off_target_discovery || !off_target {
+            self.discovered.msg_max_size = self.discovered.msg_max_size.min(other.msg_max_size);
+        }
+    }
+
+    fn merge_time(&mut self, time: &AuthenticatedEngineTime) -> bool {
+        self.update_time_at(time.boots, time.latest_received_time, time.received_at)
+    }
+
+    /// Merge the capacity and any newer authenticated time for this identity.
     pub(crate) fn merge_from(&mut self, other: &Self) -> bool {
         if self.discovered.engine_id != other.discovered.engine_id {
             return false;
         }
-        // An off-target Report cannot constrain an on-target discovery.
-        if self.off_target_discovery || !other.off_target_discovery {
-            self.discovered.msg_max_size = self
-                .discovered
-                .msg_max_size
-                .min(other.discovered.msg_max_size);
-        }
-        let Some(other_time) = &other.authenticated_time else {
-            return false;
-        };
-        match self.authenticated_time.as_mut() {
-            Some(time) => time.update_at(
-                other_time.boots,
-                other_time.latest_received_time,
-                other_time.received_at,
-            ),
-            None => {
-                self.authenticated_time = Some(other_time.clone());
-                true
-            }
-        }
+        self.merge_capacity(&other.discovered, other.off_target_discovery);
+        other
+            .authenticated_time
+            .as_ref()
+            .is_some_and(|time| self.merge_time(time))
     }
 
     /// Apply RFC 3414 Step 7(b) after the internal caller has verified the
@@ -714,9 +709,10 @@ pub(crate) enum TimelinessPublicationOutcome {
 ///
 /// Expiry prevents a shared entry from being handed indefinitely to newly
 /// constructed clients after a target is replaced. It does not silently clear
-/// an existing client's established identity; call
-/// [`Client::rediscover_engine`](crate::Client::rediscover_engine) to replace it
-/// intentionally.
+/// an existing client's established identity. After expiry or eviction, a live
+/// client still uses the authenticated clock retained by other targets for
+/// that engine ID. Call [`Client::rediscover_engine`](crate::Client::rediscover_engine)
+/// to replace the identity intentionally.
 ///
 /// Actively polled authenticated targets refresh their entry on every accepted
 /// HMAC-verified response or Report, so the TTL has no effect during normal
@@ -924,6 +920,27 @@ impl EngineCache {
             self.expire_target_if_needed(inner, target, now);
             compose_cached_state(inner, target)
         })
+    }
+
+    /// A target can expire or be evicted while another transport or address
+    /// still holds the authenticated clock for the live client's engine.
+    pub(crate) fn refresh_live_state(
+        &self,
+        target: (TransportKind, SocketAddr),
+        state: &mut EngineState,
+    ) {
+        let target = Self::canonical_target(target);
+        self.with_inner(|inner| {
+            self.expire_target_if_needed(inner, &target, Instant::now());
+            if let Some(mapping) = inner.targets.get(&target)
+                && mapping.discovered.engine_id() == state.engine_id()
+            {
+                state.merge_capacity(&mapping.discovered, mapping.off_target_discovery);
+            }
+            if let Some(time) = inner.authenticated_times.get(state.engine_id()) {
+                state.merge_time(time);
+            }
+        });
     }
 
     /// Store a validated, unauthenticated discovery identity for a target.
@@ -1206,11 +1223,7 @@ impl EngineCache {
             let engine_id = local_state.engine_id().clone();
             let mut state = local_state.clone();
             if let Some(shared_time) = inner.authenticated_times.get(&engine_id) {
-                state.merge_from(&EngineState {
-                    discovered: state.discovered.clone(),
-                    off_target_discovery: state.off_target_discovery,
-                    authenticated_time: Some(shared_time.clone()),
-                });
+                state.merge_time(shared_time);
             }
 
             state.update_time_at(msg_boots, msg_time, now);
@@ -2314,6 +2327,24 @@ mod tests {
             "expired entry should return None"
         );
         assert!(cache.is_empty(), "expired entry should be removed");
+    }
+
+    #[test]
+    fn live_refresh_uses_alias_clock_without_restoring_expired_target() {
+        let cache = EngineCache::new().with_ttl(Duration::from_secs(60));
+        let addr = "192.0.2.1:161".parse().unwrap();
+        let udp = (TransportKind::Udp, addr);
+        let tcp = (TransportKind::Tcp, addr);
+        let id = Bytes::from_static(b"shared-engine");
+        let mut live = EngineState::new(id.clone(), 1, 100);
+        let now = Instant::now();
+        cache.insert_state_at(udp, live.clone(), now - Duration::from_secs(120));
+        cache.insert_state_at(tcp, EngineState::new(id, 2, 10), now);
+
+        cache.refresh_live_state(udp, &mut live);
+        assert_eq!(live.authenticated_time().unwrap().boots(), 2);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.get(tcp).is_some());
     }
 
     #[test]
