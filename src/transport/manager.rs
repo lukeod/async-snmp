@@ -281,6 +281,10 @@ impl<I> MessagePeer<I> {
 }
 
 impl<I: MessageIo> RequestTransport for MessagePeer<I> {
+    fn allows_off_target_responses(&self) -> bool {
+        !self.strict
+    }
+
     async fn closed(&self) -> Box<Error> {
         self.inner.closed.cancelled().await;
         Error::Closed {

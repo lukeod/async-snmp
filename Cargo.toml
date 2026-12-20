@@ -18,7 +18,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 [dependencies]
 bytes = "1.11.0"
 futures-core = "0.3.31"
-futures-util = { version = "0.3.31", default-features = false, features = ["std"] }
+futures-util = { version = "0.3.31", default-features = false, features = ["std"], optional = true }
 smallvec = "1.15.1"
 socket2 = "0.6"
 thiserror = "2.0.17"
@@ -67,6 +67,7 @@ dirs = "7.0"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 criterion = { version = "0.8", features = ["async_tokio"] }
 futures = "0.3"
+futures-util = "0.3.31"
 fs2 = "0.4"
 hdrhistogram = "7"
 static_assertions = "1.1"
@@ -129,7 +130,7 @@ harness = false
 
 [features]
 default = ["crypto-rustcrypto"]
-agent = []                  # SNMP agent
+agent = ["dep:futures-util"]
 crypto-rustcrypto = [
     "dep:aes", "dep:cbc", "dep:cfb-mode", "dep:des",
     "dep:digest", "dep:hmac", "dep:md-5", "dep:sha1", "dep:sha2",

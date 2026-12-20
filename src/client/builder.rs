@@ -376,11 +376,12 @@ impl ClientBuilder {
     /// Allows multiple clients to share target-to-engine identity mappings and
     /// per-authoritative-engine trusted time, reducing discovery requests and
     /// keeping clients that reach the same engine coherent. Concurrent ordinary
-    /// discovery coalesces through this cache when clients use the same resolved
-    /// address, [`DecodeConfig`](crate::DecodeConfig),
+    /// discovery coalesces through this cache when clients use the same transport,
+    /// address, response source policy, [`DecodeConfig`](crate::DecodeConfig),
     /// remote engine ID policy and provisioned key binding. Cached identities can
     /// be reused across decode configurations without carrying the original
-    /// response metadata. Cache expiry affects lookup by newly constructed
+    /// response metadata. Strict-source clients skip identities learned from
+    /// off-target Reports. Cache expiry affects lookup by newly constructed
     /// clients. For a live client with an established identity, use
     /// [`Client::rediscover_engine`](crate::Client::rediscover_engine) to
     /// intentionally replace it.
@@ -550,10 +551,18 @@ impl TargetClientBuilder {
     /// multihomed agents to reply from another address. Enabling this option
     /// drops off-target datagrams while leaving the request pending for a
     /// response from the configured target. TCP is inherently connected to one
-    /// peer.
+    /// peer. For SNMPv3, strict clients also skip cached identities learned
+    /// from off-target discovery Reports.
     #[must_use]
     pub fn strict_source(mut self, strict: bool) -> Self {
         self.strict_source = strict;
+        self
+    }
+
+    /// Count attempts across clients. See [`ClientBuilder::track_attempts`].
+    #[must_use]
+    pub fn track_attempts(mut self, tracker: super::AttemptTracker) -> Self {
+        self.client = self.client.track_attempts(tracker);
         self
     }
 
@@ -652,10 +661,8 @@ impl TargetClientBuilder {
         self
     }
 
-    /// Use a shared SNMPv3 engine cache. Concurrent discovery coalesces for
-    /// clients with the same resolved address, [`DecodeConfig`](crate::DecodeConfig),
-    /// remote engine ID policy and provisioned key binding.
-    /// Cached identities can be reused across decode configurations.
+    /// Use a shared SNMPv3 engine cache. See [`ClientBuilder::engine_cache`]
+    /// for discovery sharing and source policy.
     #[must_use]
     pub fn engine_cache(mut self, cache: Arc<EngineCache>) -> Self {
         self.client = self.client.engine_cache(cache);

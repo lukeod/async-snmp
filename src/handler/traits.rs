@@ -66,12 +66,25 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 ///   which other registrations it consults are unspecified.
 /// - Use [`OidTable`](super::OidTable) to simplify sorted OID management
 ///
-/// The command processor holds read access across GET, GETNEXT, and GETBULK
-/// callbacks. A callback that waits for another command on the same processor
-/// can deadlock. A queued SET waits for the outer retrieval to finish and
-/// blocks any nested retrieval from starting.
+/// Make `get_next` futures safe to drop before completion. A sibling probe
+/// can fail while this one is pending, ending the search without signalling
+/// [`RequestContext::cancelled`]. This can happen during ordinary traversal
+/// even with [`AgentShutdownPolicy::Drain`](crate::agent::AgentShutdownPolicy::Drain).
+///
+/// A callback that waits for another command on the same processor can
+/// deadlock. With a registered [`SetHandler`](super::SetHandler), a queued SET
+/// waits for the entire GET, GETNEXT, or GETBULK request to finish and blocks
+/// any nested retrieval from starting. Even a read-only processor can run out
+/// of request slots if callbacks wait for nested commands.
 ///
 /// # Error handling
+///
+/// Return a concrete, encodable value for a located variable. A NULL,
+/// exception, or unencodable value selected for the response produces
+/// `genErr` at the original request binding. Use [`GetResult::NoSuchObject`],
+/// [`GetResult::NoSuchInstance`], or [`GetNextResult::EndOfMibView`] for
+/// missing variables and exhausted ranges. SNMPv1 treats Counter64 instances
+/// as inaccessible.
 ///
 /// Both methods return [`HandlerResult`], so `?` works on any error type
 /// implementing [`std::error::Error`]. Return ordinary errors only for *processing

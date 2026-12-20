@@ -61,7 +61,10 @@ fn engine_cache_public_seeding_encodes_and_validates_trust() {
     use async_snmp::v3::MAX_ENGINE_TIME;
     use async_snmp::{DiscoveredEngine, EngineCache, MessageSize};
 
-    let target: SocketAddr = "192.0.2.1:161".parse().unwrap();
+    let target = (
+        async_snmp::TransportKind::Udp,
+        "192.0.2.1:161".parse::<SocketAddr>().unwrap(),
+    );
     let capacity = MessageSize::new(1400).unwrap();
     let discovered = || DiscoveredEngine::new(Bytes::from_static(b"remote-engine"), capacity);
     let cache = EngineCache::new();
@@ -70,7 +73,7 @@ fn engine_cache_public_seeding_encodes_and_validates_trust() {
     cache
         .insert_discovered(target, discovered().unwrap())
         .unwrap();
-    let state = cache.get(&target).unwrap();
+    let state = cache.get(target).unwrap();
     assert_eq!(state.engine_id(), b"remote-engine".as_slice());
     assert_eq!(state.msg_max_size(), capacity);
     assert!(state.authenticated_time().is_none());
@@ -80,7 +83,7 @@ fn engine_cache_public_seeding_encodes_and_validates_trust() {
         .unwrap();
     assert_eq!(
         cache
-            .get(&target)
+            .get(target)
             .unwrap()
             .authenticated_time()
             .unwrap()
@@ -94,7 +97,7 @@ fn engine_cache_public_seeding_encodes_and_validates_trust() {
     );
     assert_eq!(
         cache
-            .get(&target)
+            .get(target)
             .unwrap()
             .authenticated_time()
             .unwrap()
@@ -105,7 +108,7 @@ fn engine_cache_public_seeding_encodes_and_validates_trust() {
     cache
         .seed_authenticated(target, discovered().unwrap(), 7, 500)
         .unwrap();
-    let state = cache.get(&target).unwrap();
+    let state = cache.get(target).unwrap();
     let authenticated = state.authenticated_time().unwrap();
     assert_eq!(authenticated.boots(), 7);
     assert_eq!(authenticated.latest_received_time(), 500);
@@ -651,7 +654,7 @@ fn vacm_duplicate_and_replacement_apis_are_public() {
     direct.add_access(direct_first).unwrap();
     assert!(direct.replace_access(direct_replacement).is_some());
 
-    let duplicate: async_snmp::DuplicateVacmAccessEntry = VacmBuilder::new()
+    let duplicate: async_snmp::DuplicateVacmEntry = VacmBuilder::new()
         .access(
             "group",
             SecurityModel::Usm,
@@ -666,7 +669,10 @@ fn vacm_duplicate_and_replacement_apis_are_public() {
         )
         .build()
         .unwrap_err();
-    let _: &async_snmp::VacmAccessIndex = duplicate.index();
+    let async_snmp::DuplicateVacmEntry::Access(index) = duplicate else {
+        panic!("expected duplicate VACM access row");
+    };
+    let _: async_snmp::VacmAccessIndex = index;
 
     VacmBuilder::new()
         .access(

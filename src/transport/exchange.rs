@@ -91,6 +91,11 @@ pub(crate) trait RequestTransport: Send + Sync {
     /// The peer address for this transport.
     fn peer_addr(&self) -> SocketAddr;
 
+    /// Whether discovery can accept replies from a different peer address.
+    fn allows_off_target_responses(&self) -> bool {
+        false
+    }
+
     /// Local bind address.
     fn local_addr(&self) -> SocketAddr;
 

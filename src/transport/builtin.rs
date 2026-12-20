@@ -104,6 +104,13 @@ impl From<TcpTransport> for BuiltinTransport {
 }
 
 impl RequestTransport for BuiltinTransport {
+    fn allows_off_target_responses(&self) -> bool {
+        match self {
+            Self::Udp(peer) => peer.allows_off_target_responses(),
+            Self::Tcp(peer) => peer.allows_off_target_responses(),
+        }
+    }
+
     async fn closed(&self) -> Box<crate::Error> {
         match self {
             Self::Udp(transport) => transport.closed().await,

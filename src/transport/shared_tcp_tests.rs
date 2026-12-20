@@ -302,6 +302,45 @@ async fn complete_manager_response_precedes_framing_failure() {
 }
 
 #[tokio::test]
+async fn framing_failure_precedes_overload_while_draining_informs() {
+    let mut service = NotificationReceiver::builder()
+        .listener(ListenerSource::tcp("127.0.0.1:0"))
+        .role(crate::NotificationRoleConfig::new().queue_capacity(1))
+        .overload_timeout(Duration::from_millis(100))
+        .spawn()
+        .await
+        .unwrap();
+    let mut stream = TcpStream::connect(service.bound_addresses()[0].local_addr)
+        .await
+        .unwrap();
+    let inform = |id| community(crate::Pdu::inform_request(id, 1, &trap(), vec![]));
+    stream.write_all(&inform(1)).await.unwrap();
+    read(&mut stream).await;
+    let session = service.tcp_sessions().pop().unwrap();
+
+    // Leave the first event queued. The reader sees the invalid length
+    // while the second Inform waits for delivery capacity.
+    let mut wire = inform(2).to_vec();
+    wire.extend_from_slice(&[0x30, 0x80]);
+    stream.write_all(&wire).await.unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(2), session.join())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(service.control().overload_drops(), 1);
+    assert!(
+        matches!(error.exchange_source(), crate::Error::Decode(error)
+            if error.kind == crate::DecodeErrorKind::IndefiniteLength),
+        "{error:?}"
+    );
+    assert_eq!(
+        service.recv().await.unwrap().wire_identity.request_id,
+        Some(1)
+    );
+    service.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn udp_manager_sharing_allows_tcp_informs_to_wait_for_capacity() {
     let options = TcpOptions {
         header_timeout: Duration::from_millis(20),
@@ -950,7 +989,7 @@ impl crate::handler::MibHandler for GateHandler {
         Box::pin(async move {
             self.1.fetch_add(1, Ordering::SeqCst);
             let _permit = self.0.acquire().await.unwrap();
-            Ok(crate::handler::GetResult::Value(Value::Null))
+            Ok(crate::handler::GetResult::Value(Value::Integer(1)))
         })
     }
     fn get_next<'a>(

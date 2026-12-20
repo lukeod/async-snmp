@@ -222,7 +222,11 @@ async fn check_capacity(bind: &str, capacity: usize) {
         .unwrap();
     assert_eq!(size.varbinds[0].value, Value::Integer(capacity as i32));
     assert_eq!(
-        cache.get(&address).unwrap().msg_max_size().as_usize(),
+        cache
+            .get((async_snmp::TransportKind::Udp, address))
+            .unwrap()
+            .msg_max_size()
+            .as_usize(),
         capacity
     );
     let encode = |length| {

@@ -179,7 +179,7 @@ pub use notification::{
     NotificationSinkSummary, NotificationUsm, SinkOutcome, SinkSkipReason, SinkStatus,
 };
 pub use vacm::{
-    DuplicateVacmAccessEntry, VacmAccessIndex, VacmBuilder, VacmConfig, VacmSecurityModel, View,
+    DuplicateVacmEntry, VacmAccessIndex, VacmBuilder, VacmConfig, VacmSecurityModel, View,
     ViewSubtree,
 };
 
@@ -425,11 +425,21 @@ impl Drop for RequestTasks {
     }
 }
 
-/// RFC 2576 Section 4.1.2.3: SNMPv1 has no Counter64 type, so a Counter64
-/// value cannot be carried in a v1 response varbind. GET responds with
-/// noSuchName; GETNEXT/GETBULK skip the offending varbind.
+/// RFC 3584 §4.2.2.1 excludes Counter64 from the SNMPv1 view.
+/// GET responds with noSuchName and GETNEXT skips the instance.
 fn v1_rejects_counter64(version: Version, value: &Value) -> bool {
     version == Version::V1 && matches!(value, Value::Counter64(_))
+}
+
+/// Only the agent translates typed absence or exhaustion into wire exceptions.
+fn validate_retrieval_value(version: Version, value: &Value) -> HandlerResult<()> {
+    if matches!(value, Value::Null) || value.is_exception() {
+        return Err(crate::handler::HandlerError::new(
+            "retrieval handler returned a placeholder or exception as an instance value",
+        ));
+    }
+    crate::pdu::validate_value_syntax(version, value)?;
+    Ok(())
 }
 
 /// Built-in MIB handler groups that the agent registers automatically.
@@ -602,7 +612,7 @@ impl RegisteredHandler {
 pub(crate) enum AgentAuthorization {
     Unset,
     Vacm(Arc<VacmConfig>),
-    InvalidVacm(DuplicateVacmAccessEntry),
+    InvalidVacm(DuplicateVacmEntry),
     AllowAll,
     Conflict,
 }
@@ -2187,14 +2197,18 @@ impl AgentProcessor {
 
     /// Dispatch a retrieval PDU accepted by the command role.
     async fn dispatch_request(&self, ctx: &RequestContext, pdu: &Pdu) -> Result<Option<Pdu>> {
-        // Hold read access across all bindings, including parallel GETBULK probes.
-        let _guard = match self.inner.command_gate.try_read() {
-            Ok(guard) => guard,
-            Err(_) => tokio::select! {
-                biased;
-                () = ctx.cancelled() => return Ok(None),
-                guard = self.inner.command_gate.read() => guard,
-            },
+        // A registered writer must wait for all bindings, including parallel GETBULK probes.
+        let _guard = if self.inner.set_handler.is_some() {
+            Some(match self.inner.command_gate.try_read() {
+                Ok(guard) => guard,
+                Err(_) => tokio::select! {
+                    biased;
+                    () = ctx.cancelled() => return Ok(None),
+                    guard = self.inner.command_gate.read() => guard,
+                },
+            })
+        } else {
+            None
         };
         match pdu.pdu_type() {
             PduType::GetRequest => self.handle_get(ctx, pdu).await,
@@ -2272,7 +2286,7 @@ impl AgentProcessor {
         for (index, vb) in pdu.varbinds.iter().enumerate() {
             let result = match self.get_binding(ctx, &vb.oid).await.and_then(|result| {
                 if let GetResult::Value(value) = &result {
-                    value.validate_varbind_octet_string(ctx.version())?;
+                    validate_retrieval_value(ctx.version(), value)?;
                 }
                 Ok(result)
             }) {
@@ -2602,7 +2616,7 @@ impl AgentProcessor {
                         search_from = next_vb.oid.clone();
                         continue;
                     }
-                    next_vb.value.validate_varbind_octet_string(ctx.version())?;
+                    validate_retrieval_value(ctx.version(), &next_vb.value)?;
                     return Ok(candidate);
                 }
             }
@@ -4503,13 +4517,13 @@ mod tests {
         );
     }
 
-    struct OversizedOctetStringHandler {
+    struct InvalidValueHandler {
         first: Oid,
         second: Oid,
         value: Value,
     }
 
-    impl MibHandler for OversizedOctetStringHandler {
+    impl MibHandler for InvalidValueHandler {
         fn get<'a>(
             &'a self,
             _ctx: &'a RequestContext,
@@ -4546,10 +4560,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oversized_handler_octet_strings_produce_indexed_generr_for_retrieval_pdus() {
+    async fn invalid_handler_values_produce_indexed_generr_for_retrieval_pdus() {
+        for value in [
+            Value::Null,
+            Value::NoSuchObject,
+            Value::NoSuchInstance,
+            Value::EndOfMibView,
+            Value::ObjectIdentifier(Oid::new([3, 1])),
+            Value::UInteger32(1),
+            Value::Nsap(Bytes::from_static(b"nsap")),
+            Value::Unknown {
+                tag: 0x49,
+                data: Bytes::new(),
+            },
+        ] {
+            assert_invalid_retrieval_value(value, &[Version::V1, Version::V2c, Version::V3]).await;
+        }
+        // Only SMIv2 places this limit on OCTET STRING values.
+        assert_invalid_retrieval_value(
+            Value::OctetString(vec![0; 65_536].into()),
+            &[Version::V2c, Version::V3],
+        )
+        .await;
+    }
+
+    async fn assert_invalid_retrieval_value(value: Value, versions: &[Version]) {
         use crate::message::{CommunityMessage, Message};
 
-        let engine_id = b"oversized-handler-engine";
+        let engine_id = b"invalid-handler-engine";
+        let kind = value.kind();
         let source = "127.0.0.1:9999".parse().unwrap();
         let prefix = oid!(1, 3, 6, 1, 4, 1, 99999);
         let first = prefix.child(1);
@@ -4561,10 +4600,10 @@ mod tests {
             .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new("user")))
             .read_handler(
                 prefix.clone(),
-                Arc::new(OversizedOctetStringHandler {
+                Arc::new(InvalidValueHandler {
                     first: first.clone(),
                     second: second.clone(),
-                    value: Value::OctetString(vec![0; 65_536].into()),
+                    value,
                 }),
             )
             .without_builtin_handlers()
@@ -4579,10 +4618,20 @@ mod tests {
             Pdu::get_next_request(2, &[prefix.clone(), first.clone()]),
             Pdu::get_bulk(3, 2, 0, bulk()).unwrap(),
             Pdu::get_bulk(4, 1, 2, bulk()).unwrap(),
+            // Binding two fails on its second repetition, at response position three.
+            Pdu::get_bulk(5, 1, 2, vec![VarBind::null(prefix); 2]).unwrap(),
         ];
-        for version in [Version::V2c, Version::V3] {
+        for &version in versions {
             for request in &requests {
-                let wire = if version == Version::V2c {
+                let wire = if version == Version::V1 {
+                    if request.pdu_type() == PduType::GetBulkRequest {
+                        continue;
+                    }
+                    CommunityMessage::v1("public", request.clone())
+                        .unwrap()
+                        .encode()
+                        .unwrap()
+                } else if version == Version::V2c {
                     CommunityMessage::v2c("public", request.clone())
                         .unwrap()
                         .encode()
@@ -4616,7 +4665,12 @@ mod tests {
                     .value;
                 let pdu = message.pdu().unwrap();
                 assert_eq!(pdu.request_id(), request.request_id());
-                assert_eq!(pdu.error_fields(), Some((ErrorStatus::GenErr.as_i32(), 2)));
+                assert_eq!(
+                    pdu.error_fields(),
+                    Some((ErrorStatus::GenErr.as_i32(), 2)),
+                    "{version:?} request {} with {kind:?}",
+                    request.request_id(),
+                );
                 assert_eq!(pdu.varbinds, request.varbinds);
             }
         }
@@ -5769,7 +5823,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_v1_get_filters_counter64() {
-        // RFC 2576 Section 4.1.2.3: Counter64 not valid in v1 GET responses.
+        // RFC 3584 Section 4.2.2.1: Counter64 not valid in v1 GET responses.
         // Should return noSuchName for the Counter64 varbind.
         let (agent, _runner, _) = test_agent_with_counter64().await.into_parts();
 
@@ -5778,15 +5832,12 @@ mod tests {
             PduType::GetRequest,
         );
 
-        let pdu = Pdu::standard(
-            crate::pdu::StandardPduType::GetRequest,
+        let pdu = Pdu::get_request(
             1,
-            0,
-            0,
-            vec![VarBind::new(
+            &[
+                oid!(1, 3, 6, 1, 4, 1, 99999, 2, 0),
                 oid!(1, 3, 6, 1, 4, 1, 99999, 1, 0),
-                Value::Null,
-            )],
+            ],
         );
 
         let response = agent
@@ -5796,10 +5847,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            response.error_fields().map(|(status, _)| status),
-            Some(ErrorStatus::NoSuchName.as_i32()),
-            "v1 GET of Counter64 should return noSuchName"
+            response.error_fields(),
+            Some((ErrorStatus::NoSuchName.as_i32(), 2))
         );
+        assert_eq!(response.varbinds, pdu.varbinds);
     }
 
     #[tokio::test]
@@ -6369,7 +6420,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_v1_getnext_skips_counter64() {
-        // RFC 2576 Section 4.1.2.3: Counter64 skipped in v1 GETNEXT.
+        // RFC 3584 Section 4.2.2.1: Counter64 skipped in v1 GETNEXT.
         // Walking from .99999 should skip the Counter64 at .99999.1.0
         // and return the Integer at .99999.2.0.
         let (agent, _runner, _) = test_agent_with_counter64().await.into_parts();

@@ -148,8 +148,7 @@ async fn set_many_modifies_values() {
 
 /// `set_many` returns an error when varbind count exceeds `max_oids_per_request`.
 ///
-/// SET must be atomic (RFC 3416). Splitting across PDUs would break that
-/// guarantee, so `set_many` refuses to batch and returns `Error::Config` instead.
+/// Splitting the bindings would give the agent separate transactions to process.
 #[tokio::test]
 async fn set_many_rejects_oversized_request() {
     let agent = TestAgent::new().await;
@@ -177,8 +176,8 @@ async fn set_many_rejects_oversized_request() {
 
     let err = client.set_many(&varbinds).await.unwrap_err();
     assert!(
-        matches!(*err, Error::Config(ref msg) if msg.contains("set_many") && msg.contains("atomic")),
-        "expected Config error about atomicity, got: {err}"
+        matches!(*err, Error::Config(ref msg) if msg.contains("set_many") && msg.contains("max_oids_per_request")),
+        "expected Config error about the request limit, got: {err}"
     );
 }
 

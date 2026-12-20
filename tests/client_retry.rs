@@ -127,9 +127,9 @@ async fn zero_retries_single_attempt() {
     agent.stop();
     tokio::time::sleep(Duration::from_millis(10)).await;
 
-    let start = Instant::now();
-
+    let tracker = async_snmp::AttemptTracker::default();
     let client = Client::builder(addr, Auth::v2c("public"))
+        .track_attempts(tracker.clone())
         .request_timeout(Duration::from_millis(50))
         .retry(Retry::none()) // No retries
         .connect()
@@ -140,10 +140,10 @@ async fn zero_retries_single_attempt() {
 
     assert!(result.is_err());
 
-    // Should have taken ~50ms (single attempt)
-    let elapsed = start.elapsed();
-    assert!(elapsed >= Duration::from_millis(30));
-    assert!(elapsed < Duration::from_millis(200));
+    let attempts = tracker.snapshot();
+    assert_eq!(attempts.requests.started, 1);
+    assert_eq!(attempts.requests.completed, 1);
+    assert_eq!(attempts.timeout_retries.started, 0);
 }
 
 /// TCP transport doesn't retry (`is_reliable` = true).

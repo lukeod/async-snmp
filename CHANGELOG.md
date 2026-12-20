@@ -11,12 +11,20 @@ See the [0.20 migration guide](docs/migrations/0.20.md) for changes since 0.19.
 
 ### Added
 
-- Share an `AttemptTracker` through `ClientBuilder::track_attempts` to count
+- Share an `AttemptTracker` through `track_attempts` on either client builder to count
   initial requests, discovery and protocol corrections separately from timeout
   retries. Its snapshot includes completed and cancelled attempts and elapsed time.
 
 ### Changed
 
+- **Breaking.** Pass `(TransportKind, SocketAddr)` to `EngineCache::get`,
+  `remove`, `insert_discovered` and `seed_authenticated`. UDP and TCP now
+  discover and cache separate message-size limits at the same address.
+  Authenticated time remains shared by engine ID.
+- **Breaking.** `VacmConfig::add_group` and `add_view` return a `Result`.
+  Duplicate mappings and views now fail like duplicate access rows.
+  `DuplicateVacmEntry` replaces `DuplicateVacmAccessEntry`. Use `replace_group`,
+  `replace_view` or `replace_access` for intentional overrides.
 - **Breaking.** Pass a socket address, string or host/port tuple to
   `Client::builder` in place of `Target::Address` or `Target::HostPort`.
   Use `IntoTarget` in generic bounds. Parsing a standalone `Target` requires
@@ -77,7 +85,9 @@ See the [0.20 migration guide](docs/migrations/0.20.md) for changes since 0.19.
   responses before delivery. Remove `acknowledgement_mode`, `max_pending_informs`
   and `pending_inform_timeout` calls. `InformAcknowledgementMode`, `PendingInformAck`
   and `NotificationAcknowledgement::Pending` are removed. Managed DES/3DES
-  Inform credentials require durable sender state at startup.
+  Inform credentials require durable sender state at startup and on user
+  replacement. Socketless notification processors defer the check until
+  reply encoding, including after a credential reload.
   To persist before acknowledging, use [`NotificationProcessor` with caller-owned
   I/O](examples/notification_socketless.rs). It returns separate `Trap` and
   `Inform` outcomes. Call `InformResponse::encode` after persistence. The caller
@@ -174,10 +184,12 @@ See the [0.20 migration guide](docs/migrations/0.20.md) for changes since 0.19.
   initiator and every waiter that receives the published outcome. The shared
   source retains original I/O details, response metadata and rejection
   evidence. Waiter deadlines and per-client key installation errors remain local.
-  Clients discovering the same target share an exchange when their decode
-  configuration, remote engine ID policy and optional provisioned engine
-  binding match. Each client checks cached identities against its own policy
-  and binding before using them.
+  Clients discovering the same target share an exchange when their response
+  source policy, decode configuration, remote engine ID policy and optional
+  provisioned engine binding match. Strict-source clients and connected
+  sessions skip cached identities learned from off-target UDP Reports.
+  Each client checks cached identities against its own engine ID policy and
+  binding before using them.
 - **Breaking.** `ObservationStats` drops `socket_read_bytes` and
   `socket_written_bytes`. Use `received_message_bytes` and `sent_message_bytes`
   for complete messages. Instrument caller-owned I/O to count partial TCP
@@ -283,11 +295,17 @@ See the [0.20 migration guide](docs/migrations/0.20.md) for changes since 0.19.
 
 ### Fixed
 
+- Strict-source clients skip off-target UDP discoveries, including concurrent
+  exchanges. Reusing a cached discovery no longer extends the target TTL.
+- TCP session failures preserve admitted Inform events and their ACK outcomes.
+- Retrieval handlers returning NULL, raw exceptions or invalid wire values for
+  found variables produce an indexed `genErr`.
 - SNMPv3 receive decoding accepts 1–15 padding octets after an AES-CFB scoped PDU
   to reach the next 16-octet boundary, or eight after an already aligned DES-CBC
   scoped PDU. Padding octets may have any value. This covers HP JetDirect AES-CFB
   (#48) and GoSNMP v1.47.0 DES-CBC. Accepted padding is reported as
-  `DecodeAnomaly::ScopedPduNonstandardPadding { protocol, padding_length }`.
+  `DecodeAnomaly::ScopedPduNonstandardPadding { protocol, padding_length }`
+  and logged at DEBUG.
   Set `DecodeConfig::scoped_pdu_nonstandard_padding` to `false` to reject either form.
 - GETBULK walks require positive repetitions, including with a zero result
   limit. GETNEXT walks ignore the repetition setting. Direct GETBULK requests

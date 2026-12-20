@@ -428,7 +428,7 @@ pub(crate) fn decode_scoped_pdu(
                 protocol,
                 padding_length,
             });
-            tracing::warn!(target: "async_snmp::message", anomaly = "scoped_pdu_nonstandard_padding", %protocol, padding_length, peer = %source, "accepted nonstandard scoped-PDU padding");
+            tracing::debug!(target: "async_snmp::message", anomaly = "scoped_pdu_nonstandard_padding", %protocol, padding_length, peer = %source, "accepted nonstandard scoped-PDU padding");
         }
         (_, remaining) => {
             return Err(decoder.malformed(DecodeErrorKind::TrailingData { remaining }));

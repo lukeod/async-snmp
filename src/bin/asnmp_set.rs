@@ -15,7 +15,12 @@ use clap::Parser;
 use std::process::ExitCode;
 use std::time::Instant;
 
-/// Set one or more SNMP OID values.
+/// Set one or more SNMP OID values. Use -r 0 to disable timeout retries.
+///
+/// Each transmission sends the entire list in one SET. The default three
+/// retries can repeat an applied write if a reply is lost. A timeout leaves
+/// the outcome unknown. An undoFailed response means some changes could
+/// not be rolled back.
 ///
 /// Type specifiers:
 ///   i = INTEGER
@@ -28,7 +33,7 @@ use std::time::Instant;
 ///   c = Counter32
 ///   C = Counter64
 #[derive(Debug, Parser)]
-#[command(name = "asnmp-set", version, about, verbatim_doc_comment)]
+#[command(name = "asnmp-set", version, verbatim_doc_comment)]
 struct Args {
     #[command(flatten)]
     common: CommonArgs,
@@ -44,7 +49,7 @@ struct Args {
     mib: async_snmp::cli::mib_cli::MibArgs,
 
     /// OID TYPE VALUE triplets (e.g., sysContact.0 s "admin@example.com").
-    /// Up to 10 triplets can be sent in one atomic SET request.
+    /// Up to 10 triplets can be sent together.
     #[arg(required = true, value_name = "OID TYPE VALUE", num_args = 3..)]
     varbinds: Vec<String>,
 }
@@ -67,7 +72,7 @@ fn parse_varbinds(
     let count = args.len() / 3;
     if count > DEFAULT_MAX_OIDS_PER_REQUEST {
         return Err(format!(
-            "atomic SET accepts at most {DEFAULT_MAX_OIDS_PER_REQUEST} varbinds (got {count})"
+            "SET accepts at most {DEFAULT_MAX_OIDS_PER_REQUEST} varbinds (got {count})"
         ));
     }
 
@@ -262,7 +267,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_accepts_ten_complete_atomic_triplets() {
+    fn parse_accepts_ten_complete_triplets() {
         let mut args = Vec::new();
         for _ in 0..DEFAULT_MAX_OIDS_PER_REQUEST {
             args.extend(["1.3.6.1".to_owned(), "i".to_owned(), "1".to_owned()]);
@@ -272,7 +277,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_rejects_more_than_atomic_request_limit() {
+    fn parse_rejects_more_than_request_limit() {
         let mut args = Vec::new();
         for _ in 0..=DEFAULT_MAX_OIDS_PER_REQUEST {
             args.extend(["1.3.6.1".to_owned(), "i".to_owned(), "1".to_owned()]);

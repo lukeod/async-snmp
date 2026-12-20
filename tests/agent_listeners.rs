@@ -434,6 +434,10 @@ async fn unpolled_runner_drop_is_terminal_and_final_public_handle_stops_runner()
 #[tokio::test]
 async fn v3_discovery_authentication_and_privacy_across_udp_tcp() {
     use async_snmp::{AuthProtocol, PrivProtocol, UsmConfig};
+    // Both transports reach the same engine but advertise different capacities.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let socket = UdpSocket::bind(addr).await.unwrap();
     let agent = Agent::builder()
         .authoritative_engine(engine())
         .allow_all_access()
@@ -461,8 +465,8 @@ async fn v3_discovery_authentication_and_privacy_across_udp_tcp() {
                 .provision_localized_keys(engine().engine_id().to_vec())
                 .unwrap(),
         ))
-        .listener(ListenerSource::udp("127.0.0.1:0"))
-        .listener(ListenerSource::tcp("127.0.0.1:0"))
+        .listener(ListenerSource::udp_socket(socket, 1472, 65_507))
+        .listener(ListenerSource::tcp_listener(listener))
         .spawn()
         .await
         .unwrap();
@@ -482,24 +486,27 @@ async fn v3_discovery_authentication_and_privacy_across_udp_tcp() {
             .unwrap()
             .into(),
     ];
-    for auth in auths {
+    for (index, auth) in auths.into_iter().enumerate() {
         let cache = Arc::new(async_snmp::v3::EngineCache::new());
-        let udp = Client::builder(
-            agent.bound_addresses()[0].local_addr.to_string(),
-            auth.clone(),
-        )
-        .engine_cache(cache.clone())
-        .connect()
-        .await
-        .unwrap();
-        let tcp = Client::builder(agent.bound_addresses()[1].local_addr.to_string(), auth)
+        let udp = Client::builder(addr, auth.clone())
+            .strict_source(true)
+            .engine_cache(cache.clone())
+            .connect()
+            .await
+            .unwrap();
+        let tcp = Client::builder(addr, auth)
             .engine_cache(cache.clone())
             .connect_tcp()
             .await
             .unwrap();
         let oid = oid!(1, 3, 6, 1, 6, 3, 10, 2, 1, 1, 0);
-        let a = udp.get(&oid).await.unwrap();
-        let b = tcp.get(&oid).await.unwrap();
+        let (a, b) = if index == 0 {
+            tokio::join!(udp.get(&oid), tcp.get(&oid))
+        } else {
+            (udp.get(&oid).await, tcp.get(&oid).await)
+        };
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_eq!(cache.len(), 2);
         assert_eq!(a.varbinds, b.varbinds);
         assert_eq!(
             a.varbinds[0].value,
@@ -507,7 +514,7 @@ async fn v3_discovery_authentication_and_privacy_across_udp_tcp() {
         );
         assert_eq!(
             cache
-                .get(&agent.bound_addresses()[0].local_addr)
+                .get((TransportKind::Udp, addr))
                 .unwrap()
                 .msg_max_size()
                 .as_usize(),
@@ -515,7 +522,7 @@ async fn v3_discovery_authentication_and_privacy_across_udp_tcp() {
         );
         assert_eq!(
             cache
-                .get(&agent.bound_addresses()[1].local_addr)
+                .get((TransportKind::Tcp, addr))
                 .unwrap()
                 .msg_max_size()
                 .as_usize(),

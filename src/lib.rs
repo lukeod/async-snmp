@@ -285,8 +285,8 @@
 //! that share credentials. [`EngineCache`] shares discovered engine identities,
 //! remote message-size limits, and trusted engine time between clients. It also
 //! coalesces simultaneous ordinary discovery by independently constructed
-//! clients with the same resolved address, decode configuration, remote engine ID
-//! policy and provisioned key binding.
+//! clients with the same transport, resolved address, response source policy, decode
+//! configuration, remote engine ID policy and provisioned key binding.
 //!
 //! ```rust,no_run
 //! # #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
@@ -416,7 +416,7 @@
 //! | ERROR | UDP receive failures and agent request-task/handler-contract failures |
 //! | WARN | Authentication, correlation, compatibility, parse, and source-policy anomalies |
 //! | INFO | Agent shutdown requests |
-//! | DEBUG | Request/response flow, correlation failures, shared UDP dispatch, engine discovery, retries, and walk progress |
+//! | DEBUG | Request/response flow, accepted nonstandard scoped-PDU padding, correlation failures, shared UDP dispatch, engine discovery, retries, and walk progress |
 //! | TRACE | Detailed BER, value, USM, crypto, and packet-processing state |
 //!
 //! ### Structured fields
@@ -491,8 +491,9 @@
 //! rejects malformed exception payloads. All profiles enforce the ASN.1
 //! ranges for INTEGER and Unsigned32 values. Each accepted
 //! deviation is returned as a typed [`DecodeAnomaly`] in
-//! [`message::DecodeOutcome::anomalies`] and emits a tracing warning with a
-//! stable `anomaly` field. [`DecodeConfig::STRICT`] disables the compatibility
+//! [`message::DecodeOutcome::anomalies`] and emits a tracing event with a
+//! stable `anomaly` field. Nonstandard scoped-PDU padding is logged at DEBUG.
+//! Other deviations are logged at WARN. [`DecodeConfig::STRICT`] disables the compatibility
 //! controls. The bundled CLIs use the default policy.
 //!
 //! | `DecodeConfig` field | Default | Scope and boundary |
@@ -672,7 +673,7 @@ pub mod mib_support;
 pub use agent::{
     Agent, AgentBuilder, AgentControl, AgentRunner, AgentShutdownPolicy, AgentStatus, BuiltinMib,
     CommandControl, CommandEndpoint, CommandProcessor, CommandProcessorBuilder, CommandResponse,
-    DuplicateVacmAccessEntry, NotificationCredentials, NotificationRequest, NotificationSender,
+    DuplicateVacmEntry, NotificationCredentials, NotificationRequest, NotificationSender,
     NotificationSenderBuilder, NotificationSinkSummary, NotificationUsm, PreparedAgent,
     RunningAgent, SinkOutcome, SinkSkipReason, SinkStatus, VacmAccessIndex, VacmBuilder,
     VacmConfig, VacmSecurityModel, View,

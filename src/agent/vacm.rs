@@ -161,13 +161,16 @@
 //!
 //! # Denied requests
 //!
-//! When VACM denies access:
-//! - **`SNMPv1`**: Returns `noSuchName` error
-//! - **SNMPv2c/v3 GET**: Returns `noAccess` error or `NoSuchObject` per RFC 3416
-//! - **SNMPv2c/v3 SET**: Returns `noAccess` error
+//! A missing group mapping, matching access row or required view denies the
+//! whole request. SNMPv2c/v3 return `authorizationError` with error-index zero.
+//! SNMPv1 returns `noSuchName` at index one, or drops an empty request.
+//!
+//! Within a defined view, GET treats excluded OIDs as absent. GETNEXT and
+//! GETBULK skip excluded successors. A SET binding denied by the write view
+//! produces an indexed `noAccess` error. SNMPv1 uses `noSuchName` for denied
+//! GET and SET bindings and when GETNEXT finds no visible successor.
 
 use std::collections::HashMap;
-use std::error::Error as StdError;
 use std::fmt;
 
 use bytes::Bytes;
@@ -529,27 +532,33 @@ pub struct VacmAccessIndex {
     pub security_level: SecurityLevel,
 }
 
-/// Error returned when an access row is added at an occupied row index.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DuplicateVacmAccessEntry {
-    index: VacmAccessIndex,
+/// A VACM entry already exists at the supplied index.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DuplicateVacmEntry {
+    /// Duplicate model and security name. The name can be a community secret.
+    #[error("duplicate VACM group mapping for {0:?}")]
+    Group(VacmSecurityModel),
+    /// Duplicate access row index.
+    #[error("duplicate VACM access entry at index {0:?}")]
+    Access(VacmAccessIndex),
+    /// Duplicate view name.
+    #[error("duplicate VACM view named {0:?}")]
+    View(Bytes),
 }
 
-impl DuplicateVacmAccessEntry {
-    /// Return the duplicate row index.
-    #[must_use]
-    pub fn index(&self) -> &VacmAccessIndex {
-        &self.index
+fn insert_unique<K: Eq + std::hash::Hash + Clone, V>(
+    table: &mut HashMap<K, V>,
+    key: K,
+    value: V,
+) -> Result<(), K> {
+    match table.entry(key) {
+        std::collections::hash_map::Entry::Occupied(entry) => Err(entry.key().clone()),
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            entry.insert(value);
+            Ok(())
+        }
     }
 }
-
-impl fmt::Display for DuplicateVacmAccessEntry {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "duplicate VACM access entry at index {:?}", self.index)
-    }
-}
-
-impl StdError for DuplicateVacmAccessEntry {}
 
 /// Builder for access entries.
 ///
@@ -736,31 +745,42 @@ impl VacmConfig {
 
     /// Map a security name to a group for a security model selector.
     ///
-    /// Concrete [`SecurityModel`] values create exact mappings; pass
-    /// [`VacmSecurityModel::Any`] for a wildcard mapping.
+    /// Exact and wildcard mappings can coexist. A duplicate selector and name
+    /// preserve the existing group. Use [`Self::replace_group`] to change it.
     pub fn add_group(
         &mut self,
         security_name: impl Into<Bytes>,
         security_model: impl Into<VacmSecurityModel>,
         group_name: impl Into<Bytes>,
-    ) {
+    ) -> Result<(), DuplicateVacmEntry> {
+        insert_unique(
+            &mut self.security_to_group,
+            (security_model.into(), security_name.into()),
+            group_name.into(),
+        )
+        .map_err(|(model, _)| DuplicateVacmEntry::Group(model))
+    }
+
+    /// Insert a mapping and return the previous group, if any.
+    pub fn replace_group(
+        &mut self,
+        security_name: impl Into<Bytes>,
+        security_model: impl Into<VacmSecurityModel>,
+        group_name: impl Into<Bytes>,
+    ) -> Option<Bytes> {
         self.security_to_group.insert(
             (security_model.into(), security_name.into()),
             group_name.into(),
-        );
+        )
     }
 
     /// Add an access entry, preserving the existing row on an index collision.
     ///
     /// Use [`replace_access`](Self::replace_access) when replacement is
     /// intentional.
-    pub fn add_access(&mut self, entry: VacmAccessEntry) -> Result<(), DuplicateVacmAccessEntry> {
-        let index = entry.index();
-        if self.access_entries.contains_key(&index) {
-            return Err(DuplicateVacmAccessEntry { index });
-        }
-        self.access_entries.insert(index, entry);
-        Ok(())
+    pub fn add_access(&mut self, entry: VacmAccessEntry) -> Result<(), DuplicateVacmEntry> {
+        insert_unique(&mut self.access_entries, entry.index(), entry)
+            .map_err(DuplicateVacmEntry::Access)
     }
 
     /// Insert an access entry or explicitly replace the row at the same index.
@@ -770,9 +790,19 @@ impl VacmConfig {
         self.access_entries.insert(entry.index(), entry)
     }
 
-    /// Add a view.
-    pub fn add_view(&mut self, name: impl Into<Bytes>, view: View) {
-        self.views.insert(name.into(), view);
+    /// Add a named view, preserving the existing definition on collision.
+    /// Use [`Self::replace_view`] to replace the entire view.
+    pub fn add_view(
+        &mut self,
+        name: impl Into<Bytes>,
+        view: View,
+    ) -> Result<(), DuplicateVacmEntry> {
+        insert_unique(&mut self.views, name.into(), view).map_err(DuplicateVacmEntry::View)
+    }
+
+    /// Insert a view and return the previous definition, if any.
+    pub fn replace_view(&mut self, name: impl Into<Bytes>, view: View) -> Option<View> {
+        self.views.insert(name.into(), view)
     }
 
     /// Return whether a non-empty view name is defined.
@@ -899,19 +929,19 @@ impl VacmConfig {
 ///     // Step 4: Build
 ///     .build().unwrap();
 /// ```
+#[derive(Default)]
 pub struct VacmBuilder {
     config: VacmConfig,
+    duplicate_groups: Vec<(VacmSecurityModel, Bytes)>,
     duplicate_access_entries: Vec<VacmAccessIndex>,
+    duplicate_views: Vec<Bytes>,
 }
 
 impl VacmBuilder {
     /// Create a VACM builder.
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            config: VacmConfig::new(),
-            duplicate_access_entries: Vec::new(),
-        }
+        Self::default()
     }
 
     /// Map a security name to a group.
@@ -922,7 +952,8 @@ impl VacmBuilder {
     ///
     /// Multiple security names can map to the same group. Concrete
     /// [`SecurityModel`] values create exact mappings; pass
-    /// [`VacmSecurityModel::Any`] for a wildcard mapping.
+    /// [`VacmSecurityModel::Any`] for a wildcard mapping. Use [`Self::replace_group`]
+    /// to change an existing mapping.
     ///
     /// # Example
     ///
@@ -945,8 +976,25 @@ impl VacmBuilder {
         security_model: impl Into<VacmSecurityModel>,
         group_name: impl Into<Bytes>,
     ) -> Self {
-        self.config
-            .add_group(security_name, security_model, group_name);
+        let key = (security_model.into(), security_name.into());
+        if let Err(key) = insert_unique(&mut self.config.security_to_group, key, group_name.into())
+        {
+            self.duplicate_groups.push(key);
+        }
+        self
+    }
+
+    /// Insert or replace a mapping and resolve duplicates for this selector and name.
+    #[must_use]
+    pub fn replace_group(
+        mut self,
+        security_name: impl Into<Bytes>,
+        security_model: impl Into<VacmSecurityModel>,
+        group_name: impl Into<Bytes>,
+    ) -> Self {
+        let key = (security_model.into(), security_name.into());
+        self.duplicate_groups.retain(|duplicate| duplicate != &key);
+        self.config.security_to_group.insert(key, group_name.into());
         self
     }
 
@@ -985,8 +1033,8 @@ impl VacmBuilder {
     {
         let builder = AccessEntryBuilder::new(group_name, security_model, security_level);
         let entry = configure(builder).build();
-        if let Err(error) = self.config.add_access(entry) {
-            self.duplicate_access_entries.push(error.index);
+        if let Err(index) = insert_unique(&mut self.config.access_entries, entry.index(), entry) {
+            self.duplicate_access_entries.push(index);
         }
         self
     }
@@ -1023,7 +1071,7 @@ impl VacmBuilder {
     /// Add a view using a builder function.
     ///
     /// Views define collections of OID subtrees. Use the closure to add
-    /// included and excluded subtrees.
+    /// included and excluded subtrees. Use [`Self::replace_view`] to redefine a view.
     ///
     /// # Example
     ///
@@ -1045,22 +1093,36 @@ impl VacmBuilder {
         F: FnOnce(View) -> View,
     {
         let view = configure(View::new());
-        self.config.add_view(name, view);
+        if let Err(name) = insert_unique(&mut self.config.views, name.into(), view) {
+            self.duplicate_views.push(name);
+        }
         self
     }
 
-    /// Build the VACM configuration.
-    pub fn build(self) -> Result<VacmConfig, DuplicateVacmAccessEntry> {
+    /// Insert or replace an entire view and resolve duplicates for this name.
+    #[must_use]
+    pub fn replace_view<F>(mut self, name: impl Into<Bytes>, configure: F) -> Self
+    where
+        F: FnOnce(View) -> View,
+    {
+        let name = name.into();
+        self.duplicate_views.retain(|duplicate| duplicate != &name);
+        self.config.replace_view(name, configure(View::new()));
+        self
+    }
+
+    /// Build the VACM configuration, rejecting unresolved duplicate entries.
+    pub fn build(self) -> Result<VacmConfig, DuplicateVacmEntry> {
+        if let Some((model, _)) = self.duplicate_groups.into_iter().next() {
+            return Err(DuplicateVacmEntry::Group(model));
+        }
         if let Some(index) = self.duplicate_access_entries.into_iter().next() {
-            return Err(DuplicateVacmAccessEntry { index });
+            return Err(DuplicateVacmEntry::Access(index));
+        }
+        if let Some(name) = self.duplicate_views.into_iter().next() {
+            return Err(DuplicateVacmEntry::View(name));
         }
         Ok(self.config)
-    }
-}
-
-impl Default for VacmBuilder {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -1241,8 +1303,12 @@ mod tests {
     #[test]
     fn test_vacm_group_lookup() {
         let mut config = VacmConfig::new();
-        config.add_group("public", SecurityModel::V2c, "readonly_group");
-        config.add_group("admin", SecurityModel::Usm, "admin_group");
+        config
+            .add_group("public", SecurityModel::V2c, "readonly_group")
+            .unwrap();
+        config
+            .add_group("admin", SecurityModel::Usm, "admin_group")
+            .unwrap();
 
         assert_eq!(
             config.get_group(SecurityModel::V2c, b"public"),
@@ -1258,8 +1324,12 @@ mod tests {
     #[test]
     fn test_vacm_group_prefers_exact_model_and_falls_back_to_any() {
         let mut config = VacmConfig::new();
-        config.add_group("shared", VacmSecurityModel::Any, "fallback_group");
-        config.add_group("shared", SecurityModel::V2c, "v2c_group");
+        config
+            .add_group("shared", VacmSecurityModel::Any, "fallback_group")
+            .unwrap();
+        config
+            .add_group("shared", SecurityModel::V2c, "v2c_group")
+            .unwrap();
 
         assert_eq!(
             config.get_group(SecurityModel::V2c, b"shared"),
@@ -1335,7 +1405,9 @@ mod tests {
     #[test]
     fn test_vacm_check_access() {
         let mut config = VacmConfig::new();
-        config.add_view("full_view", View::new().include(oid!(1, 3, 6, 1)));
+        config
+            .add_view("full_view", View::new().include(oid!(1, 3, 6, 1)))
+            .unwrap();
 
         assert!(config.check_access(
             Some(&Bytes::from_static(b"full_view")),
@@ -1381,6 +1453,77 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_group_and_view_preserve_originals_until_replaced() {
+        let mut config = VacmConfig::new();
+        let model = SecurityModel::V2c;
+        config.add_group("public", model, "readers").unwrap();
+        assert_eq!(
+            config.add_group("public", model, "writers"),
+            Err(DuplicateVacmEntry::Group(model.into()))
+        );
+        assert_eq!(config.get_group(model, b"public").unwrap(), "readers");
+        assert_eq!(
+            config.replace_group("public", model, "writers").unwrap(),
+            "readers"
+        );
+        assert_eq!(config.get_group(model, b"public").unwrap(), "writers");
+
+        let name = Bytes::from_static(b"read");
+        let oid = oid!(1, 3, 6, 1);
+        config.add_view(name.clone(), View::new()).unwrap();
+        let broad = View::new().include(oid.clone());
+        assert_eq!(
+            config.add_view(name.clone(), broad.clone()),
+            Err(DuplicateVacmEntry::View(name.clone()))
+        );
+        assert!(!config.check_access(Some(&name), &oid));
+        assert!(
+            !config
+                .replace_view(name.clone(), broad)
+                .unwrap()
+                .contains(&oid)
+        );
+        assert!(config.check_access(Some(&name), &oid));
+    }
+
+    #[test]
+    fn builder_replacement_resolves_only_matching_duplicates() {
+        let model = SecurityModel::V2c;
+        let builder = || {
+            VacmBuilder::new()
+                .group("public", model, "readers")
+                .group("public", model, "writers")
+                .view("read", |v| v.include(oid!(1, 3, 6)))
+                .view("read", |v| v)
+        };
+        assert_eq!(
+            builder()
+                .replace_group("public", VacmSecurityModel::Any, "fallback")
+                .replace_group("other", model, "other")
+                .build()
+                .unwrap_err(),
+            DuplicateVacmEntry::Group(model.into())
+        );
+        assert_eq!(
+            builder()
+                .replace_group("public", model, "operators")
+                .replace_view("write", |v| v)
+                .build()
+                .unwrap_err(),
+            DuplicateVacmEntry::View(Bytes::from_static(b"read"))
+        );
+        let config = builder()
+            .replace_group("public", model, "operators")
+            .replace_view("read", |v| v.include(oid!(1, 3, 6, 1)))
+            .build()
+            .unwrap();
+        assert_eq!(config.get_group(model, b"public").unwrap(), "operators");
+        let name = Bytes::from_static(b"read");
+        assert!(config.check_access(Some(&name), &oid!(1, 3, 6, 1)));
+        assert!(!config.check_access(Some(&name), &oid!(1, 3, 6, 2)));
+    }
+
+    #[test]
     fn duplicate_access_row_is_rejected_and_preserves_existing_entry() {
         let mut config = VacmConfig::new();
         let first = access_entry(
@@ -1399,11 +1542,13 @@ mod tests {
         );
 
         config.add_access(first).unwrap();
-        let error = config.add_access(duplicate).unwrap_err();
-        assert_eq!(error.index().group_name.as_ref(), b"test_group");
-        assert_eq!(error.index().context_prefix.as_ref(), b"ctx");
-        assert_eq!(error.index().security_model, SecurityModel::Usm.into());
-        assert_eq!(error.index().security_level, SecurityLevel::AuthNoPriv);
+        let DuplicateVacmEntry::Access(index) = config.add_access(duplicate).unwrap_err() else {
+            panic!("expected duplicate VACM access row");
+        };
+        assert_eq!(index.group_name.as_ref(), b"test_group");
+        assert_eq!(index.context_prefix.as_ref(), b"ctx");
+        assert_eq!(index.security_model, SecurityModel::Usm.into());
+        assert_eq!(index.security_level, SecurityLevel::AuthNoPriv);
         assert_eq!(
             config
                 .get_access(
@@ -1474,7 +1619,10 @@ mod tests {
             )
             .build()
             .unwrap_err();
-        assert_eq!(duplicate.index().context_prefix.as_ref(), b"ctx");
+        let DuplicateVacmEntry::Access(index) = duplicate else {
+            panic!("expected duplicate VACM access row");
+        };
+        assert_eq!(index.context_prefix.as_ref(), b"ctx");
 
         let config = VacmBuilder::new()
             .access(

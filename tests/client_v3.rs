@@ -149,7 +149,9 @@ async fn v3_shared_cache_rejects_stale_boots_overwrite() {
     // A stale whole-state insert must not overwrite the cache's newer trusted
     // high-water value. A second client sharing the cache adopts the canonical
     // monotonic state and sends no additional stale request.
-    let good = cache.get(&agent.addr()).expect("cache seeded");
+    let good = cache
+        .get((async_snmp::TransportKind::Udp, agent.addr()))
+        .expect("cache seeded");
     let good_boots = good.authenticated_time().unwrap().boots();
     assert!(good_boots > 0, "agent boots must be nonzero");
     let stale_time = good
@@ -159,7 +161,7 @@ async fn v3_shared_cache_rejects_stale_boots_overwrite() {
         .saturating_sub(1);
     cache
         .seed_authenticated(
-            agent.addr(),
+            (async_snmp::TransportKind::Udp, agent.addr()),
             DiscoveredEngine::new(good.engine_id().clone(), good.msg_max_size()).unwrap(),
             good_boots,
             stale_time,
@@ -229,7 +231,9 @@ async fn v3_auth_priv_shared_cache_rejects_stale_boots_overwrite() {
     let baseline_reports = agent.agent().usm_not_in_time_windows();
     assert_eq!(baseline_reports, 1);
 
-    let good = cache.get(&agent.addr()).expect("cache seeded");
+    let good = cache
+        .get((async_snmp::TransportKind::Udp, agent.addr()))
+        .expect("cache seeded");
     let good_boots = good.authenticated_time().unwrap().boots();
     assert!(good_boots > 0, "agent boots must be nonzero");
     let stale_time = good
@@ -239,7 +243,7 @@ async fn v3_auth_priv_shared_cache_rejects_stale_boots_overwrite() {
         .saturating_sub(1);
     cache
         .seed_authenticated(
-            agent.addr(),
+            (async_snmp::TransportKind::Udp, agent.addr()),
             DiscoveredEngine::new(good.engine_id().clone(), good.msg_max_size()).unwrap(),
             good_boots,
             stale_time,

@@ -1006,6 +1006,62 @@ fn deferred_response_uses_current_clock_and_retains_selected_credentials() {
 }
 
 #[cfg(feature = "crypto-rustcrypto")]
+#[tokio::test]
+async fn des_user_reload_requires_sender_state_only_while_managed_receiver_is_attached() {
+    for protocol in [PrivProtocol::Des, PrivProtocol::Des3] {
+        let local = engine();
+        let context = UsmSecurityContext::new([UsmUserEntry::new(UsmUser::new("old"))]).unwrap();
+        let processor = NotificationProcessor::builder()
+            .local_engine(local.clone())
+            .security_context(context.clone())
+            .admit_all_notifications()
+            .build()
+            .unwrap();
+        let managed = NotificationReceiver::builder()
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
+            .local_engine(local.clone())
+            .security_context(context.clone())
+            .role(NotificationRoleConfig::new().admit_all_notifications())
+            .prepare()
+            .await
+            .unwrap();
+        let security = crate::UsmConfig::new("new")
+            .auth_priv(
+                crate::AuthProtocol::Sha256,
+                b"authentication",
+                protocol,
+                b"privacy-password",
+            )
+            .unwrap();
+        let keys = security
+            .provision_localized_keys(local.engine_id().to_vec())
+            .unwrap();
+        let entry = UsmUserEntry::localized("new", keys);
+
+        let error = context.replace_users([entry.clone()]).unwrap_err();
+        assert!(
+            matches!(*error, Error::Config(ref cause) if cause.contains("durable DES sender state"))
+        );
+        let old = input(
+            wire_no_auth(local.engine_id(), "old"),
+            ProcessingLimits::UDP,
+        );
+        assert!(matches!(
+            processor.process(old).unwrap(),
+            NotificationProcessResult::Inform(_)
+        ));
+
+        drop(managed);
+        context.replace_users([entry.clone()]).unwrap();
+        context.replace_users([entry]).unwrap();
+        let sender = DesSaltState::install(|_| Ok::<_, Infallible>(())).unwrap();
+        let inform = signed_input(&local, &security, Some(&sender));
+        let pending = response(processor.process(inform).unwrap());
+        assert!(matches!(*pending.encode().unwrap_err(), Error::Config(_)));
+    }
+}
+
+#[cfg(feature = "crypto-rustcrypto")]
 #[test]
 fn deferred_des_response_observes_missing_removed_and_replaced_sender_state() {
     let local = engine();

@@ -37,7 +37,7 @@ use crate::error::{Error, Result};
 use crate::message_size::MessageSize;
 #[cfg(test)]
 use crate::message_size::UDP_RECEIVE_LIMITS;
-use crate::transport::shared_peer_key;
+use crate::transport::{TransportKind, shared_peer_key};
 
 /// Time window in seconds (RFC 3414 Section 2.2.3).
 pub const TIME_WINDOW: u32 = 150;
@@ -380,6 +380,8 @@ impl AuthenticatedEngineTime {
 #[derive(Debug, Clone)]
 pub struct EngineState {
     discovered: DiscoveredEngine,
+    // Applies to the identity and capacity, never to the shared authenticated clock.
+    pub(crate) off_target_discovery: bool,
     authenticated_time: Option<AuthenticatedEngineTime>,
 }
 
@@ -401,6 +403,7 @@ impl EngineState {
     pub(crate) fn from_discovery(discovered: DiscoveredEngine) -> Self {
         Self {
             discovered,
+            off_target_discovery: false,
             authenticated_time: None,
         }
     }
@@ -428,6 +431,7 @@ impl EngineState {
     ) -> Self {
         Self {
             discovered,
+            off_target_discovery: false,
             authenticated_time: Some(AuthenticatedEngineTime::new_at(
                 engine_boots,
                 engine_time,
@@ -522,10 +526,13 @@ impl EngineState {
         if self.discovered.engine_id != other.discovered.engine_id {
             return false;
         }
-        self.discovered.msg_max_size = self
-            .discovered
-            .msg_max_size
-            .min(other.discovered.msg_max_size);
+        // An off-target Report cannot constrain an on-target discovery.
+        if self.off_target_discovery || !other.off_target_discovery {
+            self.discovered.msg_max_size = self
+                .discovered
+                .msg_max_size
+                .min(other.discovered.msg_max_size);
+        }
         let Some(other_time) = &other.authenticated_time else {
             return false;
         };
@@ -630,12 +637,13 @@ const DEFAULT_ENGINE_CACHE_TTL: Duration = Duration::from_secs(300);
 #[derive(Debug)]
 struct CachedTarget {
     discovered: DiscoveredEngine,
+    off_target_discovery: bool,
     refreshed_at: Instant,
 }
 
 #[derive(Debug, Default)]
 struct EngineCacheInner {
-    targets: HashMap<SocketAddr, CachedTarget>,
+    targets: HashMap<(TransportKind, SocketAddr), CachedTarget>,
     authenticated_times: HashMap<Bytes, AuthenticatedEngineTime>,
 }
 
@@ -662,9 +670,10 @@ pub(crate) enum TimelinessPublicationOutcome {
 
 /// Thread-safe cache of discovered `SNMPv3` engine state.
 ///
-/// Target addresses map to discovered identities and remote message-size
-/// limits. IPv4 and its mapped IPv6 form share a target entry and discovery
-/// exchange. IPv6 flow information and redundant zones are ignored for target
+/// Each transport and target address pair maps to a discovered identity and
+/// remote message-size limit. UDP and TCP can advertise different limits at
+/// the same address. Custom datagram peers use `Udp` and sessions use `Tcp`.
+/// IPv4 and its mapped IPv6 form share a target entry and discovery exchange. IPv6 flow information and redundant zones are ignored for target
 /// identity. Scoped peers retain their zones. Authenticated time is keyed
 /// separately by authoritative engine ID, so clients reaching the same engine
 /// through multiple targets converge on one high-water value. Whole-state
@@ -672,8 +681,9 @@ pub(crate) enum TimelinessPublicationOutcome {
 /// stale clone.
 ///
 /// Independently constructed clients that share a cache coalesce ordinary
-/// discovery for the same resolved [`SocketAddr`], [`DecodeConfig`](crate::DecodeConfig),
-/// [`RemoteEngineIdPolicy`] and provisioned engine binding.
+/// discovery for the same transport, resolved [`SocketAddr`], response source policy,
+/// [`DecodeConfig`](crate::DecodeConfig), [`RemoteEngineIdPolicy`] and
+/// provisioned engine binding.
 /// One client performs the exchange and publishes its outcome. On success, each
 /// participant gets the response metadata and derives and installs its own keys.
 /// Each client applies its own engine ID policy and key binding to a cached
@@ -681,10 +691,18 @@ pub(crate) enum TimelinessPublicationOutcome {
 /// without reusing the original response metadata. In-flight discoveries do
 /// not count toward [`len`](Self::len), capacity, or identity TTL.
 ///
+/// Strict-source clients and connected sessions skip cached identities learned
+/// from off-target UDP Reports. A Report from the target can populate the cache
+/// for either policy. Callers supplying a mapping via [`insert_discovered`](Self::insert_discovered)
+/// or [`seed_authenticated`](Self::seed_authenticated) choose the target explicitly.
+/// Use separate caches when the same address can refer to different devices
+/// across networks.
+///
 /// # Entry lifetime
 ///
-/// Each target identity has a refresh timestamp. Every accepted HMAC-verified
-/// message refreshes it, including an older in-window message that does not
+/// Cache hits and clients joining an existing discovery do not refresh the
+/// target timestamp. Fresh discovery and every accepted HMAC-verified
+/// message refresh it, including an older in-window message that does not
 /// advance authenticated time. Entries older than the configured TTL
 /// (default 5 minutes) are removed by [`get`](Self::get).
 ///
@@ -730,28 +748,25 @@ pub(crate) enum TimelinessPublicationOutcome {
 /// packet tuple:
 ///
 /// ```compile_fail,E0599
-/// use async_snmp::EngineCache;
-/// use std::net::SocketAddr;
+/// use async_snmp::{EngineCache, TransportKind};
 ///
 /// let cache = EngineCache::new();
-/// let target: SocketAddr = "192.0.2.1:161".parse().unwrap();
-/// let state = cache.get(&target).unwrap();
+/// let target = (TransportKind::Udp, "192.0.2.1:161".parse().unwrap());
+/// let state = cache.get(target).unwrap();
 /// cache.insert(target, state);
 /// ```
 ///
 /// ```compile_fail,E0599
-/// use async_snmp::EngineCache;
-/// use std::net::SocketAddr;
+/// use async_snmp::{EngineCache, TransportKind};
 ///
 /// let cache = EngineCache::new();
-/// let target: SocketAddr = "192.0.2.1:161".parse().unwrap();
-/// cache.update_time(&target, 1, 20);
+/// let addr: std::net::SocketAddr = "192.0.2.1:161".parse().unwrap();
+/// cache.update_time(&(TransportKind::Udp, addr), 1, 20);
 /// ```
 ///
-/// Public preloading is available only through
-/// [`seed_authenticated`](Self::seed_authenticated), whose name requires the
-/// caller to attest that the tuple came from an authenticated source and whose
-/// inputs are validated before publication.
+/// Use [`insert_discovered`](Self::insert_discovered) for identity and capacity.
+/// Only [`seed_authenticated`](Self::seed_authenticated) can preload a clock.
+/// The caller must attest that the tuple came from an authenticated source.
 ///
 /// # Example
 ///
@@ -794,6 +809,12 @@ impl Default for EngineCache {
 }
 
 impl EngineCache {
+    pub(crate) fn canonical_target(
+        (kind, addr): (TransportKind, SocketAddr),
+    ) -> (TransportKind, SocketAddr) {
+        (kind, shared_peer_key(addr))
+    }
+
     /// Create an empty engine cache with the default settings.
     #[must_use]
     pub fn new() -> Self {
@@ -883,12 +904,16 @@ impl EngineCache {
     ///
     /// Returns `None` if the entry does not exist or has expired.
     /// Expired entries are removed from the cache.
-    pub fn get(&self, target: &SocketAddr) -> Option<EngineState> {
-        self.get_at(target, Instant::now())
+    pub fn get(&self, target: (TransportKind, SocketAddr)) -> Option<EngineState> {
+        self.get_at(&target, Instant::now())
     }
 
-    fn get_at(&self, target: &SocketAddr, now: Instant) -> Option<EngineState> {
-        let target = &shared_peer_key(*target);
+    pub(crate) fn get_at(
+        &self,
+        target: &(TransportKind, SocketAddr),
+        now: Instant,
+    ) -> Option<EngineState> {
+        let target = &Self::canonical_target(*target);
         self.with_inner(|inner| {
             self.expire_target_if_needed(inner, target, now);
             compose_cached_state(inner, target)
@@ -899,7 +924,11 @@ impl EngineCache {
     ///
     /// If a max capacity is set and the cache is full, the least recently
     /// refreshed target identity is evicted.
-    pub fn insert_discovered(&self, target: SocketAddr, engine: DiscoveredEngine) -> Result<()> {
+    pub fn insert_discovered(
+        &self,
+        target: (TransportKind, SocketAddr),
+        engine: DiscoveredEngine,
+    ) -> Result<()> {
         let expected_engine_id = engine.engine_id().clone();
         let state = EngineState::from_discovery(engine);
         let outcome = self.store_at(target, state, Instant::now(), false);
@@ -912,11 +941,20 @@ impl EngineCache {
         }
     }
 
-    pub(crate) fn insert_state(&self, target: SocketAddr, state: EngineState) -> EngineState {
+    pub(crate) fn insert_state(
+        &self,
+        target: (TransportKind, SocketAddr),
+        state: EngineState,
+    ) -> EngineState {
         self.insert_state_at(target, state, Instant::now())
     }
 
-    fn insert_state_at(&self, target: SocketAddr, state: EngineState, now: Instant) -> EngineState {
+    pub(crate) fn insert_state_at(
+        &self,
+        target: (TransportKind, SocketAddr),
+        state: EngineState,
+        now: Instant,
+    ) -> EngineState {
         match self.store_at(target, state, now, false) {
             StoreOutcome::Stored(state) | StoreOutcome::IdentityConflict(state) => state,
         }
@@ -935,7 +973,7 @@ impl EngineCache {
     /// `MAX_ENGINE_TIME`.
     pub fn seed_authenticated(
         &self,
-        target: SocketAddr,
+        target: (TransportKind, SocketAddr),
         engine: DiscoveredEngine,
         engine_boots: u32,
         engine_time: u32,
@@ -961,7 +999,11 @@ impl EngineCache {
     /// in flight; subsequent ordinary inserts cannot replace the new mapping.
     /// The returned state includes authenticated time already shared under the new
     /// authoritative engine ID.
-    pub(crate) fn replace_target(&self, target: SocketAddr, state: EngineState) -> EngineState {
+    pub(crate) fn replace_target(
+        &self,
+        target: (TransportKind, SocketAddr),
+        state: EngineState,
+    ) -> EngineState {
         match self.store_at(target, state, Instant::now(), true) {
             StoreOutcome::Stored(state) => state,
             StoreOutcome::IdentityConflict(_) => {
@@ -972,23 +1014,28 @@ impl EngineCache {
 
     fn store_at(
         &self,
-        target: SocketAddr,
+        target: (TransportKind, SocketAddr),
         state: EngineState,
         now: Instant,
         replace_identity: bool,
     ) -> StoreOutcome {
-        let target = shared_peer_key(target);
+        let target = Self::canonical_target(target);
         self.with_inner(|inner| {
             self.expire_target_if_needed(inner, &target, now);
 
-            if !replace_identity
-                && let Some(existing) = inner.targets.get(&target)
-                && existing.discovered.engine_id() != state.engine_id()
-            {
-                return StoreOutcome::IdentityConflict(
+            if !replace_identity && let Some(existing) = inner.targets.get(&target) {
+                let current = || {
                     compose_cached_state(inner, &target)
-                        .expect("existing target must compose into cached state"),
-                );
+                        .expect("existing target must compose into cached state")
+                };
+                if existing.discovered.engine_id() != state.engine_id() {
+                    return StoreOutcome::IdentityConflict(current());
+                }
+                // A late permissive flight must not displace a concurrent
+                // on-target discovery before strict waiters install it.
+                if state.off_target_discovery && !existing.off_target_discovery {
+                    return StoreOutcome::Stored(current());
+                }
             }
 
             let evicted = if let Some(cap) = self.max_capacity
@@ -1022,6 +1069,7 @@ impl EngineCache {
                 target,
                 CachedTarget {
                     discovered: state.discovered,
+                    off_target_discovery: state.off_target_discovery,
                     refreshed_at: now,
                 },
             );
@@ -1050,19 +1098,24 @@ impl EngineCache {
     /// Update time after internal processing authenticated the message and
     /// validated its authoritative engine identity.
     #[cfg(test)]
-    fn update_time(&self, target: &SocketAddr, response_boots: u32, response_time: u32) -> bool {
+    fn update_time(
+        &self,
+        target: &(TransportKind, SocketAddr),
+        response_boots: u32,
+        response_time: u32,
+    ) -> bool {
         self.update_time_at(target, response_boots, response_time, Instant::now())
     }
 
     #[cfg(test)]
     fn update_time_at(
         &self,
-        target: &SocketAddr,
+        target: &(TransportKind, SocketAddr),
         response_boots: u32,
         response_time: u32,
         now: Instant,
     ) -> bool {
-        let target = &shared_peer_key(*target);
+        let target = &Self::canonical_target(*target);
         self.with_inner(|inner| {
             let Some(engine_id) = inner
                 .targets
@@ -1099,7 +1152,7 @@ impl EngineCache {
     /// cannot weaken an established client's time window.
     pub(crate) fn check_and_update_timeliness(
         &self,
-        target: &SocketAddr,
+        target: &(TransportKind, SocketAddr),
         local_state: &EngineState,
         engine_id: &[u8],
         msg_boots: u32,
@@ -1120,7 +1173,7 @@ impl EngineCache {
     #[allow(clippy::too_many_arguments)]
     fn check_and_update_timeliness_at(
         &self,
-        target: &SocketAddr,
+        target: &(TransportKind, SocketAddr),
         local_state: &EngineState,
         engine_id: &[u8],
         msg_boots: u32,
@@ -1128,7 +1181,7 @@ impl EngineCache {
         stage: TimelinessStage,
         now: Instant,
     ) -> TimelinessPublicationOutcome {
-        let target = &shared_peer_key(*target);
+        let target = &Self::canonical_target(*target);
         if local_state.engine_id().as_ref() != engine_id {
             return TimelinessPublicationOutcome::IdentityConflict { clock: None };
         }
@@ -1149,6 +1202,7 @@ impl EngineCache {
             if let Some(shared_time) = inner.authenticated_times.get(&engine_id) {
                 state.merge_from(&EngineState {
                     discovered: state.discovered.clone(),
+                    off_target_discovery: state.off_target_discovery,
                     authenticated_time: Some(shared_time.clone()),
                 });
             }
@@ -1180,6 +1234,7 @@ impl EngineCache {
                         *target,
                         CachedTarget {
                             discovered: local_state.discovered.clone(),
+                            off_target_discovery: local_state.off_target_discovery,
                             refreshed_at: now,
                         },
                     );
@@ -1232,8 +1287,8 @@ impl EngineCache {
 
     /// Remove cached identity for a target. Shared authenticated time remains while
     /// another target still maps to the same authoritative engine.
-    pub fn remove(&self, target: &SocketAddr) -> Option<EngineState> {
-        let target = &shared_peer_key(*target);
+    pub fn remove(&self, target: (TransportKind, SocketAddr)) -> Option<EngineState> {
+        let target = &Self::canonical_target(target);
         self.with_inner(|inner| {
             let state = compose_cached_state(inner, target)?;
             let cached = inner.targets.remove(target)?;
@@ -1283,7 +1338,7 @@ impl EngineCache {
     fn expire_target_if_needed(
         &self,
         inner: &mut EngineCacheInner,
-        target: &SocketAddr,
+        target: &(TransportKind, SocketAddr),
         now: Instant,
     ) {
         let expired_engine = inner.targets.get(target).and_then(|cached| {
@@ -1314,10 +1369,14 @@ enum CacheMutationStage {
     TargetsCleared = 5,
 }
 
-fn compose_cached_state(inner: &EngineCacheInner, target: &SocketAddr) -> Option<EngineState> {
+fn compose_cached_state(
+    inner: &EngineCacheInner,
+    target: &(TransportKind, SocketAddr),
+) -> Option<EngineState> {
     let cached = inner.targets.get(target)?;
     Some(EngineState {
         discovered: cached.discovered.clone(),
+        off_target_discovery: cached.off_target_discovery,
         authenticated_time: inner
             .authenticated_times
             .get(cached.discovered.engine_id())
@@ -1833,11 +1892,11 @@ mod tests {
     #[test]
     fn test_engine_cache_basic_operations() {
         let cache = EngineCache::new();
-        let addr: SocketAddr = "192.168.1.1:161".parse().unwrap();
+        let addr = (TransportKind::Udp, "192.168.1.1:161".parse().unwrap());
 
         // Initially empty
         assert!(cache.is_empty());
-        assert!(cache.get(&addr).is_none());
+        assert!(cache.get(addr).is_none());
 
         // Insert
         let state = EngineState::new(Bytes::from_static(b"engine1"), 1, 1000);
@@ -1847,7 +1906,7 @@ mod tests {
         assert!(!cache.is_empty());
 
         // Get
-        let retrieved = cache.get(&addr).unwrap();
+        let retrieved = cache.get(addr).unwrap();
         assert_eq!(retrieved.engine_id().as_ref(), b"engine1");
         assert_eq!(retrieved.authenticated_time().unwrap().boots(), 1);
 
@@ -1855,7 +1914,7 @@ mod tests {
         assert!(cache.update_time(&addr, 1, 1100));
 
         // Remove
-        let removed = cache.remove(&addr).unwrap();
+        let removed = cache.remove(addr).unwrap();
         assert_eq!(
             removed.authenticated_time().unwrap().latest_received_time(),
             1100
@@ -1864,9 +1923,43 @@ mod tests {
     }
 
     #[test]
+    fn off_target_discovery_shares_authenticated_time_without_lowering_on_target_capacity() {
+        let cache = EngineCache::new();
+        let target = (TransportKind::Udp, "192.0.2.1:161".parse().unwrap());
+        let id = Bytes::from_static(b"remote-engine");
+        let mut local = EngineState::new(id.clone(), 1, 100);
+        let capacity = local.msg_max_size();
+        let mut remote = EngineState::with_msg_max_size(id, 1, 200, MessageSize::new(484).unwrap());
+        remote.off_target_discovery = true;
+        // An authenticated reply can restore an expired target mapping.
+        cache.check_and_update_timeliness(
+            &target,
+            &remote,
+            remote.engine_id(),
+            1,
+            201,
+            TimelinessStage::AcceptedResponse,
+        );
+        let restored = cache.get(target).unwrap();
+        assert!(restored.off_target_discovery);
+        assert!(local.merge_from(&restored));
+        assert_eq!(local.msg_max_size(), capacity);
+        assert_eq!(
+            local.authenticated_time().unwrap().latest_received_time(),
+            201
+        );
+
+        cache.insert_state(target, local);
+        let winner = cache.insert_state(target, remote);
+        assert!(!winner.off_target_discovery);
+        assert_eq!(winner.msg_max_size(), capacity);
+        assert!(!cache.get(target).unwrap().off_target_discovery);
+    }
+
+    #[test]
     fn test_public_discovery_insert_cannot_establish_authenticated_time() {
         let cache = EngineCache::new();
-        let addr: SocketAddr = "192.0.2.1:161".parse().unwrap();
+        let addr = (TransportKind::Udp, "192.0.2.1:161".parse().unwrap());
         let discovered = DiscoveredEngine::new(
             Bytes::from_static(b"remote-engine"),
             crate::MessageSize::new(1400).unwrap(),
@@ -1875,7 +1968,7 @@ mod tests {
 
         cache.insert_discovered(addr, discovered).unwrap();
 
-        let cached = cache.get(&addr).unwrap();
+        let cached = cache.get(addr).unwrap();
         assert_eq!(cached.engine_id(), b"remote-engine".as_slice());
         assert!(cached.authenticated_time().is_none());
         assert_eq!(cached.estimated_boots_time(), (0, 0));
@@ -1884,7 +1977,7 @@ mod tests {
     #[test]
     fn test_authenticated_seed_validates_invariants_before_publication() {
         let cache = EngineCache::new();
-        let addr: SocketAddr = "192.0.2.1:161".parse().unwrap();
+        let addr = (TransportKind::Udp, "192.0.2.1:161".parse().unwrap());
         let discovered = || {
             DiscoveredEngine::new(
                 Bytes::from_static(b"remote-engine"),
@@ -1906,13 +1999,13 @@ mod tests {
         assert!(cache.is_empty());
 
         cache.seed_authenticated(addr, discovered(), 0, 10).unwrap();
-        let zero_boots = cache.get(&addr).unwrap();
+        let zero_boots = cache.get(addr).unwrap();
         assert_eq!(zero_boots.authenticated_time().unwrap().boots(), 0);
 
         cache
             .seed_authenticated(addr, discovered(), 7, 500)
             .unwrap();
-        let cached = cache.get(&addr).unwrap();
+        let cached = cache.get(addr).unwrap();
         assert_eq!(cached.engine_id(), b"remote-engine".as_slice());
         let time = cached.authenticated_time().unwrap();
         assert_eq!((time.boots(), time.latest_received_time()), (7, 500));
@@ -1921,7 +2014,7 @@ mod tests {
     #[test]
     fn test_public_cache_inserts_reject_active_identity_conflicts() {
         let cache = EngineCache::new();
-        let addr: SocketAddr = "192.0.2.1:161".parse().unwrap();
+        let addr = (TransportKind::Udp, "192.0.2.1:161".parse().unwrap());
         let capacity = crate::MessageSize::new(1400).unwrap();
         cache
             .insert_discovered(
@@ -1938,7 +2031,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(*error, Error::Config(_)));
         assert_eq!(
-            cache.get(&addr).unwrap().engine_id(),
+            cache.get(addr).unwrap().engine_id(),
             b"engine-one".as_slice()
         );
     }
@@ -1946,7 +2039,7 @@ mod tests {
     #[test]
     fn public_insert_recovers_a_poisoned_cache() {
         let cache = EngineCache::new();
-        let addr: SocketAddr = "192.0.2.1:161".parse().unwrap();
+        let addr = (TransportKind::Udp, "192.0.2.1:161".parse().unwrap());
         cache.insert_state(
             addr,
             EngineState::new(Bytes::from_static(b"previous-engine"), 1, 10),
@@ -1965,7 +2058,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(cache.recovery_count(), 1);
-        let recovered = cache.get(&addr).unwrap();
+        let recovered = cache.get(addr).unwrap();
         assert_eq!(recovered.engine_id(), b"remote-engine".as_slice());
         assert!(recovered.authenticated_time().is_none());
     }
@@ -1974,14 +2067,14 @@ mod tests {
     fn public_operations_repair_poison_before_reporting_state() {
         for operation in 0..4 {
             let cache = EngineCache::new();
-            let addr: SocketAddr = "192.0.2.1:161".parse().unwrap();
+            let addr = (TransportKind::Udp, "192.0.2.1:161".parse().unwrap());
             cache.insert_state(addr, EngineState::new(Bytes::from_static(b"engine"), 1, 10));
             cache.poison_for_test();
 
             match operation {
-                0 => assert!(cache.get(&addr).is_none()),
+                0 => assert!(cache.get(addr).is_none()),
                 1 => assert_eq!(cache.len(), 0),
-                2 => assert!(cache.remove(&addr).is_none()),
+                2 => assert!(cache.remove(addr).is_none()),
                 3 => cache.clear(),
                 _ => unreachable!(),
             }
@@ -1996,8 +2089,8 @@ mod tests {
 
     #[test]
     fn mutation_panics_clear_coupled_state_and_preserve_cache_policies() {
-        let addr: SocketAddr = "192.0.2.1:161".parse().unwrap();
-        let other: SocketAddr = "192.0.2.2:161".parse().unwrap();
+        let addr = (TransportKind::Udp, "192.0.2.1:161".parse().unwrap());
+        let other = (TransportKind::Udp, "192.0.2.2:161".parse().unwrap());
 
         for stage in [
             CacheMutationStage::AuthenticatedTimeStored,
@@ -2048,7 +2141,7 @@ mod tests {
                 }
                 CacheMutationStage::TargetRemoved
                 | CacheMutationStage::AuthenticatedTimeRemoved => {
-                    let _ = cache.remove(&addr);
+                    let _ = cache.remove(addr);
                 }
                 CacheMutationStage::TargetsCleared => cache.clear(),
             }));
@@ -2083,8 +2176,8 @@ mod tests {
     #[test]
     fn test_engine_cache_explicit_replacement_latches_new_identity() {
         let cache = EngineCache::new();
-        let addr: SocketAddr = "192.168.1.1:161".parse().unwrap();
-        let shared_addr: SocketAddr = "192.168.1.2:161".parse().unwrap();
+        let addr = (TransportKind::Udp, "192.168.1.1:161".parse().unwrap());
+        let shared_addr = (TransportKind::Udp, "192.168.1.2:161".parse().unwrap());
         let old = EngineState::from_discovery(
             DiscoveredEngine::new(
                 Bytes::from_static(b"old-engine"),
@@ -2110,7 +2203,7 @@ mod tests {
         let trusted = replaced.authenticated_time().unwrap();
         assert_eq!((trusted.boots(), trusted.latest_received_time()), (7, 500));
 
-        let cached = cache.get(&addr).unwrap();
+        let cached = cache.get(addr).unwrap();
         assert_eq!(cached.engine_id().as_ref(), b"new-engine");
         assert_eq!(cached.msg_max_size(), 1500);
     }
@@ -2118,8 +2211,8 @@ mod tests {
     #[test]
     fn test_engine_cache_shares_authenticated_time_by_engine_id() {
         let cache = EngineCache::new();
-        let addr1: SocketAddr = "192.168.1.1:161".parse().unwrap();
-        let addr2: SocketAddr = "192.168.1.2:161".parse().unwrap();
+        let addr1 = (TransportKind::Udp, "192.168.1.1:161".parse().unwrap());
+        let addr2 = (TransportKind::Udp, "192.168.1.2:161".parse().unwrap());
         let engine_id = Bytes::from_static(b"shared-engine");
 
         cache.insert_state(
@@ -2136,7 +2229,7 @@ mod tests {
         );
         assert!(cache.update_time(&addr1, 4, 500));
 
-        let state2 = cache.get(&addr2).unwrap();
+        let state2 = cache.get(addr2).unwrap();
         let trusted = state2.authenticated_time().unwrap();
         assert_eq!((trusted.boots(), trusted.latest_received_time()), (4, 500));
         assert_eq!(state2.msg_max_size(), 1500);
@@ -2145,7 +2238,7 @@ mod tests {
     #[test]
     fn test_engine_cache_stale_clone_cannot_overwrite_newer_time() {
         let cache = EngineCache::new();
-        let addr: SocketAddr = "192.168.1.1:161".parse().unwrap();
+        let addr = (TransportKind::Udp, "192.168.1.1:161".parse().unwrap());
         let engine_id = Bytes::from_static(b"engine1");
 
         cache.insert_state(addr, EngineState::new(engine_id.clone(), 7, 500));
@@ -2157,7 +2250,7 @@ mod tests {
             ),
         );
 
-        let state = cache.get(&addr).unwrap();
+        let state = cache.get(addr).unwrap();
         let trusted = state.authenticated_time().unwrap();
         assert_eq!((trusted.boots(), trusted.latest_received_time()), (7, 500));
     }
@@ -2167,7 +2260,7 @@ mod tests {
         use std::sync::Arc;
 
         let cache = Arc::new(EngineCache::new());
-        let addr: SocketAddr = "192.168.1.1:161".parse().unwrap();
+        let addr = (TransportKind::Udp, "192.168.1.1:161".parse().unwrap());
         let discovered = DiscoveredEngine::new(
             Bytes::from_static(b"engine1"),
             crate::MessageSize::new(1400).unwrap(),
@@ -2196,7 +2289,7 @@ mod tests {
         older_task.join().unwrap();
         newer_task.join().unwrap();
 
-        let state = cache.get(&addr).unwrap();
+        let state = cache.get(addr).unwrap();
         let trusted = state.authenticated_time().unwrap();
         assert_eq!((trusted.boots(), trusted.latest_received_time()), (5, 10));
     }
@@ -2204,7 +2297,7 @@ mod tests {
     #[test]
     fn test_engine_cache_ttl_expiry() {
         let cache = EngineCache::new().with_ttl(Duration::from_secs(5));
-        let addr: SocketAddr = "192.168.1.1:161".parse().unwrap();
+        let addr = (TransportKind::Udp, "192.168.1.1:161".parse().unwrap());
         let now = Instant::now();
 
         let state = EngineState::new(Bytes::from_static(b"engine1"), 1, 1000);
@@ -2220,7 +2313,7 @@ mod tests {
     #[test]
     fn authenticated_publication_restores_ttl_expired_mapping() {
         let cache = EngineCache::new().with_ttl(Duration::from_secs(5));
-        let addr: SocketAddr = "192.0.2.1:161".parse().unwrap();
+        let addr = (TransportKind::Udp, "192.0.2.1:161".parse().unwrap());
         let now = Instant::now();
         let engine_id = Bytes::from_static(b"engine1");
         let local_state = EngineState::new(engine_id.clone(), 1, 1000);
@@ -2250,8 +2343,8 @@ mod tests {
     #[test]
     fn authenticated_publication_restores_capacity_evicted_mapping() {
         let cache = EngineCache::new().with_max_capacity(1);
-        let addr: SocketAddr = "192.0.2.1:161".parse().unwrap();
-        let other: SocketAddr = "192.0.2.2:161".parse().unwrap();
+        let addr = (TransportKind::Udp, "192.0.2.1:161".parse().unwrap());
+        let other = (TransportKind::Udp, "192.0.2.2:161".parse().unwrap());
         let now = Instant::now();
         let engine_id = Bytes::from_static(b"engine1");
         let local_state = EngineState::new(engine_id.clone(), 1, 1000);
@@ -2293,14 +2386,14 @@ mod tests {
     fn authenticated_publication_restores_removed_and_cleared_mappings() {
         for clear in [false, true] {
             let cache = EngineCache::new();
-            let addr: SocketAddr = "192.0.2.1:161".parse().unwrap();
+            let addr = (TransportKind::Udp, "192.0.2.1:161".parse().unwrap());
             let engine_id = Bytes::from_static(b"engine1");
             let local_state = EngineState::new(engine_id.clone(), 1, 1000);
             cache.insert_state(addr, local_state.clone());
             if clear {
                 cache.clear();
             } else {
-                cache.remove(&addr).expect("seeded mapping");
+                cache.remove(addr).expect("seeded mapping");
             }
 
             let outcome = cache.check_and_update_timeliness(
@@ -2317,7 +2410,7 @@ mod tests {
             ));
             assert_eq!(
                 cache
-                    .get(&addr)
+                    .get(addr)
                     .unwrap()
                     .authenticated_time()
                     .unwrap()
@@ -2330,8 +2423,8 @@ mod tests {
     #[test]
     fn capacity_replacement_preserves_same_engine_high_water_time() {
         let cache = EngineCache::new().with_max_capacity(1);
-        let first: SocketAddr = "192.0.2.1:161".parse().unwrap();
-        let replacement: SocketAddr = "192.0.2.2:161".parse().unwrap();
+        let first = (TransportKind::Udp, "192.0.2.1:161".parse().unwrap());
+        let replacement = (TransportKind::Udp, "192.0.2.2:161".parse().unwrap());
         let now = Instant::now();
         let engine_id = Bytes::from_static(b"shared-engine");
         cache.insert_state_at(first, EngineState::new(engine_id.clone(), 5, 500), now);
@@ -2355,7 +2448,7 @@ mod tests {
 
         for _ in 0..64 {
             let cache = Arc::new(EngineCache::new());
-            let addr: SocketAddr = "192.0.2.1:161".parse().unwrap();
+            let addr = (TransportKind::Udp, "192.0.2.1:161".parse().unwrap());
             let local_id = Bytes::from_static(b"engine-local");
             let foreign_id = Bytes::from_static(b"engine-foreign");
             let local_state = EngineState::new(local_id.clone(), 1, 1000);
@@ -2391,7 +2484,7 @@ mod tests {
             barrier.wait();
             let publication = publisher.join().unwrap();
             let rebind = rebinder.join().unwrap();
-            let cached = cache.get(&addr).unwrap();
+            let cached = cache.get(addr).unwrap();
             match publication {
                 TimelinessPublicationOutcome::RestoredMapping(_) => {
                     assert!(rebind.is_err());
@@ -2414,7 +2507,7 @@ mod tests {
     #[test]
     fn test_engine_cache_ttl_refresh_on_every_accepted_authenticated_message() {
         let cache = EngineCache::new().with_ttl(Duration::from_secs(5));
-        let addr: SocketAddr = "192.168.1.1:161".parse().unwrap();
+        let addr = (TransportKind::Udp, "192.168.1.1:161".parse().unwrap());
         let now = Instant::now();
         let engine_id = Bytes::from_static(b"engine1");
         let local_state = EngineState::new(engine_id.clone(), 1, 1000);
@@ -2442,8 +2535,8 @@ mod tests {
     #[test]
     fn usm_clock_publication_reaches_aliases_without_refreshing_the_target_mapping() {
         let cache = EngineCache::new().with_ttl(Duration::from_secs(5));
-        let target = "192.0.2.1:161".parse().unwrap();
-        let alias = "192.0.2.2:161".parse().unwrap();
+        let target = (TransportKind::Udp, "192.0.2.1:161".parse().unwrap());
+        let alias = (TransportKind::Udp, "192.0.2.2:161".parse().unwrap());
         let now = Instant::now();
         let engine_id = Bytes::from_static(b"engine1");
         let state = EngineState::new(engine_id.clone(), 1, 1000);
@@ -2503,7 +2596,7 @@ mod tests {
     #[test]
     fn test_engine_cache_live_state_prevents_rebuilt_cache_from_accepting_old_boots() {
         let cache = EngineCache::new();
-        let addr: SocketAddr = "192.168.1.1:161".parse().unwrap();
+        let addr = (TransportKind::Udp, "192.168.1.1:161".parse().unwrap());
         let now = Instant::now();
         let engine_id = Bytes::from_static(b"engine1");
         let mut local_state = EngineState::new(engine_id.clone(), 5, 1000);
@@ -2536,7 +2629,7 @@ mod tests {
     #[test]
     fn test_engine_cache_rejected_message_does_not_refresh_existing_entry() {
         let cache = EngineCache::new().with_ttl(Duration::from_secs(5));
-        let addr: SocketAddr = "192.168.1.1:161".parse().unwrap();
+        let addr = (TransportKind::Udp, "192.168.1.1:161".parse().unwrap());
         let now = Instant::now();
         let engine_id = Bytes::from_static(b"engine1");
         let mut local_state = EngineState::new(engine_id.clone(), 5, 1000);
@@ -2559,7 +2652,7 @@ mod tests {
     #[test]
     fn test_engine_cache_rejected_message_does_not_resurrect_expired_entry() {
         let cache = EngineCache::new().with_ttl(Duration::from_secs(5));
-        let addr: SocketAddr = "192.168.1.1:161".parse().unwrap();
+        let addr = (TransportKind::Udp, "192.168.1.1:161".parse().unwrap());
         let now = Instant::now();
         let engine_id = Bytes::from_static(b"engine1");
         let mut local_state = EngineState::new(engine_id.clone(), 5, 1000);
@@ -2583,9 +2676,9 @@ mod tests {
     #[test]
     fn test_engine_cache_max_capacity_eviction() {
         let cache = EngineCache::new().with_max_capacity(2);
-        let addr1: SocketAddr = "192.168.1.1:161".parse().unwrap();
-        let addr2: SocketAddr = "192.168.1.2:161".parse().unwrap();
-        let addr3: SocketAddr = "192.168.1.3:161".parse().unwrap();
+        let addr1 = (TransportKind::Udp, "192.168.1.1:161".parse().unwrap());
+        let addr2 = (TransportKind::Udp, "192.168.1.2:161".parse().unwrap());
+        let addr3 = (TransportKind::Udp, "192.168.1.3:161".parse().unwrap());
 
         let now = Instant::now();
         cache.insert_state_at(
@@ -2608,12 +2701,9 @@ mod tests {
             now + Duration::from_secs(2),
         );
         assert_eq!(cache.len(), 2);
-        assert!(
-            cache.get(&addr1).is_none(),
-            "oldest entry should be evicted"
-        );
-        assert!(cache.get(&addr2).is_some());
-        assert!(cache.get(&addr3).is_some());
+        assert!(cache.get(addr1).is_none(), "oldest entry should be evicted");
+        assert!(cache.get(addr2).is_some());
+        assert!(cache.get(addr3).is_some());
     }
 
     #[test]
@@ -2787,7 +2877,7 @@ mod tests {
     #[test]
     fn test_engine_cache_latched_engine() {
         let cache = EngineCache::new();
-        let addr: SocketAddr = "192.168.1.1:161".parse().unwrap();
+        let addr = (TransportKind::Udp, "192.168.1.1:161".parse().unwrap());
 
         // Insert latched engine
         cache.insert_state(
@@ -2802,7 +2892,7 @@ mod tests {
         );
 
         // Verify state was updated
-        let state = cache.get(&addr).unwrap();
+        let state = cache.get(addr).unwrap();
         assert_eq!(
             state.authenticated_time().unwrap().latest_received_time(),
             2000

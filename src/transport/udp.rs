@@ -1099,6 +1099,10 @@ impl UdpHandle {
 }
 
 impl RequestTransport for UdpHandle {
+    fn allows_off_target_responses(&self) -> bool {
+        !self.strict_source
+    }
+
     async fn closed(&self) -> Box<Error> {
         self.inner.responder.shutdown_token().cancelled().await;
         Error::Closed {
@@ -1139,7 +1143,7 @@ impl RequestTransport for UdpHandle {
             target: self.target,
             strict: self.strict_source,
         }
-        .send_registered(registration, self.send_datagram(&data))
+        .send_registered(registration, std::pin::pin!(self.send_datagram(&data)))
         .await?;
         self.recv_registered_with(&registration, validate).await
     }

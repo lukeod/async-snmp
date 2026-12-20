@@ -20,7 +20,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::{Semaphore, mpsc, oneshot};
-use tokio::task::{JoinError, JoinHandle};
+use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
@@ -506,12 +506,22 @@ impl SessionState {
             .boxed()
         })
     }
-    fn fail(&self, error: Box<Error>) -> Box<Error> {
-        let error: Arc<Error> = error.into();
-        *self.terminal_error.lock().unwrap() = Some(error.clone());
+    fn record_failure(&self, source: Box<Error>) {
+        // Admission and I/O can fail concurrently. Publish the first cause
+        // before waking any senders waiting for this session.
+        self.terminal_error.lock().unwrap().get_or_insert_with(|| {
+            Arc::new(Error::Session {
+                endpoint_id: self.endpoint_id,
+                session_id: self.session_id,
+                local_addr: self.local_addr,
+                peer_addr: self.target,
+                source,
+            })
+        });
+    }
+    fn fail(&self, source: Box<Error>) {
+        self.record_failure(source);
         self.close();
-        *self.status.lock().unwrap() = TcpStatus::Failed(Arc::from(error.to_string()));
-        Error::SharedOperation { source: error }.boxed()
     }
 
     fn interrupted_join(&self) -> Box<Error> {
@@ -621,27 +631,28 @@ impl TcpRunner {
         let state = &cleanup.0;
         *state.status.lock().unwrap() = TcpStatus::Running;
         let (read, write) = stream.into_split();
+        // The dispatcher owns admitted notifications. Keep it alive if the
+        // writer fails or the session closes while an ACK is pending.
+        let mut dispatcher = JoinSet::new();
         let result = tokio::select! {
             biased;
             () = state.shutdown.cancelled() => Ok(()),
-            result = read_loop(read, state, transport, dispatch) => result,
+            result = read_loop(read, state, transport, dispatch, &mut dispatcher) => result,
             result = write_loop(write, writes, state) => result,
         };
         match result {
-            Ok(()) => {
-                *state.status.lock().unwrap() = TcpStatus::Stopped;
-                Ok(())
-            }
-            Err(source) => Err(state.fail(
-                Error::Session {
-                    endpoint_id: state.endpoint_id,
-                    session_id: state.session_id,
-                    local_addr: state.local_addr,
-                    peer_addr: state.target,
-                    source,
-                }
-                .boxed(),
-            )),
+            Ok(()) => state.close(),
+            Err(source) => state.fail(source),
+        }
+        if let Some(Err(error)) = dispatcher.join_next().await {
+            state.fail(dispatch_error(error));
+        }
+        if let Some(error) = state.terminal_failure() {
+            *state.status.lock().unwrap() = TcpStatus::Failed(Arc::from(error.to_string()));
+            Err(error)
+        } else {
+            *state.status.lock().unwrap() = TcpStatus::Stopped;
+            Ok(())
         }
     }
 }
@@ -697,6 +708,12 @@ impl RunningTcpSession {
 }
 
 /// Cloneable lifecycle authority for one session.
+///
+/// An agent or notification receiver continues running when an accepted or
+/// configured session ends, even if it was the only connection. The service
+/// removes the session from its live list. Retain a control before starting
+/// the service to observe a configured peer's early disconnect. [`Self::join`]
+/// reports that session's outcome. Applications decide whether to reconnect.
 #[derive(Clone)]
 pub struct TcpControl {
     transport: TcpTransport,
@@ -1061,9 +1078,10 @@ struct WriteCommand {
 
 async fn read_loop(
     mut read: tokio::net::tcp::OwnedReadHalf,
-    state: &SessionState,
+    state: &Arc<SessionState>,
     transport: std::sync::Weak<TcpTransportInner>,
     roles: Option<Arc<super::dispatch::ListenerDispatch>>,
+    dispatcher: &mut JoinSet<()>,
 ) -> Result<()> {
     let mut framer = BerFramer::new(
         state.receive_limits.accepted(),
@@ -1074,7 +1092,6 @@ async fn read_loop(
     // One queued complete frame, one classifier and one frame under construction.
     // All retain the original session/global byte permits. Protocol work runs
     // in an owned worker, independently from the framing reader and writer.
-    let mut workers = tokio::task::JoinSet::new();
     let dispatch = if let SessionRole::Listener(session) = &state.role {
         framer = framer.with_shared_budget(
             session.service.budget.inbound.clone(),
@@ -1083,35 +1100,20 @@ async fn read_loop(
         let roles = roles.ok_or_else(|| {
             Error::Config("managed TCP dispatch is not configured".into()).boxed()
         })?;
-        let session = session.clone();
-        let (sender, mut receiver) =
-            mpsc::channel::<(super::ReceivedMessage, super::framing::BufferPermits)>(1);
-        workers.spawn(async move {
-            let mut tasks = tokio::task::JoinSet::new();
-            loop {
-                tokio::select! {
-                    biased;
-                    joined = tasks.join_next(), if !tasks.is_empty() => {
-                        if let Some(Err(error)) = joined { return Err(Error::Config(format!("TCP dispatch task failed: {error}").into()).boxed()); }
-                    },
-                    message = receiver.recv() => {
-                        let Some((message, permit)) = message else { break; };
-                        roles.dispatch_tcp(message, permit, &session, &mut tasks).await?;
-                    }
-                }
-            }
-            while let Some(joined) = tasks.join_next().await {
-                joined.map_err(|error| Error::Config(format!("TCP dispatch task failed: {error}").into()).boxed())?;
-            }
-            Ok(())
-        });
+        let (sender, receiver) = mpsc::channel(1);
+        dispatcher.spawn(dispatch_loop(
+            state.clone(),
+            session.clone(),
+            roles,
+            receiver,
+        ));
         Some(sender)
     } else {
         None
     };
-    let read_result = loop {
+    loop {
         let frame = tokio::select! { biased;
-            joined = workers.join_next(), if !workers.is_empty() => return dispatch_result(joined),
+            joined = dispatcher.join_next(), if !dispatcher.is_empty() => return dispatch_result(joined),
             frame = framer.next(&mut read, state.target) => frame,
         };
         let super::framing::ReceivedFrame {
@@ -1119,8 +1121,13 @@ async fn read_loop(
             permit,
         } = match frame {
             Ok(Some(frame)) => frame,
-            Ok(None) => break Ok(()),
-            Err(error) => break Err(error),
+            Ok(None) => break,
+            Err(error) => {
+                // Record the cause before draining. Admission can time out
+                // during the drain, and earlier frames may still need replies.
+                state.record_failure(error);
+                break;
+            }
         };
         let info = crate::ReceivedMessageInfo::tcp(
             state.endpoint_id,
@@ -1137,8 +1144,8 @@ async fn read_loop(
             };
             let message = super::ReceivedMessage::tcp(frame, info, TcpTransport { inner });
             tokio::select! { biased;
-                joined = workers.join_next() => return dispatch_result(joined),
-                sent = dispatch.send((message, permit)) => { if sent.is_err() { return dispatch_result(workers.join_next().await); } }
+                joined = dispatcher.join_next() => return dispatch_result(joined),
+                sent = dispatch.send((message, permit)) => { if sent.is_err() { return dispatch_result(dispatcher.join_next().await); } }
             }
         } else if let SessionRole::Manager { core, .. } = &state.role {
             if let Some(envelope) = CorrelationEnvelope::parse(&frame)
@@ -1158,21 +1165,57 @@ async fn read_loop(
                 super::trace_missing_correlation_identity(&frame, info);
             }
         }
-    };
+    }
     // Drain complete listener frames before closing the session.
     drop(dispatch);
-    if workers.is_empty() {
-        return read_result;
+    if !dispatcher.is_empty() {
+        dispatch_result(dispatcher.join_next().await)?;
     }
-    read_result.and(dispatch_result(workers.join_next().await))
+    Ok(())
 }
 
-fn dispatch_result(
-    joined: Option<std::result::Result<Result<()>, tokio::task::JoinError>>,
-) -> Result<()> {
+async fn dispatch_loop(
+    state: Arc<SessionState>,
+    session: TcpSessionSettings,
+    roles: Arc<super::dispatch::ListenerDispatch>,
+    mut receiver: mpsc::Receiver<(super::ReceivedMessage, super::framing::BufferPermits)>,
+) {
+    let mut tasks = JoinSet::new();
+    let admit = async {
+        loop {
+            tokio::select! {
+                biased;
+                Some(joined) = tasks.join_next(), if !tasks.is_empty() => joined.map_err(dispatch_error)?,
+                message = receiver.recv() => {
+                    let Some((message, permit)) = message else { return Ok(()); };
+                    roles.dispatch_tcp(message, permit, &session, &mut tasks).await?;
+                }
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        () = state.shutdown.cancelled() => {},
+        result = admit => if let Err(error) = result { state.fail(error); },
+    }
+    drop(receiver);
+    // Stop pending admission on closure, but finish each reserved event with
+    // its ACK outcome. An aborted runner drops both task sets instead.
+    while let Some(joined) = tasks.join_next().await {
+        if let Err(error) = joined {
+            state.fail(dispatch_error(error));
+        }
+    }
+}
+
+fn dispatch_error(error: JoinError) -> Box<Error> {
+    Error::Config(format!("TCP dispatch task failed: {error}").into()).boxed()
+}
+
+fn dispatch_result(joined: Option<std::result::Result<(), JoinError>>) -> Result<()> {
     joined
         .ok_or_else(|| Error::Config("TCP dispatcher stopped".into()).boxed())?
-        .map_err(|error| Error::Config(format!("TCP dispatcher failed: {error}").into()).boxed())?
+        .map_err(dispatch_error)
 }
 
 async fn write_loop(

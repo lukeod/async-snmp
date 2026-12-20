@@ -46,6 +46,21 @@ pub(crate) fn pdu_type_valid_for_version(pdu_type: PduType, version: Version) ->
     }
 }
 
+/// Check the wire representation before applying PDU-specific value rules.
+pub(crate) fn validate_value_syntax(version: Version, value: &Value) -> Result<()> {
+    match value {
+        Value::OctetString(_) => value.validate_varbind_octet_string(version),
+        Value::ObjectIdentifier(oid) => oid.validate_for_wire(),
+        Value::Unknown { .. } => Err(invalid_outbound(
+            "Value::Unknown cannot be encoded by structured encoders",
+        )),
+        Value::UInteger32(_) | Value::Nsap(_) => Err(invalid_outbound(
+            "historic receive-only value type cannot be encoded",
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn validate_outbound_values(
     version: Version,
     direction: PduDirection,
@@ -54,20 +69,7 @@ fn validate_outbound_values(
     for varbind in varbinds {
         varbind.oid.validate_for_wire()?;
         let value = &varbind.value;
-        value.validate_varbind_octet_string(version)?;
-        if let Value::ObjectIdentifier(oid) = value {
-            oid.validate_for_wire()?;
-        }
-        if matches!(value, Value::Unknown { .. }) {
-            return Err(invalid_outbound(
-                "Value::Unknown cannot be encoded by structured encoders",
-            ));
-        }
-        if matches!(value, Value::UInteger32(_) | Value::Nsap(_)) {
-            return Err(invalid_outbound(
-                "historic receive-only value type cannot be encoded",
-            ));
-        }
+        validate_value_syntax(version, value)?;
         if version == Version::V1
             && matches!(
                 value,

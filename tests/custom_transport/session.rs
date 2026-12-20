@@ -211,7 +211,7 @@ async fn active_reader_accepts_a_late_v3_response_after_two_retries() {
     let cache = async_snmp::EngineCache::new();
     cache
         .insert_discovered(
-            peer,
+            (async_snmp::TransportKind::Udp, peer),
             async_snmp::DiscoveredEngine::new(
                 engine.engine_id.clone(),
                 async_snmp::MessageSize::new(1472).unwrap(),

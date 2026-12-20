@@ -223,7 +223,8 @@ struct ClientEngine {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct DiscoveryKey {
-    target: SocketAddr,
+    target: (crate::TransportKind, SocketAddr),
+    allows_off_target_responses: bool,
     expected_engine_id: Option<Bytes>,
     remote_engine_id_policy: crate::RemoteEngineIdPolicy,
     decode_config: crate::DecodeConfig,
@@ -972,11 +973,12 @@ impl<T: crate::ManagerPeer> Client<T> {
                     registration,
                     validate_candidate,
                 );
+                // Keep the exchange in this frame so the deadline wrapper only stores a pointer.
                 attempts::observe_until(
                     self.inner.config.attempt_tracker.as_ref(),
                     attempt > 0,
                     attempt_deadline,
-                    exchange,
+                    std::pin::pin!(exchange),
                 )
                 .await
                 .unwrap_or_else(|| {
@@ -1214,6 +1216,9 @@ impl<T: crate::ManagerPeer> Client<T> {
     }
 
     /// SET a single OID.
+    ///
+    /// A timeout can leave the write outcome unknown. Datagram retries can
+    /// repeat an applied write. See [`Self::set_many`] for retry guidance.
     #[instrument(skip(self, value), fields(snmp.target = %self.peer_addr(), snmp.oid = %oid))]
     pub async fn set(&self, oid: &Oid, value: Value) -> Result<FixedCardinalityResponse> {
         let request_id = self.next_request_id();
@@ -1230,17 +1235,23 @@ impl<T: crate::ManagerPeer> Client<T> {
         self.apply_response_shape_policy(classified)
     }
 
-    /// SET multiple OIDs in a single atomic PDU.
+    /// SET multiple OIDs together in one PDU per transmission.
     ///
-    /// RFC 3416 requires that a SET request be atomic: either all variables
-    /// in the request are set, or none are. To preserve this guarantee,
-    /// `set_many` refuses to split the varbind list across multiple PDUs.
+    /// An empty list succeeds without sending a request. If the list exceeds
+    /// `max_oids_per_request`, this returns [`Error::Config`]. Splitting the
+    /// list into separate calls creates independent transactions.
     ///
-    /// If `varbinds.len()` exceeds `max_oids_per_request`, this method
-    /// returns `Error::Config` rather than silently batching the request.
-    /// Callers that need to set more variables than the per-request limit
-    /// must issue multiple explicit `set_many` calls and handle partial
-    /// failure themselves.
+    /// # Retries and write outcomes
+    ///
+    /// A lost reply can cause the entire SET to run again. Datagram clients
+    /// retry timeouts up to three times by default. Configure [`Retry::none()`]
+    /// to disable timeout retries when repeated writes are unsafe. A timeout
+    /// or cancellation after sending leaves the outcome unknown.
+    ///
+    /// Under [RFC 3416 §4.2.5](https://www.rfc-editor.org/rfc/rfc3416#section-4.2.5),
+    /// the agent validates the whole list before assigning values. If it cannot
+    /// undo all assignments after a failure, it reports `undoFailed`. Check
+    /// device state before repeating a write after an uncertain or partial result.
     ///
     /// # Example
     ///
@@ -1268,8 +1279,7 @@ impl<T: crate::ManagerPeer> Client<T> {
         if varbinds.len() > max_per_request {
             return Err(Error::Config(
                 format!(
-                    "set_many: {} varbinds exceeds max_oids_per_request ({}); \
-                     SET must be atomic and cannot be split across PDUs",
+                    "set_many received {} bindings, exceeding max_oids_per_request ({})",
                     varbinds.len(),
                     max_per_request,
                 )

@@ -105,6 +105,7 @@ pub struct UsmSecurityContext {
 
 struct Attachment {
     engine: crate::LocalEngine,
+    defer_des_sender_check: bool,
 }
 
 struct ContextState {
@@ -313,7 +314,10 @@ impl UsmSecurityContext {
     /// Atomically replace the credential table after validation/precomputation.
     /// Errors leave the previous snapshot intact. Existing inputs retain their
     /// snapshot. Retained clocks for continuously authorized engines survive
-    /// replacement. Local sender prerequisites are checked on each attachment.
+    /// replacement. Each attachment enforces the same sender prerequisites as
+    /// at construction. Socketless notification processors check durable DES
+    /// and 3DES sender state when encoding replies. Managed receivers and command
+    /// responders require it before installing local DES or 3DES credentials.
     ///
     /// On a shared endpoint, replacement can introduce an application/client
     /// credential conflict after a client exchange registered. Such inputs are
@@ -330,7 +334,7 @@ impl UsmSecurityContext {
             .attachments
             .retain(|attachment| attachment.strong_count() != 0);
         for attachment in state.attachments.iter().filter_map(Weak::upgrade) {
-            attachment.validate(&users, false)?;
+            attachment.validate(&users)?;
         }
         let mut clocks = self.inner.remote_engines.lock().unwrap();
         clocks.replace(&state.users, &mut users);
@@ -361,7 +365,7 @@ impl UsmSecurityContext {
     pub(crate) fn attach(
         &self,
         engine: &crate::LocalEngine,
-        defer_des_at_startup: bool,
+        defer_des_sender_check: bool,
         allow_discovery: bool,
     ) -> Result<Self> {
         if !allow_discovery {
@@ -369,9 +373,10 @@ impl UsmSecurityContext {
         }
         let attachment = Arc::new(Attachment {
             engine: engine.clone(),
+            defer_des_sender_check,
         });
         let mut state = self.inner.state.write().unwrap();
-        attachment.validate(&state.users, defer_des_at_startup)?;
+        attachment.validate(&state.users)?;
         state
             .attachments
             .retain(|attachment| attachment.strong_count() != 0);
@@ -478,11 +483,11 @@ impl UsmSecurityContext {
 }
 
 impl Attachment {
-    fn validate(&self, users: &UsmUsers, defer_des: bool) -> Result<()> {
+    fn validate(&self, users: &UsmUsers) -> Result<()> {
         for user in users.local_values(self.engine.engine_id()) {
             if let Some(protocol) = user.priv_protocol() {
                 if protocol.is_des_family() {
-                    if defer_des {
+                    if self.defer_des_sender_check {
                         continue;
                     }
                     // Do not invoke the application's persistence callback while

@@ -263,6 +263,11 @@ impl NotificationReceiver {
     }
     /// Inspect or close live accepted and configured TCP sessions serving this role.
     /// Controls retain the service. Use a separate [`crate::TcpTransport`] for outbound work.
+    ///
+    /// Losing even the sole configured connection leaves the service running.
+    /// To observe an early disconnect, call [`PreparedNotificationReceiver::into_parts`],
+    /// retain the configured session's [`crate::TcpControl`] before starting the runner
+    /// and await [`crate::TcpControl::join`] alongside event consumption.
     pub fn tcp_sessions(&self) -> Vec<crate::TcpControl> {
         self.network
             .sessions
@@ -283,8 +288,12 @@ impl NotificationReceiver {
     /// Receive one accepted event with a cancellation-safe wait.
     ///
     /// For Informs, the receiver attempts a response before delivery.
+    /// If a TCP session fails during that attempt, the reserved event carries
+    /// the local ACK outcome. Aborting the runner can still lose events.
     /// `None` means the queue and all admitted producers have finished.
     /// Check the runner result or control status for its terminal outcome.
+    /// This wait can stay pending after the last TCP peer disconnects.
+    /// Use [`Self::tcp_sessions`] to supervise individual connections.
     pub async fn recv(&mut self) -> Option<ReceivedNotification> {
         self.events.recv().await
     }

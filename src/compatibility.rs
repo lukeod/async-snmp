@@ -156,7 +156,8 @@ impl DecodeAnomaly {
 /// [`Default`] accepts value-preserving numeric BER deviations. Numeric
 /// overflow is always rejected. Exception values with non-empty payloads are
 /// rejected by default.
-/// Every accepted deviation emits a warning with a stable `anomaly` field.
+/// Accepted deviations emit a tracing event with a stable `anomaly` field.
+/// Nonstandard scoped-PDU padding is logged at DEBUG, other deviations at WARN.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct DecodeConfig {

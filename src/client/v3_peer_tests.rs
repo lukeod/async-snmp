@@ -1316,7 +1316,11 @@ async fn proxy_command_scope_survives_retries_and_shares_gateway_state() {
     let response = first.get(&oid).await.unwrap();
     assert_eq!(response.varbinds[0].value, Value::Integer(42));
     assert_eq!(
-        cache.get(&peer.addr()).unwrap().engine_id().as_ref(),
+        cache
+            .get((TransportKind::Udp, peer.addr()))
+            .unwrap()
+            .engine_id()
+            .as_ref(),
         ENGINE_ID
     );
     let response = second.get(&oid).await.unwrap();
@@ -1458,7 +1462,7 @@ async fn short_authority_supports_authenticated_commands_proxy_contexts_and_info
     assert_eq!(answer.varbinds[0].value, Value::Integer(30));
     assert_eq!(
         cache
-            .get(&peer.addr())
+            .get((TransportKind::Udp, peer.addr()))
             .unwrap()
             .authenticated_time()
             .unwrap()
@@ -1972,6 +1976,64 @@ async fn v3_udp_discovery_source_policy_is_builder_configurable() {
 }
 
 #[tokio::test]
+async fn v3_strict_discovery_skips_off_target_reports_in_flight_and_in_cache() {
+    let level = SecurityLevel::NoAuthNoPriv;
+    let engine = engine_for(level);
+    let alternate = || {
+        let engine = engine.clone();
+        ScriptStep::reply_from_other_source(move |request| {
+            V3ReplyBuilder::report_to(request, &engine, report_oids::unknown_engine_ids(), 1)
+                .build()
+        })
+    };
+    let peer = ScriptedV3Peer::udp(
+        engine.clone(),
+        vec![alternate(), alternate(), discovery_step(engine)],
+    )
+    .await;
+    let cache = Arc::new(EngineCache::new());
+    let client = |strict| {
+        Client::builder(peer.addr(), auth_for(level))
+            .engine_cache(cache.clone())
+            .strict_source(strict)
+            .retry(Retry::none())
+            .request_timeout(LOOPBACK_TIMEOUT)
+            .connect()
+    };
+    let permissive = client(false).await.unwrap();
+    let strict = client(true).await.unwrap();
+    let (accepted, rejected) = tokio::join!(
+        biased;
+        permissive.ensure_engine_discovered(),
+        strict.ensure_engine_discovered()
+    );
+    accepted.unwrap();
+    assert!(matches!(
+        rejected.unwrap_err().exchange_source(),
+        Error::Timeout(_)
+    ));
+    assert_eq!(peer.log().len(), 2);
+
+    // Only a permissive client can reuse the first cached identity.
+    client(false)
+        .await
+        .unwrap()
+        .ensure_engine_discovered()
+        .await
+        .unwrap();
+    assert_eq!(peer.log().len(), 2);
+    strict.ensure_engine_discovered().await.unwrap();
+    assert_eq!(peer.log().len(), 3);
+    client(true)
+        .await
+        .unwrap()
+        .ensure_engine_discovered()
+        .await
+        .unwrap();
+    peer.finish().await.unwrap();
+}
+
+#[tokio::test]
 async fn v3_established_identity_ignores_ordinary_discovery_traffic() {
     let level = SecurityLevel::NoAuthNoPriv;
     let engine_a = engine_for(level);
@@ -2047,7 +2109,7 @@ async fn v3_explicit_rediscovery_replaces_identity_and_cache_mapping() {
                 // Model an independent stale client refreshing engine A's
                 // mapping while rediscovery is in flight.
                 stale_cache
-                    .insert_discovered(target, stale_identity)
+                    .insert_discovered((TransportKind::Udp, target), stale_identity)
                     .unwrap();
                 V3ReplyBuilder::report_to(
                     request,
@@ -2075,13 +2137,20 @@ async fn v3_explicit_rediscovery_replaces_identity_and_cache_mapping() {
         Some("before")
     );
     assert_eq!(
-        cache.get(&client.peer_addr()).unwrap().engine_id().as_ref(),
+        cache
+            .get((TransportKind::Udp, client.peer_addr()))
+            .unwrap()
+            .engine_id()
+            .as_ref(),
         ENGINE_ID
     );
 
     client.rediscover_engine().await.unwrap();
     assert_eq!(
-        cache.get(&client.peer_addr()).unwrap().engine_id(),
+        cache
+            .get((TransportKind::Udp, client.peer_addr()))
+            .unwrap()
+            .engine_id(),
         replacement_id.as_ref()
     );
     assert_eq!(
@@ -2139,7 +2208,7 @@ async fn short_authority_rediscovery_preserves_or_replaces_authenticated_state()
         Some("before")
     );
     assert!(client.rediscover_engine().await.is_err());
-    let state = cache.get(&client.peer_addr()).unwrap();
+    let state = cache.get((TransportKind::Udp, client.peer_addr())).unwrap();
     assert_eq!(state.engine_id().as_ref(), b"abcd");
     assert_eq!(state.authenticated_time().unwrap().boots(), 7);
     assert_eq!(
@@ -2147,7 +2216,7 @@ async fn short_authority_rediscovery_preserves_or_replaces_authenticated_state()
         Some("still A")
     );
     client.rediscover_engine().await.unwrap();
-    let state = cache.get(&client.peer_addr()).unwrap();
+    let state = cache.get((TransportKind::Udp, client.peer_addr())).unwrap();
     assert_eq!(state.engine_id().as_ref(), b"wxyz");
     assert!(state.authenticated_time().is_none());
     assert_eq!(
@@ -2185,7 +2254,7 @@ async fn v3_failed_rediscovery_preserves_live_identity_and_cache_mapping() {
             response_step(engine_a.clone(), "before"),
             ScriptStep::reply(move |request| {
                 stale_cache
-                    .insert_discovered(target, stale_identity)
+                    .insert_discovered((TransportKind::Udp, target), stale_identity)
                     .unwrap();
                 V3ReplyBuilder::report_to(
                     request,
@@ -2220,13 +2289,17 @@ async fn v3_failed_rediscovery_preserves_live_identity_and_cache_mapping() {
         async_snmp::Error::Timeout(_)
     ));
     assert_eq!(
-        cache.get(&client.peer_addr()).unwrap().engine_id().as_ref(),
+        cache
+            .get((TransportKind::Udp, client.peer_addr()))
+            .unwrap()
+            .engine_id()
+            .as_ref(),
         ENGINE_ID
     );
 
     // Removing the shared mapping proves the live generation survived rather
     // than being silently reloaded from a stale cache entry.
-    cache.remove(&client.peer_addr());
+    cache.remove((TransportKind::Udp, client.peer_addr()));
     assert_eq!(
         client.get(&oid).await.unwrap().varbinds[0].value.as_str(),
         Some("after")

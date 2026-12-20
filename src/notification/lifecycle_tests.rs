@@ -1042,6 +1042,15 @@ async fn tcp_shutdown_drains_reserved_acknowledgement_and_abort_terminates_route
 
 #[tokio::test]
 async fn tcp_inform_ack_retains_session_write_timeout() {
+    stalled_tcp_ack(false).await;
+}
+
+#[tokio::test]
+async fn tcp_admission_timeout_preserves_previous_inform_and_failed_ack() {
+    stalled_tcp_ack(true).await;
+}
+
+async fn stalled_tcp_ack(overload: bool) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -1056,7 +1065,12 @@ async fn tcp_inform_ack_retains_session_write_timeout() {
                 .target(target)
                 .write_timeout(write_timeout),
         ))
-        .role(crate::NotificationRoleConfig::new().response_send_timeout(ack_timeout));
+        .overload_timeout(Duration::from_millis(50))
+        .role(
+            crate::NotificationRoleConfig::new()
+                .queue_capacity(1)
+                .response_send_timeout(ack_timeout),
+        );
     let (receiver, peer) = tokio::join!(builder.spawn(), listener.accept());
     let mut receiver = receiver.unwrap();
     let mut peer = peer.unwrap().0;
@@ -1071,23 +1085,53 @@ async fn tcp_inform_ack_retains_session_write_timeout() {
         .unwrap();
     assert_eq!(prefix, [0x30]);
 
-    tokio::time::pause();
-    tokio::time::advance(write_timeout).await;
-    tokio::time::resume();
+    if overload {
+        let pdu = crate::Pdu::inform_request(2, 100, &oids::cold_start(), vec![]);
+        let second = crate::message::CommunityMessage::v2c("public", pdu)
+            .unwrap()
+            .encode()
+            .unwrap();
+        peer.write_all(&second).await.unwrap();
+    } else {
+        tokio::time::pause();
+        tokio::time::advance(write_timeout).await;
+        tokio::time::resume();
+    }
+    let failure = tokio::time::timeout(wait, session.join())
+        .await
+        .unwrap()
+        .unwrap_err();
+    if overload {
+        assert!(
+            failure.to_string().contains("admission overload deadline"),
+            "{failure}"
+        );
+    } else {
+        assert_eq!(failure.kind(), crate::ErrorKind::Timeout);
+    }
+    assert_eq!(receiver.control().overload_drops(), u64::from(overload));
+    assert_eq!(
+        receiver.inner.processing.available_permits(),
+        receiver.inner.max_processing
+    );
+    assert_eq!(receiver.inner.active.load(Ordering::Acquire), 0);
+    tokio::time::timeout(wait, receiver.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
 
     let event = tokio::time::timeout(wait, receiver.recv())
         .await
         .unwrap()
         .unwrap();
-    let session_id = event.receive_info.session_id().unwrap();
+    assert_eq!(event.wire_identity.request_id, Some(1));
+    assert_eq!(event.receive_info.session_id(), Some(session.session_id()));
+    let session_id = session.session_id();
     let NotificationAcknowledgement::Completed(InformAckOutcome::Failed(error)) = event.inform_ack
     else {
-        panic!(
-            "expected a session write timeout, got {:?}",
-            event.inform_ack
-        );
+        panic!("expected a failed ACK, got {:?}", event.inform_ack);
     };
-    assert_eq!(error.kind(), crate::ErrorKind::Timeout);
+    assert_eq!(error.kind(), failure.kind());
     assert!(
         matches!(
             &*error,
@@ -1098,5 +1142,10 @@ async fn tcp_inform_ack_retains_session_write_timeout() {
         ),
         "unexpected session error: {error:?}"
     );
-    receiver.shutdown().await.unwrap();
+    assert!(
+        tokio::time::timeout(wait, receiver.recv())
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

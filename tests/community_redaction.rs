@@ -136,13 +136,20 @@ fn vacm_debug_redacts_all_security_name_selectors() {
     use async_snmp::{SecurityModel, VacmConfig, VacmSecurityModel};
 
     let mut vacm = VacmConfig::new();
-    vacm.add_group(SENTINEL, SecurityModel::V2c, "readers");
+    vacm.add_group(SENTINEL, SecurityModel::V2c, "readers")
+        .unwrap();
     vacm.add_group(
         "any-selector-security-name",
         VacmSecurityModel::Any,
         "fallback",
-    );
-    vacm.add_group("usm-security-name", SecurityModel::Usm, "admins");
+    )
+    .unwrap();
+    vacm.add_group("usm-security-name", SecurityModel::Usm, "admins")
+        .unwrap();
+    let duplicate = vacm
+        .add_group(SENTINEL, SecurityModel::V2c, "admins")
+        .unwrap_err();
+    assert!(!format!("{duplicate:?} {duplicate}").contains(SENTINEL));
 
     assert_redacted(&vacm);
     let rendered = format!("{vacm:#?}");

@@ -11,13 +11,13 @@ use crate::message::{
     combine_staged_v3_anomalies, decode_scoped_pdu,
 };
 use crate::pdu::{Pdu, PduType};
-use crate::transport::{Candidate, CorrelationWindow, RequestRegistration, shared_peer_key};
+use crate::transport::{Candidate, CorrelationWindow, RequestRegistration};
 use crate::v3::prepared::PreparedV3;
 use crate::v3::{
     DiscoveredEngine, EngineCache, EngineState, ReportStatus, TimelinessPublicationOutcome,
     TimelinessStage, UsmSecurityParams, auth::verify_message, classify_report,
 };
-use crate::{ScopedContext, Version};
+use crate::{ScopedContext, TransportKind, Version};
 use bytes::Bytes;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -134,7 +134,7 @@ enum EngineTimelinessOutcome {
 fn check_and_update_engine_timeliness(
     state: &mut EngineState,
     cache: Option<&EngineCache>,
-    target: SocketAddr,
+    target: (TransportKind, SocketAddr),
     engine_id: &[u8],
     msg_boots: u32,
     msg_time: u32,
@@ -192,7 +192,22 @@ impl<T: crate::ManagerPeer> Client<T> {
         Ok(())
     }
 
+    fn cache_target(&self) -> (TransportKind, SocketAddr) {
+        let kind = if self.inner.transport.is_reliable() {
+            TransportKind::Tcp
+        } else {
+            TransportKind::Udp
+        };
+        (kind, self.peer_addr())
+    }
+
     fn admit_cached_engine(&self, state: &EngineState) -> Result<()> {
+        if state.off_target_discovery && !self.inner.transport.allows_off_target_responses() {
+            return Err(Error::Config(
+                "cached engine discovery came from a different peer address".into(),
+            )
+            .boxed());
+        }
         self.inner
             .config
             .remote_engine_id_policy
@@ -222,7 +237,7 @@ impl<T: crate::ManagerPeer> Client<T> {
             }
 
             if let Some(cache) = &self.inner.engine_cache
-                && let Some(cached_state) = cache.get(&self.peer_addr())
+                && let Some(cached_state) = cache.get(self.cache_target())
                 && self.admit_cached_engine(&cached_state).is_ok()
             {
                 tracing::debug!(target: "async_snmp::client", "using cached engine state");
@@ -232,7 +247,8 @@ impl<T: crate::ManagerPeer> Client<T> {
 
             // Share a flight only when its participants admit the same discovery Reports.
             let key = DiscoveryKey {
-                target: shared_peer_key(self.peer_addr()),
+                target: EngineCache::canonical_target(self.cache_target()),
+                allows_off_target_responses: self.inner.transport.allows_off_target_responses(),
                 remote_engine_id_policy: self.inner.config.remote_engine_id_policy,
                 expected_engine_id: self
                     .inner
@@ -363,7 +379,7 @@ impl<T: crate::ManagerPeer> Client<T> {
         // Another exchange may have populated the cache before this flight
         // could start. A cache hit reuses engine state without response metadata.
         if let Some(cache) = &self.inner.engine_cache
-            && let Some(state) = cache.get(&self.peer_addr())
+            && let Some(state) = cache.get(self.cache_target())
             && self.admit_cached_engine(&state).is_ok()
         {
             return Ok(DiscoveredState {
@@ -376,7 +392,7 @@ impl<T: crate::ManagerPeer> Client<T> {
             .discover_engine_response(deadline, retries_performed, rejections)
             .await?;
         let state = if let Some(cache) = &self.inner.engine_cache {
-            cache.insert_state(self.peer_addr(), discovery.engine_state)
+            cache.insert_state(self.cache_target(), discovery.engine_state)
         } else {
             discovery.engine_state
         };
@@ -417,12 +433,15 @@ impl<T: crate::ManagerPeer> Client<T> {
         }
 
         let install_result: Result<ClientEngine> = (|| {
-            self.admit_cached_engine(&state)?;
-            let state = if let Some(cache) = &self.inner.engine_cache {
-                cache.insert_state(self.peer_addr(), state)
-            } else {
-                state
-            };
+            // A newer discovery may have won while this participant waited.
+            // Only the discovering client publishes a mapping. Reinstalling
+            // a cache hit or a shared result must not extend its TTL.
+            let state = self
+                .inner
+                .engine_cache
+                .as_ref()
+                .and_then(|cache| cache.get(self.cache_target()))
+                .unwrap_or(state);
             self.admit_cached_engine(&state)?;
             let security = self
                 .inner
@@ -520,7 +539,7 @@ impl<T: crate::ManagerPeer> Client<T> {
                 .write()
                 .map_err(|_| Error::Config("engine lock poisoned".into()).boxed())?;
             let engine_state = if let Some(cache) = &self.inner.engine_cache {
-                cache.replace_target(self.peer_addr(), engine_state)
+                cache.replace_target(self.cache_target(), engine_state)
             } else {
                 engine_state
             };
@@ -758,8 +777,10 @@ impl<T: crate::ManagerPeer> Client<T> {
 
         self.verify_provisioned_engine(&usm.engine_id)
             .map_err(|_| reject(RejectionReason::AuthoritativeEngineMismatch))?;
+        let mut engine_state = EngineState::from_discovery(discovered);
+        engine_state.off_target_discovery = !info.peer_matches(self.peer_addr());
         Ok(DiscoveryResponse {
-            engine_state: EngineState::from_discovery(discovered),
+            engine_state,
             metadata: ResponseMetadata::from_received(
                 info,
                 scoped_pdu.pdu.pdu_type(),
@@ -772,7 +793,7 @@ impl<T: crate::ManagerPeer> Client<T> {
         let Some(cache) = &self.inner.engine_cache else {
             return Ok(());
         };
-        let Some(cached_state) = cache.get(&self.peer_addr()) else {
+        let Some(cached_state) = cache.get(self.cache_target()) else {
             return Ok(());
         };
         let mut engine = self
@@ -987,7 +1008,7 @@ impl<T: crate::ManagerPeer> Client<T> {
         Ok(check_and_update_engine_timeliness(
             &mut engine.state,
             self.inner.engine_cache.as_deref(),
-            self.peer_addr(),
+            self.cache_target(),
             &usm.engine_id,
             usm.engine_boots,
             usm.engine_time,
@@ -2355,7 +2376,10 @@ mod tests {
     #[test]
     fn test_rejected_message_does_not_reinsert_missing_cache_entry() {
         let cache = EngineCache::new();
-        let target = SocketAddr::from((Ipv4Addr::LOCALHOST, 161));
+        let target = (
+            TransportKind::Udp,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 161)),
+        );
         let engine_id = Bytes::from_static(b"engine");
         let mut state = EngineState::new(engine_id.clone(), 5, 1000);
 
@@ -2370,14 +2394,17 @@ mod tests {
         );
 
         assert_eq!(timely, EngineTimelinessOutcome::Stale);
-        assert!(cache.get(&target).is_none());
+        assert!(cache.get(target).is_none());
         assert!(cache.is_empty());
     }
 
     #[test]
     fn test_deferred_time_revalidation_rejects_concurrently_stale_response() {
         let cache = EngineCache::new();
-        let target = SocketAddr::from((Ipv4Addr::LOCALHOST, 161));
+        let target = (
+            TransportKind::Udp,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 161)),
+        );
         let engine_id = Bytes::from_static(b"engine");
         let mut state = EngineState::new(engine_id.clone(), 1, 1000);
         cache.insert_state(target, state.clone());
@@ -2422,9 +2449,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn installing_cached_discovery_preserves_age_for_leaders_and_waiters() {
+        for locked_recheck in [false, true] {
+            let cache = Arc::new(EngineCache::new().with_ttl(Duration::from_secs(60)));
+            let transport = TestTransport::new();
+            let config = ClientConfig {
+                auth: crate::Auth::usm("user"),
+                ..ClientConfig::default()
+            };
+            let first = Client::with_engine_cache(transport.clone(), config.clone(), cache.clone())
+                .unwrap();
+            let second =
+                Client::with_engine_cache(transport.clone(), config, cache.clone()).unwrap();
+            let target = first.cache_target();
+            let mut leader = std::pin::pin!(first.ensure_engine_discovered());
+            let mut waiter = std::pin::pin!(second.ensure_engine_discovered());
+            let guard = first.inner.discovery_lock.lock().await;
+            if locked_recheck {
+                // Populate the cache after both participants miss the fast path.
+                assert!(futures::poll!(&mut leader).is_pending());
+                assert!(futures::poll!(&mut waiter).is_pending());
+                assert_eq!(cache.discovery_coordinator.flight_count(), 1);
+            }
+            let now = std::time::Instant::now();
+            cache.insert_state_at(
+                target,
+                EngineState::new(Bytes::from_static(b"engine"), 1, 1000),
+                now - Duration::from_secs(30),
+            );
+            drop(guard);
+            leader.await.unwrap();
+            waiter.await.unwrap();
+            assert_eq!(transport.sends(), 0);
+            assert!(cache.get(target).is_some());
+            assert!(
+                cache
+                    .get_at(&target, now + Duration::from_secs(40))
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn shared_clients_attempt_discovery_after_cache_recovery() {
         let cache = Arc::new(EngineCache::new());
-        let target = SocketAddr::from((Ipv4Addr::LOCALHOST, 161));
+        let target = (
+            TransportKind::Udp,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 161)),
+        );
         cache.insert_state(
             target,
             EngineState::new(Bytes::from_static(b"engine"), 1, 1000),
@@ -2446,7 +2518,7 @@ mod tests {
         assert!(second.get(&oid).await.is_err());
         assert_eq!(transport.sends(), 2);
         assert_eq!(cache.recovery_count(), 1);
-        assert!(cache.get(&target).is_none());
+        assert!(cache.get(target).is_none());
     }
 
     #[test]
@@ -2963,7 +3035,7 @@ mod tests {
             transport.release.add_permits(2);
             assert_eq!(first.await.is_ok(), leader == AllowShort);
             assert_eq!(second.await.is_ok(), waiter == AllowShort);
-            let state = cache.get(&peer).unwrap();
+            let state = cache.get((TransportKind::Tcp, peer)).unwrap();
             assert_eq!(state.engine_id().as_ref(), b"abcd");
             assert!(state.authenticated_time().is_none());
             let strict = make_client(Standard);
@@ -3018,11 +3090,13 @@ mod tests {
             .unwrap();
         let discovered =
             DiscoveredEngine::from_engine_id(authority, crate::UDP_RECEIVE_LIMITS.advertised());
-        cache.seed_authenticated(peer, discovered, 4, 88).unwrap();
+        cache
+            .seed_authenticated((TransportKind::Tcp, peer), discovered, 4, 88)
+            .unwrap();
         transport.release.add_permits(1);
         assert!(discovery.await.is_err());
         assert!(client.inner.engine.read().unwrap().is_none());
-        let state = cache.get(&peer).unwrap();
+        let state = cache.get((TransportKind::Tcp, peer)).unwrap();
         assert_eq!(state.engine_id().as_ref(), b"abcd");
         assert_eq!(state.authenticated_time().unwrap().boots(), 4);
     }
@@ -3112,11 +3186,15 @@ mod tests {
         );
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert_eq!(
-            cache.get(&equivalent).unwrap().engine_id().as_ref(),
+            cache
+                .get((TransportKind::Tcp, equivalent))
+                .unwrap()
+                .engine_id()
+                .as_ref(),
             b"shared-engine"
         );
-        assert!(cache.get(&distinct).is_none());
-        assert!(cache.remove(&target).is_some());
+        assert!(cache.get((TransportKind::Tcp, distinct)).is_none());
+        assert!(cache.remove((TransportKind::Tcp, target)).is_some());
         assert!(cache.is_empty());
         assert_eq!(cache.discovery_coordinator.flight_count(), 0);
     }
@@ -3234,7 +3312,7 @@ mod tests {
         let metadata = leader_result.await.unwrap();
         // Simulate an explicit rediscovery replacing the cache mapping before the waiter installs.
         cache.replace_target(
-            target,
+            (TransportKind::Tcp, target),
             EngineState::new(Bytes::from_static(b"other-engine"), 1, 0),
         );
         let error = waiter_result.await.unwrap_err();
@@ -3294,7 +3372,7 @@ mod tests {
 
         release.add_permits(1);
         assert!(leader.await.unwrap().is_ok());
-        assert!(cache.get(&target).is_some());
+        assert!(cache.get((TransportKind::Tcp, target)).is_some());
         assert_eq!(cache.discovery_coordinator.flight_count(), 0);
     }
 
@@ -3312,7 +3390,8 @@ mod tests {
             };
             let client = Client::new(transport, config).unwrap();
             let (flight, leader) = client.inner.discovery_coordinator.acquire(&DiscoveryKey {
-                target: peer,
+                target: client.cache_target(),
+                allows_off_target_responses: false,
                 expected_engine_id: None,
                 remote_engine_id_policy: Default::default(),
                 decode_config: client.decode_config(),
@@ -4747,7 +4826,7 @@ mod response_validation_tests {
             .expect("valid client config");
         let state = EngineState::new(Bytes::from_static(ENGINE_ID), 1, 1000);
         let derived_keys = security.derive_keys(ENGINE_ID).unwrap();
-        cache.insert_state(client.peer_addr(), state.clone());
+        cache.insert_state(client.cache_target(), state.clone());
         *client.inner.engine.write().unwrap() = Some(ClientEngine::new(state, derived_keys));
 
         let (candidate_checked_tx, candidate_checked_rx) = std::sync::mpsc::channel();
@@ -4809,7 +4888,7 @@ mod response_validation_tests {
         assert_eq!(trusted.latest_received_time(), 1400);
         assert_eq!(
             cache
-                .get(&client.peer_addr())
+                .get(client.cache_target())
                 .unwrap()
                 .authenticated_time()
                 .unwrap()
@@ -4835,7 +4914,7 @@ mod response_validation_tests {
             .expect("valid client config");
         let state = EngineState::new(Bytes::from_static(ENGINE_ID), 1, 1000);
         let derived_keys = security.derive_keys(ENGINE_ID).unwrap();
-        cache.insert_state(client.peer_addr(), state.clone());
+        cache.insert_state(client.cache_target(), state.clone());
         *client.inner.engine.write().unwrap() = Some(ClientEngine::new(state, derived_keys));
 
         let hook_cache = Arc::clone(&cache);
@@ -4850,7 +4929,7 @@ mod response_validation_tests {
             .await
             .expect("authenticated response should restore the cleared mapping");
 
-        let cached = cache.get(&client.peer_addr()).expect("restored mapping");
+        let cached = cache.get(client.cache_target()).expect("restored mapping");
         assert_eq!(cached.engine_id(), ENGINE_ID);
         assert_eq!(
             cached.authenticated_time().unwrap().latest_received_time(),
@@ -4874,7 +4953,7 @@ mod response_validation_tests {
             .expect("valid client config");
         let state = EngineState::new(Bytes::from_static(ENGINE_ID), 1, 1000);
         let derived_keys = security.derive_keys(ENGINE_ID).unwrap();
-        cache.insert_state(client.peer_addr(), state.clone());
+        cache.insert_state(client.cache_target(), state.clone());
         *client.inner.engine.write().unwrap() = Some(ClientEngine::new(state, derived_keys));
 
         let response_validated = Arc::new(Barrier::new(2));
@@ -4900,7 +4979,7 @@ mod response_validation_tests {
             .await
             .expect("response-validation barrier waiter panicked");
 
-        let published_time = cache.get(&client.peer_addr()).and_then(|cached| {
+        let published_time = cache.get(client.cache_target()).and_then(|cached| {
             cached
                 .authenticated_time()
                 .map(|time| time.latest_received_time())
@@ -4925,7 +5004,7 @@ mod response_validation_tests {
         let state = &engine.as_ref().unwrap().state;
         assert_eq!(state.engine_id(), REPLACEMENT_ENGINE_ID);
         assert!(state.authenticated_time().is_none());
-        let cached = cache.get(&client.peer_addr()).unwrap();
+        let cached = cache.get(client.cache_target()).unwrap();
         assert_eq!(cached.engine_id(), REPLACEMENT_ENGINE_ID);
         assert!(cached.authenticated_time().is_none());
     }
@@ -5104,9 +5183,12 @@ mod response_validation_tests {
             )
             .unwrap();
             let state = EngineState::new(Bytes::from_static(ENGINE_ID), 1, 1000);
-            let alias = SocketAddr::from((Ipv4Addr::LOCALHOST, 1161));
+            let alias = (
+                TransportKind::Udp,
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 1161)),
+            );
             if let Some(cache) = &cache {
-                cache.insert_state(client.peer_addr(), state.clone());
+                cache.insert_state(client.cache_target(), state.clone());
                 cache.insert_state(alias, state.clone());
             }
             let keys = security.derive_keys(ENGINE_ID).unwrap();
@@ -5121,7 +5203,7 @@ mod response_validation_tests {
             let clock = engine.as_ref().unwrap().state.authenticated_time().unwrap();
             assert_eq!((clock.boots(), clock.latest_received_time()), (max, 10));
             if let Some(cache) = &cache {
-                let shared = cache.get(&alias).unwrap();
+                let shared = cache.get(alias).unwrap();
                 let clock = shared.authenticated_time().unwrap();
                 assert_eq!((clock.boots(), clock.latest_received_time()), (max, 10));
             }
@@ -5205,8 +5287,14 @@ mod response_validation_tests {
         let engine_id = Bytes::from_static(ENGINE_ID);
         let mut state = EngineState::new(engine_id.clone(), 1, 1000);
         let cache = EngineCache::new();
-        let target = SocketAddr::from((Ipv4Addr::LOCALHOST, 161));
-        let alias = SocketAddr::from((Ipv4Addr::LOCALHOST, 1161));
+        let target = (
+            TransportKind::Udp,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 161)),
+        );
+        let alias = (
+            TransportKind::Udp,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 1161)),
+        );
         cache.insert_state(target, state.clone());
         cache.insert_state(alias, state.clone());
         let rebound = EngineState::new(Bytes::from_static(REPLACEMENT_ENGINE_ID), 1, 1200);
@@ -5230,14 +5318,14 @@ mod response_validation_tests {
         );
         assert_eq!(
             cache
-                .get(&alias)
+                .get(alias)
                 .unwrap()
                 .authenticated_time()
                 .unwrap()
                 .latest_received_time(),
             1400
         );
-        let mapped = cache.get(&target).unwrap();
+        let mapped = cache.get(target).unwrap();
         assert_eq!(mapped.engine_id(), rebound.engine_id());
         assert_eq!(
             mapped.authenticated_time().unwrap().latest_received_time(),

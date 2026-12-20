@@ -553,7 +553,7 @@ async fn v3_command_write_expires_before_backoff() {
     let cache = async_snmp::EngineCache::new();
     cache
         .insert_discovered(
-            target,
+            (async_snmp::TransportKind::Udp, target),
             async_snmp::DiscoveredEngine::new(
                 Bytes::from_static(b"engine"),
                 async_snmp::MessageSize::new(1472).unwrap(),

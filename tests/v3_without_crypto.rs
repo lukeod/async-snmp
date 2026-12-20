@@ -122,7 +122,7 @@ async fn no_crypto_get_reuses_a_seeded_short_authority() {
     let cache = std::sync::Arc::new(EngineCache::new());
     cache
         .insert_discovered(
-            peer,
+            (async_snmp::TransportKind::Udp, peer),
             DiscoveredEngine::from_engine_id(
                 authority,
                 async_snmp::UDP_RECEIVE_LIMITS.advertised(),
@@ -189,6 +189,12 @@ async fn no_crypto_get_reuses_a_seeded_short_authority() {
         client.get(&oid).await.unwrap().varbinds[0].value,
         Value::Integer(42)
     );
-    assert!(cache.get(&peer).unwrap().authenticated_time().is_none());
+    assert!(
+        cache
+            .get((async_snmp::TransportKind::Udp, peer))
+            .unwrap()
+            .authenticated_time()
+            .is_none()
+    );
     responder.await.unwrap();
 }

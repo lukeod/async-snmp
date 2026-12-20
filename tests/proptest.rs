@@ -100,8 +100,7 @@ fn arb_bytes() -> impl Strategy<Value = Bytes> {
     prop::collection::vec(any::<u8>(), 0..=256).prop_map(Bytes::from)
 }
 
-/// Strategy for generating valid Value variants (excluding exception values
-/// which aren't typically stored/retrieved via SET/GET).
+/// Non-exception wire values, including the NULL request placeholder.
 fn arb_value() -> impl Strategy<Value = Value> {
     prop_oneof![
         // Integer: full i32 range
@@ -127,8 +126,8 @@ fn arb_value() -> impl Strategy<Value = Value> {
     ]
 }
 
-fn arb_set_value() -> impl Strategy<Value = Value> {
-    arb_value().prop_filter("SET requires a concrete value", |value| {
+fn arb_instance_value() -> impl Strategy<Value = Value> {
+    arb_value().prop_filter("MIB instances require a concrete value", |value| {
         !matches!(value, Value::Null)
     })
 }
@@ -305,7 +304,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(500))]
 
     #[test]
-    fn value_survives_full_protocol(value in arb_value()) {
+    fn value_survives_full_protocol(value in arb_instance_value()) {
         let env = env();
         let case_id = env.next_case_id();
         let test_oid = Oid::from_slice(&[1, 3, 6, 1, 99, 1, case_id]);
@@ -347,7 +346,7 @@ proptest! {
     }
 
     #[test]
-    fn values_survive_get_many(values in prop::collection::vec(arb_value(), 1..20)) {
+    fn values_survive_get_many(values in prop::collection::vec(arb_instance_value(), 1..20)) {
         let env = env();
         let case_id = env.next_case_id();
 
@@ -377,7 +376,7 @@ proptest! {
     }
 
     #[test]
-    fn walk_returns_sorted_oids(values in prop::collection::vec(arb_value(), 2..10)) {
+    fn walk_returns_sorted_oids(values in prop::collection::vec(arb_instance_value(), 2..10)) {
         let env = env();
         let case_id = env.next_case_id();
 
@@ -415,7 +414,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(500))]
 
     #[test]
-    fn set_then_get_round_trip(value in arb_set_value()) {
+    fn set_then_get_round_trip(value in arb_instance_value()) {
         let env = env();
         let case_id = env.next_case_id();
         let test_oid = Oid::from_slice(&[1, 3, 6, 1, 99, 3, case_id]);
