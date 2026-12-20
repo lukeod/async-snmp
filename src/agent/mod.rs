@@ -2638,12 +2638,19 @@ impl AgentProcessor {
         ctx: &RequestContext,
         oid: &Oid,
     ) -> HandlerResult<Option<VarBind>> {
-        let handlers: Vec<_> = self
+        let mut eligible = self
             .inner
             .handlers
             .iter()
-            .filter(|handler| handler.can_follow(oid))
-            .collect();
+            .filter(|handler| handler.can_follow(oid));
+        let Some(first) = eligible.next() else {
+            return Ok(None);
+        };
+        let Some(second) = eligible.next() else {
+            return first.successor(ctx, oid).await;
+        };
+
+        let handlers: Vec<_> = [first, second].into_iter().chain(eligible).collect();
         let mut best_result: Option<VarBind> = None;
         let mut completed = std::iter::repeat_with(|| None)
             .take(handlers.len())
@@ -4157,15 +4164,11 @@ mod tests {
         let processor = agent.processor();
         let next_ctx = crate::test_support::request_context(PduType::GetNextRequest);
         let bulk_ctx = crate::test_support::request_context(PduType::GetBulkRequest);
+        let cursors = [last, root.child(3)];
+        let repeaters = cursors.iter().cloned().map(VarBind::null).collect();
         for (ctx, request) in [
-            (
-                next_ctx,
-                Pdu::get_next_request(7, std::slice::from_ref(&last)),
-            ),
-            (
-                bulk_ctx,
-                Pdu::get_bulk(8, 0, 1, vec![VarBind::new(last, Value::Null)]).unwrap(),
-            ),
+            (next_ctx, Pdu::get_next_request(7, &cursors)),
+            (bulk_ctx, Pdu::get_bulk(8, 0, 1, repeaters).unwrap()),
         ] {
             let response = processor
                 .dispatch_request(&ctx, &request)
@@ -4174,7 +4177,10 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 response.varbinds,
-                [VarBind::new(next.clone(), Value::Integer(1))]
+                [
+                    VarBind::new(next.clone(), Value::Integer(1)),
+                    VarBind::new(cursors[1].clone(), Value::EndOfMibView),
+                ]
             );
         }
         assert_eq!(calls.load(Ordering::Relaxed), 0);
