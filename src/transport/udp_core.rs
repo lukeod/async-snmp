@@ -80,7 +80,7 @@ struct RegistrationOwner {
     // deadline, the window retains its IDs until acceptance or drop.
     expires_at: Option<Instant>,
     expired: AtomicBool,
-    notify: Arc<Notify>,
+    notify: Notify,
     registration: RequestRegistration,
 }
 
@@ -374,18 +374,18 @@ impl UdpCore {
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
         for shard in self.shards.iter() {
-            let notifies: Vec<_> = shard
+            let owners: Vec<_> = shard
                 .pending
                 .lock()
                 .unwrap()
                 .values()
                 .filter_map(|entry| match entry {
-                    PendingEntry::Slot(slot) => Some(slot.owner.notify.clone()),
+                    PendingEntry::Slot(slot) => Some(slot.owner.clone()),
                     PendingEntry::Alias { .. } => None,
                 })
                 .collect();
-            for notify in notifies {
-                notify.notify_one();
+            for owner in owners {
+                owner.notify.notify_one();
             }
         }
     }
@@ -434,7 +434,7 @@ impl UdpCore {
                 registered_at: Instant::now(),
                 expires_at: window.as_ref().map_or(Some(deadline), |w| w.expires_at),
                 expired: AtomicBool::new(false),
-                notify: Arc::new(Notify::new()),
+                notify: Notify::new(),
                 registration,
             });
             self.install(
@@ -749,7 +749,7 @@ impl UdpCore {
                 prepared,
                 _permit,
             });
-            let notify = slot.owner.notify.clone();
+            let owner = slot.owner.clone();
             self.observation
                 .disposition(info, super::MessageDisposition::CandidateQueued);
             drop(pending);
@@ -758,7 +758,7 @@ impl UdpCore {
                     correlation_ids(envelope.map(|envelope| envelope.version), Some(request_id));
                 tracing::warn!(target: "async_snmp::transport", { request_id, message_id, peer = %source, transport = ?info.transport() }, "accepted rewritten response community");
             }
-            notify.notify_one();
+            owner.notify.notify_one();
             self.stats
                 .correlated_datagrams
                 .fetch_add(1, Ordering::Relaxed);
@@ -1648,17 +1648,17 @@ mod tests {
                 false,
             )
             .unwrap();
-        let (notify, original_deadline) = {
+        let (owner, original_deadline) = {
             let pending = core.shard(request_id).pending.lock().unwrap();
             let PendingEntry::Slot(slot) = pending.get(&request_id).unwrap() else {
                 panic!("expected pending slot");
             };
-            (slot.owner.notify.clone(), slot.deadline)
+            (slot.owner.clone(), slot.deadline)
         };
 
         assert!(!core.deliver(request_id, community_packet(request_id, b"wrong"), other,));
         assert!(
-            tokio::time::timeout(Duration::from_millis(10), notify.notified())
+            tokio::time::timeout(Duration::from_millis(10), owner.notify.notified())
                 .await
                 .is_err()
         );
