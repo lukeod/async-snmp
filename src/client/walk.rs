@@ -536,8 +536,6 @@ impl<T: crate::ManagerPeer + 'static> GetBulkDriver<T> {
                     .with_prior_response_metadata(&self.finish()))));
                 }
 
-                // Update current OID for next request
-                self.current_oid = vb.oid.clone();
                 self.count += 1;
 
                 let metadata = if history.is_some() && !self.batch_yielded {
@@ -547,6 +545,7 @@ impl<T: crate::ManagerPeer + 'static> GetBulkDriver<T> {
                 };
                 self.batch_yielded = true;
                 if self.buffer.is_empty() {
+                    self.current_oid = vb.oid.clone();
                     self.batch_metadata.received_messages.clear();
                 }
                 return Poll::Ready(Some(Ok(WalkItem {
