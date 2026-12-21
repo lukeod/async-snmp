@@ -1092,10 +1092,17 @@ impl<T: crate::ManagerPeer> Client<T> {
     ///
     /// If the OID list exceeds `max_oids_per_request`, the request is
     /// automatically split into multiple batches. Response bindings are retained
-    /// in received batch order; consult `anomalies` before assuming positional
-    /// correspondence with the input OIDs. If any batch fails, this aggregate
-    /// convenience method returns the error without returning earlier results;
-    /// use [`get_many_chunks()`](Self::get_many_chunks) to retain partial work.
+    /// in received batch order. Consult `anomalies` before assuming positional
+    /// correspondence with the input OIDs.
+    ///
+    /// Under [`ResponseShapePolicy::Strict`], [`Error::ResponseShape`] retains
+    /// bindings from both completed batches and the failing batch. Anomaly
+    /// indices refer to the entire operation. Other errors omit earlier bindings.
+    /// Call [`Error::response_metadata()`] on the original error to inspect
+    /// accepted messages, including those from earlier batches.
+    ///
+    /// Use [`get_many_chunks()`](Self::get_many_chunks) to retain completed
+    /// batches separately and identify the failed request range.
     ///
     /// # Example
     ///
@@ -1177,11 +1184,17 @@ impl<T: crate::ManagerPeer> Client<T> {
     ///
     /// If the OID list exceeds `max_oids_per_request`, the request is
     /// automatically split into multiple batches. Response bindings are retained
-    /// in received batch order; consult `anomalies` before assuming positional
-    /// correspondence with the input OIDs. If any batch fails, this aggregate
-    /// convenience method returns the error without returning earlier results;
-    /// use [`get_next_many_chunks()`](Self::get_next_many_chunks) to retain
-    /// partial work.
+    /// in received batch order. Consult `anomalies` before assuming positional
+    /// correspondence with the input OIDs.
+    ///
+    /// Under [`ResponseShapePolicy::Strict`], [`Error::ResponseShape`] retains
+    /// bindings from both completed batches and the failing batch. Anomaly
+    /// indices refer to the entire operation. Other errors omit earlier bindings.
+    /// Call [`Error::response_metadata()`] on the original error to inspect
+    /// accepted messages, including those from earlier batches.
+    ///
+    /// Use [`get_next_many_chunks()`](Self::get_next_many_chunks) to retain
+    /// completed batches separately and identify the failed request range.
     ///
     /// # Example
     ///
