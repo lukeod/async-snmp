@@ -9,13 +9,19 @@
 //! - Create a `Client` per destination for standalone senders such as
 //!   `snmptrap` and `snmpinform`.
 
-use async_snmp::notification::{NotificationAdmissionDecision, oids};
+use async_snmp::notification::{
+    NotificationAdmissionDecision,
+    NotificationPduClass::{Inform, Trap},
+    oids,
+};
 use async_snmp::{
     Agent, Auth, AuthProtocol, AuthoritativeEngine, Client, LocalEngine, NotificationCredentials,
     NotificationReceiver, NotificationRequest, NotificationUsm, PrivProtocol, ScopedContext,
-    SecurityLevel, SinkOutcome, SinkStatus, UsmConfig, UsmUserEntry, Value, VarBind, oid,
+    SecurityLevel, SinkOutcome, SinkStatus, UsmConfig, UsmUserEntry, Value, VarBind, Version, oid,
 };
+use std::collections::HashSet;
 use std::time::Duration;
+use tokio::time::{Instant, timeout_at};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -103,20 +109,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .send_inform_with_scope(&scope, &oids::auth_failure(), 500, vec![])
         .await?;
 
-    // Automatic Inform responses run in the receiver. All five notifications
-    // are now available to the application, including both confirmed Informs.
-    for _ in 0..5 {
-        let received = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
-            .await?
+    // A Trap send confirms a local write. The receiver attempts an Inform
+    // reply before delivering the event. Wait for each distinct example event
+    // under one deadline so a repeated Inform cannot mask a missing Trap.
+    let mut expected = HashSet::from([
+        (Version::V3, Trap, oids::cold_start()),
+        (Version::V3, Inform, oids::warm_start()),
+        (Version::V2c, Trap, oids::link_down()),
+        (Version::V3, Trap, oids::link_up()),
+        (Version::V3, Inform, oids::auth_failure()),
+    ]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !expected.is_empty() {
+        let received = timeout_at(deadline, receiver.recv())
+            .await
+            .map_err(|_| format!("timed out waiting for {expected:?}"))?
             .ok_or("receiver closed before all five notifications arrived")?;
+        let version = received.notification.version();
+        let class = if received.notification.is_confirmed() {
+            Inform
+        } else {
+            Trap
+        };
+        let oid = received.notification.trap_oid()?;
         println!(
-            "Received {:?} {} from {} ({} bindings, {:?})",
-            received.notification.version(),
-            received.notification.trap_oid()?,
+            "Received {version:?} {class:?} {oid} from {} ({} bindings, {:?})",
             received.receive_info.peer_addr(),
             received.notification.varbinds().len(),
             received.inform_ack,
         );
+        expected.remove(&(version, class, oid));
     }
     agent.shutdown().await?;
     receiver.shutdown().await?;

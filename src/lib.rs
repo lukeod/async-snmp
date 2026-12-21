@@ -395,8 +395,8 @@
 //! async fn main() {
 //!     tracing_subscriber::fmt()
 //!         .with_env_filter(
-//!             EnvFilter::from_default_env()
-//!                 .add_directive("async_snmp=debug".parse().unwrap())
+//!             EnvFilter::try_from_default_env()
+//!                 .unwrap_or_else(|_| "async_snmp=debug".into())
 //!         )
 //!         .init();
 //!

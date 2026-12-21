@@ -13,7 +13,7 @@
 //! community `public` on `127.0.0.1:11161` (see “Run the examples” in `README.md`).
 
 use async_snmp::{
-    Auth, Client, Error, FixedCardinalityResponse, ResponseShapePolicy, Retry, Value, VarBind, oid,
+    Auth, Client, Error, FixedCardinalityResponse, ResponseShapePolicy, Retry, VarBind, oid,
 };
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -75,15 +75,6 @@ impl SyncSnmpClient {
 
     fn get_many(&self, oids: &[async_snmp::Oid]) -> Result<FixedCardinalityResponse, Box<Error>> {
         self.rt.block_on(self.client.get_many(oids))
-    }
-
-    #[allow(dead_code)]
-    fn set(
-        &self,
-        oid: &async_snmp::Oid,
-        value: Value,
-    ) -> Result<FixedCardinalityResponse, Box<Error>> {
-        self.rt.block_on(self.client.set(oid, value))
     }
 
     fn walk(&self, oid: async_snmp::Oid) -> Result<Vec<VarBind>, Box<Error>> {

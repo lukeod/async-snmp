@@ -1,5 +1,8 @@
 //! Share one supervised polling socket per address family across resolved targets.
-use async_snmp::{Auth, Client, UdpEndpoint, oid};
+//! Run `cargo run --example dual_family_poller -- 127.0.0.1:11161` against the README
+//! fixture. Append an IPv6 target such as `[::1]:161` if available.
+
+use async_snmp::{Auth, Client, ResponseShapePolicy, UdpEndpoint, oid};
 use std::net::SocketAddr;
 
 #[tokio::main]
@@ -8,6 +11,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .skip(1)
         .map(|s| s.parse::<SocketAddr>())
         .collect::<Result<Vec<_>, _>>()?;
+    if targets.is_empty() {
+        return Err("usage: dual_family_poller <ip:port> [ip:port ...]".into());
+    }
     let (v4, v6) = tokio::try_join!(
         UdpEndpoint::builder().bind("0.0.0.0:0").prepare(),
         UdpEndpoint::builder().bind("[::]:0").prepare()
@@ -23,6 +29,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         clients.push(
             Client::builder(target, Auth::v2c("public"))
+                .response_shape_policy(ResponseShapePolicy::Strict)
                 .build_with(endpoint)
                 .await?,
         );
@@ -37,7 +44,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     while let Some(poll) = polls.join_next().await {
         let (target, result) = poll?;
-        println!("{target} {result:?}");
+        match result {
+            Ok(response) => println!(
+                "{target}: {}",
+                response.single().expect("strict singleton GET")
+            ),
+            Err(error) => eprintln!("{target}: {error}"),
+        }
     }
     v4.control().request_shutdown();
     v6.control().request_shutdown();

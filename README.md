@@ -55,11 +55,12 @@ cargo add tokio --features macros,rt
 ## Example
 
 ```rust
-use async_snmp::{Auth, Client, oid};
+use async_snmp::{Auth, Client, ResponseShapePolicy, oid};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = Client::builder(("192.168.1.1", 161), Auth::v2c("public"))
+        .response_shape_policy(ResponseShapePolicy::Strict)
         .connect()
         .await?;
 
@@ -67,17 +68,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0))
         .await?;
 
-    for varbind in response.varbinds {
-        println!("{}: {:?}", varbind.oid, varbind.value);
-    }
+    println!("{}", response.single().expect("strict singleton GET"));
 
     Ok(())
 }
 ```
 
-`get`, `get_next`, and `set` preserve received bindings in `varbinds` and
-report response-shape issues in `anomalies`. Use `single()` when one
-unambiguous binding is required.
+By default, `get`, `get_next`, and `set` preserve received bindings in
+`varbinds` and report response-shape issues in `anomalies`. Strict mode
+returns an error for those issues. For a single GET this ensures the
+response contains exactly one binding for the requested OID.
 
 ## Run the examples
 
@@ -98,10 +98,11 @@ and required features.
 - [one supervised polling socket per address family](examples/dual_family_poller.rs)
 - [walking a subtree and reporting partial progress](examples/walk_subtree.rs)
 - [SNMPv3](examples/snmpv3_client.rs)
-- [shared UDP transport](examples/shared_transport.rs)
+- [shared UDP transport and request attempt tracking](examples/shared_transport.rs)
+- [a manager with caller-owned UDP I/O](examples/message_io.rs)
 - [TCP](examples/tcp_client.rs)
 - [runtime transport selection](examples/runtime_transport.rs)
-- [transport observation](examples/transport_observation.rs)
+- [transport observation and response history](examples/transport_observation.rs)
 - [sending Informs from an agent's UDP port](examples/shared_udp_roles.rs)
 - [serving commands and receiving notifications on one TCP connection](examples/shared_tcp_roles.rs)
 - [a lightweight single-threaded runtime](examples/lightweight_runtime.rs)

@@ -8,7 +8,7 @@
 //! - frames messages with their BER-encoded lengths;
 //! - does not retransmit requests after a response timeout;
 //! - can still perform independent SNMPv3 protocol correction;
-//! - uses one connection per target; and
+//! - shares one connection across clones of a transport; and
 //! - permits bounded concurrent exchanges with serialized complete-message writes.
 //!
 //! Run `cargo run --example tcp_client`.
@@ -31,8 +31,8 @@ use std::time::Duration;
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::from_default_env()
-                .add_directive("async_snmp=info".parse()?),
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "async_snmp=info".into()),
         )
         .init();
 

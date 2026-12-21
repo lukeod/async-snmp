@@ -60,6 +60,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("Counters: {:?}", observer.stats());
     shutdown?;
+    // Join accepted messages to the events above, including any tooBig
+    // Responses retained when a batched request was split and retried.
+    let history = match &result {
+        Ok(response) => Some(&response.metadata),
+        Err(error) => error.response_metadata(),
+    };
+    if let Some(history) = history {
+        for record in &history.received_messages {
+            println!(
+                "{} accepted {:?}, error status: {:?}",
+                record.info.reception_id(),
+                record.pdu_type,
+                record.error_status
+            );
+        }
+    }
     println!("{}", result?.single().expect("strict singleton GET"));
     Ok(())
 }

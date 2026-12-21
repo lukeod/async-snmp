@@ -27,8 +27,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Initialize tracing for optional diagnostic output.
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::from_default_env()
-                .add_directive("async_snmp=info".parse()?),
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "async_snmp=info".into()),
         )
         .init();
 
@@ -102,7 +102,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("\n--- SET sysContact.0 ---");
 
     // Create a client with the "private" community to write sysContact.0.
+    // A lost reply can leave a write applied. Disable timeout retries and
+    // check device state before repeating a SET after an uncertain outcome.
     let write_client = Client::builder(target, Auth::v2c("private"))
+        .retry(Retry::none())
         .response_shape_policy(ResponseShapePolicy::Strict)
         .request_timeout(Duration::from_secs(5))
         .connect()
@@ -198,7 +201,20 @@ fn handle_error(operation: &str, error: &Error) {
 
         // Report timeouts separately from other network errors.
         Error::Timeout(timeout) => {
-            eprintln!("{operation} failed: {timeout}");
+            eprintln!(
+                "{operation} timed out after {:?} waiting for {} ({} retries)",
+                timeout.elapsed(),
+                timeout.target(),
+                timeout.retries()
+            );
+            // Only client validation failures contribute to this summary.
+            if let Some(rejections) = timeout.rejections() {
+                eprintln!(
+                    "  {} rejected candidates, representative failure: {}",
+                    rejections.count(),
+                    rejections.representative()
+                );
+            }
         }
 
         // Report other network errors and their target.

@@ -17,7 +17,7 @@
 //! ```
 //!
 //! The receiver exits after one accepted notification. To try tenant B, restart
-//! it with the same state and log paths, then use `127.0.0.3` in `clientaddr`
+//! it with the same two distinct files, then use `127.0.0.3` in `clientaddr`
 //! and `tenant-b-password` with `-A`. Both loopback source addresses must be
 //! available on the host.
 //!
@@ -50,7 +50,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
     let state = PathBuf::from(args.next().unwrap_or_else(|| "receiver.state".into()));
     let log = PathBuf::from(args.next().unwrap_or_else(|| "received.log".into()));
+    if state == log {
+        return Err("engine state and notification log must be separate files".into());
+    }
     let engine = engine::load(&state)?;
+    // The state file now exists, so even a previously dangling symlink to
+    // it can be resolved before accepting any notifications.
+    if log.try_exists()? && log.canonicalize()? == state.canonicalize()? {
+        return Err("engine state and notification log must be separate files".into());
+    }
     let make_context = |password: &[u8]| -> Result<UsmSecurityContext, Box<dyn std::error::Error>> {
         let user = UsmUser::new("collector").auth(AuthProtocol::Sha256, password)?;
         Ok(UsmSecurityContext::with_trap_engine_discovery(

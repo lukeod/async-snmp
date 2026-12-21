@@ -23,8 +23,8 @@
 //! ```
 
 use async_snmp::notification::{
-    Notification, NotificationAdmissionDecision, NotificationAdmissionInfo, NotificationReceiver,
-    oids,
+    Notification, NotificationAdmissionDecision, NotificationAdmissionInfo, NotificationPduClass,
+    NotificationReceiver, oids,
 };
 use async_snmp::{
     AuthProtocol, AuthoritativeEngine, PrivProtocol, SecurityLevel, UsmConfig, UsmUser,
@@ -37,8 +37,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Initialize tracing.
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::from_default_env()
-                .add_directive("async_snmp=debug".parse()?),
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "async_snmp=debug".into()),
         )
         .init();
 
@@ -89,10 +89,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .usm_user(UsmUserEntry::localized("readonly", inform_keys))
         // This policy runs after USM processing and notification-prefix
         // validation, before Inform sizing. Keep it bounded and non-blocking.
-        // Keyed users can also match at noAuthNoPriv, so require authentication.
+        // Keys determine which levels USM can process. Enforce each user's
+        // allowed operation and security level separately at admission.
         .role(async_snmp::NotificationRoleConfig::new().admission_policy(
             |notification: &NotificationAdmissionInfo<'_>| {
-                if notification.security_level >= Some(SecurityLevel::AuthNoPriv)
+                let allowed = matches!(
+                    (
+                        notification.username,
+                        notification.pdu_class,
+                        notification.security_level
+                    ),
+                    (
+                        Some(b"trapuser"),
+                        NotificationPduClass::Trap,
+                        Some(SecurityLevel::AuthPriv)
+                    ) | (
+                        Some(b"readonly"),
+                        NotificationPduClass::Inform,
+                        Some(SecurityLevel::AuthNoPriv)
+                    )
+                );
+                if allowed
                     && notification
                         .trap_oid()
                         .is_ok_and(|oid| oid.starts_with(&oids::snmp_traps()))
