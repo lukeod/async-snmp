@@ -289,7 +289,7 @@ fn trace_dispatch(
     tracing::debug!(
         target: "async_snmp::transport",
         stage = "dispatch",
-        reception_id = ?info.reception_id(),
+        reception_id = %info.reception_id(),
         peer = %info.peer_addr(),
         transport = ?info.transport(),
         routing,
@@ -402,7 +402,7 @@ impl DispatchRoles {
         tracing::debug!(
             target: "async_snmp::transport",
             stage = "dispatch",
-            reception_id = ?info.reception_id(),
+            reception_id = %info.reception_id(),
             reason = "client_credentials_conflict",
             routing = "discarded",
             ?disposition,

@@ -2,7 +2,8 @@
 
 use async_snmp::message::{CommunityMessage, Message};
 use async_snmp::{
-    Auth, Client, DecodeConfig, PduType, ResponsePdu, Retry, TransportKind, Value, Version, oid,
+    Auth, Client, DecodeConfig, ErrorStatus, PduType, ResponsePdu, Retry, TransportKind, Value,
+    Version, oid,
 };
 use bytes::Bytes;
 use std::time::Duration;
@@ -95,6 +96,10 @@ async fn udp_batch_error_and_inform_histories_keep_each_input_length() {
         1
     );
     assert_eq!(inform.received_messages.len(), 1);
+    assert_eq!(
+        inform.received_messages[0].error_status,
+        Some(ErrorStatus::NoError)
+    );
     let records: Vec<_> = batch
         .metadata
         .received_messages

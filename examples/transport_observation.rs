@@ -48,11 +48,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // This happens before client validation and is absent
                         // from Timeout::rejections().
                         println!(
-                            "{id:?} rejected during correlation from {} ({reason:?})",
+                            "{id} rejected during correlation from {} ({reason:?})",
                             info.peer_addr()
                         );
                     }
-                    other => println!("{id:?} {other:?}"),
+                    other => println!("{id} {other:?}"),
                 }
             }
             other => println!("{other:?}"),

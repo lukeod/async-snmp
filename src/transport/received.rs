@@ -163,8 +163,18 @@ impl Default for SessionId {
 /// retain it, including a discovery result reused by several logical operations.
 /// A retransmission received separately has a different identity, even when its
 /// bytes match. This value is not an on-wire transaction or authenticated identity.
+///
+/// Use [`Display`](std::fmt::Display) to export an opaque token. Within one
+/// process, two tokens compare equal exactly when their reception IDs do.
+/// The spelling can change between versions. Do not parse or order the tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ReceptionId(u64);
+
+impl std::fmt::Display for ReceptionId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ReceptionId({})", self.0)
+    }
+}
 
 /// Transport mapping that delivered a complete SNMP input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

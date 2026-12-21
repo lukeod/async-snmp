@@ -305,6 +305,14 @@ async fn shared_discovery_provenance_does_not_duplicate_physical_receipts() {
     let b = &second.metadata.received_messages;
     assert_eq!((a.len(), b.len()), (2, 2));
     assert_eq!(a[0].info.reception_id(), b[0].info.reception_id());
+    assert_eq!(
+        a[0].info.reception_id().to_string(),
+        b[0].info.reception_id().to_string()
+    );
+    assert_ne!(
+        a[1].info.reception_id().to_string(),
+        b[1].info.reception_id().to_string()
+    );
     assert_eq!(observer.stats().received_messages, 3);
     let mut receptions = Vec::new();
     while let Ok(event) = events.try_recv() {

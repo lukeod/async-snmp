@@ -11,12 +11,17 @@ See the [0.20 migration guide](docs/migrations/0.20.md) for changes since 0.19.
 
 ### Added
 
+- Format `ReceptionId` with `Display` to correlate records within one process.
+  Transport logs use the same opaque text.
 - Share an `AttemptTracker` through `track_attempts` on either client builder to count
   initial requests, discovery and protocol corrections separately from timeout
   retries. Its snapshot includes completed and cancelled attempts and elapsed time.
 
 ### Changed
 
+- **Breaking.** `ReceivedResponse` is now non-exhaustive. Its new
+  `error_status` field preserves each Response's SNMP status, including
+  `tooBig` before a successful split or walk retry. Reports have `None`.
 - **Breaking.** Pass `(TransportKind, SocketAddr)` to `EngineCache::get`,
   `remove`, `insert_discovered` and `seed_authenticated`. UDP and TCP now
   discover and cache separate message-size limits at the same address.

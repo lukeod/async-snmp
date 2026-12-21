@@ -367,7 +367,9 @@ without cancelling admitted requests.
 The caller sends each encoded command response and sets its send deadline.
 
 Response histories contain each accepted message's PDU kind, decode anomalies and
-`ReceivedMessageInfo`, including discovery/correction Reports and error Responses.
+`ReceivedMessageInfo`. Each Response retains its `error_status`, including
+`Some(ErrorStatus::TooBig)` when a smaller request later succeeds. Discovery
+and correction Reports have `None` in this field.
 `received_len()` counts the original UDP payload or TCP BER frame before USM
 decryption, including ciphertext, padding and accepted UDP suffixes. Batched
 operations retain individual records. Shared discovery retains the same
@@ -404,8 +406,9 @@ incoming command can reuse a pending request ID. A `CorrelationRejected(reason)`
 event can therefore be followed by `ApplicationQueued` for the same reception.
 If dispatch identifies the input as a response, it records `Unmatched`.
 If capacity runs out before classification, it records `Overloaded`.
-Join these events by `info.reception_id()` or use the `reception_id` field in
-transport DEBUG logs.
+Join these events by `info.reception_id()`. Its `Display` output matches the
+`reception_id` field in transport DEBUG logs. Compare these opaque strings
+within one process only.
 Only candidates rejected by the client validator contribute to
 `Timeout::rejections()`. For custom I/O, instrument the adapter directly.
 `MessageManager` has no observer registration.

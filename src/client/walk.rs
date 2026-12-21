@@ -1943,7 +1943,7 @@ mod tests {
                     tokio::time::Instant::now(),
                     42,
                 ),
-                PduType::Response,
+                &Pdu::response(1, ErrorStatus::GenErr.as_i32(), 0, vec![]),
                 vec![trailing(3)],
             )),
         });

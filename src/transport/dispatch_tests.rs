@@ -252,7 +252,7 @@ async fn shared_correlation_rejection_still_reaches_the_command_application() {
         assert!(events.try_recv().is_err());
 
         let output = std::fs::read_to_string(log.path()).unwrap();
-        let id = format!("reception_id={:?}", info.reception_id());
+        let id = format!("reception_id={}", info.reception_id());
         let mut lines = output.lines().filter(|line| line.contains(&id));
         let correlation = lines.next().unwrap();
         let dispatch = lines.next().unwrap();

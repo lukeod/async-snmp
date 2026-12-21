@@ -715,6 +715,9 @@ mod tests {
 
         let left = stream.next().await.unwrap().unwrap();
         assert_eq!(trailing_lengths(&left.response.metadata), [1, 2]);
+        let history = &left.response.metadata.received_messages;
+        assert_eq!(history[0].error_status, Some(ErrorStatus::TooBig));
+        assert_eq!(history[1].error_status, Some(ErrorStatus::NoError));
         let right = stream.next().await.unwrap().unwrap();
         assert_eq!(trailing_lengths(&right.response.metadata), [3]);
 
@@ -773,7 +776,18 @@ mod tests {
             );
         }
         let metadata = aggregate.response_metadata().unwrap();
-        assert_eq!(metadata.received_messages.len(), 3);
+        assert_eq!(
+            metadata
+                .received_messages
+                .iter()
+                .map(|m| m.error_status)
+                .collect::<Vec<_>>(),
+            [
+                Some(ErrorStatus::TooBig),
+                Some(ErrorStatus::NoError),
+                Some(ErrorStatus::GenErr)
+            ]
+        );
         assert_eq!(trailing_lengths(metadata), [1, 2]);
     }
 

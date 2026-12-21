@@ -1,6 +1,6 @@
 //! Fixed-cardinality response-shape validation.
 
-use crate::{Oid, Value, VarBind};
+use crate::{ErrorStatus, Oid, Pdu, PduBody, StandardPduType, Value, VarBind};
 use std::ops::Range;
 
 /// Receive-side handling for malformed fixed-cardinality responses.
@@ -40,11 +40,16 @@ pub struct ResponseMetadata {
 ///
 /// A Report is recorded with its actual PDU kind. No raw packet is retained.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ReceivedResponse {
     /// Original complete-input metadata, before SNMP decoding or USM decryption.
     pub info: crate::ReceivedMessageInfo,
     /// Actual received PDU kind, including Reports and error Responses.
     pub pdu_type: crate::PduType,
+    /// The Response PDU's error-status, including [`ErrorStatus::NoError`] on
+    /// success and [`ErrorStatus::TooBig`] even when a smaller request succeeds.
+    /// Reports carry their reason in a variable binding and have `None` here.
+    pub error_status: Option<ErrorStatus>,
     /// Accepted BER/value deviations for this message, in decode order.
     pub decode_anomalies: Vec<crate::DecodeAnomaly>,
 }
@@ -63,13 +68,22 @@ impl ResponseMetadata {
 
     pub(crate) fn from_received(
         info: crate::ReceivedMessageInfo,
-        pdu_type: crate::PduType,
+        pdu: &Pdu,
         decode_anomalies: Vec<crate::DecodeAnomaly>,
     ) -> Self {
+        let error_status = match pdu.raw_body() {
+            PduBody::Standard {
+                pdu_type: StandardPduType::Response,
+                error_status,
+                ..
+            } => Some(ErrorStatus::from_i32(*error_status)),
+            _ => None,
+        };
         Self {
             received_messages: vec![ReceivedResponse {
                 info,
-                pdu_type,
+                pdu_type: pdu.pdu_type(),
+                error_status,
                 decode_anomalies,
             }],
         }

@@ -762,6 +762,8 @@ async fn rejected_candidate_then_valid_set_error_is_accepted_without_resend() {
     };
     assert_eq!(discovery.pdu_type, async_snmp::PduType::Report);
     assert_eq!(response.pdu_type, async_snmp::PduType::Response);
+    assert_eq!(discovery.error_status, None);
+    assert_eq!(response.error_status, Some(ErrorStatus::WrongType));
     assert_eq!(log.len(), 2, "candidate rejection must not resend");
 }
 
@@ -3436,6 +3438,9 @@ async fn v3_unauthenticated_time_report_after_correction_keeps_waiting() {
         let response = client.get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)).await.unwrap();
         let received = &response.metadata.received_messages;
         assert_eq!(received.len(), 3);
+        assert_eq!(received[0].error_status, None);
+        assert_eq!(received[1].error_status, None);
+        assert_eq!(received[2].error_status, Some(ErrorStatus::NoError));
         assert_eq!(received[2].pdu_type, async_snmp::PduType::Response);
         assert_eq!(log.len(), 3, "only one corrected request is allowed");
     }

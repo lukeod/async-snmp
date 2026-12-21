@@ -801,11 +801,7 @@ impl<T: crate::ManagerPeer> Client<T> {
         engine_state.off_target_discovery = !info.peer_matches(self.peer_addr());
         Ok(DiscoveryResponse {
             engine_state,
-            metadata: ResponseMetadata::from_received(
-                info,
-                scoped_pdu.pdu.pdu_type(),
-                decode_anomalies,
-            ),
+            metadata: ResponseMetadata::from_received(info, &scoped_pdu.pdu, decode_anomalies),
         })
     }
 
@@ -1475,7 +1471,7 @@ impl<T: crate::ManagerPeer> Client<T> {
                     let scoped_pdu = validated.scoped_pdu;
                     let message_metadata = ResponseMetadata::from_received(
                         validated.info,
-                        scoped_pdu.pdu.pdu_type(),
+                        &scoped_pdu.pdu,
                         validated.decode_anomalies,
                     );
 

@@ -422,8 +422,9 @@
 //! ### Structured fields
 //!
 //! On shared UDP listeners, use `reception_id` to link a failed correlation
-//! check to the subsequent dispatch decision. The same [`ReceptionId`] is
-//! available in [`ObservationEvent`] metadata.
+//! check to the subsequent dispatch decision. The field matches the
+//! [`Display`](std::fmt::Display) output of the [`ReceptionId`] in
+//! [`ObservationEvent`] metadata.
 //!
 //! Operation fields use the `snmp.` prefix:
 //!
@@ -541,7 +542,9 @@
 //! [`ResponseMetadata::received_messages`], ordered by accepted message within
 //! an exchange (v3 discovery, correction Reports, then the final response).
 //! Each record retains its actual PDU kind, original receive metadata and decode
-//! anomalies. [`ResponseMetadata::decode_anomalies`] borrows a flattened iterator
+//! anomalies. [`ReceivedResponse::error_status`] preserves the status of each
+//! Response, including a recovered [`ErrorStatus::TooBig`]. Reports have `None`.
+//! [`ResponseMetadata::decode_anomalies`] borrows a flattened iterator
 //! over those records. Within a v3 message the deterministic logical order is
 //! outer header/security fields, plaintext or decrypted scoped-PDU fields, and
 //! finally a top-level datagram suffix. Response-derived [`Error::Snmp`] and

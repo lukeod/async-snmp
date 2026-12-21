@@ -437,7 +437,7 @@ pub(crate) fn trace_correlation_rejection(
         target: "async_snmp::transport",
         stage = "correlation",
         ?reason,
-        reception_id = ?info.reception_id(),
+        reception_id = %info.reception_id(),
         peer = %info.peer_addr(),
         transport = ?info.transport(),
         request_id,

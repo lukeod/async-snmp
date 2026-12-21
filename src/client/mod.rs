@@ -960,7 +960,7 @@ impl<T: crate::ManagerPeer> Client<T> {
                         Ok(DecodedResponse {
                             metadata: ResponseMetadata::from_received(
                                 info,
-                                response_pdu.pdu_type(),
+                                &response_pdu,
                                 decoded.anomalies,
                             ),
                             pdu: response_pdu,
@@ -1798,18 +1798,31 @@ mod tests {
             (2, &[], binding(2, 1)),
             (3, &echo[..], invalid(3)),
         ] {
+            let pdu = Pdu::response(1, 99, raw, response_bindings.to_vec());
+            let info = crate::ReceivedMessageInfo::udp(
+                crate::EndpointId::new(),
+                "127.0.0.1:0".parse().unwrap(),
+                target,
+                None,
+                tokio::time::Instant::now(),
+                42,
+            );
             let response = DecodedResponse {
-                pdu: Pdu::response(1, 99, raw, response_bindings.to_vec()),
-                metadata: ResponseMetadata::default(),
+                metadata: ResponseMetadata::from_received(info, &pdu, vec![]),
+                pdu,
             };
             let error = response.finish(target, &request).unwrap_err();
             let Error::Snmp {
-                status, location, ..
+                status,
+                location,
+                metadata,
+                ..
             } = *error
             else {
                 panic!("expected SNMP error for index {raw}, got {error:?}");
             };
             assert_eq!(status, ErrorStatus::Unknown(99));
+            assert_eq!(metadata.received_messages[0].error_status, Some(status));
             assert_eq!(location.raw_index(), raw);
             assert_eq!(location, expected);
         }
