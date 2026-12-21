@@ -7,362 +7,210 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-See the [0.20 migration guide](docs/migrations/0.20.md) for changes since 0.19.
+For the upgrade from 0.19.1 to 0.20.0, see the
+[0.20 migration guide](docs/migrations/0.20.md).
 
 ### Added
 
-- Use `TcpTransportBuilder::connect_until` to apply one absolute Tokio deadline
-  to hostname lookup and ordered TCP connection attempts with custom limits.
-- Resolve a `Target` under an absolute Tokio deadline with `resolve_until`.
-  Callers can select an address in resolver order before attaching a peer.
-- Format `ReceptionId` with `Display` to correlate records within one process.
-  Transport logs use the same opaque text.
-- Share an `AttemptTracker` through `track_attempts` on either client builder to count
-  initial requests, discovery and protocol corrections separately from timeout
-  retries. Its snapshot includes completed and cancelled attempts and elapsed time.
+- `Target::resolve_until` returns addresses in resolver order.
+  `TcpTransportBuilder::connect_until` applies one absolute Tokio deadline
+  to lookup and successive connection attempts.
+- `AttemptTracker` counts initial requests, discovery and protocol corrections
+  separately from timeout retries. Share it across clients with `track_attempts`
+  to measure starts, completions, cancellations and elapsed time.
+- SNMPv3 clients can select a downstream `ScopedContext` through a proxy
+  while using the gateway for USM. The CLI tools accept `-E/--context-engine-id`
+  and `-n/--context-name`.
+- Command clients and Inform senders can opt into nonreserved 1–4 octet
+  authoritative engine IDs per peer with `RemoteEngineIdPolicy::AllowShort`.
+  The CLI flag is `--allow-short-engine-id`.
+- `ReceptionId` implements `Display` for matching records to transport logs
+  within one process. `ReceivedMessageInfo` can carry an ingress interface
+  supplied by caller-owned I/O.
 
 ### Changed
 
-- **Breaking.** `Error::ConstructionTimeout` adds `attempted_peer`, the last
-  address whose TCP connect future was polled, or `None` before any attempt.
-- Client builders report failed address lookups and empty results as
-  `Error::Resolution` (`ErrorKind::Resolution`).
-- **Breaking.** `ReceivedResponse` is now non-exhaustive. Its new
-  `error_status` field preserves each Response's SNMP status, including
-  `tooBig` before a successful split or walk retry. Reports have `None`.
-- **Breaking.** Pass `(TransportKind, SocketAddr)` to `EngineCache::get`,
-  `remove`, `insert_discovered` and `seed_authenticated`. UDP and TCP now
-  discover and cache separate message-size limits at the same address.
-  Authenticated time remains shared by engine ID.
-- **Breaking.** `VacmConfig::add_group` and `add_view` return a `Result`.
-  Duplicate mappings and views now fail like duplicate access rows.
-  `DuplicateVacmEntry` replaces `DuplicateVacmAccessEntry`. Use `replace_group`,
-  `replace_view` or `replace_access` for intentional overrides.
-- **Breaking.** Pass a socket address, string or host/port tuple to
-  `Client::builder` in place of `Target::Address` or `Target::HostPort`.
-  Use `IntoTarget` in generic bounds. Parsing a standalone `Target` requires
-  an explicit port. Client builders still default to port 161.
-- **Breaking.** Replace `UdpEndpoint::builder().from_socket(socket)` with
-  `UdpEndpointBuilder::from_socket(socket, receive_capacity, send_capacity)`.
-  Replace the UDP builder's `max_message_size(n)` with
-  `receive_capacity(n).send_capacity(n)`.
-- **Breaking.** Rename `TcpTransportBuilder::max_message_size(n)` to
-  `receive_capacity(n)` and `TcpOptions::max_message_size` to
-  `TcpOptions::receive_capacity`. Both set the incoming frame limit and
-  SNMPv3 receive advertisement. TCP send capacity remains independent.
-- **Breaking.** Custom manager I/O implements `MessageIo` for complete
-  sends and receives. `MessageManager` and each client own registration,
-  discovery, validation, retries and cancellation. Build a client on a
-  prepared peer with `ClientBuilder::with_peer` in place of `build_with_transport`.
-  Replace `RequestTransport` bounds with `ManagerPeer`. On shutdown or read failure,
-  the manager stops polling pending adapter sends. A request already waiting
-  for a reply can still validate a queued response. If the send was pending,
-  `Error::Closed` can leave the outcome of a SET unknown.
-  Built-in UDP polling uses peer-only reception and preserves scoped IPv6
-  target addresses. Built-in TCP accepts a final response received before EOF.
-  IPv6 peer matching preserves meaningful zones and ignores flow information.
-- SNMPv3 discovery and request retries share one registration and response
-  queue per exchange. Cleanup visits only that exchange's message IDs.
-  `UdpStats::expired_registrations` counts a retry window at most once.
-  A client can retry while the registration still accepts replies without
-  increasing this counter. Use `AttemptTracker` to count retries.
-- **Breaking.** Configure command and notification listeners with
-  `ListenerSource`. Use `max_response_size` in place of `max_message_size`
-  for command and notification response limits. Managed UDP listeners now
-  advertise 1,472 bytes by default and allow sends up to 65,507 bytes.
-  The agent's default response limit remains 1,472 bytes. Adopt a UDP listener
-  with explicit capacities and provision its kernel queues before handoff.
-  UDP replies use the receiving socket and port, including Inform ACKs.
-  On a wildcard bind the kernel chooses the source IP. Bind one listener per
-  local unicast IP for the matching reply source required by SNMPv1 and strict
-  managers. Managed UDP reports the bound address and peer. For per-datagram
-  destination or ingress interface information, retain socket ownership and
-  use the command or notification processor. TCP ACKs use the receiving session.
-  Standalone UDP and TCP listeners discard recognizable unmatched SNMPv1
-  and v2c Responses before command or notification admission. All managed
-  TCP sessions also discard recognizable SNMPv3 Responses and Reports.
-- In v0.19.1, `AgentBuilder::bind(addr)` requested a 4 MiB kernel receive queue.
-  Its replacement, `ListenerSource::udp(addr)`, uses the OS default, subject to
-  the single-datagram minimum on OpenBSD. To retain the 4 MiB request, use
-  `ListenerSource::Udp(UdpListenerSource::bind(addr).recv_buffer_size(4 * 1024 * 1024))`.
-  The agent's implicit UDP listener still requests 4 MiB.
-- **Breaking.** Replace `CommandProcessor::process(ProcessingInput)` with
-  `processor.endpoint(id, limits)` once per caller-owned transport and
-  `endpoint.process(packet)` for each `ReceivedPacket`. The endpoint registers
-  its receive capacity. Replace it when limits change. Closing admission
-  retains that registration through cleanup of admitted requests.
-  `NotificationProcessor` still takes `ProcessingInput`.
-- Agent startup uses one deadline after configuration validation.
-  `Error::AgentConstructionTimeout { elapsed }` reports the total time spent
-  preparing listeners and local state.
-- **Breaking.** Configure managed notification admission and delivery with
-  `NotificationRoleConfig`. Standalone and attached receivers attempt Inform
-  responses before delivery. Remove `acknowledgement_mode`, `max_pending_informs`
-  and `pending_inform_timeout` calls. `InformAcknowledgementMode`, `PendingInformAck`
-  and `NotificationAcknowledgement::Pending` are removed. Managed DES/3DES
-  Inform credentials require durable sender state at startup and on user
-  replacement. Socketless notification processors defer the check until
-  reply encoding, including after a credential reload.
-  To persist before acknowledging, use [`NotificationProcessor` with caller-owned
-  I/O](examples/notification_socketless.rs). It returns separate `Trap` and
-  `Inform` outcomes. Call `InformResponse::encode` after persistence. The caller
-  owns routing, limits, deadlines and sends, including TCP framing and connection
-  management.
-- **Breaking.** Prepare notification senders independently of command
-  listeners. Call `NotificationSenderBuilder::build(peer, credentials)` for
-  each destination. Applications schedule delivery and associate labels with
-  senders, outcomes and tracing spans. `NotificationSinkId`,
-  `NotificationSinkIdError` and the `snmp.sink_id` trace field are removed.
-  `SinkOutcome` retains `status` and `metadata`. Read destination details from
-  `sender.notification_sink()` in place of `outcome.sink`.
-- **Breaking.** `V3NotificationWireIdentity` now includes
-  `authoritative_engine_boots` and `authoritative_engine_time` from the incoming
-  USM parameters. These describe the Trap sender or the Inform receiver.
-  Update struct literals and exhaustive patterns for the new fields.
-- **Breaking.** Replace `client_exchanges(true)` with `udp_manager()` on
-  `AgentBuilder` or `NotificationReceiverBuilder` to initiate exchanges on
-  UDP listeners. Omit the call to keep manager exchanges disabled.
-  `AgentBuilder::notifications` now takes a `NotificationRoleConfig` in
-  place of a `NotificationReceiverBuilder` and works independently of
-  `udp_manager()`.
-  Managed TCP sessions only serve inbound transactions and their replies,
-  including configured connections and supplied streams. `tcp_sessions()`
-  returns `TcpControl` handles. Use a separate `TcpTransport` to initiate
-  commands, Traps or Informs. Managed services no longer support initiating
-  transactions in both directions on one connection. TCP application admission
-  waits for capacity until one overload deadline, then closes that session.
-- SNMPv3 commands and Inform senders can opt into nonreserved 1–4 octet
-  authoritative engine IDs for individual peers with
-  `.remote_engine_id_policy(RemoteEngineIdPolicy::AllowShort)`. The three
-  command-line tools expose `--allow-short-engine-id`. Explicit proxy contexts,
-  local engines and inbound USM configuration use the RFC 3411 bounds.
-- For a managed Inform receiver with a short ID, use
-  `NotificationCredentials::v3_with_inform_policy`. Direct construction or
-  destructuring of `NotificationCredentials::V3` now includes
-  `inform_engine_id_policy`. The `v3(trap, inform)` constructor selects
-  `Standard`. Use `RemoteEngineIdPolicy::admit` with
-  `UsmConfig::provision_remote_keys`, `LocalizedUsmKeys::from_remote_bytes` or
-  `DiscoveredEngine::from_engine_id` when provisioning a short authority.
-- **Breaking:** Move `UsmConfig::context_name(name)` to the client builder.
-  For polling, use `.command_context(CommandContext::authoritative(name))`.
-  For standalone Traps and locally scoped Informs, use
-  `.notification_context_name(name)`. Set both for clients serving both roles.
-  Read the configured contexts from `ClientConfig` in place of
-  `UsmConfig::configured_context_name()`.
-- `CommandContext::Explicit(ScopedContext::new(engine_id, name)?)` selects
-  downstream data through an SNMPv3 proxy. USM discovery, authentication
-  and time synchronization use the gateway. The command-line tools accept
-  `-E/--context-engine-id` (hex) and `-n/--context-name`.
+#### Clients and transports
 
-- **Breaking:** V2c/v3 Trap and Inform receivers now default to
-  `NotificationVarbindValidation::NamedIdentity`. Both policies consume a valid
-  RFC prefix and preserve subsequent bindings verbatim in the application list.
-  With a malformed prefix, the default requires a unique named `snmpTrapOID.0`
-  and recovers uptime only from a unique TimeTicks-valued `sysUpTime.0`.
-  The former positional `Tolerant` mode is removed. A renamed or unencodable
-  identity is rejected. Use `Strict` to require the RFC prefix.
-  Socketless prefix failures return `Rejected(NotificationRejection::InvalidPrefix(reason))`.
-  Admission and delivery expose `prefix_deviations()` and optional uptime.
-  An ordinary Inform acknowledgement echoes the original bindings in order.
-- The four v2c/v3 `Notification` variants group `trap_oid`, `uptime`,
-  `varbinds` and prefix deviations in a `bindings: NotificationBindings`
-  field. Update direct field patterns and handle optional uptime. SNMPv1
-  still supplies its timestamp as `Some(ticks)`.
-- Inform receivers validate the ordinary Response bindings before delivering an
-  event. An unencodable echo fails during processing. An oversized Inform can
-  still receive an empty `tooBig` reply.
-- Inform senders report `Error::InformEchoMismatch` when a successful Response
-  changes the binding count, name or value. Name and value mismatches identify
-  the zero-based position in the full Inform, including its two prefix bindings.
-  The error retains exchange metadata and has kind `ErrorKind::MalformedResponse`.
-- `Error::Snmp` exposes a single `location: SnmpErrorLocation` in place of
-  `index` and `oid`. Match `Binding { index, oid }` for a one-based position
-  and OID from the transmitted request, including the failing chunk of a
-  batched GET or GETNEXT. `Unindexed` represents zero. `Invalid` retains
-  a negative or out-of-range index and the request binding count.
-  `location.raw_index()` returns the signed wire index in every case.
-- Match `Error::Timeout(timeout)` through `Error::exchange_source()`. Use
-  `Timeout` accessors for the target, elapsed time and retry attempts started.
-  `timeout.rejections()` provides a count and one typed observation when the
-  client rejected response candidates.
-- Authenticated SNMPv3 exchanges keep waiting for a verified reply after a
-  correlated unauthenticated unknown-user or wrong-digest Report. Read
-  `RejectionReason::UnverifiedUnknownUserName` or `UnverifiedWrongDigest` from
-  timeout rejection evidence for these credential hints. The unauthenticated
-  time-correction opt-in applies only to time-window Reports and permits one
-  corrected send per exchange. Further unauthenticated time-window Reports
-  leave the corrected request open for a verified reply.
-- `ReportStatus::UnknownContext` and `ReportStatus::UnknownPduHandler` now
-  identify `snmpUnknownContexts.0` and `snmpUnknownPDUHandlers.0` Reports.
-  Update matches that used `ReportStatus::Other` for these OIDs.
-- Ordinary SNMPv3 discovery failures use `Error::SharedOperation` for the
-  initiator and every waiter that receives the published outcome. The shared
-  source retains original I/O details, response metadata and rejection
-  evidence. Waiter deadlines and per-client key installation errors remain local.
-  Clients discovering the same target share an exchange when their response
-  source policy, decode configuration, remote engine ID policy and optional
-  provisioned engine binding match. Strict-source clients and connected
-  sessions skip cached identities learned from off-target UDP Reports.
-  Each client checks cached identities against its own engine ID policy and
-  binding before using them.
-- **Breaking.** `ObservationStats` drops `socket_read_bytes` and
-  `socket_written_bytes`. Use `received_message_bytes` and `sent_message_bytes`
-  for complete messages. Instrument caller-owned I/O to count partial TCP
-  reads and writes.
-- On observed built-in endpoints, `MessageDisposition::CorrelationRejected(reason)`
-  identifies a failed correlation check. On shared UDP listeners, match the
-  reception ID to the subsequent application disposition or discarded response.
-  Transport DEBUG logs use the same `reception_id` across these stages.
-  `ResponseIdentity` is now private. Instrument custom `MessageIo` adapters
-  directly. `MessageManager` has no observer registration.
-  Observers distinguish a candidate rejection that keeps the exchange open
-  from a terminal validator error. Socketless notification processing exposes
-  `NotificationProcessResult::Rejected(reason)`.
-- Socketless notification Reports and early `tooBig` replies carry a
-  `NotificationReply`. Send its `bytes` on the original route. Its
-  `request_id` and `message_id` describe the incoming message when available.
-- Register retrieval handlers with `read_handler(prefix, handler)` and one
-  whole-request writer with `set_handler(handler)` on either command builder.
-  Implement `SetHandler` to validate ordered bindings and own the transaction
-  through commit, rollback and cleanup. The former per-binding SET API is removed.
-- Remove `MibHandler::handles` and register a reader at each subtree prefix it
-  serves. `MibHandler::get_next` receives the registration prefix, the exclusive
-  cursor, and an optional exclusive upper bound. Search within those bounds
-  before fetching a value. GET, GETNEXT and GETBULK use the most specific
-  registration. Preparation rejects duplicate prefixes and prefixes that cannot
-  contain a wire-valid OID. Disable a built-in group before registering a
-  replacement at its prefix. GETNEXT and GETBULK may stop once the successor
-  is known. Handler call count and order are unspecified.
-  `HandlerError::drop_request` requests suppression of the entire response,
-  including earlier GETBULK repetitions. If another handler fails during the
-  same successor search, either silence or `genErr` is possible.
-- SET completion precedes reply construction. Retrievals may wait for the
-  writer to finish. A write survives a subsequent reply failure, and
-  socketless processing reports the outcome and original construction error.
-  SNMPv1 also checks that the largest indexed SET reply can fit before invoking
-  the writer. The SNMPv1 `tooBig` response retains the request bindings.
-- A SET reply construction failure has kind `ErrorKind::SetReply`.
-  Match `Error::SetReply` through `exchange_source()` and use
-  `SetReplyError::outcome()` and `cause()` to inspect its two parts.
-- A confirmed SET rollback without an attributable binding returns
-  `commitFailed` in SNMPv2c/v3 or `genErr` in SNMPv1 with error-index 0.
-  Incomplete rollback uses `undoFailed` with error-index 0 in SNMPv2c/v3
-  or `genErr` in SNMPv1, with error-index 0 if the failed binding is unknown.
-  An unknown commit outcome suppresses the wire reply and exposes the backend
-  cause locally. Managers can retry after a timeout and submit the write again.
+- **Breaking.** `Target` replaces its public variants with checked parsing.
+  Pass addresses, strings or host/port tuples directly to client builders.
+  Replace `Into<Target>` bounds with `IntoTarget`.
+- **Breaking.** Client builders return `Error::Resolution` for failed or
+  empty lookups. `Error::ConstructionTimeout` adds `attempted_peer`, the
+  address of the last TCP connection attempt polled, or `None` before any attempt.
+- **Breaking.** Replace `RequestTransport` implementations with `MessageIo`
+  adapters for complete messages. `MessageManager` and the client own
+  correlation, validation, retries and deadlines. Use `ManagerPeer` bounds
+  and `ClientBuilder::with_peer` in place of `build_with_transport`.
+  Shutdown or reader failure stops pending sends. A request already waiting
+  for a reply can still validate queued responses.
+- **Breaking.** Adopt UDP sockets with
+  `UdpEndpointBuilder::from_socket(socket, receive, send)`. Replace the UDP
+  builder's `max_message_size(n)` with `receive_capacity(n).send_capacity(n)`.
+  On `TcpTransportBuilder` and `TcpOptions`, rename `max_message_size` to
+  `receive_capacity` for the incoming frame limit and SNMPv3 advertisement.
+- **Breaking.** `ObservationStats` drops the two socket byte counters.
+  `MessageDisposition` distinguishes correlation failures, rejected candidates
+  that leave the exchange open, and terminal validator errors.
+- SNMPv3 retries share a registration and reply queue per exchange.
+  `UdpStats::expired_registrations` counts at most one expiry per window,
+  even when the client retries several times.
+- **Breaking.** `ReceivedResponse` is non-exhaustive and records
+  `error_status`, including `tooBig` before a successful retry or split.
+  `Error::Snmp` replaces `index` and `oid` with `SnmpErrorLocation` to
+  distinguish a binding in the transmitted chunk, zero and invalid indexes.
+- **Breaking.** `Error::Timeout(timeout)` replaces the struct variant.
+  `timeout.rejections()` reports the count and a representative validation
+  failure. Shared discovery failures reach both initiator and waiters through
+  `Error::SharedOperation` with the original error and metadata. Waiter
+  deadlines and key installation failures remain local.
+- Formatted response shape errors summarize the violation without logging
+  binding values. Polling operations no longer log every failure at ERROR.
+  Client candidate rejections are logged at DEBUG.
 
-- Authenticated USM users on managed agents and notification receivers require
-  final keys bound to the authoritative engine ID. Provision them off-device
-  from passwords or master keys and deploy only the final keys. Restarts reuse
-  keys for a stable engine ID. An engine ID change requires new keys.
-  Shared tables replace credentials atomically and retain the timeliness
-  baseline for an enrolled Trap engine throughout continuous authorization.
-  Managing receivers can opt into bounded discovery for arbitrary Trap senders.
-- Pass a `UsmUserEntry` to `usm_user(entry)` on either builder. Use
-  `UsmUserEntry::localized` for final keys or `UsmUserEntry::new` for a
-  default user. Preparation accepts distinct engine bindings for one username
-  and rejects duplicate bindings. Remove `CryptoError::UsmUsernameMismatch`
-  and `CryptoError::LocalizedKeysRequired` from exhaustive matches. Replace
-  `UsmSecurityContext::with_remote_engine_limit`
-  with `new(users)` for managed contexts or `with_trap_engine_discovery(users, limit)`
-  for receivers that learn remote Trap engines. The limit applies to learned
-  engines. Authenticated exact enrollments keep their clocks separately.
-- Agent notification targets use `NotificationCredentials`. Configure final
-  sender-localized Trap keys and receiver-localized Inform keys independently.
-  `NotificationSinkSummary` exposes both security levels. Update exhaustive
-  `SinkSkipReason` matches for `OperationNotConfigured`.
+#### SNMPv3
 
-- SNMPv3 commands require the agent's registered `contextEngineID`. Set it to
-  the responder's engine ID after USM discovery. The empty context name selects
-  the default context. Declare each other name with `command_context`,
-  including names admitted by VACM prefix rules.
+- **Breaking.** Move `UsmConfig::context_name` to the client builder's
+  `command_context` and `notification_context_name` settings. Read them
+  from `ClientConfig` in place of `UsmConfig::configured_context_name()`.
+- **Breaking.** Key `EngineCache` operations by `(TransportKind, SocketAddr)`.
+  UDP and TCP discover separate message-size limits. IPv4 and IPv4-mapped
+  IPv6 addresses share a mapping. Authenticated clocks follow the engine ID.
+- Clients sharing a cache only share an in-flight discovery when their
+  target, response source policy, decode settings, remote engine ID policy
+  and any provisioned engine binding match.
+- Authenticated exchanges keep waiting for a verified reply after an
+  unauthenticated unknown-user or wrong-digest Report. Timeout rejections
+  preserve those hints. With unauthenticated time correction enabled,
+  further unverified time-window Reports after one correction also leave
+  the exchange open.
+- **Breaking.** Agent and receiver builders take a `UsmUserEntry` per
+  `usm_user` call. Authenticated users on managed engines require final
+  keys for each authoritative engine. Standalone receivers and socketless
+  notification processors can opt into bounded discovery for unknown Trap senders.
+  Exact enrollments keep their clocks outside that limit. Credential
+  replacement validates the requirements of all attached roles.
 
-- SNMPv3 Informs identify the originating engine in the scoped PDU and continue
-  using the receiver's authoritative engine for USM. Standalone clients must
-  supply `ScopedContext` to `send_inform_with_scope` or configure a local
-  engine. SNMPv2c clients reject explicit wire scope. Pass
-  `NotificationRequest::new(oid, uptime, varbinds)` to `NotificationSender`
-  send methods. Select a named context with `NotificationRequest::with_context_name`.
-  The sender uses that name for VACM notify checks for every version and
-  includes it alongside the originator's engine ID in the SNMPv3 scoped PDU.
+#### Listeners and command agents
 
-- `NotificationPdu::to_v1_trap` takes `TrapV1Address::Originator(local_ipv4)`
-  or `TrapV1Address::Proxy`. Proxy translation reads `snmpTrapAddress.0` or
-  uses `0.0.0.0`. High-level client and agent senders use the selected local
-  IPv4 address and preserve `snmpTrapAddress.0` as a varbind. For a concrete
-  UDP bind, the caller supplies the local unicast address used in the header.
-  High-level senders reject multicast and limited broadcast addresses.
-  Callers must avoid directed broadcast addresses.
-  Library-bound wildcard UDP sockets look up the route to their target.
-  Adopted wildcard UDP sockets use `0.0.0.0` for the header. Use
-  `Client::send_v1_trap` with a `TrapV1Notification` to set explicit header
-  fields.
+- **Breaking.** Use `listener` in place of `bind` and `session`.
+  `ListenerSource::Udp` takes a `UdpListenerSource`. Bound UDP listeners
+  default to a 1,472-byte receive advertisement and a 65,507-byte send
+  limit. Replacing `AgentBuilder::bind` with `ListenerSource::udp` drops
+  the 4 MiB receive queue request. Rename application reply limits to
+  `max_response_size`. `Error::AgentConstructionTimeout` retains only `elapsed`.
+- Managed UDP no longer collects the per-datagram destination or selects
+  that IP for replies on wildcard binds. Bind each unicast IP separately
+  when reply source matters, or use a socketless processor.
+- **Breaking.** Replace `client_exchanges(true)` with `udp_manager()`.
+  Managed TCP sessions only serve inbound transactions and their replies.
+  `tcp_sessions()` returns `TcpControl` handles. Use a separate `TcpTransport`
+  to initiate transactions. A full application queue can pause TCP admission
+  until the overload deadline, then the service closes that session.
+- **Breaking.** Replace `CommandProcessor::process(ProcessingInput)` with a
+  `CommandEndpoint` per transport. The endpoint holds fixed limits and
+  registers its receive capacity through cleanup of admitted requests.
+- **Breaking.** `VacmConfig::add_group` and `add_view` return a `Result`
+  and preserve existing entries on duplicates. `DuplicateVacmEntry` replaces
+  `DuplicateVacmAccessEntry`. Use `replace_group` and `replace_view` to override.
+- **Breaking.** Register readers with `read_handler` and remove
+  `MibHandler::handles`. The most specific prefix owns the subtree.
+  Preparation rejects duplicate prefixes and prefixes that cannot contain
+  a wire-valid OID. `get_next` receives the prefix, cursor and
+  optional exclusive upper bound. The agent can skip or cancel probes.
+- **Breaking.** One `SetHandler` replaces per-binding SET callbacks.
+  The application owns validation, commit, rollback and cleanup. Retrievals
+  cannot interleave with the writer. An unknown commit outcome suppresses
+  the reply and returns `Error::SetFailed` locally. Socketless callers can
+  inspect the writer's outcome on `CommandResponse` or `Error::SetReply`.
 
-- `DecodeErrorKind::LengthTooLong` is removed. Match `InvalidLength` for the
-  reserved `0xff` length lead octet and `IntegerOverflow` for lengths that
-  exceed the platform's representable range.
+#### Notifications
 
-- Receive decoding always rejects out-of-range INTEGER and Unsigned32 values.
-  Remove `DecodeConfig::truncate_numeric_values` and its truncation anomalies.
-  Default decoding still diagnoses missing unsigned sign octets on in-range
-  values, redundant INTEGER sign padding, and redundant OID groups. Strict
-  decoding rejects all three deviations.
+- **Breaking.** Configure standalone and attached receivers with
+  `NotificationRoleConfig`. Managed receivers always attempt the Inform
+  reply before delivery. For application-controlled acknowledgement,
+  replace `PendingInformAck` with a socketless `NotificationProcessor`.
+- **Breaking.** `NotificationProcessResult` replaces `Accepted` with
+  `Trap` and `Inform`, carries a reason in `Rejected` and adds
+  `UnknownPduHandler`. Reports and early `tooBig` replies carry a
+  `NotificationReply` with the original input IDs when available.
+- **Breaking.** `NamedIdentity` replaces positional `Tolerant` validation
+  for v2c/v3. With a malformed prefix, receivers require a unique named
+  `snmpTrapOID.0` and recover uptime only from a unique TimeTicks-valued
+  `sysUpTime.0`. The four variants now group fields in `NotificationBindings`.
+  Admission and delivery expose prefix deviations and optional uptime.
+  `V3NotificationWireIdentity` adds authoritative engine boots and time.
+- **Breaking.** Replace agent sink registration and fan-out with one
+  `NotificationSender` per prepared peer. Applications schedule sends and
+  supply labels. `NotificationSinkId`, `NotificationSinkIdError` and the
+  `snmp.sink_id` trace field are removed.
+  Read destination details from `sender.notification_sink()` instead of
+  `outcome.sink`. Configure Trap and Inform credentials independently.
+- **Breaking.** SNMPv3 Informs identify the originator in the scoped PDU.
+  Standalone clients need a local engine or an explicit `ScopedContext`
+  for `send_inform_with_scope`. USM still uses the receiver's engine.
+- **Breaking.** `NotificationPdu::to_v1_trap` takes a `TrapV1Address`.
+  High-level originators use the local IPv4 address when available and
+  preserve `snmpTrapAddress.0` as a binding. Proxy translation uses that
+  binding for the header, falling back to `0.0.0.0`.
+
+#### Decoding
+
+- **Breaking.** All profiles reject out-of-range INTEGER and Unsigned32
+  values. `DecodeConfig::truncate_numeric_values` and its truncation
+  anomalies are removed. Default decoding now reports redundant INTEGER
+  sign octets, missing unsigned sign octets and leading zero OID groups.
+  Strict decoding rejects all three.
+- **Breaking.** `DecodeErrorKind::LengthTooLong` is removed. Match
+  `InvalidLength` for the reserved `0xff` lead octet and `IntegerOverflow`
+  for lengths that exceed the platform's representable range.
 
 ### Fixed
 
+- TCP clients accept a final reply before EOF. IPv6 targeting and reply
+  matching preserve meaningful zones and ignore flow information.
 - Strict-source clients skip off-target UDP discoveries, including concurrent
-  exchanges. Reusing a cached discovery no longer extends the target TTL.
-- TCP session failures preserve admitted Inform events and their ACK outcomes.
-- Retrieval handlers returning NULL, raw exceptions or invalid wire values for
-  found variables produce an indexed `genErr`.
-- SNMPv3 receive decoding accepts 1–15 padding octets after an AES-CFB scoped PDU
-  to reach the next 16-octet boundary, or eight after an already aligned DES-CBC
-  scoped PDU. Padding octets may have any value. This covers HP JetDirect AES-CFB
-  (#48) and GoSNMP v1.47.0 DES-CBC. Accepted padding is reported as
-  `DecodeAnomaly::ScopedPduNonstandardPadding { protocol, padding_length }`
-  and logged at DEBUG.
-  Set `DecodeConfig::scoped_pdu_nonstandard_padding` to `false` to reject either form.
-- GETBULK walks require positive repetitions, including with a zero result
-  limit. GETNEXT walks ignore the repetition setting. Direct GETBULK requests
-  still allow zero repetitions to retrieve only non-repeaters.
-- GETs for missing built-in scalar instances use VACM visibility of the
-  canonical `.0` to distinguish `noSuchInstance` from `noSuchObject`. A custom
-  reader runs only for the requested OID.
-- SNMPv2c and SNMPv3 reject OCTET STRING varbinds larger than 65,535 octets
-  on receive and send. An agent handler returning such a value produces an
-  indexed `genErr` response.
-- BER decoding, message correlation, and TCP framing accept definite-long
-  lengths with up to 126 octets after the lead octet. TCP receive limits count
-  the complete encoded frame.
-- SNMPv3 commands and notifications with no registered application increment
-  `snmpUnknownPDUHandlers`. Commands with an undeclared context name increment
-  `snmpUnknownContexts` before VACM. Confirmed PDUs receive a Report when it fits.
-
-- SNMPv3 clients update the authenticated USM clock before evaluating
-  timeliness or processing the scoped PDU, including when boots reaches its
-  maximum and the message is rejected.
-- SNMPv2c and SNMPv3 agents check that SET replies have room for the largest
-  legal error fields before invoking any handlers. SNMPv3 also reserves room
-  for the widest USM clock fields. A SET near the size limit can receive
-  `tooBig` even when the reply would fit at the current clock values.
-  Successful SNMPv3 SET replies use the authoritative clock after SET
-  processing completes.
-- GETBULK returns an empty successful response when no binding fits. Oversized
-  empty and error responses increment `snmpSilentDrops`.
-- The command responder increments `snmpInASNParseErrs` once for each
-  discarded SNMPv1 GET, GETNEXT, or SET request containing a native Counter64
-  value, as required by RFC 3584 §4.2.2.1.
-- Bulk walks report `WalkAbortReason::NoProgress` with response metadata when a
-  positive-repetition request returns zero bindings, including a limit probe.
-- GETNEXT walks report empty responses as shape errors, including during limit
-  look-ahead. GETBULK walks report `Error::BulkResponseShape` for a batch with
-  excess bindings, `noSuchObject`, `noSuchInstance`, or an invalid
-  `endOfMibView` sequence. Strict GETBULK walks reject a batch with a
-  repeated or decreasing successor before yielding its first binding, including
-  when the ordering violation follows the subtree boundary. With
-  `AllowNonIncreasing`, GETBULK rejects a batch if an ordinary OID precedes
-  the subtree root or re-enters the subtree after a forward exit. Both cases
-  report `WalkAbortReason::NonIncreasing` before yielding any binding from the batch.
+  exchanges. Cache reads no longer extend a mapping's TTL. Live clients
+  can refresh a shared engine clock after their mapping expires or is evicted.
+- SNMPv3 clients update authenticated USM time before checking timeliness
+  or decoding the scoped PDU, even when maximum boots causes rejection.
+- GETBULK walks require positive repetitions, even with a zero result limit.
+  Empty successful batches abort with `WalkAbortReason::NoProgress`.
+  Excess bindings, GET exceptions and invalid `endOfMibView` sequences
+  produce `Error::BulkResponseShape` before the batch yields any bindings.
+- Strict GETBULK walks check the entire batch for non-increasing successors.
+  Relaxed walks reject backward subtree exits and re-entry after a forward
+  exit. GETNEXT walks honor `AllowNonIncreasing` within the subtree and
+  report an empty result-limit probe as a shape error.
+- Missing built-in scalar instances use visibility of the canonical `.0`
+  to distinguish `noSuchInstance` from `noSuchObject`. Found variables with
+  NULL, raw exceptions or invalid wire values produce an indexed `genErr`.
+- Agents check room for the widest SET error fields before invoking the
+  writer. SNMPv3 reserves room for the widest clock fields and uses the
+  current clock after processing. A near-limit SET may receive `tooBig`.
+- GETBULK returns an empty success when no binding fits. Oversized empty
+  and error responses increment `snmpSilentDrops`.
+- Discarded SNMPv1 requests containing a native Counter64 increment
+  `snmpInASNParseErrs` once per request.
+- SNMPv3 counts empty or mismatched command engine IDs under
+  `snmpUnknownPDUHandlers` and undeclared context names under
+  `snmpUnknownContexts`. Clients classify these Reports as
+  `ReportStatus::UnknownPduHandler` and `ReportStatus::UnknownContext`.
+- Receivers validate Inform echo bindings before delivery and retain admitted
+  events and ACK outcomes on TCP session failure. Senders report
+  `Error::InformEchoMismatch` when a successful reply changes the binding
+  count, names or values.
+- BER decoding, correlation and TCP framing accept definite lengths with
+  up to 126 length octets. TCP limits count the entire frame.
+  `Value::as_opaque_counter64` and `as_opaque_u64` accept nine-byte payloads
+  with a leading zero sign octet.
+- SNMPv2c and SNMPv3 enforce the 65,535-octet OCTET STRING varbind limit
+  on send and receive, before any receive-side length clamping.
+- Default SNMPv3 decoding accepts 1–15 padding octets after an AES-CFB
+  scoped PDU to reach the next 16-octet boundary (#48), or eight after an
+  already aligned DES-CBC scoped PDU. `DecodeAnomaly::ScopedPduNonstandardPadding`
+  records the protocol and padding length. Disable this behavior with
+  `DecodeConfig::scoped_pdu_nonstandard_padding`.
 
 ## [0.19.1] - 2026-12-01
 
