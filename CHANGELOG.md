@@ -11,6 +11,8 @@ See the [0.20 migration guide](docs/migrations/0.20.md) for changes since 0.19.
 
 ### Added
 
+- Use `TcpTransportBuilder::connect_until` to apply one absolute Tokio deadline
+  to hostname lookup and ordered TCP connection attempts with custom limits.
 - Resolve a `Target` under an absolute Tokio deadline with `resolve_until`.
   Callers can select an address in resolver order before attaching a peer.
 - Format `ReceptionId` with `Display` to correlate records within one process.

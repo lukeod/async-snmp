@@ -27,6 +27,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use super::framing::{BerFramer, BufferBudget};
 use super::udp_core::UdpCore;
 use super::{Candidate, CorrelationEnvelope, RequestRegistration, RequestTransport};
+use crate::client::{ConstructionDeadline, IntoTarget, Target};
 use crate::error::{ConstructionStage, Error, Result};
 use crate::message_size::ReceiveLimits;
 
@@ -131,6 +132,12 @@ impl TcpOptions {
         Ok(limits)
     }
 
+    fn session_budget(&self) -> Result<Arc<BufferBudget>> {
+        let budget = Arc::new(BufferBudget::new(self.max_buffered_bytes));
+        self.reserve_buffer_budget(&budget)?;
+        Ok(budget)
+    }
+
     pub(super) fn reserve_buffer_budget(&self, budget: &BufferBudget) -> Result<()> {
         budget.reserve(
             self.max_buffered_bytes - self.send_capacity,
@@ -223,7 +230,8 @@ impl TcpTransportBuilder {
     /// Adopt a Tokio TCP socket before connecting it.
     ///
     /// Use this method to set the local bind address or socket options for an
-    /// outbound connection. Set the remote address with [`Self::target`].
+    /// outbound connection. Set the remote address with [`Self::target`] or
+    /// pass a resolved address to [`Self::connect_until`].
     /// Preparation connects the socket and registers the resulting stream with
     /// the Tokio I/O runtime that polls [`Self::prepare`]. If you already have
     /// a connection, pass its stream to [`Self::from_stream`].
@@ -320,23 +328,16 @@ impl TcpTransportBuilder {
 
     /// Validate and establish initial resources, without creating background tasks.
     /// Packaging a registered supplied stream requires no entered Tokio runtime.
-    pub async fn prepare(self) -> Result<PreparedTcpSession> {
+    pub async fn prepare(mut self) -> Result<PreparedTcpSession> {
         let started = Instant::now();
         let (limits, connect_deadline) =
             self.validate_config(self.service.as_ref().map(|service| service.budget.as_ref()))?;
-        let budget = Arc::new(BufferBudget::new(self.options.max_buffered_bytes));
-        self.options.reserve_buffer_budget(&budget)?;
-        let stream = if let Some(stream) = self.stream {
+        let budget = self.options.session_budget()?;
+        let stream = if let Some(stream) = self.stream.take() {
             stream
         } else {
             let target = self.target.expect("validated outbound TCP target");
-            let connect = async {
-                match self.socket {
-                    Some(socket) => socket.connect(target).await,
-                    None => TcpStream::connect(target).await,
-                }
-                .map_err(|source| Error::Network { target, source }.boxed())
-            };
+            let connect = connect_stream(target, self.socket.take());
             if let Some(deadline) = connect_deadline {
                 if Instant::now() >= deadline {
                     return Err(construction_timeout(target, started));
@@ -349,6 +350,15 @@ impl TcpTransportBuilder {
                 connect.await?
             }
         };
+        self.prepare_stream(stream, limits, budget)
+    }
+
+    fn prepare_stream(
+        &self,
+        stream: TcpStream,
+        limits: ReceiveLimits,
+        budget: Arc<BufferBudget>,
+    ) -> Result<PreparedTcpSession> {
         let unknown = "0.0.0.0:0".parse().unwrap();
         let target = stream.peer_addr().map_err(|source| {
             Error::Network {
@@ -369,13 +379,15 @@ impl TcpTransportBuilder {
             local_addr,
             receive_limits: limits,
             options: self.options.clone(),
-            role: match self.service {
+            role: match self.service.clone() {
                 Some(service) => SessionRole::Listener(TcpSessionSettings {
                     service,
                     application: Arc::new(Semaphore::new(self.options.max_application_in_flight)),
                 }),
                 None => SessionRole::Manager {
-                    core: Arc::new(UdpCore::for_stream().with_observation(self.observation)),
+                    core: Arc::new(
+                        UdpCore::for_stream().with_observation(self.observation.clone()),
+                    ),
                     in_flight: Semaphore::new(self.options.max_in_flight),
                 },
             },
@@ -432,6 +444,79 @@ impl TcpTransportBuilder {
     pub async fn connect(self, target: SocketAddr) -> Result<TcpTransport> {
         Ok(self.target(target).spawn().await?.into_managed())
     }
+
+    /// Connect in resolver order under one absolute Tokio deadline.
+    ///
+    /// Strings without a port use 161. A resolved address gets one attempt.
+    /// The first successful session retains its driver like [`Self::connect`]
+    /// and never reconnects. Cancellation or expiry stops waiting, though a
+    /// system lookup may still run to completion.
+    ///
+    /// # Errors
+    ///
+    /// Invalid options or a preset [`Self::target`], [`Self::connect_timeout`]
+    /// or [`Self::from_stream`] yield [`Error::Config`] before lookup or I/O.
+    /// A [`Self::from_socket`] socket can only be used with a resolved address.
+    /// For a hostname, select one address with [`Target::resolve_until`] first.
+    ///
+    /// See [`Target::resolve_until`] for resolution errors. If every connection
+    /// fails, this returns the last error. [`Error::ConstructionTimeout`] takes
+    /// precedence when resolution or an attempt completes at or after the deadline.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use async_snmp::TcpTransport;
+    /// use tokio::time::{Duration, Instant};
+    ///
+    /// # async fn example() -> async_snmp::Result<()> {
+    /// let deadline = Instant::now() + Duration::from_secs(2);
+    /// let transport = TcpTransport::builder()
+    ///     .receive_capacity(65_536)
+    ///     .send_capacity(8_192)
+    ///     .connect_until("router.example", deadline)
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn connect_until(
+        mut self,
+        target: impl IntoTarget,
+        deadline: Instant,
+    ) -> Result<TcpTransport> {
+        let target = target.into_target(Some(161))?;
+        let deadline = ConstructionDeadline::at(&target, deadline);
+        if self.target.is_some() || self.connect_timeout.is_some() || self.stream.is_some() {
+            return Err(Error::Config(
+                "connect_until conflicts with a preset TCP target, connect timeout or stream"
+                    .into(),
+            )
+            .boxed());
+        }
+        if self.socket.is_some() && !target.is_resolved() {
+            return Err(
+                Error::Config("a supplied TCP socket requires a resolved address".into()).boxed(),
+            );
+        }
+        let limits = self.options.validate()?;
+        let budget = self.options.session_budget()?;
+        let mut socket = self.socket.take();
+        let session = deadline
+            .connect_tcp_with(Target::lookup_host, |address| {
+                let connect = connect_stream(address, socket.take());
+                async { self.prepare_stream(connect.await?, limits, budget.clone()) }
+            })
+            .await?;
+        Ok(session.spawn().into_managed())
+    }
+}
+
+async fn connect_stream(target: SocketAddr, socket: Option<TcpSocket>) -> Result<TcpStream> {
+    match socket {
+        Some(socket) => socket.connect(target).await,
+        None => TcpStream::connect(target).await,
+    }
+    .map_err(|source| Error::Network { target, source }.boxed())
 }
 
 /// Cloneable handle to exactly one TCP session, whether accepted or connected.

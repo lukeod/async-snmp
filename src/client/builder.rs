@@ -14,7 +14,9 @@ use super::{Client, IntoTarget, Target, TargetParseError};
 use crate::client::retry::Retry;
 use crate::client::walk::WalkOptions;
 use crate::client::{Auth, ClientConfig};
-use crate::error::{ConstructionStage, Error, Result};
+#[cfg(any(test, doc))]
+use crate::error::Error;
+use crate::error::{ConstructionStage, Result};
 #[cfg(test)]
 use crate::transport::RequestTransport;
 use crate::transport::{CommunityResponsePolicy, TcpTransport, UdpControl, UdpEndpoint, UdpHandle};
@@ -875,9 +877,9 @@ impl TargetClientBuilder {
     /// in resolver order until a connection succeeds. Resolution and all
     /// connection attempts share the configured construction timeout.
     ///
-    /// For advanced TCP configuration (connection timeout, keepalive, buffer
-    /// sizes), construct a [`TcpTransport`] directly and pass it to
-    /// [`ClientBuilder::with_peer`]. [`TcpTransport::connect`]
+    /// For custom TCP limits under an absolute deadline, use
+    /// [`TcpTransportBuilder::connect_until`](crate::TcpTransportBuilder::connect_until)
+    /// and pass the transport to [`ClientBuilder::with_peer`]. [`TcpTransport::connect`]
     /// remains unbounded for applications that own a different deadline
     /// policy.
     ///
@@ -907,7 +909,7 @@ impl TargetClientBuilder {
     async fn connect_tcp_with<R, RFut, A, C, CFut>(
         mut self,
         resolver: R,
-        mut connector: C,
+        connector: C,
     ) -> Result<Client<TcpTransport>>
     where
         R: FnOnce(String, u16) -> RFut,
@@ -919,29 +921,8 @@ impl TargetClientBuilder {
         self.client.validate_and_precompute()?;
         let target = self.target?;
         let deadline = ConstructionDeadline::new(&target, self.construction_timeout)?;
-        let candidates = deadline.resolve_targets_with(resolver).await?;
-        let mut last_error = None;
-
-        for address in candidates {
-            match deadline
-                .run(ConstructionStage::Connect, connector(address))
-                .await
-            {
-                Ok(transport) => return self.client.build_inner(transport),
-                Err(error) if matches!(*error, Error::ConstructionTimeout { .. }) => {
-                    return Err(error);
-                }
-                Err(error) => last_error = Some(error),
-            }
-        }
-
-        match last_error {
-            Some(error) => Err(error),
-            None => Err(Error::Config(
-                format!("could not connect to any resolved address for '{}'", target).into(),
-            )
-            .boxed()),
-        }
+        let transport = deadline.connect_tcp_with(resolver, connector).await?;
+        self.client.build_inner(transport)
     }
 }
 

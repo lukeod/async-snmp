@@ -38,6 +38,62 @@ impl TcpTransport {
 }
 
 #[tokio::test]
+async fn connect_until_validates_before_resolution() {
+    let (_other, stream) = pair(TcpTransport::builder()).await;
+    for builder in [
+        TcpTransport::builder().receive_capacity(483),
+        TcpTransport::builder().max_in_flight(0),
+        TcpTransport::builder().target("127.0.0.1:161".parse().unwrap()),
+        TcpTransport::builder().connect_timeout(Duration::from_secs(1)),
+        TcpTransport::builder().from_stream(stream),
+        TcpTransport::builder().from_socket(TcpSocket::new_v4().unwrap()),
+    ] {
+        // An expired deadline would immediately fail at the resolution stage.
+        let error = builder
+            .connect_until("router.example", Instant::now())
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(*error, Error::Config(_)), "{error}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn connect_until_does_not_restart_an_expired_deadline() {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let connect = TcpTransport::builder().connect_until("router.example", deadline);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let error = connect.await.err().unwrap();
+    assert!(matches!(*error, Error::ConstructionTimeout {
+        target, stage: ConstructionStage::Resolve, elapsed, ..
+    } if target.to_string() == "router.example:161" && elapsed.is_zero()));
+}
+
+#[tokio::test]
+async fn connect_until_uses_the_supplied_socket_and_session_limits() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let bound = socket.local_addr().unwrap();
+    let transport = TcpTransport::builder()
+        .from_socket(socket)
+        .receive_capacity(4096)
+        .send_capacity(2048)
+        .connect_until(address, deadline_after(Duration::from_secs(5)))
+        .await
+        .unwrap();
+    let (_peer, source) = listener.accept().await.unwrap();
+    assert_eq!(source, bound);
+    assert_eq!(transport.peer_addr(), address);
+    assert_eq!(transport.receive_limits().accepted(), 4096);
+    assert_eq!(transport.send_capacity(), 2048);
+    let control = transport.control();
+    control.shutdown().await;
+    control.join().await.unwrap();
+}
+
+#[tokio::test]
 async fn unrepresentable_connect_deadline_starts_no_connection() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server_addr = listener.local_addr().unwrap();

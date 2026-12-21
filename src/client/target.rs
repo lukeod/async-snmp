@@ -202,6 +202,10 @@ impl Target {
             .await
     }
 
+    pub(crate) fn is_resolved(&self) -> bool {
+        matches!(self.0, Address::Socket(_))
+    }
+
     pub(crate) async fn lookup_host(
         host: String,
         port: u16,
@@ -330,6 +334,37 @@ impl<'a> ConstructionDeadline<'a> {
         .await
     }
 
+    pub(crate) async fn connect_tcp_with<R, RFut, A, C, CFut, T>(
+        &self,
+        resolver: R,
+        mut connector: C,
+    ) -> Result<T>
+    where
+        R: FnOnce(String, u16) -> RFut,
+        RFut: Future<Output = std::io::Result<A>>,
+        A: IntoIterator<Item = SocketAddr>,
+        C: FnMut(SocketAddr) -> CFut,
+        CFut: Future<Output = Result<T>>,
+    {
+        let candidates = self.resolve_targets_with(resolver).await?;
+        let mut last_error = None;
+        for address in candidates {
+            match self
+                .run(ConstructionStage::Connect, async {
+                    connector(address).await
+                })
+                .await
+            {
+                Ok(session) => return Ok(session),
+                Err(error) if matches!(*error, Error::ConstructionTimeout { .. }) => {
+                    return Err(error);
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.expect("resolution returns at least one address"))
+    }
+
     pub(crate) async fn run<T, F>(&self, stage: ConstructionStage, future: F) -> Result<T>
     where
         F: Future<Output = Result<T>>,
@@ -358,6 +393,42 @@ impl<'a> ConstructionDeadline<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn tcp_fallback_uses_the_absolute_deadline_across_lookup_and_attempts() {
+        let target: Target = "router.example:1161".parse().unwrap();
+        let first: SocketAddr = "[::1]:1161".parse().unwrap();
+        let second = "127.0.0.1:1161".parse().unwrap();
+        let budget = Duration::from_secs(5);
+        let deadline = ConstructionDeadline::at(&target, Instant::now() + budget);
+        let mut attempts = Vec::new();
+        let error = deadline
+            .connect_tcp_with(
+                |_, _| async {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    Ok([first, second])
+                },
+                |address| {
+                    attempts.push(address);
+                    async move {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        Err::<(), _>(
+                            Error::Network {
+                                target: address,
+                                source: std::io::ErrorKind::ConnectionRefused.into(),
+                            }
+                            .boxed(),
+                        )
+                    }
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(attempts, [first, second]);
+        assert!(matches!(*error, Error::ConstructionTimeout {
+            target: original, stage: ConstructionStage::Connect, elapsed, ..
+        } if original == target && elapsed == budget));
+    }
 
     #[tokio::test]
     async fn resolution_preserves_order_and_consumes_only_requested_addresses() {

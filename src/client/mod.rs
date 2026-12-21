@@ -22,6 +22,7 @@ pub use response_shape::{
     ResponseMetadata, ResponseShapeAnomaly, ResponseShapePolicy,
 };
 pub use retry::{MAX_RETRIES, Retry, RetryBuilder, RetryConfigError};
+pub(crate) use target::ConstructionDeadline;
 pub use target::{IntoTarget, Target, TargetParseError};
 
 // New unified entry point
