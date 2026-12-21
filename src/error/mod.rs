@@ -471,6 +471,8 @@ pub enum ConstructionStage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum ErrorKind {
+    /// Target lookup failed or returned no addresses.
+    Resolution,
     /// Network I/O failure.
     Network,
     /// Request, send or acknowledgement timeout.
@@ -525,6 +527,7 @@ impl ErrorKind {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Resolution => "resolution",
             Self::Network => "network",
             Self::Timeout => "timeout",
             Self::ConstructionTimeout => "construction_timeout",
@@ -669,6 +672,15 @@ pub enum Error {
         source: Box<Error>,
         /// Accepted deviations in exchange order before the failure.
         metadata: Box<crate::client::ResponseMetadata>,
+    },
+
+    /// The resolver failed or returned no addresses for the target.
+    #[error("could not resolve address '{target}': {source}")]
+    Resolution {
+        /// Original target including its port.
+        target: crate::client::Target,
+        #[source]
+        source: std::io::Error,
     },
 
     /// Network failure (connection refused, unreachable, etc.)
@@ -874,6 +886,7 @@ impl Error {
             Self::Listener { source, .. } | Self::Session { source, .. } => source.kind(),
             Self::SharedOperation { source } => source.kind(),
             Self::Exchange { source, .. } => source.kind(),
+            Self::Resolution { .. } => ErrorKind::Resolution,
             Self::Network { .. } => ErrorKind::Network,
             Self::Timeout(_) => ErrorKind::Timeout,
             Self::ConstructionTimeout { .. } => ErrorKind::ConstructionTimeout,
@@ -1254,6 +1267,13 @@ mod tests {
         let target = "127.0.0.1:161".parse().unwrap();
         let cases = vec![
             (
+                Error::Resolution {
+                    target: "router.example:161".parse().unwrap(),
+                    source: std::io::Error::other("lookup"),
+                },
+                ErrorKind::Resolution,
+            ),
+            (
                 Error::Network {
                     target,
                     source: std::io::Error::other("network"),
@@ -1369,6 +1389,7 @@ mod tests {
     #[test]
     fn error_kind_canonical_names_and_display_are_total() {
         let cases = [
+            (ErrorKind::Resolution, "resolution"),
             (ErrorKind::Network, "network"),
             (ErrorKind::Timeout, "timeout"),
             (ErrorKind::ConstructionTimeout, "construction_timeout"),

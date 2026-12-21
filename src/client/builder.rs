@@ -9,6 +9,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::target::ConstructionDeadline;
 use super::{Client, IntoTarget, Target, TargetParseError};
 use crate::client::retry::Retry;
 use crate::client::walk::WalkOptions;
@@ -691,10 +692,12 @@ impl TargetClientBuilder {
     /// `(host, port)` tuples. When no port is specified, SNMP port 161 is used.
     #[cfg(test)]
     async fn resolve_targets(&self) -> Result<Vec<SocketAddr>> {
-        let deadline = ConstructionDeadline::new(self.target.clone()?, self.construction_timeout)?;
+        let target = self.target.clone()?;
+        let deadline = ConstructionDeadline::new(&target, self.construction_timeout)?;
         deadline
             .resolve_targets_with(crate::Target::lookup_host)
             .await
+            .map(Iterator::collect)
     }
 
     /// Connect via UDP (default).
@@ -769,20 +772,26 @@ impl TargetClientBuilder {
         .await
     }
 
-    async fn connect_with_control_using<R, RFut, B, BFut>(
+    async fn connect_with_control_using<R, RFut, A, B, BFut>(
         mut self,
         resolver: R,
         binder: B,
     ) -> Result<(Client<UdpHandle>, UdpControl)>
     where
         R: FnOnce(String, u16) -> RFut,
-        RFut: Future<Output = Result<Vec<SocketAddr>>>,
+        RFut: Future<Output = std::io::Result<A>>,
+        A: IntoIterator<Item = SocketAddr>,
         B: FnOnce(&'static str) -> BFut,
         BFut: Future<Output = Result<UdpEndpoint>>,
     {
         self.client.validate_and_precompute()?;
-        let deadline = ConstructionDeadline::new(self.target?, self.construction_timeout)?;
-        let addr = deadline.resolve_targets_with(resolver).await?[0];
+        let target = self.target?;
+        let deadline = ConstructionDeadline::new(&target, self.construction_timeout)?;
+        let addr = deadline
+            .resolve_targets_with(resolver)
+            .await?
+            .next()
+            .expect("nonempty resolution");
         let bind_addr = if addr.ip().to_canonical().is_ipv6() {
             "[::]:0"
         } else {
@@ -832,21 +841,22 @@ impl TargetClientBuilder {
             .await
     }
 
-    async fn build_with_resolver<R, RFut>(
+    async fn build_with_resolver<R, RFut, A>(
         mut self,
         transport: &UdpEndpoint,
         resolver: R,
     ) -> Result<Client<UdpHandle>>
     where
         R: FnOnce(String, u16) -> RFut,
-        RFut: Future<Output = Result<Vec<SocketAddr>>>,
+        RFut: Future<Output = std::io::Result<A>>,
+        A: IntoIterator<Item = SocketAddr>,
     {
         self.client.validate_and_precompute()?;
-        let deadline = ConstructionDeadline::new(self.target?, self.construction_timeout)?;
+        let target = self.target?;
+        let deadline = ConstructionDeadline::new(&target, self.construction_timeout)?;
         let candidates = deadline.resolve_targets_with(resolver).await?;
-        let handle = deadline
-            .target
-            .udp_handle(transport, &candidates)?
+        let handle = target
+            .udp_handle(transport, candidates)?
             .strict_source(self.strict_source);
         self.client.build_inner(handle)
     }
@@ -894,19 +904,21 @@ impl TargetClientBuilder {
         .await
     }
 
-    async fn connect_tcp_with<R, RFut, C, CFut>(
+    async fn connect_tcp_with<R, RFut, A, C, CFut>(
         mut self,
         resolver: R,
         mut connector: C,
     ) -> Result<Client<TcpTransport>>
     where
         R: FnOnce(String, u16) -> RFut,
-        RFut: Future<Output = Result<Vec<SocketAddr>>>,
+        RFut: Future<Output = std::io::Result<A>>,
+        A: IntoIterator<Item = SocketAddr>,
         C: FnMut(SocketAddr) -> CFut,
         CFut: Future<Output = Result<TcpTransport>>,
     {
         self.client.validate_and_precompute()?;
-        let deadline = ConstructionDeadline::new(self.target?, self.construction_timeout)?;
+        let target = self.target?;
+        let deadline = ConstructionDeadline::new(&target, self.construction_timeout)?;
         let candidates = deadline.resolve_targets_with(resolver).await?;
         let mut last_error = None;
 
@@ -926,70 +938,10 @@ impl TargetClientBuilder {
         match last_error {
             Some(error) => Err(error),
             None => Err(Error::Config(
-                format!(
-                    "could not connect to any resolved address for '{}'",
-                    deadline.target
-                )
-                .into(),
+                format!("could not connect to any resolved address for '{}'", target).into(),
             )
             .boxed()),
         }
-    }
-}
-
-struct ConstructionDeadline {
-    target: Target,
-    started: tokio::time::Instant,
-    deadline: tokio::time::Instant,
-}
-
-impl ConstructionDeadline {
-    fn new(target: Target, timeout: Duration) -> Result<Self> {
-        let started = tokio::time::Instant::now();
-        let deadline = started.checked_add(timeout).ok_or_else(|| {
-            Error::Config("construction timeout exceeds the representable deadline".into()).boxed()
-        })?;
-        Ok(Self {
-            target,
-            started,
-            deadline,
-        })
-    }
-
-    async fn resolve_targets_with<F, Fut>(&self, resolver: F) -> Result<Vec<SocketAddr>>
-    where
-        F: FnOnce(String, u16) -> Fut,
-        Fut: Future<Output = Result<Vec<SocketAddr>>>,
-    {
-        self.run(
-            ConstructionStage::Resolve,
-            self.target.resolve_with(resolver),
-        )
-        .await
-    }
-
-    async fn run<T, F>(&self, stage: ConstructionStage, future: F) -> Result<T>
-    where
-        F: Future<Output = Result<T>>,
-    {
-        if tokio::time::Instant::now() >= self.deadline {
-            return Err(self.timeout_error(stage));
-        }
-
-        // Tokio can poll a ready stage to completion after its deadline.
-        match tokio::time::timeout_at(self.deadline, future).await {
-            Ok(result) if tokio::time::Instant::now() < self.deadline => result,
-            _ => Err(self.timeout_error(stage)),
-        }
-    }
-
-    fn timeout_error(&self, stage: ConstructionStage) -> Box<Error> {
-        Error::ConstructionTimeout {
-            target: self.target.clone(),
-            stage,
-            elapsed: self.started.elapsed(),
-        }
-        .boxed()
     }
 }
 
@@ -1292,7 +1244,7 @@ mod tests {
         let future = Client::builder("device.example", Auth::v2c("public"))
             .construction_timeout(Duration::from_secs(3))
             .connect_with_control_using(
-                |_, _| std::future::pending::<Result<Vec<SocketAddr>>>(),
+                |_, _| std::future::pending::<std::io::Result<Vec<SocketAddr>>>(),
                 |_| async { panic!("bind must not begin while resolution is pending") },
             );
         let task = tokio::spawn(future);
@@ -1314,14 +1266,17 @@ mod tests {
         ));
     }
 
+    async fn unexpected_lookup(_: String, _: u16) -> std::io::Result<Vec<SocketAddr>> {
+        panic!("numeric targets must not invoke the resolver")
+    }
+
     #[tokio::test(start_paused = true)]
     async fn udp_bind_uses_remaining_construction_deadline() {
         let future = Client::builder("192.0.2.1", Auth::v2c("public"))
             .construction_timeout(Duration::from_secs(2))
-            .connect_with_control_using(
-                |_, _| async { panic!("numeric targets must not invoke the resolver") },
-                |_| std::future::pending::<Result<UdpEndpoint>>(),
-            );
+            .connect_with_control_using(unexpected_lookup, |_| {
+                std::future::pending::<Result<UdpEndpoint>>()
+            });
         let task = tokio::spawn(future);
         tokio::task::yield_now().await;
         tokio::time::advance(Duration::from_secs(2)).await;
@@ -1605,11 +1560,12 @@ mod tests {
         let error = ClientBuilder::new(Auth::v2c("public"))
             .target("unresolvable.invalid")
             .build_with_resolver(&endpoint, |_, _| async {
-                Err(Error::Config("synthetic resolution failure".into()).boxed())
+                Err::<Vec<SocketAddr>, _>(std::io::Error::other("synthetic resolution failure"))
             })
             .await
             .err()
             .expect("synthetic resolution error must be returned");
+        assert_eq!(error.kind(), crate::ErrorKind::Resolution);
         assert!(error.to_string().contains("synthetic resolution failure"));
     }
 
@@ -1760,16 +1716,15 @@ mod tests {
         let builder = || Client::builder(peer, Auth::v2c("public"));
         let endpoint = UdpEndpoint::spawn("[::]:0").await.unwrap();
         let client = builder()
-            .build_with_resolver(&endpoint, |_, _| async { panic!("unexpected DNS lookup") })
+            .build_with_resolver(&endpoint, unexpected_lookup)
             .await
             .unwrap();
         assert_eq!(client.peer_addr(), peer);
 
         let error = builder()
-            .connect_tcp_with(
-                |_, _| async { panic!("unexpected DNS lookup") },
-                |address| async move { Err(Error::Closed { target: address }.boxed()) },
-            )
+            .connect_tcp_with(unexpected_lookup, |address| async move {
+                Err(Error::Closed { target: address }.boxed())
+            })
             .await
             .err()
             .unwrap();
@@ -1785,7 +1740,7 @@ mod tests {
             "192.0.2.1:161".parse().unwrap(),
         ];
 
-        let handle = target.udp_handle(&transport, &candidates).unwrap();
+        let handle = target.udp_handle(&transport, candidates).unwrap();
         assert_eq!(handle.peer_addr(), candidates[1]);
     }
 
@@ -1799,7 +1754,7 @@ mod tests {
         ];
 
         let error = target
-            .udp_handle(&transport, &candidates)
+            .udp_handle(&transport, candidates)
             .err()
             .expect("IPv6-only candidates must be rejected for an IPv4 transport");
         assert!(matches!(*error, Error::Config(_)));
@@ -1812,7 +1767,7 @@ mod tests {
         let target = "example.invalid:161".parse::<Target>().unwrap();
         let candidates = ["[::ffff:192.0.2.1]:161".parse().unwrap()];
 
-        let handle = target.udp_handle(&transport, &candidates).unwrap();
+        let handle = target.udp_handle(&transport, candidates).unwrap();
         assert_eq!(handle.peer_addr(), "192.0.2.1:161".parse().unwrap());
     }
 

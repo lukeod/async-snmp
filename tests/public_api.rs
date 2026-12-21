@@ -132,6 +132,33 @@ fn extensible_configs_support_default_plus_field_mutation() {
     assert_eq!(tcp.receive_capacity, 4096);
 }
 
+#[tokio::test(start_paused = true)]
+async fn target_resolution_owns_scoped_addresses_and_observes_absolute_deadlines() {
+    use async_snmp::Target;
+    use tokio::time::Instant;
+
+    let peer = SocketAddr::V6(std::net::SocketAddrV6::new(
+        "fe80::1".parse().unwrap(),
+        162,
+        17,
+        3,
+    ));
+    let now = Instant::now();
+    let addresses = Target::from(peer)
+        .resolve_until(now + Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert!(addresses.eq([peer]));
+    let error = Target::from(peer)
+        .resolve_until(now)
+        .await
+        .err()
+        .expect("even a literal must respect an expired deadline");
+    assert!(matches!(*error, Error::ConstructionTimeout {
+        target, stage: ConstructionStage::Resolve, elapsed, ..
+    } if target == Target::from(peer) && elapsed.is_zero()));
+}
+
 #[test]
 fn timeout_apis_are_separate_and_public() {
     let _builder = Client::builder("example.invalid", Auth::v2c("public"))

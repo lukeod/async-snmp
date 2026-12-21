@@ -11,6 +11,8 @@ See the [0.20 migration guide](docs/migrations/0.20.md) for changes since 0.19.
 
 ### Added
 
+- Resolve a `Target` under an absolute Tokio deadline with `resolve_until`.
+  Callers can select an address in resolver order before attaching a peer.
 - Format `ReceptionId` with `Display` to correlate records within one process.
   Transport logs use the same opaque text.
 - Share an `AttemptTracker` through `track_attempts` on either client builder to count
@@ -19,6 +21,8 @@ See the [0.20 migration guide](docs/migrations/0.20.md) for changes since 0.19.
 
 ### Changed
 
+- Client builders report failed address lookups and empty results as
+  `Error::Resolution` (`ErrorKind::Resolution`).
 - **Breaking.** `ReceivedResponse` is now non-exhaustive. Its new
   `error_status` field preserves each Response's SNMP status, including
   `tooBig` before a successful split or walk retry. Reports have `None`.
