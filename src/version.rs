@@ -11,7 +11,7 @@ pub enum CommunityVersion {
 }
 
 /// SNMP protocol version.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 #[derive(Default)]
 pub enum Version {
