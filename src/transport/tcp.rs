@@ -28,7 +28,7 @@ use super::framing::{BerFramer, BufferBudget};
 use super::udp_core::UdpCore;
 use super::{Candidate, CorrelationEnvelope, RequestRegistration, RequestTransport};
 use crate::client::{ConstructionDeadline, IntoTarget, Target};
-use crate::error::{ConstructionStage, Error, Result};
+use crate::error::{Error, Result};
 use crate::message_size::ReceiveLimits;
 
 const DEFAULT_MAX_MESSAGE_SIZE: usize = 10 * 1024 * 1024;
@@ -337,17 +337,14 @@ impl TcpTransportBuilder {
             stream
         } else {
             let target = self.target.expect("validated outbound TCP target");
-            let connect = connect_stream(target, self.socket.take());
             if let Some(deadline) = connect_deadline {
-                if Instant::now() >= deadline {
-                    return Err(construction_timeout(target, started));
-                }
-                match tokio::time::timeout_at(deadline, connect).await {
-                    Ok(result) if Instant::now() < deadline => result?,
-                    _ => return Err(construction_timeout(target, started)),
-                }
+                ConstructionDeadline::from_times(&target.into(), started, deadline)
+                    .connect_candidates([target], |address| {
+                        connect_stream(address, self.socket.take())
+                    })
+                    .await?
             } else {
-                connect.await?
+                connect_stream(target, self.socket.take()).await?
             }
         };
         self.prepare_stream(stream, limits, budget)
@@ -1422,14 +1419,6 @@ fn tcp_deadline(duration: Duration, description: &str) -> Result<Instant> {
 }
 fn timeout_error(target: SocketAddr, elapsed: Duration) -> Box<Error> {
     Error::Timeout(crate::Timeout::new(target, elapsed, 0)).boxed()
-}
-fn construction_timeout(target: SocketAddr, started: Instant) -> Box<Error> {
-    Error::ConstructionTimeout {
-        target: target.into(),
-        stage: ConstructionStage::Connect,
-        elapsed: started.elapsed(),
-    }
-    .boxed()
 }
 #[cfg(test)]
 #[path = "tcp_tests.rs"]

@@ -273,9 +273,13 @@ pub(crate) struct ConstructionDeadline<'a> {
 
 impl<'a> ConstructionDeadline<'a> {
     pub(crate) fn at(target: &'a Target, deadline: Instant) -> Self {
+        Self::from_times(target, Instant::now(), deadline)
+    }
+
+    pub(crate) fn from_times(target: &'a Target, started: Instant, deadline: Instant) -> Self {
         Self {
             target,
-            started: Instant::now(),
+            started,
             deadline,
         }
     }
@@ -285,11 +289,7 @@ impl<'a> ConstructionDeadline<'a> {
         let deadline = started.checked_add(timeout).ok_or_else(|| {
             Error::Config("construction timeout exceeds the representable deadline".into()).boxed()
         })?;
-        Ok(Self {
-            target,
-            started,
-            deadline,
-        })
+        Ok(Self::from_times(target, started, deadline))
     }
 
     pub(crate) async fn resolve_targets_with<F, Fut, A>(
@@ -337,7 +337,7 @@ impl<'a> ConstructionDeadline<'a> {
     pub(crate) async fn connect_tcp_with<R, RFut, A, C, CFut, T>(
         &self,
         resolver: R,
-        mut connector: C,
+        connector: C,
     ) -> Result<T>
     where
         R: FnOnce(String, u16) -> RFut,
@@ -347,43 +347,69 @@ impl<'a> ConstructionDeadline<'a> {
         CFut: Future<Output = Result<T>>,
     {
         let candidates = self.resolve_targets_with(resolver).await?;
+        self.connect_candidates(candidates, connector).await
+    }
+
+    pub(crate) async fn connect_candidates<T, F>(
+        &self,
+        candidates: impl IntoIterator<Item = SocketAddr>,
+        mut connector: impl FnMut(SocketAddr) -> F,
+    ) -> Result<T>
+    where
+        F: Future<Output = Result<T>>,
+    {
         let mut last_error = None;
+        let mut attempted_peer = None;
         for address in candidates {
-            match self
-                .run(ConstructionStage::Connect, async {
+            let result = self
+                .within_deadline(async {
+                    // Selecting a candidate does not mean we polled its connect.
+                    attempted_peer = Some(address);
                     connector(address).await
                 })
-                .await
-            {
-                Ok(session) => return Ok(session),
-                Err(error) if matches!(*error, Error::ConstructionTimeout { .. }) => {
+                .await;
+            match result {
+                Some(Ok(session)) => return Ok(session),
+                Some(Err(error)) if matches!(*error, Error::ConstructionTimeout { .. }) => {
                     return Err(error);
                 }
-                Err(error) => last_error = Some(error),
+                Some(Err(error)) => last_error = Some(error),
+                None => return Err(self.timeout_error(ConstructionStage::Connect, attempted_peer)),
             }
         }
-        Err(last_error.expect("resolution returns at least one address"))
+        Err(last_error.expect("at least one TCP candidate"))
     }
 
     pub(crate) async fn run<T, F>(&self, stage: ConstructionStage, future: F) -> Result<T>
     where
         F: Future<Output = Result<T>>,
     {
+        self.within_deadline(future)
+            .await
+            .unwrap_or_else(|| Err(self.timeout_error(stage, None)))
+    }
+
+    async fn within_deadline<F: Future>(&self, future: F) -> Option<F::Output> {
         if Instant::now() >= self.deadline {
-            return Err(self.timeout_error(stage));
+            return None;
         }
 
         // Tokio can poll a ready stage to completion after its deadline.
         match tokio::time::timeout_at(self.deadline, future).await {
-            Ok(result) if Instant::now() < self.deadline => result,
-            _ => Err(self.timeout_error(stage)),
+            Ok(result) if Instant::now() < self.deadline => Some(result),
+            _ => None,
         }
     }
 
-    fn timeout_error(&self, stage: ConstructionStage) -> Box<Error> {
+    fn timeout_error(
+        &self,
+        stage: ConstructionStage,
+        attempted_peer: Option<SocketAddr>,
+    ) -> Box<Error> {
         Error::ConstructionTimeout {
             target: self.target.clone(),
             stage,
+            attempted_peer,
             elapsed: self.started.elapsed(),
         }
         .boxed()
@@ -426,8 +452,43 @@ mod tests {
             .unwrap_err();
         assert_eq!(attempts, [first, second]);
         assert!(matches!(*error, Error::ConstructionTimeout {
-            target: original, stage: ConstructionStage::Connect, elapsed, ..
-        } if original == target && elapsed == budget));
+            target: original, stage: ConstructionStage::Connect, attempted_peer: Some(peer), elapsed
+        } if original == target && peer == second && elapsed == budget));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expiry_between_attempts_keeps_the_refused_peer() {
+        let target: Target = "router.example:161".parse().unwrap();
+        let first: SocketAddr = "[::1]:161".parse().unwrap();
+        let second = "127.0.0.1:161".parse().unwrap();
+        let budget = Duration::from_millis(1);
+        let deadline = ConstructionDeadline::new(&target, budget).unwrap();
+        let addresses = [first, second].into_iter().inspect(|address| {
+            if *address == second {
+                // Expire synchronously while selecting the next candidate.
+                tokio::time::resume();
+                std::thread::sleep(budget);
+            }
+        });
+        let error = deadline
+            .connect_tcp_with(
+                |_, _| async { Ok(addresses) },
+                |address| async move {
+                    assert_eq!(address, first);
+                    Err::<(), _>(
+                        Error::Network {
+                            target: address,
+                            source: std::io::ErrorKind::ConnectionRefused.into(),
+                        }
+                        .boxed(),
+                    )
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(*error, Error::ConstructionTimeout {
+            target: original, stage: ConstructionStage::Connect, attempted_peer: Some(peer), elapsed
+        } if original == target && peer == first && elapsed >= budget));
     }
 
     #[tokio::test]
@@ -483,7 +544,7 @@ mod tests {
             tokio::time::advance(budget).await;
             let error = lookup.await.err().expect("deadline must win");
             assert!(matches!(*error, Error::ConstructionTimeout {
-                target: original, stage: ConstructionStage::Resolve, elapsed, ..
+                target: original, stage: ConstructionStage::Resolve, attempted_peer: None, elapsed
             } if original == target && elapsed == budget));
         }
     }

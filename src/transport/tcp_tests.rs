@@ -1,4 +1,5 @@
 use super::*;
+use crate::ConstructionStage;
 use crate::transport::extract_request_id;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -65,7 +66,7 @@ async fn connect_until_does_not_restart_an_expired_deadline() {
     tokio::time::advance(Duration::from_secs(1)).await;
     let error = connect.await.err().unwrap();
     assert!(matches!(*error, Error::ConstructionTimeout {
-        target, stage: ConstructionStage::Resolve, elapsed, ..
+        target, stage: ConstructionStage::Resolve, attempted_peer: None, elapsed
     } if target.to_string() == "router.example:161" && elapsed.is_zero()));
 }
 
@@ -91,6 +92,31 @@ async fn connect_until_uses_the_supplied_socket_and_session_limits() {
     let control = transport.control();
     control.shutdown().await;
     control.join().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn timed_tcp_constructors_report_the_polled_socket_address() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let budget = Duration::from_secs(1);
+    for absolute in [false, true] {
+        let connect = async {
+            if absolute {
+                TcpTransport::builder()
+                    .connect_until(address, deadline_after(budget))
+                    .await
+            } else {
+                TcpTransport::connect_timeout(address, budget).await
+            }
+        };
+        tokio::pin!(connect);
+        assert!(futures::poll!(connect.as_mut()).is_pending());
+        tokio::time::advance(budget).await;
+        let error = connect.await.err().unwrap();
+        assert!(matches!(*error, Error::ConstructionTimeout {
+            target, stage: ConstructionStage::Connect, attempted_peer: Some(peer), elapsed
+        } if target == Target::from(address) && peer == address && elapsed == budget));
+    }
 }
 
 #[tokio::test]

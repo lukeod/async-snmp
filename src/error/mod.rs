@@ -702,6 +702,12 @@ pub enum Error {
         target: crate::client::Target,
         /// Phase active when the absolute construction deadline expired.
         stage: ConstructionStage,
+        /// Last address whose TCP connect future was polled, including a
+        /// pending or late attempt. Between attempts this retains the previous
+        /// address. During resolution, UDP bind or before the first poll it is
+        /// `None`. A poll does not establish that a packet reached the network
+        /// or the peer.
+        attempted_peer: Option<SocketAddr>,
         /// Total time elapsed since bounded construction began.
         elapsed: Duration,
     },
@@ -1288,6 +1294,7 @@ mod tests {
                 Error::ConstructionTimeout {
                     target: "unresolved.example:161".parse().unwrap(),
                     stage: ConstructionStage::Connect,
+                    attempted_peer: Some(target),
                     elapsed: Duration::from_secs(2),
                 },
                 ErrorKind::ConstructionTimeout,

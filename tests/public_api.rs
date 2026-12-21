@@ -155,8 +155,20 @@ async fn target_resolution_owns_scoped_addresses_and_observes_absolute_deadlines
         .err()
         .expect("even a literal must respect an expired deadline");
     assert!(matches!(*error, Error::ConstructionTimeout {
-        target, stage: ConstructionStage::Resolve, elapsed, ..
+        target, stage: ConstructionStage::Resolve, attempted_peer: None, elapsed
     } if target == Target::from(peer) && elapsed.is_zero()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_connect_timeout_has_no_attempted_peer_even_with_a_socket_address() {
+    let address: SocketAddr = "127.0.0.1:161".parse().unwrap();
+    let error = async_snmp::TcpTransport::connect_timeout(address, Duration::ZERO)
+        .await
+        .err()
+        .expect("zero budget should prevent connection");
+    assert!(matches!(*error, Error::ConstructionTimeout {
+        target, stage: ConstructionStage::Connect, attempted_peer: None, elapsed
+    } if target == async_snmp::Target::from(address) && elapsed.is_zero()));
 }
 
 #[test]
@@ -175,6 +187,7 @@ fn timeout_apis_are_separate_and_public() {
     let error = Error::ConstructionTimeout {
         target: "unresolved.example:161".parse().unwrap(),
         stage: ConstructionStage::Resolve,
+        attempted_peer: None,
         elapsed: Duration::from_secs(5),
     };
     assert!(error.to_string().contains("unresolved.example"));

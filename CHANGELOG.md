@@ -23,6 +23,8 @@ See the [0.20 migration guide](docs/migrations/0.20.md) for changes since 0.19.
 
 ### Changed
 
+- **Breaking.** `Error::ConstructionTimeout` adds `attempted_peer`, the last
+  address whose TCP connect future was polled, or `None` before any attempt.
 - Client builders report failed address lookups and empty results as
   `Error::Resolution` (`ErrorKind::Resolution`).
 - **Breaking.** `ReceivedResponse` is now non-exhaustive. Its new

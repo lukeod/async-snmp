@@ -1137,9 +1137,11 @@ mod tests {
             Error::ConstructionTimeout {
                 target,
                 stage,
+                attempted_peer,
                 elapsed,
             } => {
                 assert_eq!(target, "device.example:1161".parse().unwrap());
+                assert_eq!(attempted_peer, Some("192.0.2.1:1161".parse().unwrap()));
                 assert_eq!(stage, ConstructionStage::Connect);
                 assert_eq!(elapsed, Duration::from_secs(5));
             }
@@ -1182,8 +1184,9 @@ mod tests {
                 .expect("late connection result must time out");
             assert!(matches!(
                 *error,
-                Error::ConstructionTimeout { target, stage: ConstructionStage::Connect, elapsed: actual }
-                    if target.to_string() == "device.example:161" && actual == elapsed
+                Error::ConstructionTimeout {
+                    target, stage: ConstructionStage::Connect, attempted_peer: Some(peer), elapsed: actual
+                } if target.to_string() == "device.example:161" && peer == address && actual == elapsed
             ));
         }
     }
@@ -1241,6 +1244,7 @@ mod tests {
             *error,
             Error::ConstructionTimeout {
                 stage: ConstructionStage::Resolve,
+                attempted_peer: None,
                 elapsed,
                 ..
             } if elapsed == Duration::from_secs(3)
@@ -1271,6 +1275,7 @@ mod tests {
             *error,
             Error::ConstructionTimeout {
                 stage: ConstructionStage::Bind,
+                attempted_peer: None,
                 ..
             }
         ));
@@ -1334,6 +1339,7 @@ mod tests {
             Error::ConstructionTimeout {
                 ref target,
                 stage: ConstructionStage::Resolve,
+                attempted_peer: None,
                 ..
             } if target.to_string() == "device.example:161"
         ));
