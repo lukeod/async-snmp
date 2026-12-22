@@ -996,6 +996,12 @@ impl<T: crate::ManagerPeer> Client<T> {
         if !verify_message(auth_key, response_data, offset, len)
             .map_err(|e| Error::Config(e.to_string().into()).boxed())?
         {
+            // RFC 3414 §3.2 step 6. Count only the receiving client's final
+            // authentication failure. Shared dispatch may have tried the HMAC
+            // earlier to classify an encrypted packet.
+            if let Some(local) = &self.inner.config.local_engine {
+                local.inner.usm_stats.count(crate::UsmFailure::WrongDigests);
+            }
             return Err(reject(RejectionReason::HmacMismatch));
         }
 

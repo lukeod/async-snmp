@@ -453,7 +453,8 @@ pub struct ClientConfig {
     pub allow_unauthenticated_v3_time_correction: bool,
     /// Default walk method, repetitions, ordering, and result limit.
     pub walk_options: WalkOptions,
-    /// Shared local generating-engine state (default: None).
+    /// Shared local engine state (default: None). Failed HMAC checks during
+    /// response validation increment the engine's `usmStatsWrongDigests` counter.
     ///
     /// SNMPv3 traps require a [`crate::LocalEngine`] prepared from a persisted
     /// [`crate::v3::AuthoritativeEngine`].

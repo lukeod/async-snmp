@@ -72,7 +72,7 @@ impl UsmStats {
     }
 
     /// Increment the counter for `failure` and return the new value.
-    fn count(&self, failure: UsmFailure) -> u32 {
+    pub(crate) fn count(&self, failure: UsmFailure) -> u32 {
         self.counter(failure)
             .fetch_add(1, Ordering::Relaxed)
             .wrapping_add(1)
@@ -87,7 +87,8 @@ pub struct UsmStatsSnapshot {
     pub unknown_engine_ids: u32,
     /// usmStatsUnknownUserNames.
     pub unknown_usernames: u32,
-    /// usmStatsWrongDigests.
+    /// usmStatsWrongDigests, including local HMAC failures on manager
+    /// exchanges. A peer's wrong-digest Report describes its own counter.
     pub wrong_digests: u32,
     /// usmStatsNotInTimeWindows (local-authoritative failures).
     pub not_in_time_windows: u32,

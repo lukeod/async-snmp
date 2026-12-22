@@ -4318,7 +4318,10 @@ async fn v3_failed_hmac_precedes_plaintext_parse_and_time_update() {
     .await;
     let log = peer.log();
 
+    let local =
+        crate::LocalEngine::new(crate::AuthoritativeEngine::for_test("local-engine", 1)).unwrap();
     let client = Client::builder(peer.addr(), auth_for(level))
+        .local_engine(local.clone())
         .request_timeout(LOOPBACK_TIMEOUT)
         .retry(Retry::none())
         .connect()
@@ -4328,10 +4331,21 @@ async fn v3_failed_hmac_precedes_plaintext_parse_and_time_update() {
         .get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0))
         .await
         .unwrap_err();
-    assert!(
-        matches!(err.exchange_source(), async_snmp::Error::Timeout(_)),
-        "failed HMAC candidate must be rejected until timeout, got: {err}"
+    let Error::Timeout(timeout) = err.exchange_source() else {
+        panic!("failed HMAC candidate must be rejected until timeout, got {err}");
+    };
+    let summary = timeout.rejections().unwrap();
+    assert_eq!(summary.count(), 1);
+    assert_eq!(
+        summary.representative().stage(),
+        RejectionStage::Authentication
     );
+    assert_eq!(
+        summary.representative().reason(),
+        &RejectionReason::HmacMismatch
+    );
+    assert!(!summary.representative().hmac_verified());
+    assert_eq!(local.usm_stats().wrong_digests, 1);
 
     let result = client.get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)).await.unwrap();
     assert_eq!(result.varbinds[0].value.as_str(), Some("state preserved"));
@@ -4340,6 +4354,89 @@ async fn v3_failed_hmac_precedes_plaintext_parse_and_time_update() {
     let requests = log.snapshot();
     assert_eq!(requests.len(), 3);
     assert_eq!(requests[2].usm.engine_boots(), 0);
+    assert_eq!(local.usm_stats().wrong_digests, 1);
+}
+
+#[cfg(feature = "agent")]
+#[tokio::test]
+async fn shared_manager_counts_failed_auth_priv_once_and_excludes_remote_digest_reports() {
+    let service = crate::Agent::builder()
+        .listener(crate::ListenerSource::udp("127.0.0.1:0"))
+        .community(b"public")
+        .allow_all_access()
+        .authoritative_engine(crate::AuthoritativeEngine::for_test("local-engine", 1))
+        .udp_manager()
+        .spawn()
+        .await
+        .unwrap();
+    let endpoint = service
+        .udp_endpoint(service.bound_addresses()[0].endpoint_id)
+        .unwrap();
+    let level = SecurityLevel::AuthPriv;
+    let engine = engine_for(level);
+    let bad_engine = engine.clone();
+    let unverified_engine = engine.clone();
+    let peer = ScriptedV3Peer::udp(
+        engine.clone(),
+        vec![
+            discovery_step(engine.clone()),
+            // The shared endpoint tries authentication to classify encrypted
+            // traffic before the client makes the final security decision.
+            ScriptStep::replies(move |request| {
+                let bad_reply = |time| {
+                    V3ReplyBuilder::response_to(request, &bad_engine)
+                        .engine_time(time)
+                        .key_engine_id("wrong-signing-engine")
+                        .build()
+                };
+                Ok(vec![bad_reply(100)?, bad_reply(101)?])
+            }),
+            ScriptStep::reply(move |request| {
+                V3ReplyBuilder::report_to(
+                    request,
+                    &unverified_engine,
+                    report_oids::wrong_digests(),
+                    7,
+                )
+                .build()
+            }),
+            ScriptStep::reply(move |request| {
+                V3ReplyBuilder::report_to(request, &engine, report_oids::wrong_digests(), 8)
+                    .security_level(level)
+                    .build()
+            }),
+        ],
+    )
+    .await;
+    let client = Client::builder(peer.addr(), user_for(level))
+        .local_engine(service.local_engine())
+        .request_timeout(LOOPBACK_TIMEOUT)
+        .retry(Retry::none())
+        .build_with(&endpoint)
+        .await
+        .unwrap();
+    let oid = oid!(1, 3, 6, 1, 2, 1, 1, 1, 0);
+    for (reason, count) in [
+        (RejectionReason::HmacMismatch, 2),
+        (RejectionReason::UnverifiedWrongDigest { counter: 7 }, 1),
+    ] {
+        let error = client.get(&oid).await.unwrap_err();
+        let Error::Timeout(timeout) = error.exchange_source() else {
+            panic!("expected a timeout, got {error}");
+        };
+        let summary = timeout.rejections().unwrap();
+        assert_eq!(summary.count(), count);
+        assert_eq!(summary.representative().reason(), &reason);
+        assert_eq!(service.usm_wrong_digests(), 2);
+    }
+    let error = client.get(&oid).await.unwrap_err();
+    assert!(
+        matches!(error.exchange_source(), Error::Report { status, .. }
+        if matches!(status.as_ref(), ReportStatus::WrongDigest { counter: 8 }))
+    );
+    assert_eq!(service.usm_wrong_digests(), 2);
+    peer.finish().await.unwrap();
+    service.shutdown().await.unwrap();
 }
 
 /// Timeliness processing must reject authenticated stale authPriv input before
