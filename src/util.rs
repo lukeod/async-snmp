@@ -9,7 +9,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 
 use crate::error::{Error, Result};
-use crate::v3::AuthoritativeEngine;
+use crate::v3::{AuthoritativeEngine, DesSaltState, SaltCounter};
 
 /// Behavior when no community strings are configured for an inbound role.
 #[derive(Clone, Copy)]
@@ -38,17 +38,10 @@ pub(crate) fn community_matches(
     valid
 }
 
-/// Prepared authoritative engine state for an inbound role.
-pub(crate) struct PreparedAuthoritativeEngine {
-    pub(crate) authoritative_engine: Option<AuthoritativeEngine>,
-    pub(crate) engine_id: Bytes,
-    pub(crate) engine_boots: u32,
-}
-
-/// Validated authoritative engine state awaiting an engine ID.
+/// Authoritative state validated before opening managed listeners.
 pub(crate) struct ValidatedAuthoritativeEngine {
     authoritative_engine: Option<AuthoritativeEngine>,
-    configured_engine: Option<(Bytes, u32)>,
+    engine_boots: Option<u32>,
 }
 
 impl ValidatedAuthoritativeEngine {
@@ -58,8 +51,8 @@ impl ValidatedAuthoritativeEngine {
         missing_engine_context: &str,
         defer_engine_time: bool,
     ) -> Result<Self> {
-        let configured_engine = match &authoritative_engine {
-            Some(engine) if !defer_engine_time => Some(Self::read_engine(engine)?),
+        let engine_boots = match &authoritative_engine {
+            Some(engine) if !defer_engine_time => Some(engine.current_boots_time()?.0),
             None if requires_engine => {
                 return Err(Error::Config(missing_engine_context.into()).boxed());
             }
@@ -67,33 +60,43 @@ impl ValidatedAuthoritativeEngine {
         };
         Ok(Self {
             authoritative_engine,
-            configured_engine,
-        })
-    }
-
-    fn read_engine(engine: &AuthoritativeEngine) -> Result<(Bytes, u32)> {
-        let (engine_boots, _) = engine.current_boots_time()?;
-        Ok((Bytes::copy_from_slice(engine.engine_id()), engine_boots))
-    }
-
-    /// Finish preparation, generating an engine ID only when none was configured.
-    pub(crate) fn prepare(
-        self,
-        generate_engine_id: impl FnOnce() -> Result<Bytes>,
-    ) -> Result<PreparedAuthoritativeEngine> {
-        let (engine_id, engine_boots) = match self.configured_engine {
-            Some(configured) => configured,
-            None => match &self.authoritative_engine {
-                Some(engine) => Self::read_engine(engine)?,
-                None => (generate_engine_id()?, 1),
-            },
-        };
-
-        Ok(PreparedAuthoritativeEngine {
-            authoritative_engine: self.authoritative_engine,
-            engine_id,
             engine_boots,
         })
+    }
+
+    pub(crate) fn prepare(
+        self,
+        local_engine: Option<crate::LocalEngine>,
+        des_salt_state: Option<DesSaltState>,
+        generate_engine_id: impl FnOnce() -> Result<Bytes>,
+        create_salt_counter: Option<impl FnOnce() -> Result<SaltCounter>>,
+    ) -> Result<crate::LocalEngine> {
+        // A deferred clock check also applies to a shared authoritative engine.
+        let boots = match (&self.authoritative_engine, self.engine_boots) {
+            (Some(engine), None) => engine.current_boots_time()?.0,
+            (_, Some(boots)) => boots,
+            (None, None) => 1,
+        };
+        let engine = match local_engine {
+            Some(engine) => engine,
+            None => {
+                let id = match &self.authoritative_engine {
+                    Some(engine) => Bytes::copy_from_slice(engine.engine_id()),
+                    None => generate_engine_id()?,
+                };
+                crate::LocalEngine::from_prepared(
+                    self.authoritative_engine,
+                    id,
+                    boots,
+                    None,
+                    des_salt_state,
+                )
+            }
+        };
+        if let Some(create) = create_salt_counter {
+            engine.ensure_salt_counter(create)?;
+        }
+        Ok(engine)
     }
 }
 

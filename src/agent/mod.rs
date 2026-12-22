@@ -214,10 +214,7 @@ use crate::transport::listener::PreparedListener;
 use crate::transport::udp_error::UdpRecvErrorBackoff;
 #[cfg(test)]
 use crate::transport::udp_error::{UdpRecvErrorClass, classify_udp_recv_error};
-use crate::util::{
-    EmptyCommunityPolicy, PreparedAuthoritativeEngine, ValidatedAuthoritativeEngine,
-    community_matches,
-};
+use crate::util::{EmptyCommunityPolicy, ValidatedAuthoritativeEngine, community_matches};
 use crate::v3::SaltCounter;
 use crate::v3::{AuthoritativeEngine, DesSaltState, LocalEngineHealth, PrivProtocol, UsmUserEntry};
 use crate::value::Value;
@@ -1338,30 +1335,12 @@ impl AgentBuilder {
                 ingress.drops.clone(),
             )?);
 
-            let PreparedAuthoritativeEngine {
-                authoritative_engine,
-                engine_id,
-                engine_boots,
-            } = config.engine.prepare(generate_engine_id)?;
-            let local_engine = match config.local_engine {
-                Some(engine) => {
-                    if config.requires_privacy {
-                        engine.ensure_salt_counter(create_salt_counter)?;
-                    }
-                    engine
-                }
-                None => crate::LocalEngine::from_prepared(
-                    authoritative_engine,
-                    engine_id,
-                    engine_boots,
-                    config
-                        .requires_privacy
-                        .then(create_salt_counter)
-                        .transpose()?
-                        .map(Arc::new),
-                    config.des_salt_state,
-                ),
-            };
+            let local_engine = config.engine.prepare(
+                config.local_engine,
+                config.des_salt_state,
+                generate_engine_id,
+                config.requires_privacy.then_some(create_salt_counter),
+            )?;
             let capacity_registration =
                 PreparedListener::register_receive_capacities(&mut listeners, &local_engine);
             let inner = command::prepare_application(command::ApplicationConfig {
@@ -7048,6 +7027,26 @@ mod tests {
             *error,
             Error::Config(ref message) if message.contains("response send timeout")
         ));
+    }
+
+    #[tokio::test]
+    async fn shared_community_engine_skips_id_generation() {
+        let engine = CommandProcessor::builder()
+            .community(b"public")
+            .allow_all_access()
+            .build()
+            .unwrap()
+            .local_engine();
+        let prepared = Agent::builder()
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
+            .local_engine(engine.clone())
+            .prepare_with_engine(
+                || panic!("unexpected engine ID generation"),
+                SaltCounter::new,
+            )
+            .await
+            .unwrap();
+        assert_eq!(prepared.agent.engine_id(), engine.engine_id());
     }
 
     fn unavailable_engine_id() -> Result<Bytes> {

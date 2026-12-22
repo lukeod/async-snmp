@@ -383,7 +383,7 @@ use crate::oid::Oid;
 use crate::pdu::TrapV1Pdu;
 #[cfg(test)]
 use crate::udp_responder::UdpResponder;
-use crate::util::{PreparedAuthoritativeEngine, ValidatedAuthoritativeEngine};
+use crate::util::ValidatedAuthoritativeEngine;
 use crate::v3::{AuthoritativeEngine, DesSaltState, PrivProtocol, SaltCounter};
 use crate::varbind::VarBind;
 use crate::version::Version;
@@ -1387,26 +1387,12 @@ impl NotificationReceiverBuilder {
             self.max_connections,
         )?);
 
-        let PreparedAuthoritativeEngine {
-            authoritative_engine,
-            engine_id,
-            engine_boots,
-        } = validated_engine.prepare(generate_engine_id)?;
-        let local_engine = match self.local_engine.take() {
-            Some(engine) => {
-                if uses_aes {
-                    engine.ensure_salt_counter(SaltCounter::new)?;
-                }
-                engine
-            }
-            None => crate::LocalEngine::from_prepared(
-                authoritative_engine,
-                engine_id,
-                engine_boots,
-                uses_aes.then(SaltCounter::new).transpose()?.map(Arc::new),
-                self.des_salt_state.take(),
-            ),
-        };
+        let local_engine = validated_engine.prepare(
+            self.local_engine,
+            self.des_salt_state,
+            generate_engine_id,
+            uses_aes.then_some(SaltCounter::new),
+        )?;
         let security_context = security_context.attach(&local_engine, false, true)?;
         let capacity_registration =
             crate::transport::listener::PreparedListener::register_receive_capacities(
@@ -2293,6 +2279,22 @@ mod tests {
                 })
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn shared_community_engine_skips_id_generation() {
+        let engine = NotificationProcessor::builder()
+            .community(b"public")
+            .build()
+            .unwrap()
+            .local_engine();
+        let prepared = NotificationReceiver::builder()
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
+            .local_engine(engine.clone())
+            .prepare_with_engine_id_generator(|| panic!("unexpected engine ID generation"))
+            .await
+            .unwrap();
+        assert_eq!(prepared.receiver.engine_id(), engine.engine_id());
     }
 
     fn unavailable_engine_id() -> Result<Bytes> {
