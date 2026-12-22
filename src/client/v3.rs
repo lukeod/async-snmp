@@ -971,12 +971,6 @@ impl<T: crate::ManagerPeer> Client<T> {
             self.verify_response_hmac(engine, response_data, received_level, prepared)?;
         }
 
-        // Check field consistency after authentication: even an empty digest
-        // is a protocol-specific length failure (RFC 7860 §4.2.2 step 1).
-        response_usm
-            .validate_fields_for_level(received_level)
-            .map_err(|_| reject(RejectionReason::InvalidSecurityParameters))?;
-
         Ok(Arc::clone(&engine.generation))
     }
 
@@ -1098,6 +1092,14 @@ impl<T: crate::ManagerPeer> Client<T> {
                 Ok,
             )
             .map_err(|_| {
+                // RFC 3414 §3.2 step 8(a). Only the final decryption failure
+                // counts, not a speculative attempt by shared dispatch.
+                if let Some(local) = &self.inner.config.local_engine {
+                    local
+                        .inner
+                        .usm_stats
+                        .count(crate::UsmFailure::DecryptionErrors);
+                }
                 ValidationFailure::Reject(
                     RejectionStage::Decryption,
                     RejectionReason::DecryptionFailed,
@@ -1235,6 +1237,18 @@ impl<T: crate::ManagerPeer> Client<T> {
                         reason,
                     ));
                 }
+            }
+
+            // Reject extra fields on plaintext replies only after recording
+            // authentication and time. For authPriv the privacy protocol
+            // checks the salt length, including zero, during decryption.
+            if !received_level.requires_priv()
+                && usm.validate_fields_for_level(received_level).is_err()
+            {
+                return Err(ValidationFailure::Reject(
+                    RejectionStage::Authentication,
+                    RejectionReason::InvalidSecurityParameters,
+                ));
             }
 
             let scoped_outcome = match &raw.msg_data {

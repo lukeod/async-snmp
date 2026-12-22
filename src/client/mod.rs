@@ -456,7 +456,8 @@ pub struct ClientConfig {
     /// Shared local engine state (default: None). Delivered response and
     /// discovery candidates contribute to [`crate::LocalEngine::snmp_in_pkts`].
     /// Wrong digest lengths and HMAC mismatches during response authentication
-    /// increment the engine's `usmStatsWrongDigests` counter.
+    /// increment the engine's `usmStatsWrongDigests` counter. Decryption
+    /// failures after timeliness validation increment `usmStatsDecryptionErrors`.
     ///
     /// SNMPv3 traps require a [`crate::LocalEngine`] prepared from a persisted
     /// [`crate::v3::AuthoritativeEngine`].

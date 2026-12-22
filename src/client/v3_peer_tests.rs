@@ -4452,7 +4452,7 @@ async fn v3_failed_hmac_precedes_plaintext_parse_and_time_update() {
 
 #[cfg(feature = "agent")]
 #[tokio::test]
-async fn shared_manager_counts_failed_auth_priv_once_and_excludes_remote_digest_reports() {
+async fn shared_manager_counts_auth_priv_failures_once_and_excludes_remote_reports() {
     let service = crate::Agent::builder()
         .listener(crate::ListenerSource::udp("127.0.0.1:0"))
         .community(b"public")
@@ -4468,6 +4468,7 @@ async fn shared_manager_counts_failed_auth_priv_once_and_excludes_remote_digest_
     let level = SecurityLevel::AuthPriv;
     let engine = engine_for(level);
     let bad_engine = engine.clone();
+    let invalid_salt_engine = engine.clone();
     let unverified_engine = engine.clone();
     let peer = ScriptedV3Peer::udp(
         engine.clone(),
@@ -4483,6 +4484,11 @@ async fn shared_manager_counts_failed_auth_priv_once_and_excludes_remote_digest_
                         .build()
                 };
                 Ok(vec![bad_reply(100)?, bad_reply(101)?])
+            }),
+            ScriptStep::reply(move |request| {
+                V3ReplyBuilder::response_to(request, &invalid_salt_engine)
+                    .priv_params(Bytes::new())
+                    .build()
             }),
             ScriptStep::reply(move |request| {
                 V3ReplyBuilder::report_to(
@@ -4509,9 +4515,10 @@ async fn shared_manager_counts_failed_auth_priv_once_and_excludes_remote_digest_
         .await
         .unwrap();
     let oid = oid!(1, 3, 6, 1, 2, 1, 1, 1, 0);
-    for (reason, count) in [
-        (RejectionReason::HmacMismatch, 2),
-        (RejectionReason::UnverifiedWrongDigest { counter: 7 }, 1),
+    for (reason, count, decryption_errors) in [
+        (RejectionReason::HmacMismatch, 2, 0),
+        (RejectionReason::DecryptionFailed, 1, 1),
+        (RejectionReason::UnverifiedWrongDigest { counter: 7 }, 1, 1),
     ] {
         let error = client.get(&oid).await.unwrap_err();
         let Error::Timeout(timeout) = error.exchange_source() else {
@@ -4521,6 +4528,7 @@ async fn shared_manager_counts_failed_auth_priv_once_and_excludes_remote_digest_
         assert_eq!(summary.count(), count);
         assert_eq!(summary.representative().reason(), &reason);
         assert_eq!(service.usm_wrong_digests(), 2);
+        assert_eq!(service.usm_decryption_errors(), decryption_errors);
     }
     let error = client.get(&oid).await.unwrap_err();
     assert!(
@@ -4528,10 +4536,103 @@ async fn shared_manager_counts_failed_auth_priv_once_and_excludes_remote_digest_
         if matches!(status.as_ref(), ReportStatus::WrongDigest { counter: 8 }))
     );
     assert_eq!(service.usm_wrong_digests(), 2);
-    // Discovery, two failed encrypted candidates and two Reports.
-    assert_eq!(service.local_engine().snmp_in_pkts(), 5);
+    assert_eq!(service.usm_decryption_errors(), 1);
+    // Discovery, three failed encrypted candidates and two Reports.
+    assert_eq!(service.local_engine().snmp_in_pkts(), 6);
     peer.finish().await.unwrap();
     service.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn v3_signed_extra_privacy_parameters_preserve_authentication_and_time() {
+    check_signed_privacy_rejection(
+        SecurityLevel::AuthNoPriv,
+        b"unexpected",
+        RejectionStage::Authentication,
+        RejectionReason::InvalidSecurityParameters,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn v3_signed_invalid_salt_lengths_fail_decryption_after_timeliness() {
+    for salt in [b"".as_slice(), b"short", b"too-long!"] {
+        check_signed_privacy_rejection(
+            SecurityLevel::AuthPriv,
+            salt,
+            RejectionStage::Decryption,
+            RejectionReason::DecryptionFailed,
+        )
+        .await;
+    }
+}
+
+async fn check_signed_privacy_rejection(
+    level: SecurityLevel,
+    priv_params: &'static [u8],
+    stage: RejectionStage,
+    reason: RejectionReason,
+) {
+    let engine = engine_for(level);
+    let advanced = engine.clone().boots_time(8, 500);
+    let stale = engine.clone();
+    let transport = ScriptedTransport::new(
+        engine.clone(),
+        vec![
+            discovery_step(engine),
+            ScriptStep::replies(move |request| {
+                Ok(vec![
+                    V3ReplyBuilder::response_to(request, &advanced)
+                        .priv_params(priv_params)
+                        .build()?,
+                    // A subsequent unverified Report must not replace verified evidence.
+                    V3ReplyBuilder::report_to(request, &advanced, report_oids::wrong_digests(), 9)
+                        .build()?,
+                ])
+            }),
+            ScriptStep::reply(move |request| {
+                V3ReplyBuilder::response_to(request, &stale)
+                    .priv_params(priv_params)
+                    .build()
+            }),
+        ],
+        100,
+        false,
+    );
+    let log = transport.log();
+    let local =
+        crate::LocalEngine::new(crate::AuthoritativeEngine::for_test("local-engine", 1)).unwrap();
+    let mut config = client_config(Auth::Usm(user_for(level)), Retry::none(), false);
+    config.local_engine = Some(local.clone());
+    let client = Client::new(transport, config).unwrap();
+    for (count, stage, reason) in [
+        (2, stage, reason),
+        (
+            1,
+            RejectionStage::Timeliness,
+            RejectionReason::StaleEngineTime,
+        ),
+    ] {
+        let err = client
+            .get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0))
+            .await
+            .unwrap_err();
+        let Error::Timeout(timeout) = err.exchange_source() else {
+            panic!("expected timeout, got {err}");
+        };
+        let summary = timeout.rejections().unwrap();
+        assert_eq!(summary.count(), count);
+        let rejection = summary.representative();
+        assert!(rejection.hmac_verified(), "{rejection:?}");
+        assert_eq!(rejection.stage(), stage);
+        assert_eq!(rejection.reason(), &reason);
+        let stats = local.usm_stats();
+        assert_eq!(stats.wrong_digests, 0);
+        assert_eq!(stats.decryption_errors, u32::from(level.requires_priv()));
+    }
+    let requests = log.snapshot();
+    assert_eq!(requests[2].usm.engine_boots(), 8);
+    assert!(requests[2].usm.engine_time() >= 500);
 }
 
 /// Timeliness processing must reject authenticated stale authPriv input before

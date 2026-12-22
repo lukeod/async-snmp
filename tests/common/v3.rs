@@ -436,6 +436,7 @@ impl V3ReplyBuilder {
         self
     }
 
+    /// Override the privacy parameters on the wire before signing the reply.
     pub fn priv_params(mut self, priv_params: impl Into<Bytes>) -> Self {
         self.priv_params_override = Some(priv_params.into());
         self
@@ -574,7 +575,6 @@ impl V3ReplyBuilder {
 
         let scoped = ScopedPdu::new(self.context_engine_id, self.context_name, self.pdu);
         let mut auth_params = self.auth_params_override.unwrap_or_default();
-        let mut priv_params = self.priv_params_override.unwrap_or_default();
 
         let msg_max_size = async_snmp::MessageSize::from_i32(self.msg_max_size)
             .map_err(|error| error.to_string())?;
@@ -623,7 +623,7 @@ impl V3ReplyBuilder {
             let (ciphertext, generated_priv_params) =
                 encrypted.map_err(|error| error.to_string())?;
             let ciphertext = self.ciphertext_override.unwrap_or(ciphertext);
-            priv_params = generated_priv_params;
+            let priv_params = self.priv_params_override.unwrap_or(generated_priv_params);
             if let Some(auth_key) = keys.as_ref().and_then(|keys| keys.auth_key.as_ref()) {
                 auth_params = Bytes::from(vec![0; auth_key.mac_len()]);
             }
@@ -637,6 +637,7 @@ impl V3ReplyBuilder {
             );
             encode_raw_encrypted_message(&global, &usm, &ciphertext)?
         } else {
+            let priv_params = self.priv_params_override.unwrap_or_default();
             if self.security_level.requires_auth() {
                 let auth_key = keys
                     .as_ref()

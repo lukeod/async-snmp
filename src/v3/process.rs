@@ -94,7 +94,8 @@ pub struct UsmStatsSnapshot {
     pub not_in_time_windows: u32,
     /// usmStatsUnsupportedSecLevels.
     pub unsupported_sec_levels: u32,
-    /// usmStatsDecryptionErrors.
+    /// usmStatsDecryptionErrors, including local failures to decrypt manager
+    /// replies after authentication and timeliness validation.
     pub decryption_errors: u32,
 }
 

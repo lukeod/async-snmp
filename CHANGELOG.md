@@ -216,13 +216,17 @@ For the upgrade from 0.19.1 to 0.20.0, see the
 - Strict-source clients skip off-target UDP discoveries, including concurrent
   exchanges. Cache reads no longer extend a mapping's TTL. Live clients
   can refresh a shared engine clock after their mapping expires or is evicted.
-- SNMPv3 clients update authenticated USM time before checking timeliness
-  or decoding the scoped PDU, even when maximum boots causes rejection.
+- SNMPv3 clients update authenticated USM time before checking timeliness,
+  privacy parameters or the scoped PDU, even when maximum boots causes
+  rejection. Invalid privacy parameters no longer hide a verified HMAC
+  in timeout evidence.
 - Once a receiver selects remote authority and verifies the HMAC, the
   remote clock can advance even if decryption or scoped-PDU decoding fails.
 - Clients with a shared local engine increment `usmStatsWrongDigests` once
   per failed authentication, including empty or wrong-length digests.
-  Unhandled community requests and notifications count toward
+  Decryption failures, including invalid salt lengths, increment
+  `usmStatsDecryptionErrors` once after the timeliness check.
+- Unhandled community requests and notifications count toward
   `snmpUnknownPDUHandlers` after community validation.
 - GETBULK walks require positive repetitions, even with a zero result limit.
   Empty successful batches abort with `WalkAbortReason::NoProgress`.

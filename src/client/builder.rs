@@ -332,6 +332,8 @@ impl ClientBuilder {
     /// other clients, agents or notification receivers. During response validation,
     /// a wrong digest length or HMAC mismatch increments `usmStatsWrongDigests`
     /// once after the client selects the engine, user and required keys.
+    /// Decryption failures after timeliness validation increment
+    /// `usmStatsDecryptionErrors` once, including invalid salt lengths.
     ///
     /// RFC 3414 Section 1.5.1 defines the trap sender as the authoritative
     /// engine. For SNMPv3 traps, use [`crate::LocalEngine::new`] with a persisted
