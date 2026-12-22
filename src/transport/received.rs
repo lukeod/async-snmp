@@ -443,10 +443,10 @@ impl ReplyRoute {
                 local_addr,
             } => {
                 let send = responder.send_to(&data, *peer);
-                let result = tokio::select! { biased;
-                    () = tokio::time::sleep_until(deadline) => Err(self.timeout_error(started)),
-                    result = send => result,
-                };
+                let result = super::exchange::send_before_deadline(deadline, send, || {
+                    self.timeout_error(started)
+                })
+                .await;
                 if result.is_ok() {
                     responder.observation().sent(super::SentMessageInfo {
                         endpoint_id: *endpoint_id,

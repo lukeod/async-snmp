@@ -133,6 +133,56 @@ mod tests {
         assert_eq!(source, local);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn queued_udp_reply_rechecks_deadline_when_writer_becomes_available() {
+        use crate::transport::{
+            EndpointId, ProcessingLimits, ReceivedMessage, ReceivedMessageInfo,
+        };
+        use std::sync::Arc;
+        use tokio::time::{Duration, Instant, advance, timeout};
+
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local = server.local_addr().unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = client.local_addr().unwrap();
+        let responder = Arc::new(UdpResponder::new(server));
+        let info =
+            ReceivedMessageInfo::udp(EndpointId::new(), local, peer, None, Instant::now(), 0);
+        let reply = ReceivedMessage::udp(
+            bytes::Bytes::new(),
+            info,
+            responder.clone(),
+            ProcessingLimits::UDP,
+        )
+        .reply;
+
+        // Prime writable readiness so unlocking the writer can immediately send.
+        let mut buf = [0; 16];
+        responder.send_to(b"warmup", peer).await.unwrap();
+        client.recv(&mut buf).await.unwrap();
+        for delay in [100, 500] {
+            let writer = responder.writer.lock().await;
+            let deadline = Instant::now() + Duration::from_micros(200);
+            let mut send =
+                std::pin::pin!(reply.send_before(bytes::Bytes::from_static(b"reply"), deadline));
+            assert!(futures::poll!(&mut send).is_pending());
+            advance(Duration::from_micros(delay)).await;
+            drop(writer);
+            if delay == 100 {
+                send.await.unwrap();
+                let len = client.recv(&mut buf).await.unwrap();
+                assert_eq!(&buf[..len], b"reply");
+            } else {
+                assert_eq!(send.await.unwrap_err().kind(), crate::ErrorKind::Timeout);
+                assert!(
+                    timeout(Duration::from_millis(10), client.recv(&mut buf))
+                        .await
+                        .is_err()
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn close_releases_port_with_waiting_writer() {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
