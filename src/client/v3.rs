@@ -62,6 +62,76 @@ struct EncodedV3Request {
 }
 
 impl EncodedV3Request {
+    fn correlate_report(
+        &self,
+        usm: &UsmSecurityParams,
+        pdu: &Pdu,
+        received_level: SecurityLevel,
+        expected_level: SecurityLevel,
+        allow_unauthenticated_time_correction: bool,
+    ) -> std::result::Result<ReportStatus, RejectionReason> {
+        let status = classify_report(pdu).map_err(|_| RejectionReason::InvalidReport)?;
+        if received_level.requires_auth() || !expected_level.requires_auth() {
+            return Ok(status);
+        }
+
+        // Reports use the outer msgID for correlation (RFC 3412 §7.2 steps 10–11).
+        // Also bind an unauthenticated Report for an authenticated request to
+        // the original authority in case discovery has replaced the live engine.
+        if usm.engine_id != self.authoritative_engine_id {
+            return Err(RejectionReason::AuthoritativeEngineMismatch);
+        }
+        match status {
+            ReportStatus::UnknownUserName { counter } => {
+                Err(RejectionReason::UnverifiedUnknownUserName { counter })
+            }
+            ReportStatus::WrongDigest { counter } => {
+                Err(RejectionReason::UnverifiedWrongDigest { counter })
+            }
+            ReportStatus::NotInTimeWindow { .. } if allow_unauthenticated_time_correction => {
+                Ok(status)
+            }
+            _ => Err(RejectionReason::SecurityLevelMismatch),
+        }
+    }
+
+    fn correlate_response(
+        &self,
+        window: &CorrelationWindow,
+        msg_id: i32,
+        usm: &UsmSecurityParams,
+        scoped: &ScopedPdu,
+        received_level: SecurityLevel,
+        expected_level: SecurityLevel,
+    ) -> std::result::Result<(), RejectionReason> {
+        // RFC 3412 §7.2 step 12 also correlates ordinary Responses to the
+        // request's USM authority, context and security level.
+        if received_level != expected_level {
+            return Err(RejectionReason::SecurityLevelMismatch);
+        }
+        if scoped.pdu.pdu_type() != PduType::Response {
+            return Err(RejectionReason::UnexpectedPduType);
+        }
+        if let Some(reason) = self.response_identity_mismatch(usm, scoped) {
+            // Step 12(b) discards this transmission's cached state after
+            // a context mismatch at the requested level.
+            if matches!(
+                reason,
+                RejectionReason::ContextEngineMismatch | RejectionReason::ContextNameMismatch
+            ) {
+                window.retire(msg_id);
+            }
+            return Err(reason);
+        }
+        if scoped.pdu.request_id != self.request_id {
+            // Step 12(c) consumes the msgID before the application checks
+            // the request-id (RFC 3413 §3.1).
+            window.retire(msg_id);
+            return Err(RejectionReason::UnexpectedRequestId);
+        }
+        Ok(())
+    }
+
     fn response_identity_mismatch(
         &self,
         usm: &UsmSecurityParams,
@@ -1277,59 +1347,28 @@ impl<T: crate::ManagerPeer> Client<T> {
                 return Err(reject(RejectionReason::UnexpectedMessageId));
             }
 
-            let unauthenticated = !received_level.requires_auth() && expected_level.requires_auth();
             let report = if scoped_pdu.pdu.pdu_type() == PduType::Report {
-                let status = classify_report(&scoped_pdu.pdu)
-                    .map_err(|_| reject(RejectionReason::InvalidReport))?;
-                if unauthenticated {
-                    // Reports use the outer msgID for correlation (RFC 3412
-                    // §7.2 steps 10–11). Also bind the USM authority to this
-                    // request in case discovery has replaced the live engine.
-                    if usm.engine_id != request.authoritative_engine_id {
-                        return Err(reject(RejectionReason::AuthoritativeEngineMismatch));
-                    }
-                    match status {
-                        ReportStatus::UnknownUserName { counter } => {
-                            return Err(reject(RejectionReason::UnverifiedUnknownUserName {
-                                counter,
-                            }));
-                        }
-                        ReportStatus::WrongDigest { counter } => {
-                            return Err(reject(RejectionReason::UnverifiedWrongDigest { counter }));
-                        }
-                        ReportStatus::NotInTimeWindow { .. }
-                            if allow_unauthenticated_time_correction => {}
-                        _ => return Err(reject(RejectionReason::SecurityLevelMismatch)),
-                    }
-                }
+                let status = request
+                    .correlate_report(
+                        &usm,
+                        &scoped_pdu.pdu,
+                        received_level,
+                        expected_level,
+                        allow_unauthenticated_time_correction,
+                    )
+                    .map_err(reject)?;
                 Some(status)
             } else {
-                // RFC 3412 §7.2 step 12 also correlates ordinary Responses
-                // to the request's USM authority, context and security level.
-                if received_level != expected_level {
-                    return Err(reject(RejectionReason::SecurityLevelMismatch));
-                }
-                if scoped_pdu.pdu.pdu_type() != PduType::Response {
-                    return Err(reject(RejectionReason::UnexpectedPduType));
-                }
-                if let Some(reason) = request.response_identity_mismatch(&usm, &scoped_pdu) {
-                    // RFC 3412 §7.2 step 12(b) discards this transmission's
-                    // cached state after a context mismatch at the requested level.
-                    if matches!(
-                        reason,
-                        RejectionReason::ContextEngineMismatch
-                            | RejectionReason::ContextNameMismatch
-                    ) {
-                        window.retire(raw.global_data.msg_id);
-                    }
-                    return Err(reject(reason));
-                }
-                if scoped_pdu.pdu.request_id != request.request_id {
-                    // RFC 3412 §7.2 step 12(c) consumes the msgID before
-                    // the application checks the request-id (RFC 3413 §3.1).
-                    window.retire(raw.global_data.msg_id);
-                    return Err(reject(RejectionReason::UnexpectedRequestId));
-                }
+                request
+                    .correlate_response(
+                        window,
+                        raw.global_data.msg_id,
+                        &usm,
+                        &scoped_pdu,
+                        received_level,
+                        expected_level,
+                    )
+                    .map_err(reject)?;
                 None
             };
 
