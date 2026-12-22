@@ -19,6 +19,8 @@
 //! ```
 
 use std::fmt::Write;
+use std::iter::Peekable;
+use std::str::Bytes;
 
 use crate::format::hex;
 
@@ -77,189 +79,63 @@ pub fn apply(hint: &str, data: &[u8]) -> String {
 
 // MIB formatting has its own fallback for missing or malformed hints.
 pub(crate) fn try_apply(hint: &str, data: &[u8]) -> Option<String> {
-    if hint.is_empty() || data.is_empty() {
+    if data.is_empty() {
         return None;
     }
 
-    let hint = hint.as_bytes();
+    let mut hint = hint.bytes().peekable();
+    let mut spec = OctetSpec::parse(&mut hint)?;
+    let mut remaining = data;
     let mut result = String::with_capacity(data.len() * 4);
     // Later repeats can consume bytes without producing text. Remember
     // where actual content ends so trailing hint punctuation can be removed.
     let mut display_end = 0;
-    let mut hint_pos = 0;
-    let mut data_pos = 0;
-    let mut last_spec_start = 0;
 
-    while data_pos < data.len() {
-        // If we've exhausted the hint, restart from the last spec (implicit repetition)
-        if hint_pos >= hint.len() {
-            hint_pos = last_spec_start;
-        }
-
-        let spec_start = hint_pos;
-
-        // (1) Optional '*' repeat indicator
-        let star_prefix = if hint_pos < hint.len() && hint[hint_pos] == b'*' {
-            hint_pos += 1;
-            true
-        } else {
-            false
-        };
-
-        // (2) Octet length - one or more decimal digits (required)
-        if hint_pos >= hint.len() || !is_digit(hint[hint_pos]) {
-            return None;
-        }
-
-        let mut take = 0usize;
-        while hint_pos < hint.len() && is_digit(hint[hint_pos]) {
-            take = take
-                .checked_mul(10)?
-                .checked_add((hint[hint_pos] - b'0') as usize)?;
-            hint_pos += 1;
-        }
-
-        // (3) Format character (required)
-        if hint_pos >= hint.len() {
-            return None;
-        }
-
-        let fmt_char = hint[hint_pos];
-        if !matches!(fmt_char, b'd' | b'x' | b'o' | b'a' | b't') {
-            return None;
-        }
-        hint_pos += 1;
-
-        // (4) Optional separator
-        let (sep, has_sep) =
-            if hint_pos < hint.len() && !is_digit(hint[hint_pos]) && hint[hint_pos] != b'*' {
-                let s = hint[hint_pos];
-                hint_pos += 1;
-                (s, true)
-            } else {
-                (0, false)
-            };
-
-        // (5) Optional terminator (only valid with star_prefix)
-        let (term, has_term) = if star_prefix
-            && hint_pos < hint.len()
-            && !is_digit(hint[hint_pos])
-            && hint[hint_pos] != b'*'
-        {
-            let t = hint[hint_pos];
-            hint_pos += 1;
-            (t, true)
-        } else {
-            (0, false)
-        };
-
-        // Remember this spec for implicit repetition
-        last_spec_start = spec_start;
-
-        // Apply the spec to data
-        let repeat_count = if star_prefix && data_pos < data.len() {
-            let count = data[data_pos] as usize;
-            data_pos += 1;
-            count
-        } else {
-            1
-        };
-
+    loop {
         // A final zero-width spec can only add trailing punctuation.
-        // Stop here even if more repeat counts remain in the input.
-        if take == 0 && hint_pos == hint.len() {
+        if spec.width == 0 && hint.peek().is_none() {
             break;
         }
 
+        let repeat_count = if spec.repeated {
+            usize::from(*remaining.split_off_first()?)
+        } else {
+            1
+        };
         for r in 0..repeat_count {
-            if data_pos >= data.len() {
+            if remaining.is_empty() {
                 break;
             }
-
-            let end = data_pos
-                .checked_add(take)
-                .unwrap_or(data.len())
-                .min(data.len());
-            let chunk = &data[data_pos..end];
+            let (field, rest) = remaining.split_at(spec.width.min(remaining.len()));
+            remaining = rest;
 
             let start = result.len();
-            match fmt_char {
-                _ if chunk.is_empty() => {}
-                b'd' | b'o' => {
-                    let Some(value) = chunk.iter().try_fold(0u128, |acc, &byte| {
-                        acc.checked_mul(256).map(|high| high | u128::from(byte))
-                    }) else {
-                        // Keep work linear even for very wide numeric fields.
-                        result.clear();
-                        result.push_str("0x");
-                        hex::write_to(&mut result, data);
-                        return Some(result);
-                    };
-                    if fmt_char == b'd' {
-                        let _ = write!(result, "{value}");
-                    } else {
-                        let _ = write!(result, "{value:o}");
-                    }
-                }
-                b'x' => hex::write_to(&mut result, chunk),
-                b'a' => match std::str::from_utf8(chunk) {
-                    Ok(text) => result.push_str(text),
-                    Err(_) => result.extend(chunk.iter().copied().map(char::from)),
-                },
-                b't' => {
-                    // UTF-8 text. Per RFC 2579 3.1 (3), trailing octets which do not form a
-                    // valid UTF-8 encoded character are discarded. Interior invalid sequences
-                    // are unspecified by the RFC; we substitute U+FFFD for those, matching
-                    // `from_utf8_lossy` behavior. Trailing handling is per-chunk.
-                    let mut last_valid_len = result.len();
-                    let mut i = 0;
-                    while i < chunk.len() {
-                        match std::str::from_utf8(&chunk[i..]) {
-                            Ok(valid) => {
-                                result.push_str(valid);
-                                i = chunk.len();
-                                last_valid_len = result.len();
-                            }
-                            Err(e) => {
-                                let vup = e.valid_up_to();
-                                if vup > 0 {
-                                    // SAFETY: chunk[i..i+vup] is valid UTF-8 by valid_up_to()
-                                    result
-                                        .push_str(std::str::from_utf8(&chunk[i..i + vup]).unwrap());
-                                    i += vup;
-                                    last_valid_len = result.len();
-                                }
-                                match e.error_len() {
-                                    None => {
-                                        // Incomplete sequence at the end -> trailing, stop.
-                                        i = chunk.len();
-                                    }
-                                    Some(len) => {
-                                        // Tentative U+FFFD; trailing ones are trimmed below.
-                                        result.push('\u{FFFD}');
-                                        i += len;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    // Discard trailing invalid octets: trim tentative U+FFFDs not followed
-                    // by a real character.
-                    result.truncate(last_valid_len);
-                }
-                _ => unreachable!(),
+            if let Err(NumericOverflow) = spec.format.write_field(&mut result, field) {
+                // Keep work linear even for very wide numeric fields.
+                result.clear();
+                result.push_str("0x");
+                hex::write_to(&mut result, data);
+                return Some(result);
             }
-            data_pos = end;
             if result.len() > start {
                 display_end = result.len();
             }
-            if has_sep && !(has_term && r + 1 == repeat_count) {
-                result.push(sep as char);
+            if let Some(separator) = spec.separator
+                && (r + 1 < repeat_count || spec.terminator.is_none())
+            {
+                result.push(separator);
             }
         }
+        if let Some(terminator) = spec.terminator {
+            result.push(terminator);
+        }
 
-        if has_term {
-            result.push(term as char);
+        // Ignore unused specs and implicitly repeat the last parsed one.
+        if remaining.is_empty() {
+            break;
+        }
+        if hint.peek().is_some() {
+            spec = OctetSpec::parse(&mut hint)?;
         }
     }
 
@@ -272,9 +148,101 @@ pub(crate) fn try_apply(hint: &str, data: &[u8]) -> Option<String> {
     Some(result)
 }
 
-#[inline]
-fn is_digit(c: u8) -> bool {
-    c.is_ascii_digit()
+struct OctetSpec {
+    repeated: bool,
+    width: usize,
+    format: OctetFormat,
+    separator: Option<char>,
+    terminator: Option<char>,
+}
+
+impl OctetSpec {
+    fn parse(hint: &mut Peekable<Bytes<'_>>) -> Option<Self> {
+        let repeated = hint.next_if_eq(&b'*').is_some();
+        let mut width = usize::from(hint.next_if(u8::is_ascii_digit)? - b'0');
+        while let Some(digit) = hint.next_if(u8::is_ascii_digit) {
+            width = width
+                .checked_mul(10)?
+                .checked_add(usize::from(digit - b'0'))?;
+        }
+        let format = match hint.next()? {
+            b'd' => OctetFormat::Decimal,
+            b'o' => OctetFormat::Octal,
+            b'x' => OctetFormat::Hex,
+            b'a' => OctetFormat::Ascii,
+            b't' => OctetFormat::Utf8,
+            _ => return None,
+        };
+        let mut punctuation = || {
+            hint.next_if(|&b| !b.is_ascii_digit() && b != b'*')
+                .map(char::from)
+        };
+        let separator = punctuation();
+        let terminator = if repeated { punctuation() } else { None };
+        Some(Self {
+            repeated,
+            width,
+            format,
+            separator,
+            terminator,
+        })
+    }
+}
+
+enum OctetFormat {
+    Decimal,
+    Octal,
+    Hex,
+    Ascii,
+    Utf8,
+}
+
+struct NumericOverflow;
+
+impl OctetFormat {
+    fn write_field(&self, result: &mut String, field: &[u8]) -> Result<(), NumericOverflow> {
+        if field.is_empty() {
+            return Ok(());
+        }
+        match self {
+            Self::Decimal | Self::Octal => {
+                let value = field
+                    .iter()
+                    .try_fold(0u128, |acc, &byte| {
+                        acc.checked_mul(256).map(|high| high | u128::from(byte))
+                    })
+                    .ok_or(NumericOverflow)?;
+                if matches!(self, Self::Decimal) {
+                    let _ = write!(result, "{value}");
+                } else {
+                    let _ = write!(result, "{value:o}");
+                }
+            }
+            Self::Hex => hex::write_to(result, field),
+            Self::Ascii => match std::str::from_utf8(field) {
+                Ok(text) => result.push_str(text),
+                Err(_) => result.extend(field.iter().copied().map(char::from)),
+            },
+            Self::Utf8 => write_utf8(result, field),
+        }
+        Ok(())
+    }
+}
+
+// RFC 2579 §3.1 (3) discards trailing invalid octets per field. Keep a
+// replacement for each invalid sequence followed by valid text in this field.
+fn write_utf8(result: &mut String, field: &[u8]) {
+    let mut valid_end = result.len();
+    for chunk in field.utf8_chunks() {
+        if !chunk.valid().is_empty() {
+            result.push_str(chunk.valid());
+            valid_end = result.len();
+        }
+        if !chunk.invalid().is_empty() {
+            result.push(char::REPLACEMENT_CHARACTER);
+        }
+    }
+    result.truncate(valid_end);
 }
 
 /// Apply RFC 2579 DISPLAY-HINT formatting to a signed or unsigned integer.
@@ -578,6 +546,14 @@ mod tests {
     }
 
     #[test]
+    fn utf8_discards_invalid_tails_per_field_but_keeps_encoded_replacement_chars() {
+        assert_eq!(
+            apply("4t:", b"A\xff\xe2\x82\xef\xbf\xbd\xffB"),
+            "A:\u{fffd}:B"
+        );
+    }
+
+    #[test]
     fn utf8_interior_retained_trailing_discarded() {
         assert_eq!(apply("255t", b"a\xffb\xff"), "a\u{fffd}b");
     }
@@ -624,6 +600,13 @@ mod tests {
     #[test]
     fn invalid_format_character() {
         assert_eq!(apply("1z", &[1, 2, 3]), "010203");
+    }
+
+    #[test]
+    fn malformed_suffix_only_matters_if_data_remains() {
+        assert_eq!(apply("1d.1z", &[42]), "42");
+        assert_eq!(try_apply("1d.1z", &[42, 7]), None);
+        assert_eq!(apply("1d.1z", &[42, 7]), "2a07");
     }
 
     #[test]
@@ -715,6 +698,11 @@ mod tests {
     #[test]
     fn last_spec_repeats_after_fixed_prefix() {
         assert_eq!(apply("1d-1d.", &[1, 2, 3, 4, 5, 6]), "1-2.3.4.5.6");
+    }
+
+    #[test]
+    fn implicit_repetition_reads_a_new_count_for_each_group() {
+        assert_eq!(apply("1d:*1d./", &[9, 2, 1, 2, 0, 1, 3]), "9:1.2//3");
     }
 
     #[test]
