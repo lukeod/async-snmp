@@ -54,9 +54,9 @@ pub(crate) async fn wait_for_retry(
 /// Each SNMPv3 timeout transmission uses a fresh outer msgID while retaining
 /// the PDU request-id. A reply to any outstanding transmission may correlate.
 /// A Response that passes security checks at the requested level but has
-/// the wrong contextEngineID or contextName retires its msgID. Subsequent
-/// Responses and Reports for that ID are ignored. The current timeout and
-/// retry policy still apply.
+/// the wrong contextEngineID, contextName or PDU request-id retires its
+/// msgID. Subsequent Responses and Reports for that ID are ignored. The
+/// current timeout and retry policy still apply.
 ///
 /// Stable request-id reuse matches deployed stacks but
 /// deliberately deviates from RFC 3414 Section 11.1. A protocol correction

@@ -92,8 +92,9 @@ For the upgrade from 0.19.1 to 0.20.0, see the
   target, response source policy, decode settings, remote engine ID policy
   and any provisioned engine binding match.
 - A Response that passes security checks at the requested level but has
-  the wrong context retires its msgID. Later Responses and Reports for
-  that ID are ignored. The configured timeout retry policy still applies.
+  the wrong context or PDU request-id retires its msgID. Later Responses
+  and Reports for that ID are ignored. The configured timeout retry policy
+  still applies.
 - Agents and receivers require persisted `AuthoritativeEngine` state to
   send Reports, including discovery replies. Community-only operation
   remains available without it.

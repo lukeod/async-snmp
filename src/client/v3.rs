@@ -1298,6 +1298,9 @@ impl<T: crate::ManagerPeer> Client<T> {
                     return Err(reject(reason));
                 }
                 if scoped_pdu.pdu.request_id != request.request_id {
+                    // RFC 3412 §7.2 step 12(c) consumes the msgID before
+                    // the application checks the request-id (RFC 3413 §3.1).
+                    window.retire(raw.global_data.msg_id);
                     return Err(reject(RejectionReason::UnexpectedRequestId));
                 }
                 None
@@ -1643,7 +1646,8 @@ impl<T: crate::ManagerPeer> Client<T> {
                     // Section 11.1 literally requires distinct request-ids in all
                     // Request PDUs sent during a TimeWindow, so this is a deliberate
                     // interoperability deviation. A fresh msgID still distinguishes
-                    // each transmission, and any current-window msgID remains valid.
+                    // each transmission. Earlier msgIDs in this window remain eligible
+                    // unless retired.
                     if !self
                         .wait_for_retry(delay, exchange_deadline)
                         .await

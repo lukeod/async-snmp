@@ -194,7 +194,7 @@ async fn concurrent_v3_exchanges_retain_registration_across_rejection_and_cancel
         async_snmp::SecurityLevel::AuthPriv
     );
     let bad = V3ReplyBuilder::response_to(&request, &engine)
-        .request_id(0)
+        .security_level(async_snmp::SecurityLevel::AuthNoPriv)
         .build()
         .unwrap();
     let good = V3ReplyBuilder::response_to(&request, &engine)

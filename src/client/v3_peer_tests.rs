@@ -1109,6 +1109,26 @@ async fn v3_exchange_deadline_prevents_retry_after_late_backoff_wakeup() {
 
 #[tokio::test]
 async fn set_context_mismatch_publishes_time_and_retires_reports_without_resending() {
+    assert_set_msg_id_retired(
+        |reply| reply.context_name("wrong-context"),
+        RejectionReason::ContextNameMismatch,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn set_request_id_mismatch_publishes_time_and_retires_reports_without_resending() {
+    assert_set_msg_id_retired(
+        |reply| reply.request_id(999_999),
+        RejectionReason::UnexpectedRequestId,
+    )
+    .await;
+}
+
+async fn assert_set_msg_id_retired(
+    mismatch: fn(V3ReplyBuilder) -> V3ReplyBuilder,
+    reason: RejectionReason,
+) {
     let level = SecurityLevel::AuthNoPriv;
     let engine = engine_for(level);
     let response_engine = engine.clone();
@@ -1117,9 +1137,8 @@ async fn set_context_mismatch_publishes_time_and_retires_reports_without_resendi
         vec![
             discovery_step(engine.clone()),
             ScriptStep::replies(move |request| {
-                let rejected = V3ReplyBuilder::response_to(request, &response_engine)
+                let rejected = mismatch(V3ReplyBuilder::response_to(request, &response_engine))
                     .engine_time(300)
-                    .context_name("wrong-context")
                     .build()?;
                 let correction = V3ReplyBuilder::report_to(
                     request,
@@ -1144,21 +1163,19 @@ async fn set_context_mismatch_publishes_time_and_retires_reports_without_resendi
     let client = custom_client(transport, level, Some("requested-context"));
     let target = oid!(1, 3, 6, 1, 2, 1, 1, 1, 0);
     let error = client.set(&target, Value::Integer(7)).await.unwrap_err();
+    assert_eq!(
+        log.len(),
+        2,
+        "a retired Report must not trigger another SET"
+    );
     let Error::Timeout(timeout) = error.exchange_source() else {
         panic!("expected timeout, got {error}");
     };
     assert_eq!(timeout.retries(), 0);
     let summary = timeout.rejections().unwrap();
     assert_eq!(summary.count(), 1);
-    assert_eq!(
-        summary.representative().reason(),
-        &RejectionReason::ContextNameMismatch
-    );
-    assert_eq!(
-        log.len(),
-        2,
-        "a retired Report must not trigger another SET"
-    );
+    assert!(summary.representative().hmac_verified());
+    assert_eq!(summary.representative().reason(), &reason);
 
     let result = client.get(&target).await.unwrap();
     assert_eq!(result.varbinds[0].value.as_str(), Some("next request"));
@@ -2957,7 +2974,7 @@ async fn time_correction_resets_candidate_evidence_but_retains_reports() {
                     discovery_step(engine),
                     ScriptStep::replies(move |request| {
                         let rejected = V3ReplyBuilder::response_to(request, &report_engine)
-                            .request_id(999_999)
+                            .security_level(SecurityLevel::NoAuthNoPriv)
                             .build()?;
                         let report = V3ReplyBuilder::report_to(
                             request,
@@ -5308,6 +5325,17 @@ async fn v3_udp_accepts_late_response_to_prior_attempt() {
 
 #[tokio::test]
 async fn v3_context_mismatch_retires_only_the_affected_timeout_transmission() {
+    assert_only_affected_transmission_retired(|reply, _| reply.context_name("wrong-context")).await;
+}
+
+#[tokio::test]
+async fn v3_request_id_mismatch_retires_only_the_affected_timeout_transmission() {
+    assert_only_affected_transmission_retired(|reply, id| reply.request_id(id ^ 1)).await;
+}
+
+async fn assert_only_affected_transmission_retired(
+    mismatch: fn(V3ReplyBuilder, i32) -> V3ReplyBuilder,
+) {
     for retire_first in [true, false] {
         let level = SecurityLevel::AuthNoPriv;
         let engine = engine_for(level);
@@ -5336,8 +5364,9 @@ async fn v3_context_mismatch_retires_only_the_affected_timeout_transmission() {
                             .msg_id(id)
                             .varbinds(vec![VarBind::new(oid, Value::Integer(value))])
                     };
+                    let request_id = request.scoped_pdu.as_ref().unwrap().pdu.request_id();
                     Ok(vec![
-                        response(retired, 1).context_name("wrong-context").build()?,
+                        mismatch(response(retired, 1), request_id).build()?,
                         response(retired, 2).build()?,
                         response(live, 3).build()?,
                     ])

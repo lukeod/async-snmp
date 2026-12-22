@@ -86,8 +86,8 @@ pub struct RejectionSummary {
 
 impl RejectionSummary {
     /// Number of recorded validation failures, saturated at `u32::MAX`.
-    /// A context mismatch counts once. Later packets for the retired SNMPv3
-    /// msgID cannot add to or replace the evidence.
+    /// An SNMPv3 context or request-id mismatch counts once. Later packets
+    /// for the retired msgID cannot add to or replace the evidence.
     #[must_use]
     pub const fn count(&self) -> u32 {
         self.count

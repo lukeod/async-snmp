@@ -346,8 +346,8 @@
 //! Each SNMPv3 timeout retry uses a fresh outer msgID and keeps the PDU
 //! request-id, a deliberate RFC 3414 Section 11.1 interoperability deviation.
 //! A Response that passes security checks at the requested level but has
-//! the wrong contextEngineID or contextName retires that msgID. Other
-//! transmissions remain eligible under the existing [`Retry`] policy.
+//! the wrong contextEngineID, contextName or PDU request-id retires that
+//! msgID. Other transmissions remain eligible under the existing [`Retry`] policy.
 //!
 //! One authenticated time-window Report can trigger a corrected request
 //! with fresh message and PDU IDs independently of timeout retry policy.
