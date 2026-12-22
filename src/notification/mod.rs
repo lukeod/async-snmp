@@ -1404,7 +1404,6 @@ impl NotificationReceiverBuilder {
             local_engine,
             security_context.clone(),
             network.clone(),
-            listeners.len(),
             capacity_registration,
         );
         use crate::transport::dispatch::{DispatchRoles, ListenerDispatch};
@@ -1710,7 +1709,6 @@ impl Notification {
 /// ```
 pub struct NotificationReceiver {
     network: Arc<crate::transport::network::NetworkState>,
-    listener_count: usize,
     inner: Arc<ReceiverInner>,
     events: mpsc::Receiver<ReceivedNotification>,
     state: Arc<lifecycle::ServiceState>,
@@ -1729,18 +1727,13 @@ impl ValidatedNotificationRole {
         local_engine: crate::LocalEngine,
         security_context: crate::UsmSecurityContext,
         network: Arc<crate::transport::network::NetworkState>,
-        listener_count: usize,
         capacity_registration: Option<crate::ReceiveCapacityRegistration>,
     ) -> (NotificationReceiver, NotificationRole, RunnerCleanup) {
         let Self(role) = self;
         let (sender, events) = mpsc::channel(role.queue_capacity);
         let delivery = Arc::new(Delivery::new(sender));
         #[cfg(test)]
-        let udp = network.udp.first().filter(|endpoint| {
-            network.bound[..listener_count]
-                .iter()
-                .any(|bound| bound.endpoint_id == endpoint.endpoint_id())
-        });
+        let udp = network.udp.first();
         let inner = Arc::new(ReceiverInner {
             protocol: NotificationProcessor::configured(
                 local_engine,
@@ -1781,7 +1774,6 @@ impl ValidatedNotificationRole {
         let lease = Arc::new(NotificationLease::new(state.shutdown.clone()));
         let receiver = NotificationReceiver {
             network,
-            listener_count,
             inner: inner.clone(),
             events,
             state: state.clone(),

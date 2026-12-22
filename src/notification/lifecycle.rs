@@ -237,12 +237,7 @@ impl NotificationReceiver {
     /// Identified addresses of the listeners and configured sessions that serve
     /// this notification role.
     pub fn bound_addresses(&self) -> &[crate::transport::BoundListener] {
-        &self.network.bound[..self.listener_count]
-    }
-    fn serves_endpoint(&self, id: crate::EndpointId) -> bool {
-        self.bound_addresses()
-            .iter()
-            .any(|bound| bound.endpoint_id == id)
+        &self.network.bound
     }
     /// Return the UDP endpoint with the matching ID in this role's bound addresses.
     ///
@@ -251,9 +246,6 @@ impl NotificationReceiver {
     /// during preparation. An attached receiver uses the selected agent
     /// endpoint's exchange capability.
     pub fn udp_endpoint(&self, id: crate::EndpointId) -> Option<crate::UdpEndpoint> {
-        if !self.serves_endpoint(id) {
-            return None;
-        }
         self.network
             .udp
             .iter()
@@ -274,7 +266,6 @@ impl NotificationReceiver {
             .lock()
             .unwrap()
             .values()
-            .filter(|session| self.serves_endpoint(session.endpoint_id()))
             .cloned()
             .map(|session| session.with_service_lease(self.lease.clone()))
             .collect()

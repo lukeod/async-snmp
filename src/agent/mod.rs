@@ -1383,7 +1383,6 @@ impl AgentBuilder {
                 inner.state.local_engine.clone(),
                 inner.security_context.clone(),
                 network.io.clone(),
-                listeners.len(),
                 None,
             );
             consumer.attach_lifetime(agent.lease.clone());
