@@ -264,18 +264,13 @@ impl<T: crate::ManagerPeer + 'static> Stream for FixedCardinalityChunkStream<T> 
                     response.metadata = std::mem::take(&mut this.deferred_metadata);
                     response.metadata.append(decoded.metadata);
 
-                    if this.client.inner.config.response_shape_policy
-                        == super::ResponseShapePolicy::Strict
-                        && !response.anomalies.is_empty()
-                    {
-                        let source = Error::ResponseShape {
-                            target: this.client.peer_addr(),
-                            response: Box::new(response),
+                    let response = match this.client.apply_response_shape_policy(response) {
+                        Ok(response) => response,
+                        Err(source) => {
+                            let error = this.terminal_error(request_range, source);
+                            return Poll::Ready(Some(Err(error)));
                         }
-                        .boxed();
-                        let error = this.terminal_error(request_range, source);
-                        return Poll::Ready(Some(Err(error)));
-                    }
+                    };
 
                     this.completed_request_count += request_range.len();
                     this.completed_response_count = response_range.end;
@@ -719,6 +714,32 @@ mod tests {
         );
         let aggregate = aggregate_client.get_many(&test_oids(4)).await.unwrap();
         assert_eq!(trailing_lengths(&aggregate.metadata), [1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn strict_first_child_failure_keeps_parent_and_child_metadata_once() {
+        let oids = test_oids(4);
+        for operation in [
+            FixedCardinalityOperation::Get,
+            FixedCardinalityOperation::GetNext,
+        ] {
+            let transport =
+                ScriptTransport::new([Action::TooBigWithSuffix(1), Action::Response(vec![])]);
+            let client = client(transport, 4, ResponseShapePolicy::Strict);
+            let mut stream = FixedCardinalityChunkStream::new(&client, &oids, operation).unwrap();
+
+            let error = stream.next().await.unwrap().unwrap_err();
+            assert_eq!(error.failed_request_range, 0..2);
+            let Error::ResponseShape { response, .. } = *error.source else {
+                panic!("strict anomaly must retain its response");
+            };
+            let history = &response.metadata.received_messages;
+            assert_eq!(history.len(), 2);
+            assert_eq!(history[0].error_status, Some(ErrorStatus::TooBig));
+            assert_eq!(history[1].error_status, Some(ErrorStatus::NoError));
+            assert_eq!(trailing_lengths(&response.metadata), [1]);
+            assert!(stream.next().await.is_none());
+        }
     }
 
     #[tokio::test]
