@@ -865,6 +865,64 @@ impl<T: crate::ManagerPeer> Client<T> {
             })
     }
 
+    fn validate_community_candidate(
+        &self,
+        packet: crate::ReceivedPacket,
+        request_id: i32,
+        version: Version,
+        community: &crate::Community,
+    ) -> rejection::ValidationResult<DecodedResponse> {
+        use crate::{CommunityResponsePolicy, RejectionReason, RejectionStage};
+        use rejection::ValidationFailure;
+
+        let (response_data, info) = packet.into_parts();
+        tracing::trace!(target: "async_snmp::client", { snmp.bytes = response_data.len() }, "received response candidate");
+        let decoded = self
+            .receive_candidate(|| {
+                Message::decode_bounded_matching_version(
+                    response_data,
+                    self.inner.transport.receive_limits().accepted(),
+                    Some(info.peer_addr()),
+                    self.inner.config.decode_config,
+                    Some(version),
+                )
+            })
+            .map_err(|error| ValidationFailure::decode(RejectionStage::Envelope, error))?;
+        let Some(decoded) = decoded else {
+            return Err(ValidationFailure::Reject(
+                RejectionStage::Envelope,
+                RejectionReason::VersionMismatch,
+            ));
+        };
+        let response = decoded.value;
+        let reject = |reason| ValidationFailure::Reject(RejectionStage::Correlation, reason);
+        if let Message::Community(ref message) = response
+            && !community.matches(message.community().as_bytes())
+        {
+            let accepted = match self.inner.config.community_response_policy {
+                CommunityResponsePolicy::Exact => false,
+                CommunityResponsePolicy::AllowMismatchFromTarget => {
+                    info.peer_matches(self.peer_addr())
+                }
+                CommunityResponsePolicy::AllowMismatchFromAnySource => true,
+            };
+            if !accepted {
+                return Err(reject(RejectionReason::CommunityMismatch));
+            }
+        }
+        let response_pdu = response
+            .into_pdu()
+            .filter(|pdu| pdu.pdu_type() == PduType::Response)
+            .ok_or_else(|| reject(RejectionReason::UnexpectedPduType))?;
+        if response_pdu.request_id != request_id {
+            return Err(reject(RejectionReason::UnexpectedRequestId));
+        }
+        Ok(DecodedResponse {
+            metadata: ResponseMetadata::from_received(info, &response_pdu, decoded.anomalies),
+            pdu: response_pdu,
+        })
+    }
+
     /// Send a request and wait for response (internal helper with pre-encoded data).
     #[instrument(
         level = "debug",
@@ -882,8 +940,7 @@ impl<T: crate::ManagerPeer> Client<T> {
         kind: PduType,
         data: bytes::Bytes,
     ) -> Result<DecodedResponse> {
-        use crate::{RejectionReason, RejectionStage};
-        use rejection::{CandidateContext, Rejections, ValidationFailure};
+        use rejection::{CandidateContext, Rejections};
 
         self.enforce_outbound_size(data.len(), None)?;
         let start = Instant::now();
@@ -930,64 +987,10 @@ impl<T: crate::ManagerPeer> Client<T> {
             tracing::trace!(target: "async_snmp::client", { snmp.bytes = data.len() }, "sending request");
             let result = {
                 let validate_candidate = |packet: crate::ReceivedPacket| {
-                    let (response_data, info) = packet.into_parts();
-                    let source = info.peer_addr();
-                    tracing::trace!(target: "async_snmp::client", { snmp.bytes = response_data.len() }, "received response candidate");
-                    let context = CandidateContext::new(info, Some(request_id));
-                    let validate = || {
-                        let decoded = self
-                            .receive_candidate(|| {
-                                Message::decode_bounded_matching_version(
-                                    response_data,
-                                    self.inner.transport.receive_limits().accepted(),
-                                    Some(source),
-                                    self.inner.config.decode_config,
-                                    Some(version),
-                                )
-                            })
-                            .map_err(|error| {
-                                ValidationFailure::decode(RejectionStage::Envelope, error)
-                            })?;
-                        let Some(decoded) = decoded else {
-                            return Err(ValidationFailure::Reject(
-                                RejectionStage::Envelope,
-                                RejectionReason::VersionMismatch,
-                            ));
-                        };
-                        let response = decoded.value;
-                        let reject =
-                            |reason| ValidationFailure::Reject(RejectionStage::Correlation, reason);
-                        if let Message::Community(ref message) = response
-                            && !community.matches(message.community().as_bytes())
-                        {
-                            let accepted = match self.inner.config.community_response_policy {
-                                crate::transport::CommunityResponsePolicy::Exact => false,
-                                crate::transport::CommunityResponsePolicy::AllowMismatchFromTarget => {
-                                    info.peer_matches(self.peer_addr())
-                                }
-                                crate::transport::CommunityResponsePolicy::AllowMismatchFromAnySource => true,
-                            };
-                            if !accepted {
-                                return Err(reject(RejectionReason::CommunityMismatch));
-                            }
-                        }
-                        let response_pdu = response
-                            .into_pdu()
-                            .filter(|pdu| pdu.pdu_type() == PduType::Response)
-                            .ok_or_else(|| reject(RejectionReason::UnexpectedPduType))?;
-                        if response_pdu.request_id != request_id {
-                            return Err(reject(RejectionReason::UnexpectedRequestId));
-                        }
-                        Ok(DecodedResponse {
-                            metadata: ResponseMetadata::from_received(
-                                info,
-                                &response_pdu,
-                                decoded.anomalies,
-                            ),
-                            pdu: response_pdu,
-                        })
-                    };
-                    rejections.evaluate(context, validate())
+                    let context = CandidateContext::new(packet.info(), Some(request_id));
+                    let result =
+                        self.validate_community_candidate(packet, request_id, version, &community);
+                    rejections.evaluate(context, result)
                 };
                 let exchange = self.inner.transport.request_with(
                     data.clone(),
@@ -4120,6 +4123,27 @@ mod tests {
         );
         assert!(!summary.representative().hmac_verified());
         assert_eq!(summary.representative().peer(), client.peer_addr());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn response_validation_rejects_unexpected_request_id() {
+        let client = adversarial_client(PduType::Response, b"public", false);
+        // Queue a stale reply ahead of the request's positive ID.
+        let pending = &client.inner.transport.pending;
+        pending.lock().unwrap().push_back(0);
+        let err = client.get(&oid!(1, 3, 6, 1, 1)).await.unwrap_err();
+        let Error::Timeout(timeout) = *err else {
+            panic!("expected timeout after the rejected candidate, got {err}");
+        };
+        let summary = timeout.rejections().expect("validator rejection");
+        let rejection = summary.representative();
+        assert_eq!(rejection.stage(), crate::RejectionStage::Correlation);
+        assert_eq!(
+            rejection.reason(),
+            &crate::RejectionReason::UnexpectedRequestId
+        );
+        let request_id = pending.lock().unwrap()[0];
+        assert_eq!(rejection.request_id(), Some(request_id));
     }
 
     #[tokio::test]
