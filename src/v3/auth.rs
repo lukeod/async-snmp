@@ -663,10 +663,9 @@ pub fn verify_message(
 pub struct MasterKeys {
     /// Master key for authentication (and base for privacy key derivation)
     auth_master: MasterKey,
-    /// Optional separate master key for privacy password
-    /// If None, the `auth_master` is used for privacy (common case: same password)
     #[zeroize(skip)]
     priv_protocol: Option<super::PrivProtocol>,
+    /// Separate privacy master key. With privacy enabled, None selects auth_master.
     priv_master: Option<MasterKey>,
 }
 
@@ -715,8 +714,8 @@ impl MasterKeys {
 
     /// Add privacy with the same password as authentication.
     ///
-    /// This is the common case where auth and priv passwords are identical.
-    /// The same master key is reused, avoiding duplicate derivation.
+    /// Reuse the authentication master key and discard any separate privacy
+    /// master key previously configured with [`Self::with_privacy`].
     pub fn with_privacy_same_password(
         mut self,
         priv_protocol: super::PrivProtocol,
@@ -725,7 +724,7 @@ impl MasterKeys {
             .crypto_backend()
             .validate_priv_protocol(priv_protocol)?;
         self.priv_protocol = Some(priv_protocol);
-        // priv_master stays None - we'll use auth_master for priv key derivation
+        self.priv_master = None;
         Ok(self)
     }
 
@@ -1432,30 +1431,31 @@ mod tests {
     }
 
     #[test]
-    fn test_master_keys_with_privacy_different_password() {
+    fn test_master_keys_localize_with_the_last_privacy_password_selection() {
         use crate::v3::PrivProtocol;
 
         let engine_id = decode_hex("000000000000000000000002").unwrap();
-        let master_keys = MasterKeys::new(AuthProtocol::Sha256, b"authpassword")
-            .unwrap()
-            .with_privacy(PrivProtocol::Aes128, b"privpassword")
-            .unwrap();
+        let fresh = || MasterKeys::new(AuthProtocol::Sha256, b"authpassword").unwrap();
+        let separate = |keys: MasterKeys| {
+            keys.with_privacy(PrivProtocol::Aes128, b"privpassword")
+                .unwrap()
+        };
+        let shared = |keys: MasterKeys| {
+            keys.with_privacy_same_password(PrivProtocol::Aes128)
+                .unwrap()
+        };
+        let localize = |keys: MasterKeys| keys.localize(&engine_id).unwrap().1.unwrap();
 
-        let (_auth_key, priv_key) = master_keys.localize(&engine_id).unwrap();
-        assert!(priv_key.is_some());
-
-        // Verify that different passwords produce different keys
-        let same_password_keys = MasterKeys::new(AuthProtocol::Sha256, b"authpassword")
-            .unwrap()
-            .with_privacy_same_password(PrivProtocol::Aes128)
-            .unwrap();
-        let (_, priv_key_same) = same_password_keys.localize(&engine_id).unwrap();
-
-        // The priv keys should differ when using different passwords
-        // (auth keys are the same since they use same auth password)
-        assert_ne!(
-            priv_key.as_ref().unwrap().encryption_key(),
-            priv_key_same.as_ref().unwrap().encryption_key()
+        let separate_key = localize(separate(fresh()));
+        let shared_key = localize(shared(fresh()));
+        assert_ne!(separate_key.encryption_key(), shared_key.encryption_key());
+        assert_eq!(
+            localize(shared(separate(fresh()))).encryption_key(),
+            shared_key.encryption_key()
+        );
+        assert_eq!(
+            localize(separate(shared(fresh()))).encryption_key(),
+            separate_key.encryption_key()
         );
     }
 
