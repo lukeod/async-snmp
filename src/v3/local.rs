@@ -209,10 +209,7 @@ impl LocalEngine {
             outbound_limit: limits.send(),
             usm_users: None,
             stats: &self.inner.usm_stats,
-            mpd: Some(MpdCounters {
-                invalid_msgs: &self.inner.snmp_invalid_msgs,
-                unknown_security_models: &self.inner.snmp_unknown_security_models,
-            }),
+            mpd: Some(self.mpd_counters()),
             source: info.peer_addr(),
         };
         let result = self
@@ -224,6 +221,14 @@ impl LocalEngine {
             });
         self.count_asn_parse_error(&result);
         result
+    }
+
+    pub(crate) fn mpd_counters(&self) -> MpdCounters<'_> {
+        MpdCounters {
+            invalid_msgs: &self.inner.snmp_invalid_msgs,
+            unknown_security_models: &self.inner.snmp_unknown_security_models,
+            asn_parse_errs: &self.inner.snmp_in_asn_parse_errs,
+        }
     }
 
     /// RFC 3412 §4.2.1. Wrap the selected role's initial decode exactly once.

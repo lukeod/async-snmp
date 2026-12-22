@@ -15,7 +15,7 @@ use crate::message::{CommunityMessage, CommunityPdu};
 use crate::pdu::{Pdu, PduType, ResponsePdu};
 use crate::response_finalizer::effective_limit;
 use crate::v3::process::{
-    DispatchFailure, MpdCounters, UsmFailure, V3Inbound, V3InboundMessage, V3LocalContext, V3Role,
+    DispatchFailure, UsmFailure, V3Inbound, V3InboundMessage, V3LocalContext, V3Role,
     process_prepared_v3_inbound,
 };
 use crate::{
@@ -271,6 +271,9 @@ pub enum NotificationRejection {
     InvalidPrefix(NotificationPrefixRejection),
     /// The community is outside the configured community policy.
     CommunityMismatch,
+    /// An SNMPv3 command contained an unsupported value tag. The engine
+    /// counted a parse error instead of generating a missing-handler Report.
+    MalformedCommand,
     /// The input does not belong to the notification receiver's role.
     OutsideRole,
     /// A confirmed notification selected an authority other than the receiver.
@@ -782,6 +785,15 @@ impl NotificationProcessor {
                     tracing::debug!(target: "async_snmp::notification", stage = "security", reason = "remote_not_in_time_window", peer = %info.peer_addr(), transport = ?info.transport(), request_id, message_id, "notification security validation failed");
                     Ok(NotificationProcessResult::RemoteNotInTimeWindow)
                 }
+                V3Inbound::MalformedCommand {
+                    request_id,
+                    message_id,
+                } => Ok(reject_notification(
+                    info,
+                    Some(request_id),
+                    Some(message_id),
+                    NotificationRejection::MalformedCommand,
+                )),
                 V3Inbound::Ignored => Ok(reject_notification(
                     info,
                     None,
@@ -1010,10 +1022,7 @@ impl NotificationProcessor {
             outbound_limit: self.inner.max_response_size.min(limits.send()),
             usm_users: None,
             stats: &state.usm_stats,
-            mpd: Some(MpdCounters {
-                invalid_msgs: &state.snmp_invalid_msgs,
-                unknown_security_models: &state.snmp_unknown_security_models,
-            }),
+            mpd: Some(engine.mpd_counters()),
             source: info.peer_addr(),
         };
         let role = V3Role::Receiver(&self.inner.security_context);

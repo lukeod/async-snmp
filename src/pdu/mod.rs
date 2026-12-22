@@ -138,15 +138,16 @@ impl PduType {
         self as u8
     }
 
-    pub(crate) fn is_confirmed(self) -> bool {
+    /// Informs are confirmed but belong to notification receivers (RFC 3413 §3.4).
+    pub(crate) fn is_command(self) -> bool {
         matches!(
             self,
-            Self::GetRequest
-                | Self::GetNextRequest
-                | Self::GetBulkRequest
-                | Self::SetRequest
-                | Self::InformRequest
+            Self::GetRequest | Self::GetNextRequest | Self::GetBulkRequest | Self::SetRequest
         )
+    }
+
+    pub(crate) fn is_confirmed(self) -> bool {
+        self.is_command() || self == Self::InformRequest
     }
 }
 
@@ -1017,6 +1018,20 @@ impl Pdu {
     #[must_use]
     pub fn varbinds(&self) -> &[VarBind] {
         &self.varbinds
+    }
+
+    // Even ignored values need valid syntax (RFC 3416 §§3, 4.2). Raw
+    // decoding preserves unknown and historic tags for inspection. SNMPv1
+    // also excludes Counter64 and exceptions (RFC 1155 §6, RFC 3584 §4.2.2.1).
+    pub(crate) fn has_unsupported_command_values(&self, version: Version) -> bool {
+        self.varbinds.iter().any(|vb| match vb.value {
+            Value::Unknown { .. } | Value::Nsap(_) | Value::UInteger32(_) => true,
+            Value::Counter64(_)
+            | Value::NoSuchObject
+            | Value::NoSuchInstance
+            | Value::EndOfMibView => version == Version::V1,
+            _ => false,
+        })
     }
 
     /// Consume the decoded/raw PDU and return its variable bindings.

@@ -333,8 +333,10 @@
 //! Once the remote engine and credentials are selected, authenticated input
 //! can advance its clock even if decryption or scoped-PDU decoding fails
 //! (RFC 3414 §3.2 steps 7b–8). [`NotificationProcessResult::UsmFailed`]
-//! retains a USM Report when eligible. A decoded SNMPv3 command on a
-//! notification-only listener returns [`NotificationProcessResult::UnknownPduHandler`]
+//! retains a USM Report when eligible. On a notification-only listener,
+//! an SNMPv3 command with unsupported value tags counts as one parse error
+//! and returns `Rejected(MalformedCommand)` without a Report.
+//! A valid command returns [`NotificationProcessResult::UnknownPduHandler`]
 //! with its MPD Report when one fits. Send the [`NotificationReply`]'s bytes on
 //! the original route. The reply carries the original request and message IDs
 //! when available. A Report can encode zero when the original request ID is unknown.

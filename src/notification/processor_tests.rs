@@ -666,6 +666,67 @@ fn wire_no_auth_pdu(id: &[u8], user: &str, request: crate::Pdu) -> Bytes {
 }
 
 #[test]
+fn v3_command_syntax_precedes_missing_handler_report() {
+    for config in [crate::DecodeConfig::DEFAULT, crate::DecodeConfig::STRICT] {
+        let local = engine();
+        let context =
+            crate::UsmSecurityContext::new([crate::UsmUserEntry::new(crate::UsmUser::new("user"))])
+                .unwrap();
+        let processor = NotificationProcessor::builder()
+            .local_engine(local.clone())
+            .security_context(context)
+            .decode_config(config)
+            .admit_all_notifications()
+            .build()
+            .unwrap();
+        let get = |user| {
+            let pdu = crate::Pdu::get_request(42, &[oid!(1, 3, 6, 1)]);
+            wire_no_auth_pdu(local.engine_id(), user, pdu)
+        };
+        let malformed = |user| {
+            let mut wire = get(user).to_vec();
+            let offset = wire.len() - 2;
+            assert_eq!(&wire[offset..], &[0x05, 0]);
+            wire[offset] = 0x48; // Unknown application tag in place of NULL.
+            input(wire.into(), ProcessingLimits::UDP)
+        };
+        let parse_errors = || local.inner.snmp_in_asn_parse_errs.load(Ordering::Relaxed);
+
+        let result = processor.process(malformed("unknown")).unwrap();
+        assert!(matches!(
+            result,
+            NotificationProcessResult::UsmFailed {
+                failure: crate::UsmFailure::UnknownUserNames,
+                report: Some(_),
+            }
+        ));
+        assert_eq!(parse_errors(), 0);
+        assert_eq!(local.snmp_unknown_pdu_handlers(), 0);
+
+        let result = processor.process(malformed("user")).unwrap();
+        assert!(
+            matches!(
+                result,
+                NotificationProcessResult::Rejected(NotificationRejection::MalformedCommand)
+            ),
+            "{result:?}"
+        );
+        assert_eq!(parse_errors(), 1);
+        assert_eq!(local.snmp_unknown_pdu_handlers(), 0);
+
+        let result = processor
+            .process(input(get("user"), ProcessingLimits::UDP))
+            .unwrap();
+        assert!(matches!(
+            result,
+            NotificationProcessResult::UnknownPduHandler { report: Some(_) }
+        ));
+        assert_eq!(parse_errors(), 1);
+        assert_eq!(local.snmp_unknown_pdu_handlers(), 1);
+    }
+}
+
+#[test]
 fn fitting_v3_inform_reports_echo_construction_failure_with_original_ids() {
     let local = engine();
     let context =

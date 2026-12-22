@@ -3,7 +3,6 @@
 use bytes::Bytes;
 use std::net::SocketAddr;
 
-use crate::Value;
 use crate::error::{Error, Result};
 use crate::handler::{RequestContext, RequestLifecycle, SetOutcome};
 use crate::message::CommunityMessage;
@@ -12,7 +11,7 @@ use crate::pdu::ResponsePdu;
 use crate::pdu::{Pdu, PduType};
 use crate::response_finalizer::{FinalizedResponse, finalize_response, finalize_too_big};
 use crate::v3::process::{
-    DispatchFailure, MpdCounters, V3Inbound, V3LocalContext, V3Role, process_prepared_v3_inbound,
+    DispatchFailure, V3Inbound, V3LocalContext, V3Role, process_prepared_v3_inbound,
 };
 use crate::version::{CommunityVersion, Version};
 
@@ -155,7 +154,7 @@ impl AgentProcessor {
         let Some(pdu) = msg
             .pdu()
             .standard()
-            .filter(|pdu| accepts_request_pdu(pdu.pdu_type()))
+            .filter(|pdu| pdu.pdu_type().is_command())
         else {
             state
                 .local_engine
@@ -163,7 +162,15 @@ impl AgentProcessor {
             return Ok(None);
         };
 
-        if !self.accepts_command_values(version, pdu, source) {
+        if pdu.has_unsupported_command_values(version) {
+            state.local_engine.increment_asn_parse_errs();
+            tracing::debug!(
+                target: "async_snmp::agent",
+                source = %source,
+                ?version,
+                pdu_type = ?pdu.pdu_type(),
+                "dropping command containing an unsupported value tag"
+            );
             return Ok(None);
         }
 
@@ -285,10 +292,7 @@ impl AgentProcessor {
             outbound_limit: state.max_message_size.min(limits.send),
             usm_users: None,
             stats: &engine.usm_stats,
-            mpd: Some(MpdCounters {
-                invalid_msgs: &engine.snmp_invalid_msgs,
-                unknown_security_models: &engine.snmp_unknown_security_models,
-            }),
+            mpd: Some(state.local_engine.mpd_counters()),
             source,
         };
 
@@ -329,6 +333,13 @@ impl AgentProcessor {
                 tracing::debug!(target: "async_snmp::agent", stage = "security", reason = "remote_not_in_time_window", peer = %source, transport = transport.map(tracing::field::debug), request_id, message_id, "command security validation failed");
                 return Ok(None);
             }
+            V3Inbound::MalformedCommand {
+                request_id,
+                message_id,
+            } => {
+                tracing::debug!(target: "async_snmp::agent", stage = "processing", reason = "malformed_command", peer = %source, request_id, message_id, "dropping command containing an unsupported value tag");
+                return Ok(None);
+            }
             V3Inbound::Ignored => return Ok(None),
             V3Inbound::Message(inbound) => inbound,
         };
@@ -344,18 +355,14 @@ impl AgentProcessor {
             return Ok(None);
         }
 
-        // RFC 3412 §7.2 step 7: reject malformed commands before dispatch.
-        let is_command = accepts_request_pdu(pdu.pdu_type());
-        if is_command && !self.accepts_command_values(Version::V3, pdu, source) {
-            return Ok(None);
-        }
-
         // Select the registered command application before checking the
         // context name or invoking VACM (RFC 3413 §3.2).
         // RFC 5343 §§3.1, 5 registers an alias for the default context
         // under the same access controls as the engine's own ID.
         let local_alias = scoped_pdu.context_engine_id == crate::v3::LOCAL_ENGINE_ID;
-        if !is_command || (!local_alias && scoped_pdu.context_engine_id != engine.engine_id) {
+        if !pdu.pdu_type().is_command()
+            || (!local_alias && scoped_pdu.context_engine_id != engine.engine_id)
+        {
             return Ok(CommandReply::from_reply(
                 DispatchFailure::UnknownPduHandler.report(
                     &state.local_engine,
@@ -457,31 +464,6 @@ impl AgentProcessor {
         ))
     }
 
-    // Even ignored values need valid syntax (RFC 3416 §§3, 4.2). Raw
-    // decoding preserves unknown and historic tags for inspection. SNMPv1
-    // also excludes Counter64 and exceptions (RFC 1155 §6, RFC 3584 §4.2.2.1).
-    fn accepts_command_values(&self, version: Version, pdu: &Pdu, source: SocketAddr) -> bool {
-        let unsupported = pdu.varbinds.iter().any(|vb| match vb.value {
-            Value::Unknown { .. } | Value::Nsap(_) | Value::UInteger32(_) => true,
-            Value::Counter64(_)
-            | Value::NoSuchObject
-            | Value::NoSuchInstance
-            | Value::EndOfMibView => version == Version::V1,
-            _ => false,
-        });
-        if unsupported {
-            self.inner.state.local_engine.increment_asn_parse_errs();
-            tracing::debug!(
-                target: "async_snmp::agent",
-                source = %source,
-                ?version,
-                pdu_type = ?pdu.pdu_type(),
-                "dropping command containing an unsupported value tag"
-            );
-        }
-        !unsupported
-    }
-
     async fn process_command(
         &self,
         ctx: &RequestContext,
@@ -549,19 +531,6 @@ impl AgentProcessor {
     }
 }
 
-/// Returns whether the command application handles this PDU type.
-///
-/// RFC 3413 Section 3.4 assigns Informs to notification receivers.
-fn accepts_request_pdu(pdu_type: PduType) -> bool {
-    matches!(
-        pdu_type,
-        PduType::GetRequest
-            | PduType::GetNextRequest
-            | PduType::GetBulkRequest
-            | PduType::SetRequest
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -572,11 +541,11 @@ mod tests {
         SecurityModel, SetFailure, SetHandler, SetRequest, SetResult,
     };
     use crate::message::{MsgFlags, MsgGlobalData, ScopedPdu, SecurityLevel, V3Message};
-    use crate::oid;
     use crate::oid::Oid;
     use crate::pdu::Pdu;
     use crate::v3::{MAX_ENGINE_TIME, UsmSecurityParams};
     use crate::varbind::VarBind;
+    use crate::{Value, oid};
     use bytes::Bytes;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
@@ -1018,11 +987,11 @@ mod tests {
             PduType::GetBulkRequest,
             PduType::SetRequest,
         ] {
-            assert!(accepts_request_pdu(pdu));
+            assert!(pdu.is_command());
         }
-        assert!(!accepts_request_pdu(PduType::Response));
-        assert!(!accepts_request_pdu(PduType::TrapV2));
-        assert!(!accepts_request_pdu(PduType::InformRequest));
+        assert!(!PduType::Response.is_command());
+        assert!(!PduType::TrapV2.is_command());
+        assert!(!PduType::InformRequest.is_command());
     }
 
     async fn command_test_agent(

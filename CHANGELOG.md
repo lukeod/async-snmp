@@ -238,8 +238,9 @@ For the upgrade from 0.19.1 to 0.20.0, see the
 - SET decoding rejects zero-length Counter64 values and over-declared
   OCTET STRING and Opaque lengths.
 - Agents discard commands with unsupported value tags even in ignored fields.
-  SNMPv3 counts these as parse errors before context dispatch, without
-  sending a Report.
+  SNMPv3 agents and notification-only listeners count these as parse
+  errors before dispatch, without sending a Report. Notification processors
+  return `Rejected(NotificationRejection::MalformedCommand)`.
 - SNMPv3 GET and GETNEXT check response size before reserving a privacy salt.
 - Agents check room for the widest SET error fields before invoking the
   writer. SNMPv3 reserves room for the widest clock fields and uses the

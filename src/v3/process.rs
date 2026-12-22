@@ -129,12 +129,14 @@ impl UsmFailure {
     }
 }
 
-/// RFC 3412 MPD statistics checked during initial message processing.
+/// Counters updated during RFC 3412 message processing.
 pub(crate) struct MpdCounters<'a> {
     /// snmpInvalidMsgs (1.3.6.1.6.3.11.2.1.2)
     pub(crate) invalid_msgs: &'a AtomicU32,
     /// snmpUnknownSecurityModels (1.3.6.1.6.3.11.2.1.1)
     pub(crate) unknown_security_models: &'a AtomicU32,
+    /// snmpInASNParseErrs (1.3.6.1.2.1.11.6)
+    pub(crate) asn_parse_errs: &'a AtomicU32,
 }
 
 /// Receiving role for [`process_prepared_v3_inbound`], carrying the differences the
@@ -316,6 +318,9 @@ pub(crate) enum V3Inbound {
         request_id: Option<i32>,
         message_id: i32,
     },
+    /// USM succeeded, but the command contained an unsupported value tag.
+    /// The parse error has been counted; no application or Report is selected.
+    MalformedCommand { request_id: i32, message_id: i32 },
     /// The discovery fallback received its own engine ID.
     Ignored,
 }
@@ -746,6 +751,19 @@ pub(crate) fn process_prepared_v3_inbound(
     decode_anomalies = combine_staged_v3_anomalies(decode_anomalies, scoped_outcome.anomalies);
     let scoped_pdu = scoped_outcome.value;
 
+    // RFC 3412 §7.2 step 7: raw decoding retains unsupported tags, but
+    // command syntax must be valid before dispatch to either receiving role.
+    let pdu = &scoped_pdu.pdu;
+    if pdu.pdu_type().is_command() && pdu.has_unsupported_command_values(crate::Version::V3) {
+        if let Some(mpd) = &ctx.mpd {
+            mpd.asn_parse_errs.fetch_add(1, Ordering::Relaxed);
+        }
+        return Ok(V3Inbound::MalformedCommand {
+            request_id: pdu.request_id,
+            message_id: msg.global_data.msg_id,
+        });
+    }
+
     Ok(V3Inbound::Message(Box::new(V3InboundMessage {
         global_data: msg.global_data,
         usm_params,
@@ -945,6 +963,7 @@ mod tests {
         let stats = UsmStats::default();
         let invalid_msgs = AtomicU32::new(0);
         let unknown_models = AtomicU32::new(0);
+        let asn_parse_errs = AtomicU32::new(0);
         let ctx = test_ctx(
             &engine_id,
             &users,
@@ -952,6 +971,7 @@ mod tests {
             Some(MpdCounters {
                 invalid_msgs: &invalid_msgs,
                 unknown_security_models: &unknown_models,
+                asn_parse_errs: &asn_parse_errs,
             }),
         );
 
@@ -963,6 +983,7 @@ mod tests {
         assert!(result.is_err(), "invalid msgFlags must be discarded");
         assert_eq!(invalid_msgs.load(Ordering::Relaxed), 1);
         assert_eq!(unknown_models.load(Ordering::Relaxed), 0);
+        assert_eq!(asn_parse_errs.load(Ordering::Relaxed), 0);
     }
 
     /// RFC 3412 §7.2 step 4: an unrecognized msgSecurityModel is counted
@@ -974,6 +995,7 @@ mod tests {
         let stats = UsmStats::default();
         let invalid_msgs = AtomicU32::new(0);
         let unknown_models = AtomicU32::new(0);
+        let asn_parse_errs = AtomicU32::new(0);
         let ctx = test_ctx(
             &engine_id,
             &users,
@@ -981,6 +1003,7 @@ mod tests {
             Some(MpdCounters {
                 invalid_msgs: &invalid_msgs,
                 unknown_security_models: &unknown_models,
+                asn_parse_errs: &asn_parse_errs,
             }),
         );
 
@@ -993,6 +1016,7 @@ mod tests {
         assert!(result.is_err(), "unknown security model must be discarded");
         assert_eq!(unknown_models.load(Ordering::Relaxed), 1);
         assert_eq!(invalid_msgs.load(Ordering::Relaxed), 0);
+        assert_eq!(asn_parse_errs.load(Ordering::Relaxed), 0);
     }
 
     /// RFC 3414 Section 4: an empty engine ID is a discovery request and is
