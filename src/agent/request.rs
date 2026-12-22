@@ -177,16 +177,17 @@ impl AgentProcessor {
             lifecycle,
         );
 
-        let encode = |response_pdu| {
+        let local_limit = state.max_message_size.min(limits.send);
+        let encode_if_fits = |response_pdu| {
             let response_msg = match version {
                 Version::V1 => CommunityMessage::v1(msg.community().clone(), response_pdu),
                 Version::V2c => CommunityMessage::v2c(msg.community().clone(), response_pdu),
                 Version::V3 => unreachable!("handle_community called with V3"),
             }?;
-            response_msg.encode()
+            let bytes = response_msg.encode()?;
+            Ok((bytes.len() <= local_limit).then_some(bytes))
         };
 
-        let local_limit = state.max_message_size.min(limits.send);
         // RFC 3416 §4.2.5 requires the largest possible echoed response to
         // fit before processing. Apply the same preflight to SNMPv1 so an
         // indexed application error can also be transmitted.
@@ -201,17 +202,9 @@ impl AgentProcessor {
                         + pdu.max_set_response_pdu_size()?,
                 ) > local_limit
                 {
-                    finalize_too_big(version, pdu, local_limit, silent_drops, encode)
+                    finalize_too_big(version, pdu, silent_drops, encode_if_fits)
                 } else {
-                    finalize_response(
-                        version,
-                        pdu,
-                        success,
-                        local_limit,
-                        None,
-                        silent_drops,
-                        encode,
-                    )
+                    finalize_response(version, pdu, success, silent_drops, encode_if_fits)
                 }
             })();
             match preflight {
@@ -239,15 +232,7 @@ impl AgentProcessor {
             CommandResult::plain(pdu.to_error_response(version, status, error_index)?)
         };
         Ok(CommandReply::finish(
-            finalize_response(
-                version,
-                pdu,
-                command.pdu,
-                local_limit,
-                None,
-                silent_drops,
-                encode,
-            ),
+            finalize_response(version, pdu, command.pdu, silent_drops, encode_if_fits),
             command.set_outcome,
             pdu.request_id,
             None,

@@ -54,45 +54,35 @@ pub(crate) fn effective_limit(local_limit: usize, originator_limit: Option<usize
     originator_limit.map_or(local_limit, |limit| local_limit.min(limit))
 }
 
-/// Encode a response candidate exactly and apply the request-specific size
-/// fallback. Increment `snmpSilentDrops` if the final response is still too large.
+/// Apply the request-specific fallback when a response exceeds the effective
+/// limit. The encoder returns `None` for oversized messages so it can check
+/// the envelope before consuming a privacy salt.
 #[cfg(any(test, feature = "agent"))]
 pub(crate) fn finalize_response(
     version: Version,
     request: &Pdu,
     candidate: Pdu,
-    local_limit: usize,
-    originator_limit: Option<usize>,
     silent_drops: &AtomicU32,
-    mut encode: impl FnMut(Pdu) -> Result<Bytes>,
+    mut encode_if_fits: impl FnMut(Pdu) -> Result<Option<Bytes>>,
 ) -> Result<FinalizedResponse> {
-    let limit = effective_limit(local_limit, originator_limit);
-    if is_get_bulk_response(version, request, &candidate) {
-        return finalize_get_bulk(version, candidate, silent_drops, |pdu| {
-            let bytes = encode(pdu)?;
-            Ok((bytes.len() <= limit).then_some(bytes))
-        });
-    }
-    let candidate = encode(candidate)?;
-    if candidate.len() <= limit {
-        return Ok(FinalizedResponse::Candidate(candidate));
-    }
-
-    finalize_too_big(version, request, limit, silent_drops, encode)
-}
-
-#[cfg(any(test, feature = "agent"))]
-pub(crate) fn is_get_bulk_response(version: Version, request: &Pdu, candidate: &Pdu) -> bool {
-    version != Version::V1
+    if version != Version::V1
         && request.pdu_type() == PduType::GetBulkRequest
         && candidate.pdu_type() == PduType::Response
+    {
+        return finalize_get_bulk(version, candidate, silent_drops, encode_if_fits);
+    }
+    if let Some(bytes) = encode_if_fits(candidate)? {
+        return Ok(FinalizedResponse::Candidate(bytes));
+    }
+
+    finalize_too_big(version, request, silent_drops, encode_if_fits)
 }
 
 /// The conservative prefix budget admits the first binding for exact sizing.
 /// RFC 3416 §4.2.3 allows an empty success if that binding does not fit.
 /// Oversized error responses retain the original bindings and are dropped.
 #[cfg(any(test, feature = "agent"))]
-pub(crate) fn finalize_get_bulk(
+fn finalize_get_bulk(
     version: Version,
     candidate: Pdu,
     silent_drops: &AtomicU32,
@@ -119,9 +109,8 @@ pub(crate) fn finalize_get_bulk(
 pub(crate) fn finalize_too_big(
     version: Version,
     request: &Pdu,
-    limit: usize,
     silent_drops: &AtomicU32,
-    mut encode: impl FnMut(Pdu) -> Result<Bytes>,
+    encode_if_fits: impl FnOnce(Pdu) -> Result<Option<Bytes>>,
 ) -> Result<FinalizedResponse> {
     let varbinds = if version == Version::V1 {
         request.varbinds.clone()
@@ -129,9 +118,8 @@ pub(crate) fn finalize_too_big(
         Vec::new()
     };
     let alternate = ResponsePdu::too_big(version, request.request_id(), varbinds)?.into_raw();
-    let alternate = encode(alternate)?;
-    if alternate.len() <= limit {
-        Ok(FinalizedResponse::Alternate(alternate))
+    if let Some(bytes) = encode_if_fits(alternate)? {
+        Ok(FinalizedResponse::Alternate(bytes))
     } else {
         silent_drops.fetch_add(1, Ordering::Relaxed);
         Ok(FinalizedResponse::Dropped)
@@ -184,6 +172,22 @@ mod tests {
         }
     }
 
+    fn finalize_at_limit(
+        version: Version,
+        request: &Pdu,
+        candidate: Pdu,
+        local_limit: usize,
+        originator_limit: Option<usize>,
+        silent_drops: &AtomicU32,
+        mut encode: impl FnMut(Pdu) -> Result<Bytes>,
+    ) -> Result<FinalizedResponse> {
+        let limit = effective_limit(local_limit, originator_limit);
+        finalize_response(version, request, candidate, silent_drops, |pdu| {
+            let bytes = encode(pdu)?;
+            Ok((bytes.len() <= limit).then_some(bytes))
+        })
+    }
+
     #[test]
     fn exact_candidate_boundaries_and_local_originator_minimum() {
         let request = request();
@@ -193,7 +197,7 @@ mod tests {
             (101, Some(100), FinalizedResponseKind::Candidate),
         ] {
             let counter = AtomicU32::new(0);
-            let result = finalize_response(
+            let result = finalize_at_limit(
                 Version::V2c,
                 &request,
                 Pdu::response(7, 0, 0, vec![]),
@@ -220,7 +224,7 @@ mod tests {
     fn counter_changes_only_when_alternate_cannot_fit() {
         let request = request();
         let counter = AtomicU32::new(0);
-        let result = finalize_response(
+        let result = finalize_at_limit(
             Version::V2c,
             &request,
             Pdu::response(7, 0, 0, request.varbinds.clone()),
@@ -249,7 +253,7 @@ mod tests {
     fn v1_alternate_keeps_identical_varbinds() {
         let request = request();
         let counter = AtomicU32::new(0);
-        let result = finalize_response(
+        let result = finalize_at_limit(
             Version::V1,
             &request,
             Pdu::response(7, 0, 0, vec![]),
@@ -289,7 +293,7 @@ mod tests {
                 .len();
             let counter = AtomicU32::new(0);
             let mut saw_alternate = false;
-            let result = finalize_response(
+            let result = finalize_at_limit(
                 version,
                 &request,
                 candidate,
@@ -344,7 +348,7 @@ mod tests {
 
             for (limit, candidate_fits) in [(exact - 1, false), (exact, true), (exact + 1, true)] {
                 let counter = AtomicU32::new(0);
-                let result = finalize_response(
+                let result = finalize_at_limit(
                     version,
                     &request,
                     candidate.clone(),
@@ -366,9 +370,12 @@ mod tests {
     #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
     #[test]
     fn v3_all_security_levels_use_exact_boundaries_with_long_envelope_fields() {
-        use crate::message::SecurityLevel;
-        use crate::v3::encode::encode_v3_response;
-        use crate::v3::{AuthProtocol, PrivProtocol, SaltCounter, UsmConfig, UsmSecurityParams};
+        use crate::message::{MsgFlags, MsgGlobalData};
+        use crate::v3::encode::{DesResponseSalt, encode_v3_response, v3_response_encoded_size};
+        use crate::v3::{
+            AuthProtocol, DesSaltState, PrivProtocol, SaltCounter, UsmConfig, UsmSecurityParams,
+        };
+        use FinalizedResponseKind::{Alternate, Candidate, Dropped};
 
         let engine_id = Bytes::from(vec![0x81; 32]);
         let username = Bytes::from(vec![b'u'; 32]);
@@ -383,71 +390,98 @@ mod tests {
                 Value::OctetString(Bytes::from(vec![0x77; 300])),
             )],
         );
-
-        for level in [
-            SecurityLevel::NoAuthNoPriv,
-            SecurityLevel::AuthNoPriv,
-            SecurityLevel::AuthPriv,
+        let alternate = ResponsePdu::too_big(Version::V3, request.request_id(), vec![])
+            .unwrap()
+            .into_raw();
+        let usm = UsmSecurityParams::new(engine_id.clone(), 127, 128, username.clone()).unwrap();
+        let capacity = crate::UDP_RECEIVE_LIMITS.advertised();
+        let target = "127.0.0.1:161".parse().unwrap();
+        let private = |protocol| {
+            UsmConfig::new(username.clone())
+                .auth_priv(
+                    AuthProtocol::Sha256,
+                    b"long-auth-password",
+                    protocol,
+                    b"long-privacy-password",
+                )
+                .unwrap()
+        };
+        for config in [
+            UsmConfig::new(username.clone()),
+            UsmConfig::new(username.clone())
+                .auth(AuthProtocol::Sha256, b"long-auth-password")
+                .unwrap(),
+            private(PrivProtocol::Aes128),
+            #[cfg(feature = "crypto-rustcrypto")]
+            private(PrivProtocol::Des),
         ] {
-            let config = match level {
-                SecurityLevel::NoAuthNoPriv => UsmConfig::new(username.clone()),
-                SecurityLevel::AuthNoPriv => UsmConfig::new(username.clone())
-                    .auth(AuthProtocol::Sha256, b"long-auth-password")
-                    .unwrap(),
-                SecurityLevel::AuthPriv => UsmConfig::new(username.clone())
-                    .auth_priv(
-                        AuthProtocol::Sha256,
-                        b"long-auth-password",
-                        PrivProtocol::Aes128,
-                        b"long-privacy-password",
-                    )
-                    .unwrap(),
-            };
+            let level = config.security_level();
             let keys = config.derive_keys(&engine_id).unwrap();
             let salt = SaltCounter::new().unwrap();
+            let des = DesSaltState::with_last_salt_for_test(usm.engine_boots(), 0);
+            let incoming = MsgGlobalData::new(
+                32_768,
+                crate::MessageSize::new(crate::MESSAGE_SIZE_MINIMUM).unwrap(),
+                MsgFlags::new(level, true),
+            )
+            .unwrap();
+            let size = |pdu: &Pdu| {
+                v3_response_encoded_size(
+                    pdu.standard_encoded_size(),
+                    &incoming,
+                    capacity,
+                    &usm,
+                    (&engine_id, &context_name),
+                    Some(&keys),
+                    target,
+                )
+                .unwrap()
+            };
             let encode = |pdu| {
                 encode_v3_response(
                     pdu,
-                    17,
-                    crate::UDP_RECEIVE_LIMITS.advertised(),
+                    incoming.msg_id(),
+                    capacity,
                     level,
-                    UsmSecurityParams::new(engine_id.clone(), 7, 11, username.clone()).unwrap(),
+                    usm.clone(),
                     engine_id.clone(),
                     context_name.clone(),
                     Some(&keys),
                     Some(&salt),
-                    None,
-                    "127.0.0.1:161".parse().unwrap(),
+                    Some(DesResponseSalt::State(&des)),
+                    target,
                 )
             };
             let exact = encode(candidate.clone()).unwrap().len();
-            for (local_limit, originator_limit, candidate_fits) in [
-                (exact - 1, exact + 10, false),
-                (exact, exact + 10, true),
-                (exact + 1, exact + 10, true),
-                // Exercise the actual V3 envelope with the originator as the
-                // smaller effective limit at its exact boundaries.
-                (exact + 10, exact - 1, false),
-                (exact + 10, exact, true),
-                (exact + 10, exact + 1, true),
+            let minimum = encode(alternate.clone()).unwrap().len();
+            assert_eq!(size(&candidate), exact);
+            assert_eq!(size(&alternate), minimum);
+            for (local_limit, originator_limit, expected) in [
+                (exact - 1, exact + 10, Alternate),
+                (exact, exact + 10, Candidate),
+                (exact + 1, exact + 10, Candidate),
+                (exact + 10, exact - 1, Alternate),
+                (exact + 10, exact, Candidate),
+                (exact + 10, exact + 1, Candidate),
+                (minimum, exact, Alternate),
+                (minimum - 1, exact, Dropped),
             ] {
                 let counter = AtomicU32::new(0);
-                let result = finalize_response(
-                    Version::V3,
-                    &request,
-                    candidate.clone(),
-                    local_limit,
-                    Some(originator_limit),
-                    &counter,
-                    encode,
-                )
-                .unwrap();
-                if candidate_fits {
-                    assert!(matches!(result, FinalizedResponse::Candidate(_)));
-                } else {
-                    assert!(matches!(result, FinalizedResponse::Alternate(_)));
-                }
-                assert_eq!(counter.load(Ordering::Relaxed), 0);
+                let limit = effective_limit(local_limit, Some(originator_limit));
+                let result =
+                    finalize_response(Version::V3, &request, candidate.clone(), &counter, |pdu| {
+                        if size(&pdu) <= limit {
+                            encode(pdu).map(Some)
+                        } else {
+                            Ok(None)
+                        }
+                    })
+                    .unwrap();
+                assert_eq!(FinalizedResponseKind::from(&result), expected);
+                assert_eq!(
+                    counter.load(Ordering::Relaxed),
+                    u32::from(expected == Dropped)
+                );
             }
         }
     }

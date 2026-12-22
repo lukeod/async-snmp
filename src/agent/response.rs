@@ -4,8 +4,7 @@ use crate::error::{Error, Result};
 use crate::message::MsgGlobalData;
 use crate::pdu::{Pdu, PduDirection};
 use crate::response_finalizer::{
-    FinalizedResponse, effective_limit, finalize_get_bulk, finalize_response, finalize_too_big,
-    is_get_bulk_response,
+    FinalizedResponse, effective_limit, finalize_response, finalize_too_big,
 };
 use crate::v3::encode::{
     DesResponseSalt, encode_v3_response, reserve_des_response_salt, v3_response_encoded_size,
@@ -60,9 +59,8 @@ impl V3Response<'_> {
             let response = finalize_too_big(
                 Version::V3,
                 request,
-                self.limit,
                 &self.engine.inner.snmp_silent_drops,
-                |pdu| self.encode(pdu, &usm, None),
+                |pdu| self.encode_if_fits(pdu, &usm, &mut None),
             )?;
             return Ok(V3SetPreflight::Rejected(response.into_bytes()));
         }
@@ -96,40 +94,12 @@ impl V3Response<'_> {
             tracing::warn!(target: "async_snmp::agent", "engine boots at maximum, refusing authenticated response");
             return Ok(FinalizedResponse::Dropped);
         };
-        if is_get_bulk_response(Version::V3, request, &response) {
-            return finalize_get_bulk(
-                Version::V3,
-                response,
-                &self.engine.inner.snmp_silent_drops,
-                |pdu| {
-                    // Size against the same clock and envelope used to encode
-                    // the response, without spending a privacy salt on a drop.
-                    pdu.validate_outbound(Version::V3, PduDirection::Response)?;
-                    let size = v3_response_encoded_size(
-                        pdu.standard_encoded_size(),
-                        self.incoming,
-                        self.receive_capacity,
-                        &usm,
-                        (self.context.0, self.context.1),
-                        self.derived_keys,
-                        self.source,
-                    )?;
-                    if size <= self.limit {
-                        self.encode(pdu, &usm, None).map(Some)
-                    } else {
-                        Ok(None)
-                    }
-                },
-            );
-        }
         finalize_response(
             Version::V3,
             request,
             response,
-            self.limit,
-            None,
             &self.engine.inner.snmp_silent_drops,
-            |pdu| self.encode(pdu, &usm, reserved_des_salt.take()),
+            |pdu| self.encode_if_fits(pdu, &usm, &mut reserved_des_salt),
         )
     }
 
@@ -168,17 +138,33 @@ impl V3Response<'_> {
         Ok(())
     }
 
-    fn encode(
+    fn encode_if_fits(
         &self,
         pdu: Pdu,
         usm: &UsmSecurityParams,
-        reserved_des_salt: Option<DesSaltReservation>,
-    ) -> Result<Bytes> {
+        reserved_des_salt: &mut Option<DesSaltReservation>,
+    ) -> Result<Option<Bytes>> {
+        // Size against the same clock and envelope used to encode the response.
+        // Only the selected PDU consumes a privacy salt.
+        pdu.validate_outbound(Version::V3, PduDirection::Response)?;
+        let size = v3_response_encoded_size(
+            pdu.standard_encoded_size(),
+            self.incoming,
+            self.receive_capacity,
+            usm,
+            (self.context.0, self.context.1),
+            self.derived_keys,
+            self.source,
+        )?;
+        if size > self.limit {
+            return Ok(None);
+        }
         self.ensure_aes_salt()?;
         let des_state = self.engine.des_salt_state();
         // A SET can span a rollover. In that case, reserve from the allocator
         // for the new epoch when encoding the reply.
         let des_salt = reserved_des_salt
+            .take()
             .filter(|reserved| reserved.engine_boots() == usm.engine_boots)
             .map(DesResponseSalt::Reserved)
             .or_else(|| des_state.as_ref().map(DesResponseSalt::State));
@@ -195,6 +181,7 @@ impl V3Response<'_> {
             des_salt,
             self.source,
         )
+        .map(Some)
     }
 }
 
@@ -402,10 +389,27 @@ mod tests {
 
     #[cfg(feature = "crypto-rustcrypto")]
     #[tokio::test]
-    async fn getbulk_uses_the_last_des_salt_for_the_fitting_response() {
+    async fn retrieval_uses_the_last_des_salt_for_the_fitting_alternate() {
+        let oid = oid!(1, 3, 6, 1);
+        let names = std::slice::from_ref(&oid);
+        for (request, status) in [
+            (Pdu::get_request(1, names), crate::ErrorStatus::TooBig),
+            (Pdu::get_next_request(1, names), crate::ErrorStatus::TooBig),
+            (
+                Pdu::get_bulk(1, 0, 1, vec![crate::VarBind::null(oid)]).unwrap(),
+                crate::ErrorStatus::NoError,
+            ),
+        ] {
+            check_last_des_salt(request, status).await;
+        }
+    }
+
+    #[cfg(feature = "crypto-rustcrypto")]
+    async fn check_last_des_salt(request: Pdu, status: crate::ErrorStatus) {
+        use crate::message::{V3MessageData, decode_scoped_pdu};
         use crate::v3::{AuthProtocol, DesSaltState, PrivProtocol, UsmConfig};
 
-        let engine_id = Bytes::from_static(b"bulk-des-engine");
+        let engine_id = Bytes::from_static(b"des-engine");
         let des_state = DesSaltState::with_last_salt_for_test(1, u32::MAX - 1);
         let (agent, _runner, _) = Agent::builder()
             .listener(crate::ListenerSource::udp("127.0.0.1:0"))
@@ -432,37 +436,71 @@ mod tests {
             .unwrap();
         let mut incoming = dummy_v3_msg(SecurityLevel::AuthPriv);
         incoming.msg_max_size = crate::MessageSize::new(crate::MESSAGE_SIZE_MINIMUM).unwrap();
-        let oid = oid!(1, 3, 6, 1);
-        let request = Pdu::get_bulk(1, 0, 1, vec![crate::VarBind::null(oid.clone())]).unwrap();
         let candidate = Pdu::response(
             1,
             0,
             0,
             vec![crate::VarBind::new(
-                oid,
+                oid!(1, 3, 6, 1),
                 crate::Value::OctetString(Bytes::from(vec![0; incoming.msg_max_size.as_usize()])),
             )],
         );
-        let result = agent
-            .processor()
-            .v3_response(
-                crate::transport::ProcessingLimits::UDP,
-                "127.0.0.1:161".parse().unwrap(),
-                &incoming,
-                &dummy_usm(),
-                (&engine_id, &Bytes::new()),
-                Some(&keys),
-            )
-            .finalize(&request, candidate, None, false)
-            .unwrap();
-        assert!(
-            matches!(result, FinalizedResponse::Alternate(bytes) if bytes.len() <= incoming.msg_max_size.as_usize())
+        let source = "127.0.0.1:161".parse().unwrap();
+        let processor = agent.processor();
+        let incoming_usm = dummy_usm();
+        let context = Bytes::new();
+        let mut response = processor.v3_response(
+            crate::transport::ProcessingLimits::UDP,
+            source,
+            &incoming,
+            &incoming_usm,
+            (&engine_id, &context),
+            Some(&keys),
         );
+        let result = response
+            .finalize(&request, candidate.clone(), None, false)
+            .unwrap();
+        let FinalizedResponse::Alternate(bytes) = result else {
+            panic!("expected an alternate for {:?}", request.pdu_type());
+        };
+        assert!(bytes.len() <= incoming.msg_max_size.as_usize());
+        let config = crate::DecodeConfig::STRICT;
+        let message = V3Message::decode(bytes.clone(), config).unwrap().value;
+        let usm = UsmSecurityParams::decode(message.security_params, config)
+            .unwrap()
+            .value;
+        assert_eq!(&usm.priv_params()[4..], &u32::MAX.to_be_bytes());
+        let V3MessageData::Encrypted(ciphertext) = message.data else {
+            panic!("expected an encrypted reply");
+        };
+        let plaintext = keys
+            .priv_key
+            .as_ref()
+            .unwrap()
+            .decrypt(
+                &ciphertext,
+                usm.engine_boots(),
+                usm.engine_time(),
+                usm.priv_params(),
+            )
+            .unwrap();
+        let scoped = decode_scoped_pdu(plaintext, 0, source, Some(PrivProtocol::Des), config)
+            .unwrap()
+            .value;
+        assert_eq!(scoped.pdu.request_id(), request.request_id());
+        assert_eq!(scoped.pdu.error_fields(), Some((status.as_i32(), 0)));
+        assert!(scoped.pdu.varbinds().is_empty());
         assert!(matches!(
             des_state.reserve(),
             Err(crate::v3::PrivacyError::DesSaltExhausted { .. })
         ));
         assert_eq!(agent.snmp_silent_drops(), 0);
+
+        // One byte below the alternate's exact size, neither PDU needs a salt.
+        response.limit = bytes.len() - 1;
+        let result = response.finalize(&request, candidate, None, false).unwrap();
+        assert!(matches!(result, FinalizedResponse::Dropped));
+        assert_eq!(agent.snmp_silent_drops(), 1);
     }
 
     #[tokio::test]
