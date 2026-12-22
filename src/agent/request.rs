@@ -344,14 +344,18 @@ impl AgentProcessor {
             return Ok(None);
         }
 
+        // RFC 3412 §7.2 step 7: reject malformed commands before dispatch.
+        let is_command = accepts_request_pdu(pdu.pdu_type());
+        if is_command && !self.accepts_command_values(Version::V3, pdu, source) {
+            return Ok(None);
+        }
+
         // Select the registered command application before checking the
         // context name or invoking VACM (RFC 3413 §3.2).
         // RFC 5343 §§3.1, 5 registers an alias for the default context
         // under the same access controls as the engine's own ID.
         let local_alias = scoped_pdu.context_engine_id == crate::v3::LOCAL_ENGINE_ID;
-        if !accepts_request_pdu(pdu.pdu_type())
-            || (!local_alias && scoped_pdu.context_engine_id != engine.engine_id)
-        {
+        if !is_command || (!local_alias && scoped_pdu.context_engine_id != engine.engine_id) {
             return Ok(CommandReply::from_reply(
                 DispatchFailure::UnknownPduHandler.report(
                     &state.local_engine,
@@ -382,10 +386,6 @@ impl AgentProcessor {
                 Some(pdu.request_id),
                 message_id,
             ));
-        }
-
-        if !self.accepts_command_values(Version::V3, pdu, source) {
-            return Ok(None);
         }
 
         // Build request context
@@ -1689,10 +1689,29 @@ mod tests {
         pdu: Pdu,
         msg_max_size: i32,
     ) -> Bytes {
+        let scoped = ScopedPdu::new(Bytes::copy_from_slice(context_engine_id), Bytes::new(), pdu);
+        build_noauth_scoped_pdu(
+            engine_id,
+            username,
+            engine_boots,
+            engine_time,
+            scoped,
+            msg_max_size,
+        )
+    }
+
+    fn build_noauth_scoped_pdu(
+        engine_id: &[u8],
+        username: &[u8],
+        engine_boots: u32,
+        engine_time: u32,
+        scoped: ScopedPdu,
+        msg_max_size: i32,
+    ) -> Bytes {
         let global = MsgGlobalData::new(
             1,
             crate::MessageSize::from_i32(msg_max_size).unwrap(),
-            MsgFlags::new(SecurityLevel::NoAuthNoPriv, pdu.pdu_type().is_confirmed()),
+            MsgFlags::new(SecurityLevel::NoAuthNoPriv, scoped.pdu.is_confirmed()),
         )
         .unwrap();
         let usm_params = UsmSecurityParams::new(
@@ -1702,7 +1721,6 @@ mod tests {
             Bytes::copy_from_slice(username),
         )
         .unwrap();
-        let scoped = ScopedPdu::new(Bytes::copy_from_slice(context_engine_id), Bytes::new(), pdu);
         V3Message::new(global, usm_params.encode().unwrap(), scoped)
             .unwrap()
             .encode()
@@ -1768,6 +1786,78 @@ mod tests {
                 canonical_length: 0,
             }]]
         );
+    }
+
+    async fn check_v3_dispatch(
+        config: crate::DecodeConfig,
+        context_engine_id: &'static [u8],
+        context_name: &'static [u8],
+    ) {
+        let source = "127.0.0.1:9999".parse().unwrap();
+        let callbacks = Arc::new(CallbackCounts::default());
+        let (agent, _runner, _) = command_test_agent(callbacks.clone(), config)
+            .await
+            .into_parts();
+        let get = Pdu::get_request(77, &[oid!(1, 3, 6, 1, 4, 1, 99999, 1, 0)]);
+        let scoped = ScopedPdu::new(context_engine_id, context_name, get);
+        let valid = build_noauth_scoped_pdu(BULK_ENGINE_ID, b"bulkuser", 0, 0, scoped, 65507);
+        let mut malformed = valid.to_vec();
+        let offset = malformed.len() - 2;
+        assert_eq!(&malformed[offset..], &[0x05, 0]);
+        malformed[offset] = 0x48; // Unknown application tag in place of NULL.
+
+        let malformed = Bytes::from(malformed);
+        let raw = V3Message::decode(malformed.clone(), config).unwrap().value;
+        assert!(matches!(
+            raw.pdu().unwrap().varbinds[0].value,
+            Value::Unknown { tag: 0x48, .. }
+        ));
+
+        let processor = agent.processor();
+        let reply = processor.handle_request(malformed, source).await.unwrap();
+        assert!(reply.is_none());
+        assert_eq!(agent.snmp_in_asn_parse_errs(), 1);
+        assert_eq!(agent.snmp_unknown_contexts(), 0);
+        assert_eq!(agent.snmp_unknown_pdu_handlers(), 0);
+        assert_no_callbacks(&callbacks);
+
+        let report = processor
+            .handle_request(valid, source)
+            .await
+            .unwrap()
+            .unwrap();
+        let decoded = V3Message::decode(report, config).unwrap().value;
+        assert_eq!(decoded.pdu().unwrap().pdu_type(), PduType::Report);
+        assert_eq!(agent.snmp_in_asn_parse_errs(), 1);
+        assert_eq!(
+            agent.snmp_unknown_contexts(),
+            u32::from(!context_name.is_empty())
+        );
+        assert_eq!(
+            agent.snmp_unknown_pdu_handlers(),
+            u32::from(context_engine_id != BULK_ENGINE_ID)
+        );
+        assert_no_callbacks(&callbacks);
+    }
+
+    #[tokio::test]
+    async fn v3_syntax_before_unknown_context() {
+        check_v3_dispatch(crate::DecodeConfig::DEFAULT, BULK_ENGINE_ID, b"undeclared").await;
+    }
+
+    #[tokio::test]
+    async fn v3_syntax_before_unknown_context_strict() {
+        check_v3_dispatch(crate::DecodeConfig::STRICT, BULK_ENGINE_ID, b"undeclared").await;
+    }
+
+    #[tokio::test]
+    async fn v3_syntax_before_foreign_engine() {
+        check_v3_dispatch(crate::DecodeConfig::DEFAULT, b"foreign", b"").await;
+    }
+
+    #[tokio::test]
+    async fn v3_syntax_before_foreign_engine_strict() {
+        check_v3_dispatch(crate::DecodeConfig::STRICT, b"foreign", b"").await;
     }
 
     /// RFC 3412 §4.2.2.1: a foreign scoped engine has no command registration.
