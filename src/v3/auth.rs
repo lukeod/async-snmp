@@ -61,6 +61,8 @@ pub(super) static ZERO_MAC: [u8; 48] = [0; 48];
 /// The specifically owned key buffer is zeroized when this value is dropped.
 /// This does not promise erasure of caller inputs, live clones, allocator or
 /// provider internals, encoded message buffers, or kernel copies.
+/// Collection comparisons include key bytes, protocol and backend and
+/// have no constant-time guarantee.
 ///
 /// # Example
 ///
@@ -80,13 +82,23 @@ pub(super) static ZERO_MAC: [u8; 48] = [0; 48];
 /// let key2 = master.localize(engine2_id).unwrap();
 /// # }
 /// ```
-#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop, PartialEq, Eq, PartialOrd, Ord)]
 pub struct MasterKey {
     key: Vec<u8>,
     #[zeroize(skip)]
     protocol: AuthProtocol,
     #[zeroize(skip)]
     backend: CryptoBackend,
+}
+
+impl std::hash::Hash for MasterKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(crate::util::credential_hash((
+            self.protocol,
+            self.backend,
+            self.as_bytes(),
+        )));
+    }
 }
 
 impl MasterKey {
@@ -648,6 +660,10 @@ pub fn verify_message(
 /// [`UsmConfig::with_master_keys`](crate::UsmConfig::with_master_keys) to avoid
 /// repeating password expansion for each engine.
 ///
+/// Collection comparisons include the configured keys and privacy protocol.
+/// A separate privacy key is distinct from reusing the authentication key,
+/// even when their bytes match. Comparisons have no constant-time guarantee.
+///
 /// # Example
 ///
 /// ```rust
@@ -662,7 +678,7 @@ pub fn verify_message(
 /// // Use with multiple clients; each client localizes for its engine.
 /// # }
 /// ```
-#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MasterKeys {
     /// Master key for authentication (and base for privacy key derivation)
     auth_master: MasterKey,

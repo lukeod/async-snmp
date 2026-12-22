@@ -31,7 +31,27 @@ use crate::version::Version;
 ///
 /// The [`Debug`] implementation redacts community identifiers so that credentials
 /// are not leaked through logs or diagnostics.
-#[derive(Clone)]
+///
+/// # Client cache keys
+///
+/// Independently built configurations with the same values compare equal.
+/// Include the target and any varying context, transport and client policies
+/// in the cache key as well. An owned key retains credentials until dropped,
+/// including plaintext passwords for password-backed configurations.
+///
+/// Hashing and ordering are process-local. Comparisons can depend on secret
+/// contents. Use these traits for collections only, never for authentication.
+///
+/// ```
+/// use async_snmp::Auth;
+/// use std::collections::BTreeMap;
+///
+/// let mut entries = BTreeMap::new();
+/// entries.insert(("router", Auth::v2c("public")), 1);
+/// assert_eq!(entries.get(&("router", Auth::v2c("public"))), Some(&1));
+/// assert_eq!(entries.get(&("router", Auth::v1("public"))), None);
+/// ```
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Auth {
     /// Community authentication (`SNMPv1` or v2c).
     Community {

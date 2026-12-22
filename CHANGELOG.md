@@ -12,6 +12,12 @@ For the upgrade from 0.19.1 to 0.20.0, see the
 
 ### Added
 
+- `Auth`, `Community`, `UsmConfig`, `MasterKey` and `MasterKeys` implement
+  `PartialEq`, `Eq`, `PartialOrd`, `Ord` and `Hash` for client caching.
+  Independently built configurations with the same values can share an
+  entry. Cache keys retain credentials and comparisons can depend on secret
+  contents. See [client cache keys](docs/migrations/0.20.md#client-cache-keys).
+
 - `LocalEngine` exposes `snmpInPkts`, `snmpInBadVersions`,
   `snmpInBadCommunityNames` and `snmpInBadCommunityUses`. Delivery counts
   start at the selected processor, discovery helper or configured client

@@ -3,6 +3,9 @@
 //! [`UsmConfig`] selects the credentials used for outbound
 //! messages. [`UsmUser`] describes the mechanisms an inbound user supports.
 
+use std::cmp::Ordering;
+use std::hash::{Hash, Hasher};
+
 use bytes::Bytes;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -125,6 +128,15 @@ fn credential_error(error: impl std::fmt::Display) -> Box<crate::Error> {
 /// authNoPriv/authPriv. Privacy-only and incomplete protocol/password states
 /// cannot be constructed.
 ///
+/// # Collection keys
+///
+/// Equality compares username, selected backend, credential form, protocols
+/// and credential contents. Explicitly selecting the default backend compares
+/// equal to using it implicitly. Passwords and precomputed keys are distinct
+/// even if they produce the same localized keys. Comparisons perform no key
+/// derivation. Ordering and hashing are process-local and have no constant-time
+/// guarantee. See [`crate::Auth`] for client caching considerations.
+///
 /// # Password storage
 ///
 /// Password-backed configurations zeroize the specifically owned password
@@ -141,6 +153,71 @@ pub struct UsmConfig {
     crypto_backend: CryptoBackend,
     crypto_backend_explicit: bool,
 }
+
+// Compare borrowed configuration values independently of the Arc identity
+// used for prepared packets and of how the backend was selected.
+#[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum CredentialValue<'a> {
+    NoAuthNoPriv,
+    Passwords((AuthProtocol, &'a [u8]), Option<(PrivProtocol, &'a [u8])>),
+    MasterKeys(&'a crate::v3::MasterKeys),
+    Localized(
+        &'a [u8],
+        (AuthProtocol, &'a [u8]),
+        Option<(PrivProtocol, &'a [u8])>,
+    ),
+}
+
+impl UsmConfig {
+    fn collection_value(&self) -> (&[u8], CryptoBackend, CredentialValue<'_>) {
+        let credentials = match &self.credentials {
+            UsmCredentials::NoAuthNoPriv => CredentialValue::NoAuthNoPriv,
+            UsmCredentials::Passwords { auth, privacy } => CredentialValue::Passwords(
+                (auth.0, auth.1.as_ref()),
+                privacy
+                    .as_ref()
+                    .map(|(protocol, password)| (*protocol, password.as_ref())),
+            ),
+            UsmCredentials::MasterKeys(keys) => CredentialValue::MasterKeys(keys),
+            UsmCredentials::Localized(keys) => {
+                CredentialValue::Localized(keys.engine_id(), keys.authentication(), keys.privacy())
+            }
+        };
+        (&self.username, self.crypto_backend, credentials)
+    }
+}
+
+impl Hash for UsmConfig {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(crate::util::credential_hash(self.collection_value()));
+    }
+}
+
+impl Ord for UsmConfig {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let a = self.collection_value();
+        let b = other.collection_value();
+        // Avoid exposing lexicographic password order through ordinary
+        // comparisons. Resolve every hash tie using the exact fields.
+        crate::util::credential_hash(&a)
+            .cmp(&crate::util::credential_hash(&b))
+            .then_with(|| a.cmp(&b))
+    }
+}
+
+impl PartialOrd for UsmConfig {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for UsmConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for UsmConfig {}
 
 /// USM user accepted by an inbound `SNMPv3` application.
 ///
@@ -1174,6 +1251,26 @@ mod tests {
                 Err(CryptoError::UnsupportedAlgorithm(name)) if name == algorithm
             ));
         }
+    }
+
+    #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
+    #[test]
+    fn localized_configuration_compares_engine_and_effective_keys() {
+        let config = |engine: &'static str, auth, privacy| {
+            let keys = LocalizedUsmKeys::from_bytes(
+                engine,
+                (AuthProtocol::Sha256, vec![auth; 32]),
+                Some((PrivProtocol::Aes128, vec![privacy; 16])),
+                CryptoBackend::default_backend().unwrap(),
+            )
+            .unwrap();
+            UsmConfig::localized("user", keys)
+        };
+        let original = config("engine-a", 1, 2);
+        assert_eq!(original, config("engine-a", 1, 2));
+        assert_ne!(original, config("engine-b", 1, 2));
+        assert_ne!(original, config("engine-a", 3, 2));
+        assert_ne!(original, config("engine-a", 1, 3));
     }
 
     #[cfg(feature = "crypto-rustcrypto")]

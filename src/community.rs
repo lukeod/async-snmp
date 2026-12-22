@@ -16,8 +16,17 @@ use subtle::ConstantTimeEq;
 /// accidental disclosure through library diagnostics; it does not provide
 /// confidentiality on the wire or protect raw buffers, packet captures,
 /// application copies, or downstream formatting of explicitly accessed bytes.
-#[derive(Clone, Default)]
+///
+/// Use [`Self::matches`] for authentication. Collection comparisons can
+/// short-circuit on differing bytes.
+#[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Community(Bytes);
+
+impl std::hash::Hash for Community {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(crate::util::credential_hash(self.as_bytes()));
+    }
+}
 
 impl Community {
     /// Construct a community from owned or copyable byte input.

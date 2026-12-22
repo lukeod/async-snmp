@@ -1,7 +1,9 @@
 //! Internal utilities.
 
+use std::hash::{BuildHasher, Hash, RandomState};
 use std::io;
 use std::net::SocketAddr;
+use std::sync::LazyLock;
 
 use crate::Community;
 use bytes::Bytes;
@@ -10,6 +12,14 @@ use tokio::net::UdpSocket;
 
 use crate::error::{Error, Result};
 use crate::v3::{AuthoritativeEngine, DesSaltState, SaltCounter};
+
+/// Mix credential fields before passing anything to a caller's Hasher.
+/// One seed keeps ordering and hashing consistent across threads. This is
+/// ordinary collection hashing. Always check the full value for equality.
+pub(crate) fn credential_hash(value: impl Hash) -> u64 {
+    static STATE: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    STATE.hash_one(value)
+}
 
 /// Behavior when no community strings are configured for an inbound role.
 #[derive(Clone, Copy)]

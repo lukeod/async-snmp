@@ -10,6 +10,7 @@ different cause.
 - [Agent behavior](#agent-behavior) · D10–D15
 - [Formatting](#formatting) · D16–D17
 - [SNMPv3 authority](#snmpv3-authority) · D18
+- [Client configuration](#client-configuration) · D19
 
 Keep IDs stable. When a recurring question is settled, record the decision,
 scope, rationale, supporting specification and code or test, and a reason to
@@ -262,3 +263,26 @@ packets. A configured `AuthoritativeEngine` permits Reports even without users.
 Revisit if another source can guarantee durable identity and boots across
 restarts. See [discovery configuration](docs/migrations/0.20.md#configure-snmpv3-credentials)
 and [selected and unclaimed discovery](tests/notification_processor.rs).
+
+## Client configuration
+
+### D19 · Credential values as client cache keys
+
+**API decision.** [PR #25](https://github.com/lukeod/async-snmp/pull/25)
+describes reusing clients by target and authentication parameters. Support
+independently built configurations as keys in `HashMap` and `BTreeMap`.
+This narrows the trait restrictions introduced in `643cf79` for `Auth`,
+`Community`, `UsmConfig`, `MasterKey` and `MasterKeys`. Keep `UsmUser` and
+`SecurityName` outside this contract.
+
+Compare configuration values, including credential form and selected backend.
+Passwords and precomputed keys remain distinct. [Process-local hashing](src/util.rs)
+keeps raw secrets out of caller-supplied hashers. [USM ordering](src/v3/config.rs)
+compares hashes first and resolves ties using the full values.
+
+Owned cache keys can retain plaintext passwords. Comparisons can depend on
+secret contents. Keep authentication on explicit checks such as
+[`Community::matches`](src/community.rs). Revisit if untrusted input can
+drive observable credential comparisons or a new credential form makes
+value equality ambiguous. See [client cache keys](docs/migrations/0.20.md#client-cache-keys)
+and [trait and lookup tests](tests/secret_traits.rs).
