@@ -754,14 +754,12 @@ impl Pdu {
                     || !matches!(uptime.value, Value::TimeTicks(_))
                     || trap_oid.oid != crate::notification::oids::snmp_trap_oid()
                     || !matches!(trap_oid.value, Value::ObjectIdentifier(_))
-                    || rest
-                        .iter()
-                        .any(|varbind| varbind.value == Value::Null || varbind.value.is_exception())
                 {
                     return Err(invalid_outbound(
-                        "notification PDU has an invalid mandatory prefix or value",
+                        "notification PDU has an invalid mandatory prefix",
                     ));
                 }
+                reject_null_notification_values(rest)?;
             }
             PduType::Report => {
                 if !matches!(
@@ -1137,6 +1135,16 @@ impl Pdu {
     }
 }
 
+// Outbound syntax validation already rejects exceptions outside Responses.
+fn reject_null_notification_values(varbinds: &[VarBind]) -> Result<()> {
+    if varbinds.iter().any(|varbind| varbind.value == Value::Null) {
+        return Err(invalid_outbound(
+            "notification variable bindings require concrete values",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_set_values(varbinds: &[VarBind]) -> Result<()> {
     if varbinds
         .iter()
@@ -1280,7 +1288,6 @@ impl GetBulkPdu {
         }
         validate_outbound_values(version, PduDirection::Request, &varbinds)?;
         let pdu = Pdu::get_bulk(request_id, non_repeaters, max_repetitions, varbinds)?;
-        pdu.validate_outbound(version, PduDirection::Request)?;
         Ok(Self { version, pdu })
     }
 
@@ -1391,15 +1398,6 @@ impl ResponsePdu {
 
     /// Construct an SNMPv3 Report PDU with zero error fields.
     pub fn report(request_id: i32, varbinds: Vec<VarBind>) -> Result<Self> {
-        validate_outbound_values(Version::V3, PduDirection::Response, &varbinds)?;
-        if varbinds
-            .iter()
-            .any(|varbind| varbind.value == Value::Null || varbind.value.is_exception())
-        {
-            return Err(invalid_outbound(
-                "Report variable bindings require concrete values",
-            ));
-        }
         let pdu = Pdu::standard(StandardPduType::Report, request_id, 0, 0, varbinds);
         pdu.validate_outbound(Version::V3, PduDirection::Response)?;
         Ok(Self {
@@ -1505,15 +1503,11 @@ impl NotificationPdu {
         ) {
             return Err(invalid_outbound("PDU type is not a notification"));
         }
+        // Validate the payload before the trap OID. The constructors supply
+        // the mandatory prefix names, uptime and zero error fields.
         validate_outbound_values(version, PduDirection::Notification, &varbinds)?;
-        if varbinds
-            .iter()
-            .any(|varbind| varbind.value == Value::Null || varbind.value.is_exception())
-        {
-            return Err(invalid_outbound(
-                "notification variable bindings require concrete values",
-            ));
-        }
+        reject_null_notification_values(&varbinds)?;
+        trap_oid.validate_for_wire()?;
         let pdu = match kind {
             StandardPduType::TrapV2 => Pdu::trap_v2(request_id, uptime, trap_oid, varbinds),
             StandardPduType::InformRequest => {
@@ -1521,8 +1515,6 @@ impl NotificationPdu {
             }
             _ => unreachable!("notification kind checked above"),
         };
-        let direction = pdu.outbound_direction();
-        pdu.validate_outbound(version, direction)?;
         Ok(Self { version, pdu })
     }
 
@@ -2142,11 +2134,7 @@ impl TrapV1Notification {
             ));
         }
 
-        if varbinds.iter().any(|varbind| varbind.value == Value::Null) {
-            return Err(invalid_outbound(
-                "notification variable bindings require concrete values",
-            ));
-        }
+        reject_null_notification_values(&varbinds)?;
 
         let snmp_traps_prefix = oids::snmp_traps();
         let (generic_trap, specific_trap, enterprise) = if trap_oid.starts_with(&snmp_traps_prefix)
@@ -2546,6 +2534,29 @@ mod tests {
 
         let raw = Pdu::set_request(1, varbinds);
         let error = RequestPdu::try_from_raw(Version::V2c, raw).unwrap_err();
+        assert!(matches!(*error, Error::InvalidMessage(_)));
+    }
+
+    #[test]
+    fn constructors_preserve_binding_error_precedence() {
+        let invalid_oid = Oid::from_slice(&[3, 0]);
+        let error = GetBulkPdu::new(
+            Version::V2c,
+            1,
+            u32::MAX,
+            1,
+            vec![VarBind::null(invalid_oid.clone())],
+        )
+        .unwrap_err();
+        assert!(matches!(*error, Error::InvalidOid(_)));
+
+        let null = VarBind::null(oid!(1, 3, 6, 1));
+        let error = NotificationPdu::trap_v2(Version::V2c, 1, 0, &invalid_oid, vec![null.clone()])
+            .unwrap_err();
+        assert!(matches!(*error, Error::InvalidMessage(_)));
+        let error = NotificationPdu::inform(Version::V3, 1, 0, &invalid_oid, vec![]).unwrap_err();
+        assert!(matches!(*error, Error::InvalidOid(_)));
+        let error = ResponsePdu::report(1, vec![null]).unwrap_err();
         assert!(matches!(*error, Error::InvalidMessage(_)));
     }
 
