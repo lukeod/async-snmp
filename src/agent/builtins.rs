@@ -25,7 +25,7 @@ impl BuiltinMib {
         }
     }
 
-    const fn scalar_count(self) -> u32 {
+    pub(super) const fn scalar_count(self) -> u32 {
         match self {
             Self::SnmpEngine => 4,
             Self::UsmStats => 6,
@@ -38,16 +38,6 @@ impl BuiltinMib {
         (1..=self.scalar_count())
             .contains(&column)
             .then_some((column, instance))
-    }
-
-    /// Find the canonical instance used to check a missing instance's visibility.
-    pub(super) fn missing_scalar_instance(self, oid: &Oid) -> Option<Oid> {
-        let (_, instance) = self.scalar(oid)?;
-        if instance == [0] {
-            return None;
-        }
-        let object = &oid.arcs()[..self.prefix().len() + 1];
-        Some(Oid::from_slice(object).child(0))
     }
 
     fn get_scalar(

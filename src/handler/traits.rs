@@ -10,7 +10,7 @@ use super::{GetNextResult, GetResult, HandlerResult, RequestContext};
 /// Type alias for boxed async return type (dyn-compatible).
 ///
 /// This type is required because async trait methods cannot be object-safe.
-/// All handler methods return `BoxFuture` to allow handlers to be stored
+/// Retrieval methods return `BoxFuture` to allow handlers to be stored
 /// as trait objects in the agent.
 ///
 /// # Example
@@ -166,6 +166,26 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// ```
 ///
 pub trait MibHandler: Send + Sync + 'static {
+    /// Declare scalar object OIDs served in every context of this registration.
+    ///
+    /// Both builders call this once per registration during preparation. Return
+    /// absolute object names without the instance suffix. For a scalar at
+    /// `prefix.1.0`, return `vec![prefix.child(1)]`. Leave out table columns and
+    /// objects whose availability depends on the request context.
+    ///
+    /// Each object and its `.0` instance must be wire-valid. The instance must
+    /// fall under `prefix`. A more specific registration owning the instance
+    /// shadows this declaration. Scalar objects cannot contain other scalars.
+    ///
+    /// For a missing or denied name under a declared scalar, SNMPv2c/v3 GET
+    /// uses the read view of `.0` to distinguish `noSuchInstance` from
+    /// `noSuchObject` (RFC 3416 §4.2.1). This requires no additional reads.
+    /// By default only the handler's GET results describe its objects, and
+    /// VACM-denied names outside known scalars yield `noSuchObject`.
+    fn scalar_objects(&self, _prefix: &Oid) -> Vec<Oid> {
+        Vec::new()
+    }
+
     /// Handle a GET request for a specific OID.
     ///
     /// Return `Ok(`[`GetResult::Value`]`)` if the OID exists,

@@ -479,16 +479,14 @@ pub enum AgentShutdownPolicy {
 pub(crate) struct RegisteredHandler {
     pub(crate) prefix: Oid,
     pub(crate) handler: Arc<dyn MibHandler>,
-    builtin: Option<BuiltinMib>,
     child_prefixes: Vec<Oid>,
 }
 
 impl RegisteredHandler {
-    fn new(prefix: Oid, handler: Arc<dyn MibHandler>, builtin: Option<BuiltinMib>) -> Self {
+    fn new(prefix: Oid, handler: Arc<dyn MibHandler>) -> Self {
         Self {
             prefix,
             handler,
-            builtin,
             child_prefixes: Vec::new(),
         }
     }
@@ -703,6 +701,7 @@ struct ValidatedAgentBuilder {
     local_engine: Option<crate::LocalEngine>,
     command_contexts: HashSet<Bytes>,
     handlers: Vec<RegisteredHandler>,
+    scalar_objects: Box<[Oid]>,
     set_handler: Option<Arc<dyn crate::SetHandler>>,
     max_message_size: usize,
     decode_config: crate::DecodeConfig,
@@ -1077,6 +1076,7 @@ impl AgentBuilder {
     /// An overlapping registration owns its entire subtree even when empty.
     /// Preparation rejects duplicate prefixes, including enabled built-ins.
     /// Every prefix must be able to contain a wire-valid OID.
+    /// See [`MibHandler::scalar_objects`] for GET exceptions under VACM.
     ///
     /// # Example
     ///
@@ -1116,8 +1116,7 @@ impl AgentBuilder {
     /// ```
     #[must_use]
     pub fn read_handler(mut self, prefix: Oid, handler: Arc<dyn MibHandler>) -> Self {
-        self.handlers
-            .push(RegisteredHandler::new(prefix, handler, None));
+        self.handlers.push(RegisteredHandler::new(prefix, handler));
         self
     }
 
@@ -1342,6 +1341,7 @@ impl AgentBuilder {
                 security_context: config.security_context,
                 communities: config.communities,
                 handlers: config.handlers,
+                scalar_objects: config.scalar_objects,
                 set_handler: config.set_handler,
                 command_contexts: config.command_contexts,
                 max_message_size: config.max_message_size,
@@ -1444,7 +1444,8 @@ impl AgentBuilder {
             &self.authorization,
             !self.communities.is_empty() || security_context_required,
         )?;
-        command::validate_read_registrations(&self.handlers, &self.disabled_builtins)?;
+        let scalar_objects =
+            command::validate_read_registrations(&self.handlers, &self.disabled_builtins)?;
 
         if self.listeners.is_empty() {
             self.listeners.push(crate::ListenerSource::Udp(
@@ -1564,6 +1565,7 @@ impl AgentBuilder {
             security_context,
             local_engine: self.local_engine,
             handlers: self.handlers,
+            scalar_objects,
             set_handler: self.set_handler,
             command_contexts: self.command_contexts,
             max_message_size: self.max_message_size,
@@ -1619,7 +1621,7 @@ pub(crate) struct AgentInner {
     command_contexts: HashSet<Bytes>,
     pub(crate) handlers: Vec<RegisteredHandler>,
     pub(crate) set_handler: Option<Arc<dyn crate::SetHandler>>,
-    enabled_builtins: Box<[BuiltinMib]>,
+    scalar_objects: Box<[Oid]>,
     pub(crate) state: Arc<AgentState>,
     /// Isolates SET transactions from other SETs and whole retrieval PDUs.
     command_gate: tokio::sync::RwLock<()>,
@@ -2501,47 +2503,37 @@ impl AgentProcessor {
         ))
     }
 
-    /// Read a GET binding. For an invalid built-in scalar instance, RFC 3416
-    /// §4.2.1 uses the visibility of the object prefix to distinguish the two
-    /// exceptions. The scalar's canonical .0 instance establishes visibility.
+    /// Read only the requested OID, and only if the read view permits it.
     async fn get_binding(&self, ctx: &RequestContext, oid: &Oid) -> HandlerResult<GetResult> {
         let vacm = self.inner.authorization.vacm();
         let visible = |oid: &Oid| vacm.is_none_or(|vacm| vacm.check_access(ctx.read_view(), oid));
-        let handler = if visible(oid) {
-            self.find_handler(oid)
+        let result = if visible(oid)
+            && let Some(handler) = self.find_handler(oid)
+        {
+            handler.handler.get(ctx, oid).await?
         } else {
-            None
+            GetResult::NoSuchObject
         };
-        let builtin_instance = || {
-            self.inner
-                .enabled_builtins
-                .iter()
-                .find_map(|mib| mib.missing_scalar_instance(oid))
-        };
-        let instance = match (ctx.version(), handler) {
-            (Version::V1, Some(handler)) => return handler.handler.get(ctx, oid).await,
-            (Version::V1, None) => None,
-            (_, Some(handler)) => match handler.builtin {
-                Some(mib) => match mib.missing_scalar_instance(oid) {
-                    Some(instance) => Some(instance),
-                    None => return handler.handler.get(ctx, oid).await,
-                },
-                None => {
-                    let result = handler.handler.get(ctx, oid).await?;
-                    if matches!(result, GetResult::Value(_)) {
-                        return Ok(result);
-                    }
-                    let Some(instance) = builtin_instance() else {
-                        return Ok(result);
-                    };
-                    Some(instance)
-                }
-            },
-            // VACM denied the requested OID or no handler claimed it.
-            (_, None) => builtin_instance(),
-        };
+        if ctx.version() == Version::V1 || matches!(result, GetResult::Value(_)) {
+            return Ok(result);
+        }
 
-        if instance.as_ref().is_some_and(visible) {
+        // RFC 3416 §4.2.1. For invalid scalar instances, the read view of
+        // the canonical .0 establishes object visibility. Sorted, disjoint
+        // scalar prefixes leave at most one possible match.
+        let objects = &self.inner.scalar_objects;
+        let end = objects.partition_point(|object| object <= oid);
+        let Some(object) = objects[..end]
+            .last()
+            .filter(|object| oid.starts_with(object))
+        else {
+            return Ok(result);
+        };
+        let instance = object.child(0);
+        if *oid == instance {
+            return Ok(result);
+        }
+        if visible(&instance) {
             Ok(GetResult::NoSuchInstance)
         } else {
             Ok(GetResult::NoSuchObject)

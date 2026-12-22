@@ -78,9 +78,9 @@ impl CommandProcessorBuilder {
     /// An overlapping registration owns its entire subtree even when empty.
     /// Preparation rejects duplicate prefixes, including enabled built-ins.
     /// Every prefix must be able to contain a wire-valid OID.
+    /// See [`MibHandler::scalar_objects`] for GET exceptions under VACM.
     pub fn read_handler(mut self, prefix: Oid, handler: Arc<dyn MibHandler>) -> Self {
-        self.handlers
-            .push(RegisteredHandler::new(prefix, handler, None));
+        self.handlers.push(RegisteredHandler::new(prefix, handler));
         self
     }
 
@@ -155,7 +155,7 @@ impl CommandProcessorBuilder {
             &self.authorization,
             !self.communities.is_empty() || has_security_context,
         )?;
-        validate_read_registrations(&self.handlers, &self.disabled_builtins)?;
+        let scalar_objects = validate_read_registrations(&self.handlers, &self.disabled_builtins)?;
         if self.max_response_size > crate::MESSAGE_SIZE_MAXIMUM {
             return Err(
                 Error::Config("max_response_size exceeds the SNMP size range".into()).boxed(),
@@ -199,6 +199,7 @@ impl CommandProcessorBuilder {
             security_context: self.security_context.unwrap_or_default(),
             communities: self.communities,
             handlers: self.handlers,
+            scalar_objects,
             set_handler: self.set_handler,
             command_contexts: self.command_contexts,
             authorization: self.authorization,
@@ -625,6 +626,7 @@ pub(super) struct ApplicationConfig {
     pub security_context: crate::UsmSecurityContext,
     pub communities: Vec<crate::Community>,
     pub handlers: Vec<RegisteredHandler>,
+    pub scalar_objects: Box<[Oid]>,
     pub set_handler: Option<Arc<dyn crate::SetHandler>>,
     pub command_contexts: HashSet<Bytes>,
     pub authorization: AgentAuthorization,
@@ -645,14 +647,20 @@ const BUILTIN_MIBS: [BuiltinMib; 3] = [
     BuiltinMib::MpdStats,
 ];
 
+/// Validate ownership and index scalar objects before binding any listeners.
 pub(super) fn validate_read_registrations(
     handlers: &[RegisteredHandler],
     disabled_builtins: &HashSet<BuiltinMib>,
-) -> Result<()> {
+) -> Result<Box<[Oid]>> {
+    let mut objects = Vec::new();
     let mut prefixes = HashSet::with_capacity(handlers.len() + BUILTIN_MIBS.len());
     for mib in BUILTIN_MIBS {
         if !disabled_builtins.contains(&mib) {
             prefixes.insert(mib.prefix());
+            // Enabled standard objects remain known even when a custom
+            // registration provides an individual instance's value.
+            let prefix = Oid::from_slice(mib.prefix());
+            objects.extend((1..=mib.scalar_count()).map(|column| prefix.child(column)));
         }
     }
     for handler in handlers {
@@ -671,7 +679,44 @@ pub(super) fn validate_read_registrations(
             );
         }
     }
-    Ok(())
+
+    for handler in handlers {
+        let prefix = &handler.prefix;
+        for object in handler.handler.scalar_objects(prefix) {
+            let instance = object.child(0);
+            object
+                .validate_for_wire()
+                .and_then(|_| instance.validate_for_wire())
+                .map_err(|error| {
+                    Error::Config(format!("invalid scalar object {object} ({error})").into())
+                        .boxed()
+                })?;
+            if !instance.starts_with(prefix) {
+                return Err(Error::Config(
+                    format!("scalar instance {instance} outside read handler prefix {prefix}")
+                        .into(),
+                )
+                .boxed());
+            }
+            // The longest registration owning .0 supplies its declaration.
+            if !(prefix.len() + 1..=instance.len())
+                .any(|len| prefixes.contains(&instance.arcs()[..len]))
+            {
+                objects.push(object);
+            }
+        }
+    }
+    objects.sort_unstable();
+    objects.dedup();
+    for pair in objects.windows(2) {
+        if pair[1].starts_with(&pair[0]) {
+            return Err(Error::Config(
+                format!("nested scalar objects {} and {}", pair[0], pair[1]).into(),
+            )
+            .boxed());
+        }
+    }
+    Ok(objects.into_boxed_slice())
 }
 
 pub(super) fn prepare_application(mut config: ApplicationConfig) -> Result<Arc<AgentInner>> {
@@ -703,7 +748,6 @@ pub(super) fn prepare_application(mut config: ApplicationConfig) -> Result<Arc<A
         config.handlers.push(RegisteredHandler::new(
             Oid::from_slice(mib.prefix()),
             handler,
-            Some(mib),
         ));
     }
 
@@ -747,11 +791,7 @@ pub(super) fn prepare_application(mut config: ApplicationConfig) -> Result<Arc<A
         task_changed: Arc::new(tokio::sync::Notify::new()),
         communities: config.communities,
         security_context,
-        enabled_builtins: config
-            .handlers
-            .iter()
-            .filter_map(|handler| handler.builtin)
-            .collect(),
+        scalar_objects: config.scalar_objects,
         handlers: config.handlers,
         set_handler: config.set_handler,
         command_contexts: config.command_contexts,
@@ -779,3 +819,7 @@ pub(super) fn prepare_application(mut config: ApplicationConfig) -> Result<Arc<A
         receive_attempts: Arc::new(AtomicU32::new(0)),
     }))
 }
+
+#[cfg(test)]
+#[path = "scalar_tests.rs"]
+mod scalar_tests;

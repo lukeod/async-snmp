@@ -86,6 +86,11 @@ impl ConfigHandler {
 }
 
 impl MibHandler for ConfigHandler {
+    fn scalar_objects(&self, prefix: &Oid) -> Vec<Oid> {
+        // Object names let VACM classify missing instances without reading .0.
+        (1..=3).map(|column| prefix.child(column)).collect()
+    }
+
     fn get<'a>(
         &'a self,
         _ctx: &'a RequestContext,
