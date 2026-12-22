@@ -281,15 +281,9 @@ impl Drop for ActiveRequestGuard {
         if !self.completed && task.as_ref().is_some_and(RequestTaskControl::is_mutation) {
             registry.mutation_failed = true;
         }
-        if self
-            .inner
+        self.inner
             .active_request_tasks
-            .fetch_sub(1, Ordering::AcqRel)
-            == 1
-            && self.inner.run_orphaned.load(Ordering::Acquire)
-        {
-            self.inner.run_active.store(false, Ordering::Release);
-        }
+            .fetch_sub(1, Ordering::AcqRel);
         drop(registry);
         self.inner.task_changed.notify_waiters();
     }
@@ -1633,9 +1627,7 @@ pub(crate) struct AgentInner {
     pub(crate) authorization: AgentAuthorization,
     /// Cancellation token for graceful shutdown.
     pub(crate) cancel: CancellationToken,
-    /// Shared across clones to enforce one active service loop.
-    pub(crate) run_active: AtomicBool,
-    /// True while a dropped run future still owns live request tasks.
+    /// The runner was interrupted, so any remaining request tasks are orphaned.
     run_orphaned: AtomicBool,
     /// Dispatched request tasks, including work retained after `run` is dropped.
     active_request_tasks: AtomicUsize,
@@ -2915,7 +2907,7 @@ mod tests {
             .unwrap()
             .into_parts();
         let run = tokio::spawn(runner.run());
-        wait_for_run_state(&agent, true).await;
+        wait_for_running(&agent).await;
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         client
             .send_to(&encoded_set(41), agent.local_addr())
@@ -2958,7 +2950,7 @@ mod tests {
                 .tasks
                 .is_empty()
         );
-        wait_for_run_state(&agent, false).await;
+        wait_for_runner_closed(&agent).await;
 
         let calls = calls.lock().unwrap().clone();
         (error_status, calls)
@@ -2968,14 +2960,21 @@ mod tests {
         crate::test_support::request_context(PduType::GetRequest)
     }
 
-    async fn wait_for_run_state(agent: &Agent, expected: bool) {
+    async fn wait_for_running(agent: &Agent) {
+        let control = agent.control();
         tokio::time::timeout(Duration::from_secs(1), async {
-            while agent.inner.run_active.load(Ordering::Acquire) != expected {
+            while control.status() != AgentStatus::Running {
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("agent run state did not change");
+        .expect("agent did not start");
+    }
+
+    async fn wait_for_runner_closed(agent: &Agent) {
+        tokio::time::timeout(Duration::from_secs(1), agent.control().wait_closed())
+            .await
+            .expect("agent runner did not close");
     }
 
     #[tokio::test]
@@ -2992,8 +2991,7 @@ mod tests {
             .into_parts();
         let run = tokio::spawn(runner.run());
         let cloned = agent.clone();
-        wait_for_run_state(&cloned, true).await;
-        assert_eq!(cloned.control().status(), AgentStatus::Running);
+        wait_for_running(&cloned).await;
 
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let request = crate::message::CommunityMessage::new(
@@ -3095,7 +3093,7 @@ mod tests {
             errors.push_back(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
         }
         let run = tokio::spawn(runner.run());
-        wait_for_run_state(&agent, true).await;
+        wait_for_running(&agent).await;
 
         let request = crate::message::CommunityMessage::new(
             crate::CommunityVersion::V2c,
@@ -3204,7 +3202,7 @@ mod tests {
             .into_parts();
         *agent.inner.response_send_gate.lock().unwrap() = Some(Arc::new(Semaphore::new(0)));
         let run = tokio::spawn(runner.run());
-        wait_for_run_state(&agent, true).await;
+        wait_for_running(&agent).await;
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let request = crate::message::CommunityMessage::new(
             crate::CommunityVersion::V2c,
@@ -3289,7 +3287,7 @@ mod tests {
             .into_parts();
         *agent.inner.response_send_gate.lock().unwrap() = Some(Arc::new(Semaphore::new(0)));
         let run = tokio::spawn(runner.run());
-        wait_for_run_state(&agent, true).await;
+        wait_for_running(&agent).await;
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let value = Value::OctetString(Bytes::from_static(b"reply-trace-private-value"));
         let oid = protected_set_oid(1);
@@ -3381,7 +3379,7 @@ mod tests {
             .unwrap()
             .into_parts();
         let run = tokio::spawn(runner.run());
-        wait_for_run_state(&agent, true).await;
+        wait_for_running(&agent).await;
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         client
             .send_to(&encoded_get(1), agent.local_addr())
@@ -3421,7 +3419,7 @@ mod tests {
             .unwrap()
             .into_parts();
         let run = tokio::spawn(runner.run());
-        wait_for_run_state(&agent, true).await;
+        wait_for_running(&agent).await;
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         client
             .send_to(&encoded_get(1), agent.local_addr())
@@ -3478,7 +3476,7 @@ mod tests {
             .unwrap()
             .into_parts();
         let mut run = tokio::spawn(runner.run());
-        wait_for_run_state(&agent, true).await;
+        wait_for_running(&agent).await;
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         client
             .send_to(&encoded_get(1), agent.local_addr())
@@ -3520,7 +3518,7 @@ mod tests {
             .unwrap()
             .into_parts();
         let run = tokio::spawn(runner.run());
-        wait_for_run_state(&agent, true).await;
+        wait_for_running(&agent).await;
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         client
             .send_to(&encoded_get(1), agent.local_addr())
@@ -3593,7 +3591,7 @@ mod tests {
             .unwrap()
             .into_parts();
         let run = tokio::spawn(runner.run());
-        wait_for_run_state(&agent, true).await;
+        wait_for_running(&agent).await;
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         client
             .send_to(&encoded_get(1), agent.local_addr())
@@ -3602,6 +3600,7 @@ mod tests {
         started.acquire().await.unwrap().forget();
         run.abort();
         assert!(run.await.unwrap_err().is_cancelled());
+        wait_for_runner_closed(&agent).await;
         assert_eq!(agent.active_request_count(), 1);
         assert!(agent.has_orphaned_requests());
         assert_eq!(agent.control().status(), AgentStatus::Interrupted);
@@ -3614,7 +3613,7 @@ mod tests {
         })
         .await
         .unwrap();
-        wait_for_run_state(&agent, false).await;
+        assert!(!agent.has_orphaned_requests());
     }
 
     #[tokio::test]
@@ -3631,7 +3630,7 @@ mod tests {
             .unwrap()
             .into_parts();
         let run = tokio::spawn(runner.run());
-        wait_for_run_state(&agent, true).await;
+        wait_for_running(&agent).await;
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let request = crate::message::CommunityMessage::new(
             crate::CommunityVersion::V2c,
@@ -3667,7 +3666,7 @@ mod tests {
             .into_parts();
         let destination = SocketAddr::from(([127, 0, 0, 2], agent.local_addr().port()));
         let run_task = tokio::spawn(runner.run());
-        wait_for_run_state(&agent, true).await;
+        wait_for_running(&agent).await;
 
         let request = crate::message::CommunityMessage::new(
             crate::CommunityVersion::V2c,
@@ -3708,7 +3707,7 @@ mod tests {
 
         let timed_out = tokio::time::timeout(Duration::from_millis(10), runner.run()).await;
         assert!(timed_out.is_err());
-        wait_for_run_state(&agent, false).await;
+        wait_for_runner_closed(&agent).await;
 
         assert_eq!(agent.control().status(), AgentStatus::Interrupted);
         assert!(agent.control().is_shutdown());
@@ -3725,10 +3724,10 @@ mod tests {
             .unwrap()
             .into_parts();
         let task = tokio::spawn(runner.run());
-        wait_for_run_state(&agent, true).await;
+        wait_for_running(&agent).await;
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
-        wait_for_run_state(&agent, false).await;
+        wait_for_runner_closed(&agent).await;
 
         assert_eq!(agent.control().status(), AgentStatus::Interrupted);
         assert!(agent.control().is_shutdown());

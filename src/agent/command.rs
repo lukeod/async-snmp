@@ -760,7 +760,6 @@ pub(super) fn prepare_application(mut config: ApplicationConfig) -> Result<Arc<A
         concurrency_limit: config.concurrency_limit,
         authorization: config.authorization,
         cancel: config.cancel,
-        run_active: AtomicBool::new(false),
         run_orphaned: AtomicBool::new(false),
         active_request_tasks: AtomicUsize::new(0),
         next_request_task_id: AtomicU64::new(1),

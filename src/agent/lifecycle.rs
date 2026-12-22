@@ -211,11 +211,9 @@ impl Drop for AgentRunCleanup {
         self.network.command_admission_stopped.cancel();
         self.network.close_endpoints();
         drop(self.capacity_registration.take());
-        let completed = self.terminal_status.is_some();
-        self.inner.run_orphaned.store(!completed, Ordering::Release);
-        if completed || self.inner.active_request_tasks.load(Ordering::Acquire) == 0 {
-            self.inner.run_active.store(false, Ordering::Release);
-        }
+        self.inner
+            .run_orphaned
+            .store(self.terminal_status.is_none(), Ordering::Release);
         *self.network.status.lock().unwrap() = self
             .terminal_status
             .take()
@@ -265,10 +263,6 @@ impl AgentRunner {
     /// Drive the agent until service shutdown or a fatal listener failure.
     /// Individual endpoints can stop while the service remains active.
     pub async fn run(mut self) -> Result<()> {
-        self.processor
-            .inner
-            .run_active
-            .store(true, Ordering::Release);
         *self.cleanup.network.status.lock().unwrap() = AgentStatus::Running;
         if let Some((_, role)) = &self.notification_role {
             role.started();
