@@ -156,6 +156,9 @@ impl AgentProcessor {
             .standard()
             .filter(|pdu| accepts_request_pdu(pdu.pdu_type()))
         else {
+            state
+                .local_engine
+                .count_unhandled_community_pdu(msg.pdu().pdu_type());
             return Ok(None);
         };
 
@@ -754,6 +757,48 @@ mod tests {
             .prepare()
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn command_role_counts_only_unhandled_community_notifications() {
+        let (agent, _runner, _) = community_test_agent(Arc::new(CallbackCounts::default()))
+            .await
+            .into_parts();
+        let source = "127.0.0.1:9999".parse().unwrap();
+        let trap_oid = crate::notification::oids::cold_start();
+        let mut expected = 0;
+        for community in ["private", "public"] {
+            let trap = crate::TrapV1Pdu::new(
+                oid!(1, 3, 6, 1, 4, 1, 9999),
+                [192, 0, 2, 1],
+                crate::GenericTrap::ColdStart,
+                0,
+                1,
+                vec![],
+            );
+            for message in [
+                CommunityMessage::v1_trap(community, trap),
+                CommunityMessage::v2c(community, Pdu::trap_v2(42, 1, &trap_oid, vec![])),
+                CommunityMessage::v2c(community, Pdu::inform_request(42, 1, &trap_oid, vec![])),
+                CommunityMessage::v1(community, Pdu::response(42, 0, 0, vec![])),
+                CommunityMessage::v2c(community, Pdu::response(42, 0, 0, vec![])),
+            ] {
+                let message = message.unwrap();
+                if community == "public" && message.pdu().pdu_type() != PduType::Response {
+                    expected += 1;
+                }
+                let wire = message.encode().unwrap();
+                assert!(
+                    agent
+                        .processor()
+                        .handle_request(wire, source)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                assert_eq!(agent.snmp_unknown_pdu_handlers(), expected);
+            }
+        }
     }
 
     #[tokio::test]

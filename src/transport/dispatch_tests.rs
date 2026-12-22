@@ -427,6 +427,7 @@ async fn colliding_community_ids_deliver_each_role_for_same_and_distinct_peers()
         request.await.unwrap().unwrap();
         assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
+    assert_eq!(service.snmp_unknown_pdu_handlers(), 0);
     service.shutdown().await.unwrap();
 }
 

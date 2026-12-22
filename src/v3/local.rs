@@ -218,6 +218,17 @@ impl LocalEngine {
         result
     }
 
+    // RFC 3412 §4.2.2.1 and RFC 3584 §5.2.1. Count only requests and
+    // notifications after community validation and final role selection.
+    // Community messages have no Report mechanism.
+    pub(crate) fn count_unhandled_community_pdu(&self, pdu_type: crate::PduType) {
+        if !matches!(pdu_type, crate::PduType::Response | crate::PduType::Report) {
+            self.inner
+                .snmp_unknown_pdu_handlers
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn count_asn_parse_error<T>(&self, result: &Result<T>) {
         use crate::DecodeErrorKind;
 
@@ -321,6 +332,9 @@ impl LocalEngine {
     }
 
     /// Sample the shared snmpUnknownPDUHandlers counter (1.3.6.1.6.3.11.2.1.3.0).
+    ///
+    /// This includes community requests and notifications that passed community
+    /// validation but had no registered application on the endpoint.
     pub fn snmp_unknown_pdu_handlers(&self) -> u32 {
         self.inner.snmp_unknown_pdu_handlers.load(Ordering::Relaxed)
     }

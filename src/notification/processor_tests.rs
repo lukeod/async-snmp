@@ -51,6 +51,53 @@ fn ordinary_bytes(pending: InformResponse) -> Bytes {
 }
 
 #[test]
+fn notification_role_counts_only_unhandled_community_commands() {
+    use crate::{CommunityVersion, Pdu};
+
+    let processor = NotificationProcessor::builder()
+        .community("public")
+        .build()
+        .unwrap();
+    let local = processor.local_engine();
+    let mut expected = 0;
+    for version in [CommunityVersion::V1, CommunityVersion::V2c] {
+        for (community, pdu, reason, counted) in [
+            (
+                "private",
+                Pdu::get_request(42, &[]),
+                NotificationRejection::CommunityMismatch,
+                false,
+            ),
+            (
+                "public",
+                Pdu::get_request(42, &[]),
+                NotificationRejection::OutsideRole,
+                true,
+            ),
+            (
+                "public",
+                Pdu::response(42, 0, 0, vec![]),
+                NotificationRejection::OutsideRole,
+                false,
+            ),
+        ] {
+            let wire = CommunityMessage::new(version, community, pdu)
+                .unwrap()
+                .encode()
+                .unwrap();
+            let result = processor
+                .process(input(wire, ProcessingLimits::UDP))
+                .unwrap();
+            assert!(
+                matches!(result, NotificationProcessResult::Rejected(actual) if actual == reason)
+            );
+            expected += u32::from(counted);
+            assert_eq!(local.snmp_unknown_pdu_handlers(), expected);
+        }
+    }
+}
+
+#[test]
 fn socketless_notification_rejections_have_safe_decision_events() {
     let (log, _guard) = crate::util::capture_traces();
     let inform = CommunityMessage::v2c("notification-community-secret", pdu(Version::V2c))

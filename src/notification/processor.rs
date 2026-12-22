@@ -930,15 +930,7 @@ impl NotificationProcessor {
                 limits,
                 failed_reply_ids,
             ),
-            CommunityPdu::Standard(pdu) if version == Version::V2c => {
-                if !matches!(pdu.pdu_type(), PduType::TrapV2 | PduType::InformRequest) {
-                    return Ok(reject_notification(
-                        info,
-                        Some(pdu.request_id),
-                        None,
-                        NotificationRejection::OutsideRole,
-                    ));
-                }
+            CommunityPdu::Standard(pdu) if version == Version::V2c && pdu.is_notification() => {
                 let bindings = match extract_notification_varbinds(
                     pdu.varbinds(),
                     self.inner.varbind_validation,
@@ -987,12 +979,17 @@ impl NotificationProcessor {
                     failed_reply_ids,
                 )
             }
-            CommunityPdu::Standard(pdu) => Ok(reject_notification(
-                info,
-                Some(pdu.request_id),
-                None,
-                NotificationRejection::OutsideRole,
-            )),
+            CommunityPdu::Standard(pdu) => {
+                self.inner
+                    .local_engine
+                    .count_unhandled_community_pdu(pdu.pdu_type());
+                Ok(reject_notification(
+                    info,
+                    Some(pdu.request_id),
+                    None,
+                    NotificationRejection::OutsideRole,
+                ))
+            }
         }
     }
 
