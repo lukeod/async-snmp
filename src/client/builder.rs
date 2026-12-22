@@ -438,10 +438,10 @@ impl ClientBuilder {
     /// time-window Report, contrary to RFC 3414. When enabled, a correlated
     /// Report with the established engine ID and exact status shape may supply
     /// the boots/time tuple for one authenticated corrected packet. The tuple
-    /// is not written to live or shared trusted state. Only a subsequent
-    /// authenticated, correlated, fully matched Response can advance trusted
-    /// time normally. After a correction, another unauthenticated time-window
-    /// Report leaves the request open for a verified reply.
+    /// is never stored as trusted time. Authenticated messages from the
+    /// established engine can advance trusted time before decryption and
+    /// scoped-PDU correlation. After a correction, another unauthenticated
+    /// time-window Report leaves the request open for a verified reply.
     ///
     /// Enabling this weakens spoof resistance: an attacker able to inject a
     /// matching Report can choose the time fields on one outbound authenticated

@@ -608,21 +608,12 @@ impl UsmSecurityContext {
                     Ok((raw, usm)) => {
                         let engine = &usm.value.engine_id;
                         let username = &usm.value.username;
-                        self.select_input(engine, username, |users| {
-                            if !raw.value.security_level().requires_auth() {
-                                return false;
-                            }
-                            if !self.is_local_engine(engine) {
-                                return true;
-                            }
-                            // An opaque exchange candidate can be handed to a processor
-                            // on another engine. Only there can a discovery default
-                            // authenticate a Trap under this attachment's local ID.
-                            registration.is_some()
-                                && self.trap_engine_discovery_enabled()
-                                && matches!(raw.value.msg_data, RawMsgData::Encrypted(_))
-                                && users.lookup_local(engine, username).is_none()
-                        })
+                        // An exchange validator may pass the original packet to a
+                        // processor sharing this context on another local engine.
+                        // Bind its potential remote clock to the same snapshot.
+                        let needs_clock = raw.value.security_level().requires_auth()
+                            && (!self.is_local_engine(engine) || registration.is_some());
+                        self.select_input(engine, username, needs_clock)
                     }
                     Err(_) => (self.snapshot(), None),
                 };

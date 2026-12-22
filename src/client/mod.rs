@@ -448,8 +448,8 @@ pub struct ClientConfig {
     /// This is disabled by default because the Report's boots/time tuple is
     /// unauthenticated and can cause one authenticated packet to be sent with
     /// attacker-selected time fields. The tuple is never stored as trusted
-    /// engine state; only a subsequent authenticated, fully matched Response
-    /// may advance that state.
+    /// engine state. Authenticated messages from the established engine can
+    /// advance trusted time before decryption and scoped-PDU correlation.
     pub allow_unauthenticated_v3_time_correction: bool,
     /// Default walk method, repetitions, ordering, and result limit.
     pub walk_options: WalkOptions,

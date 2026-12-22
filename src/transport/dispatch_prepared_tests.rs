@@ -44,6 +44,14 @@ async fn message() -> ReceivedMessage {
     .await
 }
 async fn message_with(pdu: crate::Pdu, config: crate::UsmConfig) -> ReceivedMessage {
+    message_at(pdu, config, 7, true).await
+}
+async fn message_at(
+    pdu: crate::Pdu,
+    config: crate::UsmConfig,
+    boots: u32,
+    reportable: bool,
+) -> ReceivedMessage {
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let source = "127.0.0.1:9999".parse().unwrap();
     let keys = config.derive_keys(b"prepared-engine").unwrap();
@@ -51,14 +59,14 @@ async fn message_with(pdu: crate::Pdu, config: crate::UsmConfig) -> ReceivedMess
         &pdu,
         9,
         b"prepared-engine",
-        7,
+        boots,
         1000,
         &config,
         Some(&keys),
         Some(&crate::v3::SaltCounter::new().unwrap()),
         None,
         None,
-        true,
+        reportable,
         crate::MessageSize::new(8192).unwrap(),
     )
     .unwrap()
@@ -96,7 +104,7 @@ fn context<'a>(
     }
 }
 #[tokio::test]
-async fn classifier_selects_a_clock_only_for_remote_authority() {
+async fn classifier_binds_remote_clocks_for_receivers_and_exchange_handoffs() {
     let password = b"prepared-authentication";
     let context =
         crate::UsmSecurityContext::with_trap_engine_discovery([entry(password)], 1).unwrap();
@@ -119,7 +127,9 @@ async fn classifier_selects_a_clock_only_for_remote_authority() {
         9,
         tokio::time::Instant::now() + std::time::Duration::from_secs(5),
     );
-    let classify = |roles: &DispatchRoles, message: &mut ReceivedMessage| {
+    let classify = |roles: &DispatchRoles,
+                    message: &mut ReceivedMessage,
+                    registration: Option<&RequestRegistration>| {
         let mut buffers = Arc::new(Semaphore::new(8192))
             .try_acquire_many_owned(message.bytes.len() as u32)
             .unwrap()
@@ -130,7 +140,7 @@ async fn classifier_selects_a_clock_only_for_remote_authority() {
             .security_context
             .classify(
                 message,
-                Some(&registration),
+                registration,
                 envelope,
                 &mut client_context,
                 &mut buffers,
@@ -145,9 +155,46 @@ async fn classifier_selects_a_clock_only_for_remote_authority() {
     ] {
         let expected = pdu.pdu_type();
         let mut message = message_with(pdu, security(password)).await;
-        assert_eq!(classify(roles, &mut message).0, Some(expected));
+        assert_eq!(classify(roles, &mut message, None).0, Some(expected));
         assert_eq!(message.prepared.unwrap().remote_clock.is_some(), remote);
     }
+
+    let processor = crate::NotificationProcessor::builder()
+        .local_engine(receiving_engine)
+        .security_context(context.clone())
+        .admit_all_notifications()
+        .build()
+        .unwrap();
+    let input = |message: ReceivedMessage| {
+        crate::ProcessingInput::new(message.into_packet(), crate::ProcessingLimits::UDP).unwrap()
+    };
+
+    // An exact local user can also be a remote sender for another processor
+    // sharing the context. Classification alone must not advance that clock.
+    let mut reply = message_at(
+        crate::Pdu::response(42, 0, 0, vec![]),
+        security(password),
+        7,
+        false,
+    )
+    .await;
+    assert_eq!(
+        classify(&local, &mut reply, Some(&registration)).0,
+        Some(PduType::Response)
+    );
+    let older_trap = || message_at(trap.clone(), security(password), 6, false);
+    assert!(matches!(
+        processor.process(input(older_trap().await)).unwrap(),
+        crate::NotificationProcessResult::Trap(_)
+    ));
+    assert!(matches!(
+        processor.process(input(reply)).unwrap(),
+        crate::NotificationProcessResult::Rejected(crate::NotificationRejection::OutsideRole)
+    ));
+    assert!(matches!(
+        processor.process(input(older_trap().await)).unwrap(),
+        crate::NotificationProcessResult::RemoteNotInTimeWindow
+    ));
 
     // A remote-only discovery credential leaves this candidate opaque at
     // the originating engine. A public exchange validator can pass the
@@ -163,20 +210,15 @@ async fn classifier_selects_a_clock_only_for_remote_authority() {
     context
         .replace_users([crate::UsmUserEntry::new(default)])
         .unwrap();
-    let processor = crate::NotificationProcessor::builder()
-        .local_engine(receiving_engine)
-        .security_context(context.clone())
-        .admit_all_notifications()
-        .build()
-        .unwrap();
     let mut message = message_with(trap, security(password)).await;
-    assert_eq!(classify(&local, &mut message), (None, true));
+    assert_eq!(
+        classify(&local, &mut message, Some(&registration)),
+        (None, true)
+    );
     assert!(message.prepared.as_ref().unwrap().remote_clock.is_some());
     context.replace_users([]).unwrap();
-    let input =
-        crate::ProcessingInput::new(message.into_packet(), crate::ProcessingLimits::UDP).unwrap();
     assert!(matches!(
-        processor.process(input).unwrap(),
+        processor.process(input(message)).unwrap(),
         crate::NotificationProcessResult::Trap(_)
     ));
 }

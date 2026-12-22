@@ -26,7 +26,6 @@ use crate::message::{
 };
 use crate::message_size::MessageSize;
 use crate::oid::Oid;
-use crate::pdu::PduType;
 use crate::v3::auth::verify_message;
 use crate::v3::encode::encode_v3_report;
 use crate::v3::{
@@ -144,8 +143,8 @@ pub(crate) enum V3Role<'a> {
     #[cfg(test)]
     Authoritative,
     /// Process USM before selecting a command or notification application.
-    /// Local authority uses Step 7a. Traps from a remote authoritative engine
-    /// use Step 7b against that engine's timeliness state.
+    /// Local authority uses Step 7a. Remote authority uses Step 7b against
+    /// the selected engine's timeliness state.
     Receiver(&'a super::UsmSecurityContext),
     /// An endpoint answering discovery before selecting an application.
     Unclaimed,
@@ -430,7 +429,7 @@ pub(crate) fn process_prepared_v3_inbound(
         V3Role::Receiver(context) if prepared_users.is_none() => Some(context.select_input(
             &usm_params.engine_id,
             &usm_params.username,
-            |_| !engine_is_local && security_level.requires_auth(),
+            !engine_is_local && security_level.requires_auth(),
         )),
         _ => None,
     };
@@ -662,33 +661,27 @@ pub(crate) fn process_prepared_v3_inbound(
                     report_prefix,
                 ));
             }
-        } else if prefix.is_some_and(|prefix| prefix.kind == PduType::TrapV2) {
-            // Step 7b uses the clock bound to this input's authoritative engine.
-            let timely = {
-                let clock = selected
-                    .as_ref()
-                    .and_then(|(_, clock)| clock.as_ref())
-                    .or_else(|| prepared.as_ref().and_then(|p| p.remote_clock.as_ref()))
-                    .expect("authenticated remote Trap selected its engine clock");
-                let (timely, estimated) =
-                    clock.check(usm_params.engine_boots, usm_params.engine_time);
-                if !timely {
-                    let (our_boots, our_time) =
-                        estimated.expect("untimely message records estimated time");
+        } else {
+            // Step 3 selected remote authority. Step 7b applies even when
+            // Step 8 will fail to decrypt or the PDU type remains unknown.
+            let clock = selected
+                .as_ref()
+                .and_then(|(_, clock)| clock.as_ref())
+                .or_else(|| prepared.as_ref().and_then(|p| p.remote_clock.as_ref()))
+                .ok_or_else(|| {
+                    Error::Config("missing remote USM clock for authenticated input".into()).boxed()
+                })?;
+            let (timely, estimated) = clock.check(usm_params.engine_boots, usm_params.engine_time);
+            if !timely {
+                if let Some((our_boots, our_time)) = estimated {
                     tracing::trace!(target: "async_snmp::v3", { snmp.source = %source, snmp.msg_boots = usm_params.engine_boots, snmp.msg_time = usm_params.engine_time, snmp.our_boots = our_boots, snmp.our_time = our_time }, "message outside time window");
                 }
-                timely
-            };
-            if !timely {
                 return Ok(V3Inbound::RemoteNotInTimeWindow {
                     request_id: prefix.and_then(|prefix| prefix.request_id),
                     message_id: msg.global_data.msg_id,
                 });
             }
         }
-        // An opaque packet with a clear flag takes the non-authoritative
-        // failure path. A positive trap classification is required to change
-        // the clock used for subsequent traps on this mixed listener.
     }
 
     // RFC 3414 does not assign a failure counter to extra auth/priv fields at
@@ -1383,7 +1376,7 @@ mod tests {
 
     #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
     #[test]
-    fn opaque_authenticated_message_leaves_the_remote_trap_clock_unchanged() {
+    fn remote_timeliness_precedes_decryption_after_authority_selection() {
         use crate::v3::{AuthProtocol, PrivProtocol, SaltCounter, UsmConfig};
 
         let foreign = b"remote-sender-engine";
@@ -1446,45 +1439,74 @@ mod tests {
             V3Inbound::Message(_)
         ));
 
-        // The opaque message claims boots 7. Its HMAC is valid but the AES
-        // salt is malformed, so the payload type remains unknown.
-        for reportable in [false, true] {
-            let mut data = build_raw_usm_msg(
+        // The AES salt is malformed, so only the flag can select authority.
+        let opaque = |reportable, boots, valid_digest| {
+            let data = build_raw_usm_msg(
                 foreign,
                 b"user",
                 SecurityLevel::AuthPriv,
                 reportable,
                 &vec![0; auth_key.mac_len()],
                 b"bad",
-            )
-            .to_vec();
-            let (offset, len) = UsmSecurityParams::find_auth_params_offset(&data).unwrap();
-            crate::v3::auth::authenticate_message(auth_key, &mut data, offset, len).unwrap();
-            let V3Inbound::Failed {
-                failure, report, ..
-            } = process_v3_inbound(data.into(), &ctx, &role).unwrap()
-            else {
-                panic!("expected a USM failure");
-            };
-            if reportable {
-                assert_eq!(failure, UsmFailure::UnknownEngineIds);
-                let report = V3Message::decode(report.unwrap(), crate::DecodeConfig::DEFAULT)
-                    .unwrap()
-                    .value;
-                assert_eq!(report.pdu().unwrap().request_id, 0);
-            } else {
-                assert_eq!(failure, UsmFailure::DecryptionErrors);
-                assert!(report.is_none());
+            );
+            let mut data = patch(&data, &[2, 1, 7, 2, 2, 3, 0xe8], 2, boots).to_vec();
+            if valid_digest {
+                let (offset, len) = UsmSecurityParams::find_auth_params_offset(&data).unwrap();
+                crate::v3::auth::authenticate_message(auth_key, &mut data, offset, len).unwrap();
             }
-        }
+            process_v3_inbound(data.into(), &ctx, &role).unwrap()
+        };
+        let V3Inbound::Failed {
+            failure, report, ..
+        } = opaque(true, 7, true)
+        else {
+            panic!("expected a local unknown-engine failure");
+        };
+        assert_eq!(failure, UsmFailure::UnknownEngineIds);
+        let report = V3Message::decode(report.unwrap(), crate::DecodeConfig::DEFAULT)
+            .unwrap()
+            .value;
+        assert_eq!(report.pdu().unwrap().request_id, 0);
+        assert!(matches!(
+            opaque(false, 7, false),
+            V3Inbound::Failed {
+                failure: UsmFailure::WrongDigests,
+                report: None,
+                ..
+            }
+        ));
+        // Neither the local unknown-engine path nor a failed HMAC moved the clock.
+        assert!(matches!(
+            process_v3_inbound(trap.clone(), &ctx, &role).unwrap(),
+            V3Inbound::Message(_)
+        ));
+        assert!(matches!(
+            opaque(false, 7, true),
+            V3Inbound::Failed {
+                failure: UsmFailure::DecryptionErrors,
+                report: None,
+                ..
+            }
+        ));
         assert!(matches!(
             process_v3_inbound(trap, &ctx, &role).unwrap(),
-            V3Inbound::Message(_)
+            V3Inbound::RemoteNotInTimeWindow {
+                request_id: Some(42),
+                ..
+            }
+        ));
+        assert!(matches!(
+            opaque(false, 6, true),
+            V3Inbound::RemoteNotInTimeWindow {
+                request_id: None,
+                ..
+            }
         ));
         assert_eq!(
             stats.snapshot(),
             UsmStatsSnapshot {
                 unknown_engine_ids: 1,
+                wrong_digests: 1,
                 decryption_errors: 1,
                 ..UsmStatsSnapshot::default()
             }

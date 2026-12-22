@@ -325,9 +325,11 @@
 //! a remote-authoritative trap. For an encrypted PDU, classification uses
 //! authenticated decryption with the selected credentials when available. If
 //! the type remains unknown, a foreign engine ID with `reportableFlag` set
-//! takes the local unknown-engine path. The flag also determines Report
-//! eligibility when the PDU type is unknown. Remote timeliness advances only
-//! for recognized, authenticated traps. [`NotificationProcessResult::UsmFailed`]
+//! takes the local unknown-engine path. A clear flag selects remote authority.
+//! The flag also determines Report eligibility when the PDU type is unknown.
+//! Once the remote engine and credentials are selected, authenticated input
+//! can advance its clock even if decryption or scoped-PDU decoding fails
+//! (RFC 3414 §3.2 steps 7b–8). [`NotificationProcessResult::UsmFailed`]
 //! retains a USM Report when eligible. A decoded SNMPv3 command on a
 //! notification-only listener returns [`NotificationProcessResult::UnknownPduHandler`]
 //! with its MPD Report when one fits. Send the [`NotificationReply`]'s bytes on

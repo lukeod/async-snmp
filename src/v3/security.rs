@@ -433,11 +433,11 @@ impl UsmSecurityContext {
         &self,
         id: &Bytes,
         username: &[u8],
-        needs_remote_clock: impl FnOnce(&UsmUsers) -> bool,
+        needs_remote_clock: bool,
     ) -> (Arc<UsmUsers>, Option<Arc<InputClock>>) {
         let state = self.inner.state.read().unwrap();
         let users = state.users.clone();
-        if !needs_remote_clock(&users) {
+        if !needs_remote_clock {
             return (users, None);
         }
         let Ok(authority) = crate::RemoteEngineIdPolicy::Standard.admit(id.clone()) else {
@@ -933,12 +933,7 @@ mod tests {
             .unwrap()
         };
         let context = UsmSecurityContext::with_trap_engine_discovery([default()], 1).unwrap();
-        let select = || {
-            context
-                .select_input(&id, b"shared-user", |_| true)
-                .1
-                .unwrap()
-        };
+        let select = || context.select_input(&id, b"shared-user", true).1.unwrap();
         let discovery = select();
         assert!(discovery.check(1, 1000).0);
         context.replace_users([exact()]).unwrap();
@@ -999,7 +994,7 @@ mod tests {
             1,
         )
         .unwrap();
-        let (_, discovery) = context.select_input(&id, b"shared-user", |_| true);
+        let (_, discovery) = context.select_input(&id, b"shared-user", true);
         let discovery = discovery.unwrap();
         let localized = user(b"authentication-password")
             .localize(id.clone())
@@ -1040,12 +1035,7 @@ mod tests {
         let second = Bytes::from_static(b"remote-two");
         let context =
             UsmSecurityContext::with_trap_engine_discovery([default(), exact(&first)], 1).unwrap();
-        let select = |id: &Bytes| {
-            context
-                .select_input(id, b"shared-user", |_| true)
-                .1
-                .unwrap()
-        };
+        let select = |id: &Bytes| context.select_input(id, b"shared-user", true).1.unwrap();
         assert!(select(&second).check(1, 1000).0);
         assert!(select(&first).check(2, 2000).0);
         drop(select(&Bytes::from_static(b"remote-three")));
