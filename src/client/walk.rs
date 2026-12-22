@@ -24,6 +24,7 @@ use crate::version::Version;
 use super::Client;
 use super::response_shape::{
     BulkResponse, FixedCardinalityResponse, ResponseMetadata, ResponseShapeAnomaly,
+    invalid_instance_value,
 };
 
 /// One walked binding and the response metadata associated with it.
@@ -505,6 +506,12 @@ impl<T: crate::ManagerPeer> GetBulkDriver<T> {
                 }
                 _ if end_seen => {
                     BulkResponseShapeAnomaly::SuccessorAfterEndOfMib { response_index }
+                }
+                _ if invalid_instance_value(self.client.version(), &binding.value) => {
+                    BulkResponseShapeAnomaly::InvalidInstanceValue {
+                        response_index,
+                        kind: binding.value.kind(),
+                    }
                 }
                 _ if !self.subtree.allows_successor(previous, &binding.oid) => {
                     tracing::debug!(target: "async_snmp::walk", { previous_oid = %previous, current_oid = %binding.oid, %target }, "non-increasing OID detected");
@@ -1710,6 +1717,168 @@ mod tests {
             binding.encode(&mut buf).unwrap();
         }
         WalkReply::RawResponseVarbinds(status, index, buf.finish())
+    }
+
+    fn retrieval_client(
+        version: Version,
+        policy: ResponseShapePolicy,
+        replies: Vec<WalkReply>,
+    ) -> Client<ScriptedWalkTransport> {
+        let (transport, _) = ScriptedWalkTransport::new(version, replies);
+        Client::new(
+            transport,
+            ClientConfig {
+                auth: match version {
+                    Version::V1 => crate::Auth::v1("public"),
+                    Version::V2c => crate::Auth::v2c("public"),
+                    Version::V3 => unreachable!(),
+                },
+                response_shape_policy: policy,
+                max_oids_per_request: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn successful_retrievals_diagnose_invalid_instance_values_across_batches() {
+        for (version, value) in [
+            (Version::V1, Value::Counter64(9)),
+            (Version::V2c, Value::Null),
+        ] {
+            let bad = VarBind::new(walk_binding(2).oid, value.clone());
+            let reply = || raw_walk_reply(ErrorStatus::NoError, 0, std::slice::from_ref(&bad));
+            for policy in [ResponseShapePolicy::Compatible, ResponseShapePolicy::Strict] {
+                let client = retrieval_client(
+                    version,
+                    policy,
+                    vec![
+                        reply(),
+                        reply(),
+                        WalkReply::Response(vec![walk_binding(1)]),
+                        reply(),
+                        WalkReply::Response(vec![walk_binding(1)]),
+                        reply(),
+                    ],
+                );
+                for (index, result) in [
+                    (0, client.get(&bad.oid).await),
+                    (0, client.get_next(&walk_base()).await),
+                    (
+                        1,
+                        client
+                            .get_many(&[walk_binding(1).oid, bad.oid.clone()])
+                            .await,
+                    ),
+                    (
+                        1,
+                        client
+                            .get_next_many(&[walk_base(), walk_binding(1).oid])
+                            .await,
+                    ),
+                ] {
+                    let response = match policy {
+                        ResponseShapePolicy::Compatible => result.unwrap(),
+                        ResponseShapePolicy::Strict => match *result.unwrap_err() {
+                            Error::ResponseShape { response, .. } => *response,
+                            error => panic!("expected a shape error, got {error:?}"),
+                        },
+                    };
+                    assert_eq!(response.varbinds[index], bad);
+                    assert_eq!(response.metadata.received_messages.len(), index + 1);
+                    assert!(response.single().is_none());
+                    assert_eq!(
+                        response.anomalies,
+                        [ResponseShapeAnomaly::InvalidInstanceValue {
+                            request_index: index,
+                            response_index: index,
+                            kind: value.kind(),
+                        }]
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_instance_values_cannot_end_or_advance_a_walk() {
+        for (version, method, value) in [
+            (Version::V1, WalkMethod::GetNext, Value::Counter64(9)),
+            (Version::V2c, WalkMethod::GetNext, Value::Null),
+            (Version::V2c, WalkMethod::GetBulk, Value::Null),
+        ] {
+            for policy in [ResponseShapePolicy::Compatible, ResponseShapePolicy::Strict] {
+                for oid in [walk_binding(2).oid, out_of_subtree_binding().oid] {
+                    let bad = VarBind::new(oid, value.clone());
+                    for limit in [1, 2] {
+                        let client = retrieval_client(
+                            version,
+                            policy,
+                            vec![
+                                WalkReply::Response(vec![walk_binding(1)]),
+                                raw_walk_reply(ErrorStatus::NoError, 0, std::slice::from_ref(&bad)),
+                            ],
+                        );
+                        let mut walk = client
+                            .walk_with(
+                                walk_base(),
+                                WalkOptions {
+                                    method,
+                                    result_limit: Some(limit),
+                                    ..Default::default()
+                                },
+                            )
+                            .unwrap();
+                        assert_eq!(walk.next().await.unwrap().unwrap(), walk_binding(1));
+                        let error = walk.next().await.unwrap().unwrap_err();
+                        if method == WalkMethod::GetBulk {
+                            assert_bulk_shape(
+                                &error,
+                                BulkResponseShapeAnomaly::InvalidInstanceValue {
+                                    response_index: 0,
+                                    kind: value.kind(),
+                                },
+                            );
+                        } else {
+                            assert!(matches!(*error, Error::ResponseShape { .. }));
+                        }
+                        assert!(walk.next().await.is_none());
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bulk_walk_rejects_the_whole_batch_but_direct_getbulk_returns_raw_null() {
+        let bindings = vec![walk_binding(1), VarBind::null(out_of_subtree_binding().oid)];
+        let client = retrieval_client(
+            Version::V2c,
+            ResponseShapePolicy::Strict,
+            vec![
+                WalkReply::Response(bindings.clone()),
+                WalkReply::Response(bindings.clone()),
+            ],
+        );
+        assert_eq!(
+            client
+                .get_bulk(&[walk_base()], 0, 2)
+                .await
+                .unwrap()
+                .varbinds,
+            bindings
+        );
+        let mut walk = client.bulk_walk(walk_base(), 2).unwrap();
+        let error = walk.next().await.unwrap().unwrap_err();
+        assert_bulk_shape(
+            &error,
+            BulkResponseShapeAnomaly::InvalidInstanceValue {
+                response_index: 1,
+                kind: crate::ValueKind::Null,
+            },
+        );
+        assert!(walk.next().await.is_none());
     }
 
     #[tokio::test]

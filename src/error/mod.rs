@@ -425,6 +425,13 @@ pub enum BulkResponseShapeAnomaly {
         /// Received binding count.
         actual: usize,
     },
+    /// A successful GETBULK walk returned a placeholder as an instance value.
+    #[error("invalid {kind} instance value at binding {}", response_index.saturating_add(1))]
+    InvalidInstanceValue {
+        /// Zero-based index into the response.
+        response_index: usize,
+        kind: crate::ValueKind,
+    },
     /// The response used a GET-only exception.
     #[error("unexpected {exception:?} exception at binding {}", response_index.saturating_add(1))]
     UnexpectedException {

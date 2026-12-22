@@ -672,6 +672,40 @@ async fn v3_udp_discovery_obeys_suffix_policy() {
 }
 
 #[tokio::test]
+async fn v3_strict_get_and_bulk_walk_reject_null_results() {
+    let level = SecurityLevel::NoAuthNoPriv;
+    let engine = engine_for(level);
+    let oid = oid!(1, 3, 6, 1, 2, 1, 1, 1, 0);
+    let reply = || {
+        let engine = engine.clone();
+        let binding = VarBind::null(oid.clone());
+        ScriptStep::reply(move |request| {
+            V3ReplyBuilder::response_to(request, &engine)
+                .varbinds(vec![binding.clone()])
+                .build()
+        })
+    };
+    let transport = ScriptedTransport::new(
+        engine.clone(),
+        vec![discovery_step(engine.clone()), reply(), reply()],
+        100,
+        true,
+    );
+    let mut config = client_config(auth_for(level), Retry::none(), false);
+    config.response_shape_policy = crate::ResponseShapePolicy::Strict;
+    let client = Client::new(transport, config).unwrap();
+    assert!(matches!(
+        *client.get(&oid).await.unwrap_err(),
+        Error::ResponseShape { .. }
+    ));
+    let mut walk = client.bulk_walk(oid!(1, 3, 6, 1, 2, 1, 1), 1).unwrap();
+    assert!(matches!(
+        *walk.next().await.unwrap().unwrap_err(),
+        Error::BulkResponseShape { .. }
+    ));
+}
+
+#[tokio::test]
 async fn v3_custom_transport_rejects_unauthenticated_candidate_then_accepts_response() {
     let level = SecurityLevel::AuthNoPriv;
     let engine = engine_for(level);

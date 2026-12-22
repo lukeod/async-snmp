@@ -1081,7 +1081,8 @@ impl<T: crate::ManagerPeer> Client<T> {
     /// GET a single OID.
     ///
     /// Compatible mode preserves every returned binding and describes empty,
-    /// excess, renamed responses, or invalid exceptions in `anomalies`.
+    /// excess, renamed responses, invalid instance values or unexpected
+    /// exceptions in `anomalies`.
     #[instrument(skip(self), fields(snmp.target = %self.peer_addr(), snmp.oid = %oid))]
     pub async fn get(&self, oid: &Oid) -> Result<FixedCardinalityResponse> {
         let request_id = self.next_request_id();
@@ -1657,6 +1658,8 @@ impl<T: crate::ManagerPeer> Client<T> {
     /// SNMPv1 requires `noSuchName` to carry index 1 and echo the single
     /// cursor and NULL binding. An invalid index, changed echo or exception
     /// binding fails the walk under either response-shape policy.
+    /// Both policies reject SNMPv1 Counter64 and SNMPv2c/v3 NULL results
+    /// before yielding the batch or interpreting a subtree exit.
     /// An ordinary OID before the subtree root is an error under either ordering
     /// policy. A GETBULK response that leaves and then re-enters the subtree
     /// fails with [`WalkAbortReason::NonIncreasing`](crate::WalkAbortReason::NonIncreasing)
@@ -3911,7 +3914,7 @@ mod tests {
                 0,
                 vec![VarBind::new(
                     Oid::from_slice(&[1, 3, 6, 1, 1]),
-                    crate::value::Value::Null,
+                    crate::value::Value::Integer(42),
                 )],
             );
             let community = Bytes::from_static(self.community);

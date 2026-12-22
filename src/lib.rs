@@ -524,7 +524,7 @@
 //! | Control | Default | Scope, tradeoff, and observation |
 //! |---|---|---|
 //! | [`DecodeConfig`] | `DEFAULT` | Applies one immutable snapshot to correlation and every decode stage. TCP frames one declared TLV at a time, so adjacent stream messages are not suffixes. |
-//! | [`ResponseShapePolicy`] | `Compatible` | Fixed-cardinality operations preserve all received varbinds and return bounded anomalies for count, OID, exception, successor, or SET-echo problems. `Strict` returns [`Error::ResponseShape`] with the same data and diagnostics. |
+//! | [`ResponseShapePolicy`] | `Compatible` | Fixed-cardinality operations preserve all received varbinds and return bounded anomalies for count, OID, instance value, exception, successor, or SET-echo problems. `Strict` returns [`Error::ResponseShape`] with the same data and diagnostics. |
 //! | [`NotificationVarbindValidation`] | `NamedIdentity` | V2c/v3 Traps and Informs use the RFC prefix when present. The default can recover a unique named identity with optional uptime. `Strict` requires the RFC prefix. A prefix rejection precedes admission and Inform acknowledgement. |
 //! | [`WalkOptions`] | `Auto`, `Strict`, no result limit, 25 max-repetitions | `GetNext` avoids broken GETBULK. `AllowNonIncreasing` tracks all seen OIDs to detect cycles and therefore requires a result limit to bound O(n) memory; abort reasons and tracing identify ordering failures. Smaller max-repetitions reduce datagram size at the cost of more round trips. |
 //! | [`RemoteEngineIdPolicy`] | `Standard` | Use `AllowShort` for a command target or Inform receiver with a nonreserved 1–4 octet authoritative engine ID. USM key localization and reply matching use its exact bytes. |

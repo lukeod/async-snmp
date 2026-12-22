@@ -235,6 +235,12 @@ pub enum ResponseShapeAnomaly {
         response_index: usize,
         value: Value,
     },
+    /// A successful GET or GETNEXT used Counter64 in SNMPv1 or NULL in SNMPv2c/v3.
+    InvalidInstanceValue {
+        request_index: usize,
+        response_index: usize,
+        kind: crate::ValueKind,
+    },
     /// An exact-count, positionally named SET echo changed a value.
     SetValueMismatch {
         request_index: usize,
@@ -303,6 +309,17 @@ impl std::fmt::Display for ShapeSummary<'_> {
                     response_index.saturating_add(1)
                 )?;
             }
+            ResponseShapeAnomaly::InvalidInstanceValue {
+                response_index,
+                kind,
+                ..
+            } => {
+                write!(
+                    f,
+                    " used {kind} as an instance value at binding {}",
+                    response_index.saturating_add(1)
+                )?;
+            }
             ResponseShapeAnomaly::SetValueMismatch { response_index, .. } => {
                 write!(
                     f,
@@ -346,6 +363,16 @@ impl RequestShape<'_> {
             Self::Set(varbinds) => &varbinds[index].0,
         }
     }
+}
+
+// RFC 3584 §4.2.2.1 excludes Counter64 from SNMPv1. NULL is part of
+// SNMPv1 SimpleSyntax (RFC 1155 §6) but only a retrieval placeholder in
+// SNMPv2 (RFC 3416 §§3, 4.2.1–3). Exception rules depend on the operation.
+pub(super) fn invalid_instance_value(version: Version, value: &Value) -> bool {
+    matches!(
+        (version, value),
+        (Version::V1, Value::Counter64(_)) | (Version::V2c | Version::V3, Value::Null)
+    )
 }
 
 /// Classify one successful response batch. Count mismatches deliberately skip
@@ -418,6 +445,14 @@ pub(crate) fn classify(
                             response_index: response_offset + index,
                             value: vb.value.clone(),
                         });
+                    } else if matches!(request, RequestShape::Get(_))
+                        && invalid_instance_value(version, &vb.value)
+                    {
+                        anomalies.push(ResponseShapeAnomaly::InvalidInstanceValue {
+                            request_index: request_offset + index,
+                            response_index: response_offset + index,
+                            kind: vb.value.kind(),
+                        });
                     } else if let RequestShape::Set(values) = &request
                         && vb.value != values[index].1
                     {
@@ -450,6 +485,13 @@ pub(crate) fn classify(
                             request_index,
                             response_index,
                             value: vb.value.clone(),
+                        });
+                    }
+                    _ if invalid_instance_value(version, &vb.value) => {
+                        anomalies.push(ResponseShapeAnomaly::InvalidInstanceValue {
+                            request_index,
+                            response_index,
+                            kind: vb.value.kind(),
                         });
                     }
                     _ if vb.oid <= *cursor => {
@@ -613,6 +655,11 @@ mod tests {
                 response_index: 0,
                 value: Value::NoSuchInstance,
             },
+            ResponseShapeAnomaly::InvalidInstanceValue {
+                request_index: 0,
+                response_index: 0,
+                kind: crate::ValueKind::Null,
+            },
             ResponseShapeAnomaly::SetValueMismatch {
                 request_index: 0,
                 response_index: 0,
@@ -669,7 +716,10 @@ mod tests {
         let ambiguous = classify(
             Version::V2c,
             RequestShape::Get(&[oid(1), oid(1)]),
-            vec![VarBind::null(oid(1)), VarBind::null(oid(2))],
+            vec![
+                VarBind::new(oid(1), Value::Integer(1)),
+                VarBind::new(oid(2), Value::Integer(2)),
+            ],
             0,
             0,
         );
@@ -677,6 +727,29 @@ mod tests {
             ambiguous.anomalies[0],
             ResponseShapeAnomaly::OidMismatch { .. }
         ));
+    }
+
+    #[test]
+    fn retrieval_value_checks_distinguish_v1_and_v2_syntax() {
+        for (version, value) in [
+            (Version::V1, Value::Null),
+            (Version::V2c, Value::Counter64(9)),
+            (Version::V3, Value::Counter64(9)),
+        ] {
+            for request in [
+                RequestShape::Get(&[oid(2)]),
+                RequestShape::GetNext(&[oid(1)]),
+            ] {
+                let response = classify(
+                    version,
+                    request,
+                    vec![VarBind::new(oid(2), value.clone())],
+                    0,
+                    0,
+                );
+                assert!(response.anomalies.is_empty());
+            }
+        }
     }
 
     #[test]
@@ -721,7 +794,7 @@ mod tests {
             Version::V2c,
             RequestShape::GetNext(&cursors),
             vec![
-                VarBind::new(oid(1), Value::Null),
+                VarBind::new(oid(1), Value::Integer(1)),
                 VarBind::new(oid(9), Value::EndOfMibView),
                 VarBind::new(oid(3), Value::NoSuchInstance),
                 VarBind::new(oid(5), Value::Integer(1)),
