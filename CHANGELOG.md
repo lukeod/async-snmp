@@ -223,7 +223,7 @@ For the upgrade from 0.19.1 to 0.20.0, see the
 - Once a receiver selects remote authority and verifies the HMAC, the
   remote clock can advance even if decryption or scoped-PDU decoding fails.
 - Clients with a shared local engine increment `usmStatsWrongDigests` once
-  per failed authentication, including empty or wrong-length digests.
+  per failed HMAC verification, including empty or wrong-length digests.
   Decryption failures, including invalid salt lengths, increment
   `usmStatsDecryptionErrors` once after the timeliness check.
 - Unhandled community requests and notifications count toward
