@@ -76,3 +76,7 @@ need to rely on that behavior before making it a public guarantee.
 Defer costly features with speculative demand. Prefer a smaller contract
 when it removes ongoing complexity and callers have a practical alternative.
 Explain how callers can adapt and which capabilities they lose.
+
+The [decision register](DECISIONS.md) records how these principles apply to
+recurring review questions, including deliberate RFC deviations, their limits
+and the evidence that would justify revisiting them.
