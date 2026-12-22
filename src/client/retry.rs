@@ -364,6 +364,11 @@ fn jitter_seed_with(
     u64::from_ne_bytes(seed)
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static TEST_JITTER_COUNTER: std::cell::Cell<u64>;
+}
+
 /// Compute a jitter factor in the range [1-jitter, 1+jitter].
 ///
 /// Uses a multiplicative hash of an atomic counter to generate pseudo-random
@@ -372,6 +377,10 @@ fn jitter_seed_with(
 fn jitter_factor(jitter: f64) -> f64 {
     if jitter <= 0.0 {
         return 1.0;
+    }
+    #[cfg(test)]
+    if let Ok(seed) = TEST_JITTER_COUNTER.try_with(|counter| counter.replace(counter.get() + 1)) {
+        return jitter_factor_from_seed(jitter, seed);
     }
     let counter = JITTER_COUNTER.fetch_add(1, Ordering::Relaxed);
     jitter_factor_from_seed(jitter, counter)

@@ -687,16 +687,15 @@ impl<T: crate::ManagerPeer> Client<T> {
                     break 'discovery;
                 }
                 Err(e) if matches!(*e, Error::Timeout(_)) => {
-                    if attempt < max_attempts {
-                        let delay = self.inner.config.retry.compute_delay(attempt);
-                        if !delay.is_zero() {
-                            tracing::debug!(target: "async_snmp::client", { delay_ms = delay.as_millis() as u64 }, "backing off");
-                        }
-                        if !self.wait_for_retry(delay, exchange_deadline).await? {
-                            break 'discovery;
-                        }
+                    let Some(delay) = retry_delay else {
+                        break 'discovery;
+                    };
+                    if !delay.is_zero() {
+                        tracing::debug!(target: "async_snmp::client", { delay_ms = delay.as_millis() as u64 }, "backing off");
                     }
-                    // fall thru to next loop iteration
+                    if !self.wait_for_retry(delay, exchange_deadline).await? {
+                        break 'discovery;
+                    }
                 }
                 Err(e) => return Err(e),
             }
@@ -1668,13 +1667,9 @@ impl<T: crate::ManagerPeer> Client<T> {
                     .finish(self.peer_addr(), &pdu);
                 }
                 Err(e) if matches!(*e, Error::Timeout(_)) => {
-                    // A spoofable compatibility tuple is authorized for one
-                    // authenticated packet only, not a retransmission.
-                    if engine_time_override.is_some() || timeout_retries >= max_timeout_retries {
+                    let Some(delay) = retry_delay else {
                         break;
-                    }
-
-                    let delay = self.inner.config.retry.compute_delay(timeout_retries);
+                    };
                     // Retain the PDU request-id across timeout retransmissions,
                     // matching deployed net-snmp and SNMP4J behavior. RFC 3414
                     // Section 11.1 literally requires distinct request-ids in all
@@ -4089,6 +4084,7 @@ mod tests {
     struct ImmediateTimeoutTransport {
         peer: SocketAddr,
         calls: Arc<AtomicUsize>,
+        first_deadline: std::sync::OnceLock<tokio::time::Instant>,
     }
 
     impl RequestTransport for ImmediateTimeoutTransport {
@@ -4099,13 +4095,15 @@ mod tests {
         async fn request_with<T, F>(
             &self,
             _data: bytes::Bytes,
-            _registration: RequestRegistration,
+            registration: RequestRegistration,
             _validate: F,
         ) -> Result<T>
         where
             T: Send,
             F: FnMut(crate::ReceivedPacket) -> Result<Candidate<T>> + Send,
         {
+            self.first_deadline
+                .get_or_init(|| registration.response_deadline);
             self.calls.fetch_add(1, Ordering::Relaxed);
             Err(Error::Timeout(crate::Timeout::new(self.peer, Duration::ZERO, 0)).boxed())
         }
@@ -4131,10 +4129,57 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn explicit_v3_timeouts_wait_for_the_delay_used_for_retention() {
+        use crate::client::retry::TEST_JITTER_COUNTER;
+        for cached in [false, true] {
+            let transport = ImmediateTimeoutTransport {
+                first_deadline: Default::default(),
+                peer: SocketAddr::from((Ipv4Addr::LOCALHOST, 161)),
+                calls: Arc::default(),
+            };
+            let timeout = Duration::from_secs(1);
+            let config = ClientConfig {
+                auth: crate::Auth::Usm(UsmConfig::new("user")),
+                request_timeout: timeout,
+                retry: crate::client::Retry::exponential(1)
+                    .initial_delay(timeout)
+                    .jitter(0.25)
+                    .build()
+                    .unwrap(),
+                ..ClientConfig::default()
+            };
+            let client = Client::new(transport, config).unwrap();
+            if cached {
+                let security = client.inner.config.usm_config().unwrap();
+                let state = EngineState::new(Bytes::from_static(b"engine"), 1, 42);
+                let keys = security.derive_keys_inner(state.engine_id()).unwrap();
+                *client.inner.engine.write().unwrap() = Some(ClientEngine::new(state, keys));
+            }
+
+            // The uncached request times out during discovery. With a cached
+            // engine the same transport times out during the GET itself.
+            let start = tokio::time::Instant::now();
+            let request = client.send_request(Pdu::get_request(123, &[oid!(1, 3, 6, 1)]));
+            let error = TEST_JITTER_COUNTER
+                .scope(0.into(), request)
+                .await
+                .unwrap_err();
+            assert!(matches!(error.exchange_source(), Error::Timeout(_)));
+            let transport = &client.inner.transport;
+            assert_eq!(transport.calls.load(Ordering::Relaxed), 2);
+            let retention = *transport.first_deadline.get().unwrap() - start;
+            // Immediate timeouts consume no simulated time. Allow a timer tick.
+            let planned = retention - 2 * timeout;
+            assert!(start.elapsed().abs_diff(planned) <= Duration::from_millis(1));
+        }
+    }
+
     #[tokio::test]
     async fn zero_backoff_discovery_retries_remain_cancellable() {
         let calls = Arc::new(AtomicUsize::new(0));
         let transport = ImmediateTimeoutTransport {
+            first_deadline: Default::default(),
             peer: SocketAddr::from((Ipv4Addr::LOCALHOST, 161)),
             calls: calls.clone(),
         };
@@ -4161,6 +4206,7 @@ mod tests {
     async fn zero_backoff_v3_exchange_retries_remain_cancellable() {
         let calls = Arc::new(AtomicUsize::new(0));
         let transport = ImmediateTimeoutTransport {
+            first_deadline: Default::default(),
             peer: SocketAddr::from((Ipv4Addr::LOCALHOST, 161)),
             calls: calls.clone(),
         };
@@ -4198,6 +4244,7 @@ mod tests {
     async fn v3_exchange_deadline_during_backoff_reports_no_unsent_retry() {
         let calls = Arc::new(AtomicUsize::new(0));
         let transport = ImmediateTimeoutTransport {
+            first_deadline: Default::default(),
             peer: SocketAddr::from((Ipv4Addr::LOCALHOST, 161)),
             calls: Arc::clone(&calls),
         };
