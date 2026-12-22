@@ -134,7 +134,7 @@ fn community_notification(
 ) -> Bytes {
     let mut buf = crate::ber::EncodeBuf::new();
     buf.push_sequence(|buf| {
-        push_notification_pdu(buf, kind, varbinds, extra_binding)?;
+        push_notification_pdu(buf, kind, varbinds, extra_binding, 0)?;
         buf.push_octet_string(b"public")?;
         buf.push_integer(Version::V2c.as_i32());
         Ok(())
@@ -148,6 +148,7 @@ fn push_notification_pdu(
     kind: crate::PduType,
     varbinds: &[VarBind],
     extra_binding: Option<&[u8]>,
+    error_index: i32,
 ) -> crate::Result<()> {
     buf.push_constructed(kind.tag(), |buf| {
         buf.push_sequence(|buf| {
@@ -162,11 +163,142 @@ fn push_notification_pdu(
             }
             Ok(())
         })?;
-        buf.push_integer(0);
+        buf.push_integer(error_index);
         buf.push_integer(0);
         buf.push_integer(42);
         Ok(())
     })
+}
+
+fn indexed_notification(
+    local: &LocalEngine,
+    version: Version,
+    kind: crate::PduType,
+    index: i32,
+) -> Bytes {
+    let mut buf = crate::ber::EncodeBuf::new();
+    let prefix = pdu(version);
+    let push = |buf: &mut crate::ber::EncodeBuf| {
+        push_notification_pdu(buf, kind, prefix.varbinds(), None, index)
+    };
+    buf.push_sequence(|buf| {
+        if version == Version::V3 {
+            let inform = kind == crate::PduType::InformRequest;
+            let id = if inform {
+                local.engine_id()
+            } else {
+                b"trap-sender"
+            };
+            let usm = UsmSecurityParams::new(
+                Bytes::copy_from_slice(id),
+                u32::from(!inform),
+                0,
+                b"user".as_slice(),
+            )?;
+            let header = MsgGlobalData::new(
+                71,
+                crate::MessageSize::new(8192).unwrap(),
+                MsgFlags::new(SecurityLevel::NoAuthNoPriv, inform),
+            )?;
+            buf.push_sequence(|buf| {
+                push(buf)?;
+                buf.push_octet_string(&[])?;
+                buf.push_octet_string(id)
+            })?;
+            buf.push_octet_string(&usm.encode()?)?;
+            header.encode(buf)?;
+        } else {
+            push(buf)?;
+            buf.push_octet_string(b"public")?;
+        }
+        buf.push_integer(version.as_i32());
+        Ok(())
+    })
+    .unwrap();
+    buf.finish()
+}
+
+#[test]
+fn notification_index_policy_precedes_delivery_and_preserves_inform_sizing() {
+    use crate::{DecodeAnomaly, DecodeConfig, PduType};
+    let local = engine();
+    let processor = |config| {
+        NotificationProcessor::builder()
+            .local_engine(local.clone())
+            .security_context(
+                crate::UsmSecurityContext::new([crate::UsmUserEntry::new(crate::UsmUser::new(
+                    "user",
+                ))])
+                .unwrap(),
+            )
+            .admit_all_notifications()
+            .decode_config(config)
+            .build()
+            .unwrap()
+    };
+    let strict = processor(DecodeConfig::STRICT);
+    let compatible = processor(DecodeConfig::DEFAULT);
+    for version in [Version::V2c, Version::V3] {
+        for kind in [PduType::TrapV2, PduType::InformRequest] {
+            let packet = |index| {
+                input(
+                    indexed_notification(&local, version, kind, index),
+                    ProcessingLimits::UDP,
+                )
+            };
+            assert!(matches!(
+                *strict.process(packet(-1)).unwrap_err(),
+                crate::Error::Decode(ref error) if error.kind == crate::DecodeErrorKind::InvalidValue
+            ));
+
+            for (processor, index) in [(&compatible, -1), (&strict, 128)] {
+                let result = processor.process(packet(index)).unwrap();
+                let (event, pending) = match result {
+                    NotificationProcessResult::Trap(trap) => (*trap, None),
+                    NotificationProcessResult::Inform(inform) => {
+                        (inform.event, Some(inform.response))
+                    }
+                    other => panic!("expected accepted notification, got {other:?}"),
+                };
+                let expected = (index < 0)
+                    .then_some(DecodeAnomaly::NegativeNotificationErrorIndex { original: index });
+                assert_eq!(event.notification.decode_anomalies(), expected.as_slice());
+                assert_eq!(pending.is_some(), kind == PduType::InformRequest);
+                let Some(pending) = pending else { continue };
+                let ack = ordinary_bytes(pending);
+                let fields = if version == Version::V3 {
+                    V3Message::decode(ack.clone(), DecodeConfig::STRICT)
+                        .unwrap()
+                        .value
+                        .scoped_pdu()
+                        .unwrap()
+                        .pdu
+                        .error_fields()
+                } else {
+                    CommunityMessage::decode(ack.clone(), DecodeConfig::STRICT)
+                        .unwrap()
+                        .value
+                        .pdu()
+                        .standard()
+                        .unwrap()
+                        .error_fields()
+                };
+                assert_eq!(fields, Some((0, 0)));
+
+                // The normalized ACK fits, but the received two-octet index
+                // must be used for preflight (RFC 3416 §4.2.7).
+                if index == 128 {
+                    let limits =
+                        ProcessingLimits::new(crate::UDP_RECEIVE_LIMITS, ack.len()).unwrap();
+                    let wire = indexed_notification(&local, version, kind, index);
+                    assert!(matches!(
+                        strict.process(input(wire, limits)).unwrap(),
+                        NotificationProcessResult::InformTooBig { response: Some(_) }
+                    ));
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -613,7 +745,7 @@ fn named_identity_authenticated_v3_trap_and_inform_echo() {
         let mut buf = crate::ber::EncodeBuf::new();
         buf.push_sequence(|buf| {
             buf.push_sequence(|buf| {
-                push_notification_pdu(buf, kind, &bindings, None)?;
+                push_notification_pdu(buf, kind, &bindings, None, 0)?;
                 buf.push_octet_string(&[])?;
                 buf.push_octet_string(engine_id)
             })?;

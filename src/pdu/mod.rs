@@ -906,7 +906,7 @@ impl Pdu {
         let mut first_field = pdu_decoder.read_bounded_integer(i32::MIN, i32::MAX)?;
         let index_offset = pdu_decoder.local_offset();
         let mut second_field = pdu_decoder.read_bounded_integer(i32::MIN, i32::MAX)?;
-        // RFC 3416 §§3, 4.2 constrain even ignored command fields. Keep
+        // RFC 3416 §§3, 4.2 constrain even ignored error-index fields. Keep
         // Response indexes intact for peer diagnostics and Net-SNMP interop.
         if second_field < 0
             && matches!(version, Some(Version::V2c | Version::V3))
@@ -920,6 +920,15 @@ impl Pdu {
             }
             tracing::warn!(target: "async_snmp::pdu", anomaly = "negative_command_error_index", value = second_field, "accepted negative command error-index");
             pdu_decoder.record_anomaly(crate::DecodeAnomaly::NegativeCommandErrorIndex {
+                original: second_field,
+            });
+        } else if second_field < 0 && matches!(pdu_type, PduType::TrapV2 | PduType::InformRequest) {
+            // These tags identify SNMPv2 syntax even without an envelope.
+            if !config.negative_notification_error_index {
+                return Err(pdu_decoder.malformed_at(index_offset, DecodeErrorKind::InvalidValue));
+            }
+            tracing::warn!(target: "async_snmp::pdu", anomaly = "negative_notification_error_index", value = second_field, "accepted negative notification error-index");
+            pdu_decoder.record_anomaly(crate::DecodeAnomaly::NegativeNotificationErrorIndex {
                 original: second_field,
             });
         }
@@ -3208,6 +3217,33 @@ mod tests {
             raw.error_index = i32::MAX;
             let mut strict = Decoder::new(raw.encode()).with_decode_config(DecodeConfig::STRICT);
             Pdu::decode_with_version(&mut strict, Some(Version::V3)).unwrap();
+        }
+    }
+
+    #[test]
+    fn standalone_notification_index_policy_is_independent_of_command_policy() {
+        for kind in [PduType::TrapV2, PduType::InformRequest] {
+            let mut raw = RawPdu::response(42, 5, -1, vec![]);
+            raw.pdu_type = kind.tag();
+            let mut strict = crate::DecodeConfig::STRICT;
+            strict.negative_command_error_index = true;
+            assert!(
+                Pdu::decode(&mut Decoder::new(raw.encode()).with_decode_config(strict)).is_err()
+            );
+
+            let mut targeted = crate::DecodeConfig::STRICT;
+            targeted.negative_notification_error_index = true;
+            let mut decoder = Decoder::new(raw.encode()).with_decode_config(targeted);
+            assert_eq!(
+                Pdu::decode(&mut decoder).unwrap().error_fields(),
+                Some((5, -1))
+            );
+            raw.error_index = i32::MAX;
+            let mut decoder = Decoder::new(raw.encode()).with_decode_config(strict);
+            assert_eq!(
+                Pdu::decode(&mut decoder).unwrap().error_fields(),
+                Some((5, i32::MAX))
+            );
         }
     }
 

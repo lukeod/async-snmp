@@ -508,6 +508,7 @@
 //! | `empty_object_identifier` | on | Decode a zero-length OBJECT IDENTIFIER as [`Oid::empty`]. |
 //! | `clamp_bounded_strings` | on | Clamp an over-declared OCTET STRING or Opaque length to its enclosing varbind. SET requests always reject these lengths to prevent shortened writes. SNMPv2c and SNMPv3 reject OCTET STRING varbinds declaring more than 65,535 octets before clamping. |
 //! | `negative_command_error_index` | on | Retain a negative error-index on v2c/v3 GET, GETNEXT and SET with a diagnostic. Strict decoding rejects it. Both profiles preserve Response indexes. |
+//! | `negative_notification_error_index` | on | Retain a negative error-index on v2c/v3 Traps and Informs with a diagnostic. Strict decoding rejects it before delivery or acknowledgement. |
 //! | `normalize_negative_get_bulk_fields` | on | Normalize negative GETBULK non-repeaters and max-repetitions to zero while decoding; strict receive policy rejects them. Canonical fields are unsigned. |
 //! | `malformed_exception_payloads` | **off** | When enabled, discard non-empty payloads on exception values; the default rejects them. |
 //!
