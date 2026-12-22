@@ -223,7 +223,7 @@ fn decode_value(value: &Value, force_hex: bool) -> DecodedValue {
         },
 
         Value::ObjectIdentifier(oid) => {
-            let s = format_oid(oid);
+            let s = oid.to_string();
             let hint = hints::lookup(oid);
             let display = if let Some(h) = hint {
                 format!("{} ({})", s, h)
@@ -379,9 +379,9 @@ fn write_verbose_varbind<W: Write>(w: &mut W, vb: &VarBind, show_hints: bool, fo
         None
     };
     if let Some(h) = hint {
-        let _ = writeln!(w, "  {} ({})", format_oid(&vb.oid), h);
+        let _ = writeln!(w, "  {} ({})", vb.oid, h);
     } else {
-        let _ = writeln!(w, "  {}", format_oid(&vb.oid));
+        let _ = writeln!(w, "  {}", vb.oid);
     }
 
     let decoded = decode_value(&vb.value, force_hex);
@@ -512,7 +512,7 @@ impl<'a> OutputContext<'a> {
             return self.format_varbind_with_formatter(fmt, vb);
         }
 
-        let oid_str = format_oid(&vb.oid);
+        let oid_str = vb.oid.to_string();
         let hint = if self.show_hints {
             hints::lookup(&vb.oid).map(String::from)
         } else {
@@ -603,15 +603,6 @@ impl<'a> OutputContext<'a> {
         }
         Ok(())
     }
-}
-
-/// Format an OID as dotted string.
-fn format_oid(oid: &Oid) -> String {
-    oid.arcs()
-        .iter()
-        .map(|a| a.to_string())
-        .collect::<Vec<_>>()
-        .join(".")
 }
 
 /// Format bytes as spaced hex for display.

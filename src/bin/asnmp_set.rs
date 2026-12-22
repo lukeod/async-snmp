@@ -2,15 +2,12 @@
 //!
 //! Part of the async-snmp CLI utilities.
 
-use async_snmp::cli::args::{CommonArgs, OutputArgs, V3Args, ValueType};
-#[cfg(feature = "mib")]
-use async_snmp::cli::output::VarBindFormatter;
-use async_snmp::cli::output::{
-    OperationType, OutputContext, RequestInfo, build_security_info, write_error,
-    write_verbose_request, write_verbose_response,
-};
+mod common;
+
+use async_snmp::cli::args::ValueType;
+use async_snmp::cli::output::OperationType;
 use async_snmp::client::DEFAULT_MAX_OIDS_PER_REQUEST;
-use async_snmp::{Auth, Client, Oid, Value};
+use async_snmp::{Oid, Value};
 use clap::Parser;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -36,17 +33,7 @@ use std::time::Instant;
 #[command(name = "asnmp-set", version, verbatim_doc_comment)]
 struct Args {
     #[command(flatten)]
-    common: CommonArgs,
-
-    #[command(flatten)]
-    v3: V3Args,
-
-    #[command(flatten)]
-    output: OutputArgs,
-
-    #[cfg(feature = "mib")]
-    #[command(flatten)]
-    mib: async_snmp::cli::mib_cli::MibArgs,
+    command: common::CommandArgs,
 
     /// OID TYPE VALUE triplets (e.g., sysContact.0 s "admin@example.com").
     /// Up to 10 triplets can be sent together.
@@ -108,152 +95,36 @@ fn parse_varbinds(
     tokio::main(flavor = "current_thread")
 )]
 async fn main() -> ExitCode {
-    let args = Args::parse();
-
-    // Initialize tracing
-    args.output.init_tracing();
-
-    // Validate V3 arguments
-    if let Err(e) = args.v3.validate() {
-        eprintln!("Error: {}", e);
-        return ExitCode::FAILURE;
-    }
-    let auth = match args.v3.auth(&args.common) {
-        Ok(auth) => auth,
-        Err(e) => {
-            eprintln!("Error: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let version = auth.version();
-
-    let target = &args.common.target;
-
-    // Load MIBs if requested
-    #[cfg(feature = "mib")]
-    let mib = match args.mib.load().await {
-        Ok(mib) => mib,
-        Err(e) => {
-            eprintln!("Error: {}", e);
-            return ExitCode::FAILURE;
-        }
-    };
-
-    // Parse varbinds
-    let varbinds = match parse_varbinds(&args.varbinds, |s| {
-        #[cfg(feature = "mib")]
-        {
-            async_snmp::cli::mib_cli::resolve_oid_arg(mib.as_ref(), s)
-        }
-        #[cfg(not(feature = "mib"))]
-        {
-            async_snmp::cli::hints::parse_oid(s)
-        }
-    }) {
-        Ok(vb) => vb,
-        Err(e) => {
-            eprintln!("Error: {}", e);
-            return ExitCode::FAILURE;
-        }
-    };
-
-    // Verbose output: show request info before executing
-    if args.output.verbose {
-        let oids: Vec<_> = varbinds.iter().map(|vb| vb.oid.clone()).collect();
-
-        let request_info = RequestInfo {
-            target: target.as_str(),
-            version,
-            security: build_security_info(&auth),
-            operation: OperationType::Set,
-            oids,
-        };
-        write_verbose_request(&request_info);
-    }
-
-    // Build and run the SET request
-    let start = Instant::now();
-    let result = run_set(target.as_str(), &args, auth, varbinds).await;
-    let elapsed = start.elapsed();
-
-    match result {
-        Ok(response) => {
-            for anomaly in &response.anomalies {
-                eprintln!("Response shape anomaly: {anomaly:?}");
-            }
-            let result_varbinds = response.varbinds;
-            // Verbose output: show response summary with varbind details
-            if args.output.verbose {
-                write_verbose_response(
-                    &result_varbinds,
-                    elapsed,
-                    !args.output.no_hints,
-                    args.output.hex,
-                );
-            }
-
-            let output_ctx = OutputContext::from_args(&args.output);
-            #[cfg(feature = "mib")]
-            let output_ctx = {
-                let mut output_ctx = output_ctx;
-                if let Some(m) = &mib {
-                    output_ctx.formatter = Some(m as &dyn VarBindFormatter);
-                }
-                output_ctx
-            };
-
-            if let Err(e) = output_ctx.write_results(
-                target.as_str(),
-                version,
-                &result_varbinds,
-                args.output.elapsed(elapsed),
-                None,
-            ) {
-                eprintln!("Error writing output: {}", e);
-                return ExitCode::FAILURE;
-            }
-
-            ExitCode::SUCCESS
-        }
-        Err(e) => {
-            write_error(&e);
-            ExitCode::FAILURE
-        }
-    }
+    run(Args::parse())
+        .await
+        .unwrap_or_else(common::argument_error)
 }
 
-async fn run_set(
-    target: &str,
-    args: &Args,
-    auth: Auth,
-    varbinds: Vec<SetVarbind>,
-) -> async_snmp::Result<async_snmp::FixedCardinalityResponse> {
-    let timeout = args
-        .common
-        .timeout_duration()
-        .map_err(|error| async_snmp::Error::Config(error.into()))?;
-    let retry = args
-        .common
-        .retry_config()
-        .map_err(|error| async_snmp::Error::Config(error.to_string().into()))?;
+async fn run(args: Args) -> Result<ExitCode, String> {
+    let (auth, command) = args.command.prepare().await?;
+    let varbinds = parse_varbinds(&args.varbinds, |s| command.resolve_oid(s))?;
+    command.write_request(&auth, OperationType::Set, varbinds.iter().map(|vb| &vb.oid));
 
-    let client = Client::builder(target, auth)
-        .command_context(args.v3.command_context()?)
-        .remote_engine_id_policy(args.v3.remote_engine_id_policy())
-        .request_timeout(timeout)
-        .retry(retry)
-        .connect()
-        .await?;
-
-    // Convert to (Oid, Value) pairs
-    let pairs: Vec<(Oid, Value)> = varbinds.into_iter().map(|vb| (vb.oid, vb.value)).collect();
-
-    if pairs.len() == 1 {
-        let (oid, value) = pairs.into_iter().next().unwrap();
-        client.set(&oid, value).await
-    } else {
-        client.set_many(&pairs).await
+    let start = Instant::now();
+    let result = async {
+        let client = command.client_builder(auth)?.connect().await?;
+        let pairs: Vec<_> = varbinds.into_iter().map(|vb| (vb.oid, vb.value)).collect();
+        if pairs.len() == 1 {
+            let (oid, value) = pairs.into_iter().next().unwrap();
+            client.set(&oid, value).await
+        } else {
+            client.set_many(&pairs).await
+        }
     }
+    .await;
+    let elapsed = start.elapsed();
+    let result = result.map(|response| {
+        for anomaly in &response.anomalies {
+            eprintln!("Response shape anomaly: {anomaly:?}");
+        }
+        response.varbinds
+    });
+    Ok(command.finish(result, elapsed))
 }
 
 #[cfg(test)]
