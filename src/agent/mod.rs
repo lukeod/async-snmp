@@ -4742,7 +4742,7 @@ mod tests {
                             .unwrap();
                             let usm = UsmSecurityParams::new(
                                 Bytes::copy_from_slice(agent.engine_id()),
-                                1,
+                                0,
                                 0,
                                 Bytes::from_static(b"user"),
                             )

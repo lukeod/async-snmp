@@ -3646,7 +3646,7 @@ mod tests {
         .unwrap();
         let usm_params = UsmSecurityParams::new(
             Bytes::copy_from_slice(engine_id),
-            1,
+            0,
             0,
             Bytes::copy_from_slice(username),
         )
@@ -6011,7 +6011,7 @@ mod tests {
             )
             .unwrap()
         };
-        let usm = |engine: Bytes| UsmSecurityParams::new(engine, 1, 0, user.clone()).unwrap();
+        let usm = |engine: Bytes| UsmSecurityParams::new(engine, 0, 0, user.clone()).unwrap();
         let plaintext = |engine: Bytes, msg_id, pdu| {
             let scoped = ScopedPdu::new(engine.clone(), Bytes::new(), pdu);
             let params = usm(engine).encode().unwrap();

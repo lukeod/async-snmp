@@ -406,11 +406,10 @@ fn v3_input_with_scope(
     context_name: Bytes,
     request: Pdu,
 ) -> ReceivedPacket {
-    let (boots, time) = local.current_boots_time().unwrap();
     let usm = UsmSecurityParams::new(
         Bytes::copy_from_slice(local.engine_id()),
-        boots,
-        time,
+        0,
+        0,
         Bytes::copy_from_slice(username.as_bytes()),
     )
     .unwrap();

@@ -1287,7 +1287,7 @@ mod tests {
                 BULK_ENGINE_ID,
                 b"bulkuser",
                 BULK_ENGINE_ID,
-                1,
+                u32::from(!pdu.is_confirmed()),
                 0,
                 pdu,
                 peer_max_size,
@@ -1998,7 +1998,7 @@ mod tests {
                         &engine_id,
                         &username,
                         &engine_id,
-                        1,
+                        0,
                         0,
                         set.clone(),
                         i32::try_from(limit).unwrap(),
@@ -2369,8 +2369,8 @@ mod tests {
                 &engine_id,
                 &username,
                 &engine_id,
-                1,
-                127,
+                0,
+                0,
                 set_pdu.clone(),
                 i32::try_from(limit).unwrap(),
             );
@@ -2541,15 +2541,7 @@ mod tests {
                 Value::Integer(7),
             )],
         );
-        let request = build_noauth_pdu(
-            engine_id,
-            b"setuser",
-            engine_id,
-            1,
-            MAX_ENGINE_TIME,
-            set,
-            65507,
-        );
+        let request = build_noauth_pdu(engine_id, b"setuser", engine_id, 0, 0, set, 65507);
         let error = endpoint
             .process(socketless_udp_input(
                 &endpoint,

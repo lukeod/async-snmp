@@ -5174,7 +5174,7 @@ mod response_validation_tests {
     #[tokio::test(start_paused = true)]
     async fn v3_rejects_echoed_request_pdu() {
         let pdu = Pdu::get_request(123, &[oid!(1, 3, 6, 1, 1)]);
-        let response = build_response(PduType::GetRequest, 123, 1, 1001, None);
+        let response = build_response(PduType::GetRequest, 123, 0, 0, None);
         let client = canned_client(response, 1, 1000, UsmConfig::new("user"));
 
         let err = client.send_request(pdu).await.unwrap_err();

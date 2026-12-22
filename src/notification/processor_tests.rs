@@ -595,7 +595,7 @@ fn wire_no_auth(id: &[u8], user: &str) -> Bytes {
 fn wire_no_auth_pdu(id: &[u8], user: &str, request: crate::Pdu) -> Bytes {
     let usm = UsmSecurityParams::new(
         Bytes::copy_from_slice(id),
-        1,
+        0,
         0,
         Bytes::copy_from_slice(user.as_bytes()),
     )

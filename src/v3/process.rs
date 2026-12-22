@@ -839,8 +839,8 @@ mod tests {
         } else {
             UsmSecurityParams::new(
                 Bytes::copy_from_slice(engine_id),
-                7,
-                1000,
+                0,
+                0,
                 Bytes::copy_from_slice(username),
             )
             .unwrap()

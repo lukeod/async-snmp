@@ -502,6 +502,10 @@ pub enum V3MessageData {
 impl V3Message {
     /// Create a validated V3 message with plaintext scoped data.
     ///
+    /// Unauthenticated commands and Informs require zero USM boots and time.
+    /// Responses, Reports and Traps require the sender's engine ID. The caller
+    /// is responsible for supplying the actual local identity and clock.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::InvalidMessage`] when the scoped PDU violates SNMPv3
@@ -573,30 +577,44 @@ impl V3Message {
         Ok(())
     }
 
-    // Decode validates the envelope independently of outbound canonical-PDU rules.
-    fn validate_inbound_envelope(&self) -> Result<()> {
-        self.validate_header_and_data()?;
-        let usm = crate::v3::UsmSecurityParams::decode(
-            self.security_params.clone(),
-            DecodeConfig::STRICT,
-        )?;
-        self.validate_usm_security_level(&usm.value)
-    }
-
     fn validate_usm_security_level(&self, usm: &crate::v3::UsmSecurityParams) -> Result<()> {
         usm.validate_for_security_level(self.global_data.msg_flags.security_level)
             .map_err(|error| Error::InvalidMessage(error.to_string().into()).boxed())
     }
 
     fn validate_outbound(&self) -> Result<()> {
-        self.validate_inbound_envelope()?;
+        self.validate_header_and_data()?;
+        let usm = crate::v3::UsmSecurityParams::decode(
+            self.security_params.clone(),
+            DecodeConfig::STRICT,
+        )?
+        .value;
+        self.validate_usm_security_level(&usm)?;
         if let V3MessageData::Plaintext(scoped_pdu) = &self.data {
             scoped_pdu.validate_outbound()?;
             // RFC 3412 §6.4. Receivers use the decoded class even when the
             // peer sent a contradictory flag, so this check is outbound only.
-            if self.global_data.msg_flags.reportable != scoped_pdu.pdu.pdu_type().is_confirmed() {
+            let confirmed = scoped_pdu.pdu.is_confirmed();
+            if self.global_data.msg_flags.reportable != confirmed {
                 return Err(Error::InvalidMessage(
                     "SNMPv3 reportableFlag contradicts the PDU class".into(),
+                )
+                .boxed());
+            }
+            // RFC 3414 §§1.5.1 and 3.1 steps 5–6. The receiver is authoritative
+            // for confirmed PDUs. Otherwise the sender is authoritative.
+            if confirmed {
+                if self.security_level() == SecurityLevel::NoAuthNoPriv
+                    && (usm.engine_boots() != 0 || usm.engine_time() != 0)
+                {
+                    return Err(Error::InvalidMessage(
+                        "unauthenticated SNMPv3 requests require zero engine boots and time".into(),
+                    )
+                    .boxed());
+                }
+            } else if usm.engine_id().is_empty() {
+                return Err(Error::InvalidMessage(
+                    "SNMPv3 Responses, Reports and Traps require the sender's engine ID".into(),
                 )
                 .boxed());
             }
@@ -1021,6 +1039,81 @@ mod tests {
             params
         };
         params.encode().unwrap()
+    }
+
+    #[test]
+    fn outbound_plaintext_usm_fields_follow_the_authoritative_role() {
+        use crate::v3::UsmSecurityParams;
+
+        let trap_oid = crate::notification::oids::cold_start();
+        let report = crate::ResponsePdu::report(
+            42,
+            vec![crate::VarBind::new(
+                oid!(1, 3, 6, 1, 6, 3, 15, 1, 1, 4, 0),
+                crate::Value::Counter32(1),
+            )],
+        )
+        .unwrap()
+        .into_raw();
+        let params = |boots, time| UsmSecurityParams::new("engine", boots, time, "user").unwrap();
+        for pdu in [
+            Pdu::get_request(42, &[]),
+            Pdu::inform_request(42, 0, &trap_oid, vec![]),
+            Pdu::response(42, 0, 0, vec![]),
+            report,
+            Pdu::trap_v2(42, 0, &trap_oid, vec![]),
+        ] {
+            let confirmed = pdu.is_confirmed();
+            // A proxy's context engine may differ from the authoritative engine.
+            let scoped = ScopedPdu::new("other-engine", "ctx", pdu);
+            for (usm, level, valid) in [
+                (
+                    UsmSecurityParams::discovery(),
+                    SecurityLevel::NoAuthNoPriv,
+                    confirmed,
+                ),
+                (params(0, 0), SecurityLevel::NoAuthNoPriv, true),
+                (params(7, 0), SecurityLevel::NoAuthNoPriv, !confirmed),
+                (params(0, 123), SecurityLevel::NoAuthNoPriv, !confirmed),
+                (
+                    params(7, 123).with_auth_placeholder(12).unwrap(),
+                    SecurityLevel::AuthNoPriv,
+                    true,
+                ),
+            ] {
+                let global = MsgGlobalData::new(
+                    1,
+                    MessageSize::new(65507).unwrap(),
+                    MsgFlags::new(level, confirmed),
+                )
+                .unwrap();
+                let security = usm.encode().unwrap();
+                let constructed = V3Message::new(global.clone(), security.clone(), scoped.clone());
+                let peer = V3Message {
+                    global_data: global,
+                    security_params: security,
+                    data: V3MessageData::Plaintext(scoped.clone()),
+                };
+                let wire = peer.encode_fields().unwrap().finish();
+                let decoded = V3Message::decode(wire.clone(), DecodeConfig::STRICT)
+                    .unwrap()
+                    .value;
+                assert_eq!(decoded, peer);
+                if valid {
+                    assert_eq!(constructed.unwrap(), peer);
+                    assert_eq!(decoded.encode().unwrap(), wire);
+                } else {
+                    assert!(matches!(
+                        *constructed.unwrap_err(),
+                        Error::InvalidMessage(_)
+                    ));
+                    assert!(matches!(
+                        *decoded.encode().unwrap_err(),
+                        Error::InvalidMessage(_)
+                    ));
+                }
+            }
+        }
     }
 
     #[test]
