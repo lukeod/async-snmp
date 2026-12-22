@@ -7,8 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-For the upgrade from 0.19.1 to 0.20.0, see the
-[0.20 migration guide](docs/migrations/0.20.md).
+## [0.20.0] - 2026-12-23
+
+To upgrade from 0.19.1, see the [0.20 migration guide].
+
+[0.20 migration guide]: https://github.com/lukeod/async-snmp/blob/v0.20.0/docs/migrations/0.20.md
+[client cache keys]: https://github.com/lukeod/async-snmp/blob/v0.20.0/docs/migrations/0.20.md#client-cache-keys
 
 ### Added
 
@@ -16,8 +20,8 @@ For the upgrade from 0.19.1 to 0.20.0, see the
   `PartialEq`, `Eq`, `PartialOrd`, `Ord` and `Hash` for client caching.
   Independently built configurations with the same values can share an
   entry. Cache keys retain credentials and comparisons can depend on secret
-  contents. See [client cache keys](docs/migrations/0.20.md#client-cache-keys).
-
+  contents. See [client cache keys].
+- `Version` implements `PartialOrd` and `Ord` (#56).
 - `LocalEngine` exposes `snmpInPkts`, `snmpInBadVersions`,
   `snmpInBadCommunityNames` and `snmpInBadCommunityUses`. Delivery counts
   start at the selected processor, discovery helper or configured client
@@ -167,7 +171,8 @@ For the upgrade from 0.19.1 to 0.20.0, see the
   `snmpTrapOID.0` and recover uptime only from a unique TimeTicks-valued
   `sysUpTime.0`. The four variants now group fields in `NotificationBindings`.
   Admission and delivery expose prefix deviations and optional uptime.
-  `V3NotificationWireIdentity` adds authoritative engine boots and time.
+  `V3NotificationWireIdentity` adds authoritative engine boots and time
+  for the Trap sender or Inform receiver (#53).
 - **Breaking.** Replace agent sink registration and fan-out with one
   `NotificationSender` per prepared peer. Applications schedule sends and
   supply labels. `NotificationSinkId`, `NotificationSinkIdError` and the
@@ -195,6 +200,8 @@ For the upgrade from 0.19.1 to 0.20.0, see the
 
 ### Fixed
 
+- UDP polling on OpenBSD no longer requests `IP_RECVIF` during setup,
+  allowing clients to start under `pledge("stdio inet")` (#50).
 - SNMPv3 plaintext construction and encoding validate the USM engine
   fields and `reportableFlag` against the PDU class. Inbound processing uses the
   decoded class. An unsupported security model takes precedence over
@@ -1452,7 +1459,8 @@ To upgrade from v0.18, see the [v0.19 migration guide].
 - Zero-copy BER encoding/decoding
 - CLI utilities: `asnmp-get`, `asnmp-walk`, `asnmp-set`
 
-[Unreleased]: https://github.com/lukeod/async-snmp/compare/v0.19.1...HEAD
+[Unreleased]: https://github.com/lukeod/async-snmp/compare/v0.20.0...HEAD
+[0.20.0]: https://github.com/lukeod/async-snmp/compare/v0.19.1...v0.20.0
 [0.19.1]: https://github.com/lukeod/async-snmp/compare/v0.19.0...v0.19.1
 [0.19.0]: https://github.com/lukeod/async-snmp/compare/v0.18.1...v0.19.0
 [0.18.1]: https://github.com/lukeod/async-snmp/compare/v0.18.0...v0.18.1

@@ -14,8 +14,8 @@ This crate is pre-1.0, so its API can change between releases. This README
 describes the `main` branch, which can differ from published crate versions.
 For version-specific API documentation, see
 [async-snmp on docs.rs](https://docs.rs/async-snmp/latest/async_snmp/).
-For changes since v0.19.1, see the [0.20 migration guide](docs/migrations/0.20.md)
-and the [changelog](CHANGELOG.md#unreleased).
+For changes in 0.20.0, see the [0.20 migration guide](docs/migrations/0.20.md)
+and the [changelog](CHANGELOG.md#0200---2026-12-23).
 Earlier changes are in the
 [0.19 migration guide](docs/migrations/0.19.md).
 
@@ -45,7 +45,7 @@ cargo add async-snmp
 cargo add tokio --features macros,rt
 ```
 
-To use the API documented in this README, install the main branch:
+To try changes on the `main` branch, install from Git:
 
 ```bash
 cargo add async-snmp --git https://github.com/lukeod/async-snmp
@@ -437,7 +437,7 @@ The `cli` feature provides the `asnmp-get`, `asnmp-walk`, and `asnmp-set`
 commands:
 
 ```bash
-cargo install --locked --git https://github.com/lukeod/async-snmp --features cli
+cargo install async-snmp --locked --features cli
 asnmp-get -v 2c -c public 192.0.2.10 sysDescr.0
 asnmp-walk -v 2c -c public 192.0.2.10 1.3.6.1.2.1.1
 asnmp-set -v 2c -c private 192.0.2.10 sysLocation.0 s rack-7
