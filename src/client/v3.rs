@@ -1569,21 +1569,8 @@ impl<T: crate::ManagerPeer> Client<T> {
                         .boxed());
                     }
 
-                    // Validate security level matches what we sent (prevent downgrade attacks)
-                    if received_level != security_level {
-                        tracing::warn!(target: "async_snmp::client", {
-                            peer = %self.peer_addr(),
-                            expected = ?security_level,
-                            actual = ?received_level
-                        }, "security level mismatch in response");
-                        return Err(Error::MalformedResponse {
-                            target: self.peer_addr(),
-                        }
-                        .boxed()
-                        .with_prior_response_metadata(&exchange_metadata));
-                    }
-
-                    // Validate engine ID matches our cached engine state
+                    // Candidate validation matched the immutable request fields.
+                    // Rediscovery may have changed the live authority since then.
                     {
                         let engine = self
                             .inner
@@ -1607,61 +1594,10 @@ impl<T: crate::ManagerPeer> Client<T> {
                         }
                     }
 
-                    // Validate username matches what we sent
-                    if response_usm.username != security.username() {
-                        tracing::warn!(target: "async_snmp::client", {
-                            peer = %self.peer_addr()
-                        }, "username mismatch in response");
-                        return Err(Error::MalformedResponse {
-                            target: self.peer_addr(),
-                        }
-                        .boxed()
-                        .with_prior_response_metadata(&exchange_metadata));
-                    }
-
-                    // RFC 3412 Section 7.2: an ordinary Response must match
-                    // both scoped-context values cached for the request.
-                    if scoped_pdu.context_engine_id != request.scope.engine_id()
-                        || scoped_pdu.context_name != request.scope.context_name()
-                    {
-                        tracing::warn!(target: "async_snmp::client", {
-                            peer = %self.peer_addr()
-                        }, "scoped context mismatch in response");
-                        return Err(Error::MalformedResponse {
-                            target: self.peer_addr(),
-                        }
-                        .boxed()
-                        .with_prior_response_metadata(&exchange_metadata));
-                    }
-
-                    let response_pdu = scoped_pdu.pdu;
-
-                    // RFC 3416 Section 4.2: only a Response-PDU may answer a
-                    // request; reject echoed request-type PDUs (Report PDUs
-                    // were classified above)
-                    if response_pdu.pdu_type() != PduType::Response {
-                        tracing::warn!(target: "async_snmp::client", { peer = %self.peer_addr(), pdu_type = ?response_pdu.pdu_type() }, "non-Response PDU in response");
-                        return Err(Error::MalformedResponse {
-                            target: self.peer_addr(),
-                        }
-                        .boxed()
-                        .with_prior_response_metadata(&exchange_metadata));
-                    }
-
-                    // Validate request ID
-                    if response_pdu.request_id != pdu.request_id {
-                        tracing::warn!(target: "async_snmp::client", { expected_request_id = pdu.request_id, actual_request_id = response_pdu.request_id, peer = %self.peer_addr() }, "request ID mismatch in response");
-                        return Err(Error::MalformedResponse {
-                            target: self.peer_addr(),
-                        }
-                        .boxed()
-                        .with_prior_response_metadata(&exchange_metadata));
-                    }
-
                     exchange_metadata.append(message_metadata);
                     Span::current().record("snmp.elapsed_ms", start.elapsed().as_millis() as u64);
                     return DecodedResponse {
-                        pdu: response_pdu,
+                        pdu: scoped_pdu.pdu,
                         metadata: exchange_metadata,
                     }
                     .finish(self.peer_addr(), &pdu);
