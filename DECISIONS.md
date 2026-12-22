@@ -48,6 +48,15 @@ requires distinct request-ids within 150 seconds to guard against duplicates.
 Time correction starts a new window with both IDs fresh. Timeout retries
 can repeat a SET. Use `Retry::none()` to disable them.
 
+Under RFC 3412 §7.2 step 12(b), a Response that passes security checks
+at the requested model and level but differs in contextEngineID or
+contextName retires only that msgID. Later Responses and Reports for
+it are unmatched. Keep the ID reserved until window cleanup so sibling
+transmissions can use the shared queue. Wait through the current deadline
+even if no eligible IDs remain. This preserves rejection evidence and the
+configured timeout retry policy. A security-level mismatch leaves the
+msgID eligible.
+
 Revisit on evidence of duplicate handling or correlation failures. See
 [retry policy](src/client/retry.rs) and
 [`v3_scripted_udp_timeout_retry_count`](src/client/v3_peer_tests.rs).

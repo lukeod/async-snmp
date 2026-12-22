@@ -127,6 +127,8 @@ struct ResponseSlot {
     /// Current attempt's response deadline, including any retry backoff.
     deadline: Instant,
     responses: VecDeque<ResponseCandidate>,
+    // Snapshot for dispatch, which holds a shard and cannot lock the window.
+    retired_ids: Arc<[i32]>,
     owner: Arc<RegistrationOwner>,
     /// Configured target, used by conditional community rewrite policy.
     target_source: SocketAddr,
@@ -198,6 +200,7 @@ pub(crate) struct CorrelationWindow {
 struct WindowState {
     binding: Option<WindowBinding>,
     ids: SmallVec<[i32; 4]>,
+    retired_ids: Arc<[i32]>,
 }
 
 struct WindowBinding {
@@ -267,7 +270,33 @@ impl CorrelationWindow {
     }
 
     pub(crate) fn contains(&self, id: i32) -> bool {
-        self.state.lock().unwrap().ids.contains(&id)
+        let state = self.state.lock().unwrap();
+        state.ids.contains(&id) && !state.retired_ids.contains(&id)
+    }
+
+    pub(crate) fn is_retired(&self, id: i32) -> bool {
+        self.state.lock().unwrap().retired_ids.contains(&id)
+    }
+
+    /// Stop matching one transmission. Keep all reservations until cleanup
+    /// because the primary ID hosts the queue for existing and future retries.
+    pub(crate) fn retire(&self, id: i32) {
+        let mut state = self.state.lock().unwrap();
+        if !state.ids.contains(&id) || state.retired_ids.contains(&id) {
+            return;
+        }
+        state.retired_ids = state.retired_ids.iter().copied().chain([id]).collect();
+        if let Some(binding) = &state.binding
+            && let Some(core) = binding.core.upgrade()
+        {
+            let primary = binding.owner.registration.request_id();
+            let mut pending = core.shard(primary).pending.lock().unwrap();
+            if let Some(PendingEntry::Slot(slot)) = pending.get_mut(&primary)
+                && Arc::ptr_eq(&slot.owner, &binding.owner)
+            {
+                slot.retired_ids = state.retired_ids.clone();
+            }
+        }
     }
 
     #[cfg(test)]
@@ -445,6 +474,7 @@ impl UdpCore {
                 PendingEntry::Slot(ResponseSlot {
                     deadline,
                     responses: VecDeque::new(),
+                    retired_ids: Arc::default(),
                     owner: owner.clone(),
                     target_source,
                     strict_source,
@@ -680,6 +710,7 @@ impl UdpCore {
 
         if let Some(PendingEntry::Slot(slot)) = pending.get_mut(&target_id)
             && expected_owner.is_none_or(|owner| Arc::ptr_eq(owner, &slot.owner))
+            && !slot.retired_ids.contains(&request_id)
         {
             if slot.deadline <= Instant::now() {
                 let owner = slot.owner.clone();
@@ -789,7 +820,7 @@ impl UdpCore {
         info: crate::ReceivedMessageInfo,
     ) -> std::result::Result<Option<CandidateRegistration>, CorrelationRejection> {
         let source = info.peer_addr();
-        if slot.deadline <= Instant::now() {
+        if slot.deadline <= Instant::now() || slot.retired_ids.contains(&id) {
             return Ok(None);
         }
         let source_is_target = info.peer_matches(slot.target_source);
@@ -1257,6 +1288,34 @@ mod tests {
         Bytes::from(vec![
             0x30, 0x08, 0x02, 0x01, 0x03, 0x30, 0x03, 0x02, 0x01, id,
         ])
+    }
+
+    #[tokio::test]
+    async fn retired_ids_stop_dispatch_and_keep_the_shared_retry_queue_until_cleanup() {
+        let core = Arc::new(UdpCore::new());
+        let window = CorrelationWindow::new(None);
+        for id in [9, 10] {
+            drop(retry(&core, &window, id).unwrap());
+            let packet = received_packet(v3_packet(id as u8), test_addr());
+            let token = lookup_candidate(&core, &packet);
+            window.retire(id);
+            assert!(!window.contains(id));
+            let envelope = CorrelationEnvelope::parse(packet.bytes()).unwrap();
+            assert!(
+                core.candidate_registration(id, packet.bytes(), envelope, packet.info())
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(!deliver_candidate(&core, token, packet));
+            assert!(!core.deliver(id, v3_packet(id as u8), test_addr()));
+        }
+        let live = retry(&core, &window, 11).unwrap();
+        assert!(core.deliver(11, v3_packet(11), test_addr()));
+        assert_eq!(
+            core.wait_for_response(&live, test_addr()).await.unwrap().0,
+            v3_packet(11)
+        );
+        assert_eq!(core.pending_counts(), (0, 0));
     }
 
     #[tokio::test]

@@ -720,6 +720,7 @@ async fn v3_custom_transport_rejects_unauthenticated_candidate_then_accepts_resp
                     .clone();
                 let rejected = V3ReplyBuilder::response_to(request, &response_engine)
                     .security_level(SecurityLevel::NoAuthNoPriv)
+                    .context_name("wrong-context")
                     .varbinds(vec![VarBind::new(
                         oid.clone(),
                         Value::OctetString(Bytes::from_static(b"rejected")),
@@ -757,6 +758,7 @@ async fn rejected_candidate_then_valid_set_error_is_accepted_without_resend() {
             ScriptStep::replies(move |request| {
                 let rejected = V3ReplyBuilder::response_to(request, &response_engine)
                     .context_name("wrong-context")
+                    .key_engine_id("wrong-signing-engine")
                     .build()?;
                 let mut echo = request.scoped_pdu.as_ref().unwrap().pdu.varbinds().to_vec();
                 echo.reverse();
@@ -1106,54 +1108,62 @@ async fn v3_exchange_deadline_prevents_retry_after_late_backoff_wakeup() {
 }
 
 #[tokio::test]
-async fn authenticated_candidate_advances_time_before_scope_validation() {
+async fn set_context_mismatch_publishes_time_and_retires_reports_without_resending() {
     let level = SecurityLevel::AuthNoPriv;
     let engine = engine_for(level);
     let response_engine = engine.clone();
     let transport = ScriptedTransport::new(
         engine.clone(),
         vec![
-            discovery_step(engine),
+            discovery_step(engine.clone()),
             ScriptStep::replies(move |request| {
-                let oid = request.scoped_pdu.as_ref().unwrap().pdu.varbinds()[0]
-                    .oid
-                    .clone();
                 let rejected = V3ReplyBuilder::response_to(request, &response_engine)
                     .engine_time(300)
                     .context_name("wrong-context")
-                    .varbinds(vec![VarBind::new(
-                        oid.clone(),
-                        Value::OctetString(Bytes::from_static(b"rejected")),
-                    )])
                     .build()?;
-                let stale = V3ReplyBuilder::response_to(request, &response_engine)
-                    .engine_time(100)
-                    .context_name("requested-context")
-                    .varbinds(vec![VarBind::new(
-                        oid.clone(),
-                        Value::OctetString(Bytes::from_static(b"stale")),
-                    )])
+                let correction = V3ReplyBuilder::report_to(
+                    request,
+                    &response_engine,
+                    report_oids::not_in_time_windows(),
+                    1,
+                )
+                .security_level(level)
+                .engine_time(600)
+                .build()?;
+                let late = V3ReplyBuilder::response_to(request, &response_engine)
+                    .engine_time(300)
                     .build()?;
-                let accepted = V3ReplyBuilder::response_to(request, &response_engine)
-                    .engine_time(280)
-                    .context_name("requested-context")
-                    .varbinds(vec![VarBind::new(
-                        oid,
-                        Value::OctetString(Bytes::from_static(b"accepted")),
-                    )])
-                    .build()?;
-                Ok(vec![rejected, stale, accepted])
+                Ok(vec![rejected, correction, late])
             }),
+            response_step(engine.boots_time(7, 280), "next request"),
         ],
         100,
         true,
     );
     let log = transport.log();
     let client = custom_client(transport, level, Some("requested-context"));
+    let target = oid!(1, 3, 6, 1, 2, 1, 1, 1, 0);
+    let error = client.set(&target, Value::Integer(7)).await.unwrap_err();
+    let Error::Timeout(timeout) = error.exchange_source() else {
+        panic!("expected timeout, got {error}");
+    };
+    assert_eq!(timeout.retries(), 0);
+    let summary = timeout.rejections().unwrap();
+    assert_eq!(summary.count(), 1);
+    assert_eq!(
+        summary.representative().reason(),
+        &RejectionReason::ContextNameMismatch
+    );
+    assert_eq!(
+        log.len(),
+        2,
+        "a retired Report must not trigger another SET"
+    );
 
-    let result = client.get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)).await.unwrap();
-    assert_eq!(result.varbinds[0].value.as_str(), Some("accepted"));
-    assert_eq!(log.len(), 2, "candidate rejection must not resend");
+    let result = client.get(&target).await.unwrap();
+    assert_eq!(result.varbinds[0].value.as_str(), Some("next request"));
+    let time = log.snapshot()[2].usm.engine_time();
+    assert!((300..600).contains(&time));
 }
 
 #[tokio::test]
@@ -1270,11 +1280,13 @@ async fn v3_inform_keeps_independent_scope_on_timeout_and_clock_correction() {
             ScriptStep::replies(move |request| {
                 let wrong_engine = V3ReplyBuilder::response_to(request, &final_reply_engine)
                     .context_engine_id(Bytes::from_static(ENGINE_ID))
+                    .security_level(SecurityLevel::AuthNoPriv)
                     .error_status(ErrorStatus::GenErr.as_i32())
                     .error_index(1)
                     .build()?;
                 let wrong_name = V3ReplyBuilder::response_to(request, &final_reply_engine)
                     .context_name("polling-context")
+                    .security_level(SecurityLevel::AuthNoPriv)
                     .error_status(ErrorStatus::GenErr.as_i32())
                     .error_index(1)
                     .build()?;
@@ -1357,11 +1369,13 @@ async fn proxy_command_scope_survives_retries_and_shares_gateway_state() {
                     .build()?;
                 let wrong_engine = response()
                     .context_engine_id(Bytes::from_static(ENGINE_ID))
+                    .security_level(SecurityLevel::AuthNoPriv)
                     .error_status(ErrorStatus::GenErr.as_i32())
                     .error_index(1)
                     .build()?;
                 let wrong_name = response()
                     .context_name("other")
+                    .security_level(SecurityLevel::AuthNoPriv)
                     .error_status(ErrorStatus::GenErr.as_i32())
                     .error_index(1)
                     .build()?;
@@ -2943,7 +2957,7 @@ async fn time_correction_resets_candidate_evidence_but_retains_reports() {
                     discovery_step(engine),
                     ScriptStep::replies(move |request| {
                         let rejected = V3ReplyBuilder::response_to(request, &report_engine)
-                            .context_name("incorrect initial context")
+                            .request_id(999_999)
                             .build()?;
                         let report = V3ReplyBuilder::report_to(
                             request,
@@ -4907,10 +4921,19 @@ async fn v3_wrong_report_msg_id_does_not_trigger_correction() {
 
 #[tokio::test]
 async fn v3_rejects_wrong_scoped_context_at_every_security_level() {
-    for level in [
-        SecurityLevel::NoAuthNoPriv,
-        SecurityLevel::AuthNoPriv,
-        SecurityLevel::AuthPriv,
+    #[derive(Clone, Copy, Debug)]
+    enum Operation {
+        Command,
+        Proxy,
+        Inform,
+    }
+
+    for (level, operation) in [
+        (SecurityLevel::NoAuthNoPriv, Operation::Command),
+        (SecurityLevel::AuthNoPriv, Operation::Command),
+        (SecurityLevel::AuthPriv, Operation::Command),
+        (SecurityLevel::AuthPriv, Operation::Proxy),
+        (SecurityLevel::AuthPriv, Operation::Inform),
     ] {
         for wrong_context_name in [false, true] {
             let engine = engine_for(level);
@@ -4919,33 +4942,88 @@ async fn v3_rejects_wrong_scoped_context_at_every_security_level() {
                 engine.clone(),
                 vec![
                     discovery_step(engine),
-                    ScriptStep::reply(move |request| {
-                        let builder = V3ReplyBuilder::response_to(request, &response_engine);
-                        if wrong_context_name {
-                            builder
-                                .context_name(Bytes::from_static(b"wrong-context"))
-                                .build()
+                    ScriptStep::replies(move |request| {
+                        let response = || {
+                            let reply = V3ReplyBuilder::response_to(request, &response_engine);
+                            if matches!(operation, Operation::Inform) {
+                                return reply;
+                            }
+                            let oid = request.scoped_pdu.as_ref().unwrap().pdu.varbinds()[0]
+                                .oid
+                                .clone();
+                            reply.varbinds(vec![VarBind::new(oid, Value::Integer(42))])
+                        };
+                        let rejected = if wrong_context_name {
+                            response().context_name("polling-context").build()
                         } else {
-                            builder
-                                .context_engine_id(Bytes::from_static(
-                                    b"\x80\x00\x7e\xd9\x05wrong-context-engine",
-                                ))
+                            let wrong_engine: &'static [u8] = match operation {
+                                Operation::Command => b"wrong-context-engine",
+                                Operation::Proxy | Operation::Inform => ENGINE_ID,
+                            };
+                            response()
+                                .context_engine_id(Bytes::from_static(wrong_engine))
                                 .build()
+                        }?;
+                        let mut replies = vec![rejected];
+                        if level == SecurityLevel::NoAuthNoPriv {
+                            // The shallow transport lookup can queue this msgID
+                            // even though msgMaxSize fails full header decoding.
+                            replies.push(raw_ber::v3_message(
+                                &raw_ber::signed_integer_content(request.global_data.msg_id()),
+                                &[0],
+                                &[0],
+                                &[3],
+                                &[],
+                                &raw_ber::sequence([]),
+                            ));
                         }
+                        replies.push(response().build()?);
+                        Ok(replies)
                     }),
                 ],
                 100,
                 false,
             );
-            let client = custom_client(transport, level, Some("requested-context"));
-
-            let err = client
-                .get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0))
-                .await
-                .unwrap_err();
-            assert!(
-                matches!(err.exchange_source(), async_snmp::Error::Timeout(_)),
-                "{level:?}, wrong_context_name={wrong_context_name}: {err}"
+            let log = transport.log();
+            let explicit = ScopedContext::new("scope-engine", "requested-context").unwrap();
+            let mut config = client_config(auth_for(level), Retry::none(), false);
+            config.command_context = match operation {
+                Operation::Command => CommandContext::authoritative("requested-context"),
+                Operation::Proxy => CommandContext::Explicit(explicit.clone()),
+                Operation::Inform => CommandContext::authoritative("polling-context"),
+            };
+            let client = Client::new(transport, config).unwrap();
+            let err = match operation {
+                Operation::Command | Operation::Proxy => client
+                    .get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0))
+                    .await
+                    .unwrap_err(),
+                Operation::Inform => client
+                    .send_inform_with_scope(
+                        &explicit,
+                        &oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1),
+                        0,
+                        vec![],
+                    )
+                    .await
+                    .unwrap_err(),
+            };
+            let Error::Timeout(timeout) = err.exchange_source() else {
+                panic!("{level:?}, {operation:?}, wrong_context_name={wrong_context_name}: {err}");
+            };
+            let summary = timeout.rejections().unwrap();
+            assert_eq!(summary.count(), 1);
+            let rejection = summary.representative();
+            let expected = if wrong_context_name {
+                RejectionReason::ContextNameMismatch
+            } else {
+                RejectionReason::ContextEngineMismatch
+            };
+            assert_eq!(rejection.reason(), &expected);
+            assert_eq!(rejection.hmac_verified(), level.requires_auth());
+            assert_eq!(
+                rejection.message_id(),
+                Some(log.snapshot()[1].global_data.msg_id())
             );
         }
     }
@@ -5127,6 +5205,57 @@ async fn v3_udp_accepts_late_response_to_prior_attempt() {
         requests[1].scoped_pdu.as_ref().unwrap().pdu.request_id(),
         requests[2].scoped_pdu.as_ref().unwrap().pdu.request_id()
     );
+}
+
+#[tokio::test]
+async fn v3_context_mismatch_retires_only_the_affected_timeout_transmission() {
+    for retire_first in [true, false] {
+        let level = SecurityLevel::AuthNoPriv;
+        let engine = engine_for(level);
+        let first_attempt = Arc::new(Mutex::new(None));
+        let capture = first_attempt.clone();
+        let peer = ScriptedV3Peer::udp(
+            engine.clone(),
+            vec![
+                discovery_step(engine.clone()),
+                ScriptStep::silence_with(move |request| {
+                    *capture.lock().unwrap() = Some(request.global_data.msg_id());
+                }),
+                ScriptStep::replies(move |request| {
+                    let first = first_attempt.lock().unwrap().take().unwrap();
+                    let second = request.global_data.msg_id();
+                    let (retired, live) = if retire_first {
+                        (first, second)
+                    } else {
+                        (second, first)
+                    };
+                    let response = |id, value| {
+                        let oid = request.scoped_pdu.as_ref().unwrap().pdu.varbinds()[0]
+                            .oid
+                            .clone();
+                        V3ReplyBuilder::response_to(request, &engine)
+                            .msg_id(id)
+                            .varbinds(vec![VarBind::new(oid, Value::Integer(value))])
+                    };
+                    Ok(vec![
+                        response(retired, 1).context_name("wrong-context").build()?,
+                        response(retired, 2).build()?,
+                        response(live, 3).build()?,
+                    ])
+                }),
+            ],
+        )
+        .await;
+        let client = Client::builder(peer.addr(), auth_for(level))
+            .request_timeout(LOOPBACK_TIMEOUT)
+            .retry(Retry::fixed(1, Duration::ZERO).unwrap())
+            .connect()
+            .await
+            .unwrap();
+        let result = client.get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)).await.unwrap();
+        assert_eq!(result.varbinds[0].value, Value::Integer(3));
+        peer.finish().await.unwrap();
+    }
 }
 
 #[tokio::test]

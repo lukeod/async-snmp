@@ -1138,14 +1138,24 @@ impl<T: crate::ManagerPeer> Client<T> {
         let (response_data, info, prepared) = packet.into_prepared();
         let source = info.peer_addr();
         let mut context = CandidateContext::new(info, Some(request.request_id));
+        let mut prepared = prepared.filter(|p| p.matches(&response_data));
+        let decoded = self.decode_candidate_envelope(
+            response_data.clone(),
+            source,
+            prepared.as_deref_mut(),
+            &mut context.message_id,
+        );
+        // Packets already queued when this msgID was retired are unmatched.
+        // A malformed field after the ID can prevent full header decoding.
+        // Use the transport's shallow lookup only to discard retired packets.
+        let queued_id = context
+            .message_id
+            .or_else(|| crate::transport::diagnostic_ids(&response_data).1);
+        if queued_id.is_some_and(|id| window.is_retired(id)) {
+            return Ok(Candidate::Reject);
+        }
         let inspect = || {
-            let mut prepared = prepared.filter(|p| p.matches(&response_data));
-            let decoded = self.decode_candidate_envelope(
-                response_data.clone(),
-                source,
-                prepared.as_deref_mut(),
-                &mut context.message_id,
-            )?;
+            let decoded = decoded?;
             let trailing_bytes = decoded
                 .anomalies
                 .iter()
@@ -1265,11 +1275,20 @@ impl<T: crate::ManagerPeer> Client<T> {
                 if received_level != expected_level {
                     return Err(reject(RejectionReason::SecurityLevelMismatch));
                 }
-                if let Some(reason) = request.response_identity_mismatch(&usm, &scoped_pdu) {
-                    return Err(reject(reason));
-                }
                 if scoped_pdu.pdu.pdu_type() != PduType::Response {
                     return Err(reject(RejectionReason::UnexpectedPduType));
+                }
+                if let Some(reason) = request.response_identity_mismatch(&usm, &scoped_pdu) {
+                    // RFC 3412 §7.2 step 12(b) discards this transmission's
+                    // cached state after a context mismatch at the requested level.
+                    if matches!(
+                        reason,
+                        RejectionReason::ContextEngineMismatch
+                            | RejectionReason::ContextNameMismatch
+                    ) {
+                        window.retire(raw.global_data.msg_id);
+                    }
+                    return Err(reject(reason));
                 }
                 if scoped_pdu.pdu.request_id != request.request_id {
                     return Err(reject(RejectionReason::UnexpectedRequestId));
@@ -1362,7 +1381,7 @@ impl<T: crate::ManagerPeer> Client<T> {
             let attempt_retries = timeout_retries + u32::from(retransmission_delay.is_some());
 
             // RFC 3412 Section 6.2: use fresh msgID for every transmission. Prior
-            // attempts' msgIDs stay acceptable via the window below. A
+            // attempts' msgIDs remain eligible unless retired. A
             // compatibility tuple is consumed by exactly one packet and is never
             // available to a timeout retransmission.
             let msg_id = self.next_request_id();
