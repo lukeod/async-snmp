@@ -153,11 +153,9 @@ pub(crate) enum V3Role<'a> {
 /// Local engine identity, user table, and counters for USM processing.
 pub(crate) struct V3LocalContext<'a> {
     pub(crate) engine_id: &'a Bytes,
-    pub(crate) engine_boots: u32,
-    pub(crate) engine_time: u32,
-    /// Optional lazy authoritative-time source. Notification receivers use
-    /// this so remote-authoritative traps do not sample unrelated local
-    /// persistence unless a Report or local-authoritative operation needs it.
+    /// A persisted authority supplies a current or pre-sampled clock.
+    /// Community-only engines without one can count USM failures but cannot
+    /// advertise a process-local identity in a Report (RFC 3414 §2.2).
     pub(crate) authoritative_time: Option<&'a (dyn Fn() -> Result<(u32, u32)> + Send + Sync)>,
     /// Wire-valid `msgMaxSize` advertising this receiver's local capacity.
     pub(crate) local_receive_capacity: MessageSize,
@@ -171,13 +169,6 @@ pub(crate) struct V3LocalContext<'a> {
     pub(crate) stats: &'a UsmStats,
     pub(crate) mpd: Option<MpdCounters<'a>>,
     pub(crate) source: SocketAddr,
-}
-
-impl V3LocalContext<'_> {
-    fn authoritative_boots_time(&self) -> Result<(u32, u32)> {
-        self.authoritative_time
-            .map_or(Ok((self.engine_boots, self.engine_time)), |sample| sample())
-    }
 }
 
 /// A fully USM-processed inbound message.
@@ -226,7 +217,9 @@ impl DispatchFailure {
 
         // RFC 3412 §7.1 step 3 uses the decoded PDU's Confirmed class,
         // independently of the original reportableFlag.
-        if !inbound.scoped_pdu.pdu.pdu_type().is_confirmed() {
+        if engine.authoritative_engine().is_none()
+            || !inbound.scoped_pdu.pdu.pdu_type().is_confirmed()
+        {
             return Ok(None);
         }
 
@@ -504,10 +497,10 @@ pub(crate) fn process_prepared_v3_inbound(
         let message_id = msg.global_data.msg_id;
         // RFC 3412 Section 7.1 Step 3 uses the PDU type when available.
         let report = (|| {
-            if !reportable(prefix) {
+            let Some(clock) = ctx.authoritative_time.filter(|_| reportable(prefix)) else {
                 return Ok(None);
-            }
-            let (engine_boots, engine_time) = ctx.authoritative_boots_time()?;
+            };
+            let (engine_boots, engine_time) = clock()?;
             let encoded = encode_v3_report(
                 message_id,
                 request_id,
@@ -545,7 +538,7 @@ pub(crate) fn process_prepared_v3_inbound(
     };
 
     // RFC 3414 Section 3.2 Step 3: engine-ID handling. An empty engine ID is
-    // a discovery request (RFC 3414 Section 4); both cases answer with
+    // a discovery request (RFC 3414 Section 4). Count both cases as
     // usmStatsUnknownEngineIDs. Do not validate authentication/privacy field
     // relationships here: Steps 3 and 4 take precedence over those semantics.
     if !engine_is_valid {
@@ -623,7 +616,13 @@ pub(crate) fn process_prepared_v3_inbound(
             // Step 7a: this engine is authoritative for the message; local
             // boots must not be latched at maximum (RFC 3414 Section 2.3),
             // boots must match, and time must be within 150 seconds.
-            let (engine_boots, engine_time) = ctx.authoritative_boots_time()?;
+            let clock = ctx.authoritative_time.ok_or_else(|| {
+                Error::Config(
+                    "authenticated local USM processing requires persisted engine state".into(),
+                )
+                .boxed()
+            })?;
+            let (engine_boots, engine_time) = clock()?;
             if !in_authoritative_time_window(
                 engine_boots,
                 engine_time,
@@ -797,9 +796,7 @@ mod tests {
         });
         V3LocalContext {
             engine_id,
-            engine_boots: 7,
-            engine_time: 1000,
-            authoritative_time: None,
+            authoritative_time: Some(&|| Ok((7, 1000))),
             local_receive_capacity: MessageSize::new(8192).unwrap(),
             accepted_receive_size: crate::UDP_RECEIVE_LIMITS.accepted(),
             decode_config: crate::DecodeConfig::default(),

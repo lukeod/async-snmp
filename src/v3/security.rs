@@ -750,9 +750,7 @@ mod tests {
         use super::super::process::{V3LocalContext, V3Role, process_prepared_v3_inbound};
         let ctx = V3LocalContext {
             engine_id: &engine.inner.engine_id,
-            engine_boots: 1,
-            engine_time: 0,
-            authoritative_time: None,
+            authoritative_time: Some(&|| Ok((1, 0))),
             local_receive_capacity: crate::MessageSize::new(8192).unwrap(),
             accepted_receive_size: 8192,
             decode_config: crate::DecodeConfig::DEFAULT,

@@ -9,6 +9,7 @@ different cause.
 - [Transport and notifications](#transport-and-notifications) · D06–D09
 - [Agent behavior](#agent-behavior) · D10–D15
 - [Formatting](#formatting) · D16–D17
+- [SNMPv3 authority](#snmpv3-authority) · D18
 
 Keep IDs stable. When a recurring question is settled, record the decision,
 scope, rationale, supporting specification and code or test, and a reason to
@@ -234,3 +235,18 @@ final zero-width specification because it cannot produce further content.
 Revisit if a device hint requires a different rendering. See
 [`zero_width_repeats_follow_the_same_punctuation_rules`](src/format/display_hint.rs)
 and [MIB formatting](src/mib_support.rs).
+
+## SNMPv3 authority
+
+### D18 · Discovery Reports require persisted engine state
+
+**Implementation choice.** RFC 3414 §2.2 requires persistent engine ID and
+boots for an authoritative engine. A community-only service may generate an
+ID for its built-in engine objects. Without persisted state, count USM
+failures under §3.2, including §4 discovery probes, and suppress Reports.
+Apply this rule to command and notification processing and to unclaimed
+packets. A configured `AuthoritativeEngine` permits Reports even without users.
+
+Revisit if another source can guarantee durable identity and boots across
+restarts. See [discovery configuration](docs/migrations/0.20.md#configure-snmpv3-credentials)
+and [selected and unclaimed discovery](tests/notification_processor.rs).

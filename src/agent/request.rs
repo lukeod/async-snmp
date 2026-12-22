@@ -271,12 +271,11 @@ impl AgentProcessor {
         let limits = lifecycle.endpoint_limits;
         let state = &self.inner.state;
         let engine = &state.local_engine.inner;
-        let (engine_boots, engine_time) = state.authoritative_boots_time()?;
+        let sampled = state.authoritative_boots_time()?;
+        let clock = || Ok(sampled);
         let usm_ctx = V3LocalContext {
             engine_id: &engine.engine_id,
-            engine_boots,
-            engine_time,
-            authoritative_time: None,
+            authoritative_time: engine.authoritative_engine.as_ref().map(|_| &clock as _),
             local_receive_capacity: limits.receive.advertised(),
             accepted_receive_size: limits.receive.accepted(),
             decode_config: state.decode_config,

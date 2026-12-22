@@ -137,6 +137,51 @@ async fn attaching_notifications_does_not_enable_udp_manager_exchanges() {
 }
 
 #[tokio::test]
+async fn shared_community_listener_counts_discovery_without_advertising_its_generated_id() {
+    let mut agent = Agent::builder()
+        .listener(ListenerSource::udp("127.0.0.1:0"))
+        .community("public")
+        .allow_all_access()
+        .notifications(async_snmp::NotificationRoleConfig::new())
+        .spawn()
+        .await
+        .unwrap();
+    let receiver = agent.take_notifications().unwrap();
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let destination = agent.bound_addresses()[0].local_addr;
+    for count in 1..=2 {
+        if count == 2 {
+            agent.close_commands();
+        }
+        let discovery = async_snmp::message::V3Message::discovery_request(
+            count,
+            async_snmp::MessageSize::new(8192).unwrap(),
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+        peer.send_to(&discovery, destination).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while agent.usm_unknown_engine_ids() < count as u32 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(receiver.usm_unknown_engine_ids(), count as u32);
+    }
+    agent.shutdown().await.unwrap();
+    assert_eq!(
+        peer.into_std()
+            .unwrap()
+            .recv_from(&mut [0; 4096])
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[tokio::test]
 async fn shared_udp_listener_enforces_its_outbound_exchange_limit() {
     use async_snmp::{TransportObserver, UdpListenerSource};
 

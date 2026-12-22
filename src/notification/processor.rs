@@ -116,9 +116,9 @@ impl NotificationProcessorBuilder {
     }
 
     /// Validate configuration and prepare protocol state without I/O or tasks.
-    /// Community-only processors can omit local state; an ephemeral identity is
-    /// generated for protocol Reports. Durable DES state is needed at response
-    /// encoding, not merely to accept or authenticate a DES notification.
+    /// Community-only processors can omit local state. They count USM failures
+    /// but send no SNMPv3 Reports without a persisted local engine. Durable DES
+    /// state is needed when encoding replies to DES notifications.
     pub fn build(self) -> Result<NotificationProcessor> {
         if self.max_response_size > crate::MESSAGE_SIZE_MAXIMUM {
             return Err(
@@ -998,15 +998,10 @@ impl NotificationProcessor {
         let (data, info, prepared) = packet.into_prepared();
         let engine = &self.inner.local_engine;
         let state = &engine.inner;
-        let (boots, time) = crate::v3::local::unpack_boots_time(
-            state.authoritative_snapshot.load(Ordering::Relaxed),
-        );
         let clock = || engine.current_boots_time();
         let context = V3LocalContext {
             engine_id: &state.engine_id,
-            engine_boots: boots,
-            engine_time: time,
-            authoritative_time: Some(&clock),
+            authoritative_time: engine.authoritative_engine().map(|_| &clock as _),
             local_receive_capacity: limits.receive().advertised(),
             accepted_receive_size: limits.receive().accepted(),
             decode_config: self.inner.decode_config,

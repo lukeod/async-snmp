@@ -1753,8 +1753,8 @@ impl Agent {
     /// Returns the local engine ID.
     ///
     /// With an [`AuthoritativeEngine`] this is the stable persisted V3
-    /// identity. A community-only Agent instead has a generated process-local
-    /// ID for its built-in engine objects.
+    /// identity. Without persisted state the agent generates a process-local
+    /// ID for its built-in engine objects and sends no SNMPv3 Reports.
     #[must_use]
     pub fn engine_id(&self) -> &[u8] {
         self.inner.state.local_engine.engine_id()
@@ -1905,9 +1905,8 @@ impl Agent {
 
     /// Returns the usmStatsUnknownEngineIDs counter value.
     ///
-    /// This counter tracks messages with unknown engine IDs.
-    /// Incremented when a non-discovery request arrives with an engine ID that
-    /// does not match the local engine (RFC 3414 Section 3.2 Step 3).
+    /// Counts USM unknown-engine failures, including discovery probes,
+    /// even when no Report is sent (RFC 3414 §3.2 step 3).
     ///
     /// OID: 1.3.6.1.6.3.15.1.1.4
     #[must_use]

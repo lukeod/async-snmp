@@ -407,6 +407,32 @@ fn inform_response_fits_before_delivery_on_udp_and_tcp() {
 }
 
 #[test]
+fn volatile_engine_counts_selected_and_unclaimed_discovery_without_reports() {
+    let processor = NotificationProcessor::builder().build().unwrap();
+    let local = processor.local_engine();
+    let discovery = V3Message::discovery_request(9, MessageSize::new(8192).unwrap())
+        .unwrap()
+        .encode()
+        .unwrap();
+    let packet = || input(discovery.clone(), ProcessingLimits::UDP, false);
+    assert!(matches!(
+        processor.process(packet()).unwrap(),
+        NotificationProcessResult::UsmFailed {
+            failure: UsmFailure::UnknownEngineIds,
+            report: None,
+        }
+    ));
+    assert_eq!(local.usm_stats().unknown_engine_ids, 1);
+    assert!(
+        local
+            .report_unknown_engine(packet(), DecodeConfig::DEFAULT)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(local.usm_stats().unknown_engine_ids, 2);
+}
+
+#[test]
 fn usm_failure_keeps_report_and_unclaimed_engine_uses_authoritative_core() {
     let local = engine();
     let processor = NotificationProcessor::builder()

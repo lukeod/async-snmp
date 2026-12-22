@@ -443,6 +443,53 @@ fn v3_pdu(bytes: Bytes) -> Pdu {
 }
 
 #[tokio::test]
+async fn community_command_discovery_requires_persisted_authority() {
+    for persisted in [false, true] {
+        let mut builder = builder(Arc::new(State::default()));
+        if persisted {
+            builder = builder.local_engine(local_engine());
+        }
+        let processor = builder.build().unwrap();
+        let local = processor.local_engine();
+        let endpoint = tcp_endpoint(&processor);
+        let discovery = V3Message::discovery_request(9, MessageSize::new(8192).unwrap())
+            .unwrap()
+            .encode()
+            .unwrap();
+        let reply = endpoint
+            .process(received(discovery, &endpoint))
+            .await
+            .unwrap();
+        assert_eq!(local.usm_stats().unknown_engine_ids, 1);
+        assert_eq!(reply.is_some(), persisted);
+        if let Some(reply) = reply {
+            let message = V3Message::decode(reply.bytes, async_snmp::DecodeConfig::STRICT)
+                .unwrap()
+                .value;
+            let usm = UsmSecurityParams::decode(
+                message.security_params().clone(),
+                async_snmp::DecodeConfig::STRICT,
+            )
+            .unwrap()
+            .value;
+            assert_eq!(usm.engine_id().as_ref(), local.engine_id());
+            assert_eq!(
+                async_snmp::v3::classify_report(message.pdu().unwrap()).unwrap(),
+                async_snmp::v3::ReportStatus::UnknownEngineId { counter: 1 }
+            );
+        }
+        for version in [Version::V1, Version::V2c] {
+            let reply = endpoint
+                .process(community(version, get(version), &endpoint))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(decoded(reply.bytes).varbinds()[0].value, Value::Integer(42));
+        }
+    }
+}
+
+#[tokio::test]
 async fn v3_command_role_reports_unregistered_engine_and_pdu_type_after_usm() {
     let local = local_engine();
     let context = UsmSecurityContext::new([UsmUserEntry::new(UsmUser::new("user"))]).unwrap();

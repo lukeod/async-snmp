@@ -259,7 +259,8 @@
 //! the Inform must be localized to its stable engine ID, and any generated
 //! Response uses its current coherent boots/time rather than echoing the
 //! incoming tuple. Configuring any USM user therefore requires a persisted
-//! [`AuthoritativeEngine`].
+//! [`AuthoritativeEngine`]. Without one the receiver counts USM failures,
+//! including discovery probes, and sends no SNMPv3 Reports.
 //!
 //! # Notification varbind validation
 //!
@@ -1864,10 +1865,9 @@ impl NotificationReceiver {
     /// [`NotificationVarbindValidation::NamedIdentity`]; use the builder to select
     /// a different validation policy.
     ///
-    /// This convenience constructor receives v1 and v2c notifications. The
-    /// default USM user table is empty, so v3 messages that pass engine ID
-    /// checks and reach USM user validation increment
-    /// `usmStatsUnknownUserNames`. To receive v3 notifications, use
+    /// This convenience constructor receives v1 and v2c notifications. It
+    /// counts USM failures but sends no SNMPv3 Reports because it has no
+    /// persisted engine state. To receive v3 notifications, use
     /// [`NotificationReceiver::builder()`] to configure users, an authoritative
     /// engine and an admission policy.
     ///
@@ -3735,11 +3735,59 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn convenience_bind_keeps_v3_failure_reports_and_generated_identity() {
+    async fn community_receiver_counts_usm_failures_without_sending_reports() {
+        let mut receiver = NotificationReceiver::spawn("127.0.0.1:0").await.unwrap();
+        let destination = receiver.local_addr();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for wire in [
+            build_v3_discovery_request(42),
+            build_noauth_v3_inform(receiver.engine_id(), b"unconfigured-user"),
+            build_v2c_trap(b"public"),
+        ] {
+            client.send_to(&wire, destination).await.unwrap();
+        }
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            let received = receiver.recv().await.unwrap();
+            assert!(matches!(
+                received.notification,
+                Notification::TrapV2c { .. }
+            ));
+            while receiver.usm_unknown_engine_ids() == 0 || receiver.usm_unknown_usernames() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(receiver.usm_unknown_engine_ids(), 1);
+        assert_eq!(receiver.usm_unknown_usernames(), 1);
+        assert_eq!(receiver.snmp_silent_drops(), 0);
+        receiver.shutdown().await.unwrap();
+        assert_eq!(
+            client
+                .into_std()
+                .unwrap()
+                .recv_from(&mut [0; 4096])
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[tokio::test]
+    async fn persisted_receiver_without_users_sends_v3_failure_reports() {
         use crate::message::V3Message;
         use crate::v3::UsmSecurityParams;
 
-        let mut receiver = NotificationReceiver::spawn("127.0.0.1:0").await.unwrap();
+        let mut receiver = NotificationReceiver::builder()
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
+            .authoritative_engine(AuthoritativeEngine::for_test(
+                b"persisted-receiver".as_slice(),
+                1,
+            ))
+            .spawn()
+            .await
+            .unwrap();
         let destination = receiver.local_addr();
         let engine_id = Bytes::copy_from_slice(receiver.engine_id());
         crate::v3::validate_engine_id(&engine_id).unwrap();
@@ -3758,7 +3806,7 @@ mod tests {
             client.recv_from(&mut buf),
         )
         .await
-        .expect("convenience receiver did not return a discovery Report")
+        .expect("persisted receiver did not return a discovery Report")
         .unwrap();
         let report = V3Message::decode(
             Bytes::copy_from_slice(&buf[..len]),
@@ -3793,7 +3841,7 @@ mod tests {
             client.recv_from(&mut buf),
         )
         .await
-        .expect("convenience receiver did not return an unknown-user Report")
+        .expect("persisted receiver did not return an unknown-user Report")
         .unwrap();
         let report = V3Message::decode(
             Bytes::copy_from_slice(&buf[..len]),

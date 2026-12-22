@@ -177,7 +177,8 @@ impl LocalEngine {
 
     /// Answer SNMPv3 discovery for a packet with no selected application.
     ///
-    /// Choose this engine as the authoritative identity the endpoint advertises.
+    /// An engine with persisted [`AuthoritativeEngine`] state can advertise its
+    /// identity. Without that state, failures are counted and no Report is sent.
     /// Empty, invalid, and foreign IDs record an unknown-engine failure and use
     /// the common Report rules and the receive and send limits on `input`. A
     /// packet naming this engine returns `None`. Send any resulting Report on
@@ -193,9 +194,7 @@ impl LocalEngine {
         let clock = || self.current_boots_time();
         let context = V3LocalContext {
             engine_id: &self.inner.engine_id,
-            engine_boots: 0,
-            engine_time: 0,
-            authoritative_time: Some(&clock),
+            authoritative_time: self.authoritative_engine().map(|_| &clock as _),
             local_receive_capacity: limits.receive().advertised(),
             accepted_receive_size: limits.receive().accepted(),
             decode_config,

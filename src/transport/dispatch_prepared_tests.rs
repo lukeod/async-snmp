@@ -90,9 +90,7 @@ fn context<'a>(
 ) -> V3LocalContext<'a> {
     V3LocalContext {
         engine_id: engine,
-        engine_boots: 7,
-        engine_time: 1000,
-        authoritative_time: None,
+        authoritative_time: Some(&|| Ok((7, 1000))),
         local_receive_capacity: crate::MessageSize::new(8192).unwrap(),
         accepted_receive_size: crate::UDP_RECEIVE_LIMITS.accepted(),
         decode_config: config,
