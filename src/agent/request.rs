@@ -1025,39 +1025,50 @@ mod tests {
         assert!(!accepts_request_pdu(PduType::InformRequest));
     }
 
+    async fn command_test_agent(
+        callbacks: Arc<CallbackCounts>,
+        config: crate::DecodeConfig,
+    ) -> PreparedAgent {
+        Agent::builder()
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
+            .community(b"public")
+            .engine_id(BULK_ENGINE_ID.to_vec())
+            .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new("bulkuser")))
+            .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), callbacks.clone())
+            .set_handler(callbacks)
+            .allow_all_access()
+            .decode_config(config)
+            .prepare()
+            .await
+            .unwrap()
+    }
+
+    fn encode_command(version: Version, pdu: Pdu) -> Bytes {
+        match version {
+            Version::V1 | Version::V2c => encode_community_pdu(version, b"public", &pdu),
+            Version::V3 => build_noauth_pdu(
+                BULK_ENGINE_ID,
+                b"bulkuser",
+                BULK_ENGINE_ID,
+                0,
+                0,
+                pdu,
+                65507,
+            ),
+        }
+    }
+
     #[tokio::test]
     async fn unsupported_command_tags_are_inspectable_but_never_reach_callbacks() {
         let source = "127.0.0.1:9999".parse().unwrap();
         let name = oid!(1, 3, 6, 1, 4, 1, 99999, 1, 0);
         for config in [crate::DecodeConfig::STRICT, crate::DecodeConfig::DEFAULT] {
             let callbacks = Arc::new(CallbackCounts::default());
-            let (agent, _runner, _) = Agent::builder()
-                .listener(crate::ListenerSource::udp("127.0.0.1:0"))
-                .community(b"public")
-                .engine_id(BULK_ENGINE_ID.to_vec())
-                .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new("bulkuser")))
-                .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), callbacks.clone())
-                .set_handler(callbacks.clone())
-                .allow_all_access()
-                .decode_config(config)
-                .prepare()
+            let (agent, _runner, _) = command_test_agent(callbacks.clone(), config)
                 .await
-                .unwrap()
                 .into_parts();
             let mut discarded = 0;
             for version in [Version::V1, Version::V2c, Version::V3] {
-                let encode = |pdu: Pdu| match version {
-                    Version::V1 | Version::V2c => encode_community_pdu(version, b"public", &pdu),
-                    Version::V3 => build_noauth_pdu(
-                        BULK_ENGINE_ID,
-                        b"bulkuser",
-                        BULK_ENGINE_ID,
-                        0,
-                        0,
-                        pdu,
-                        65507,
-                    ),
-                };
                 let mut requests = vec![
                     Pdu::get_request(41, std::slice::from_ref(&name)),
                     Pdu::get_next_request(42, std::slice::from_ref(&name)),
@@ -1076,9 +1087,9 @@ mod tests {
                         PduType::SetRequest => &callbacks.set_calls,
                         _ => &callbacks.get_next,
                     };
-                    let empty = encode(request.clone());
+                    let empty = encode_command(version, request.clone());
                     request.varbinds[0].value = Value::Integer(23);
-                    let integer = encode(request);
+                    let integer = encode_command(version, request);
 
                     // Only replace the tag, preserving the enclosing lengths.
                     for (tag, template, width) in [
@@ -1472,6 +1483,56 @@ mod tests {
                         assert_eq!(agent.snmp_silent_drops(), 1);
                     }
                 }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn set_rejects_empty_counter64_but_dispatches_encoded_zero() {
+        let source = "127.0.0.1:9999".parse().unwrap();
+        for version in [Version::V2c, Version::V3] {
+            for config in [crate::DecodeConfig::DEFAULT, crate::DecodeConfig::STRICT] {
+                let callbacks = Arc::new(CallbackCounts::default());
+                let (agent, _runner, _) = command_test_agent(callbacks.clone(), config)
+                    .await
+                    .into_parts();
+                let mut bindings = vec![
+                    VarBind::new(oid!(1, 3, 6, 1, 4, 1, 99999, 1, 0), Value::Integer(42)),
+                    VarBind::new(
+                        oid!(1, 3, 6, 1, 4, 1, 99999, 2, 0),
+                        Value::OctetString(Bytes::new()),
+                    ),
+                ];
+                // Retag the empty string without changing any enclosing lengths.
+                let mut wire =
+                    encode_command(version, Pdu::set_request(41, bindings.clone())).to_vec();
+                let tag = wire.len() - 2;
+                assert_eq!(&wire[tag..], &[0x04, 0]);
+                wire[tag] = 0x46;
+                let error = agent
+                    .processor()
+                    .handle_request(wire.into(), source)
+                    .await
+                    .unwrap_err();
+                assert!(matches!(
+                    error.as_ref(),
+                    Error::Decode(error) if error.kind == crate::DecodeErrorKind::ZeroLengthInteger
+                ));
+                assert_eq!(agent.snmp_in_asn_parse_errs(), 1);
+                assert_no_callbacks(&callbacks);
+
+                bindings[1].value = Value::Counter64(0);
+                let valid = encode_command(version, Pdu::set_request(42, bindings.clone()));
+                assert!(valid.ends_with(&[0x46, 1, 0]));
+                let reply = agent
+                    .processor()
+                    .handle_request(valid, source)
+                    .await
+                    .unwrap();
+                assert!(reply.is_some());
+                assert_eq!(callbacks.set_calls.load(Ordering::Relaxed), 1);
+                assert_observed_bindings(&callbacks.received_bindings, &bindings);
+                assert_eq!(agent.snmp_in_asn_parse_errs(), 1);
             }
         }
     }

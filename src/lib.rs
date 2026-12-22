@@ -511,7 +511,7 @@
 //! | `redundant_integer_sign_octets` | on | Accept redundant BER INTEGER sign extension with a diagnostic. |
 //! | `missing_unsigned_sign_octet` | on | Decode unsigned syntax with an omitted sign octet as an unsigned magnitude, with range checks and a diagnostic. |
 //! | `leading_zero_oid_groups` | on | Accept redundant leading zero groups in OID subidentifiers with a diagnostic. |
-//! | `empty_counter64_as_zero` | on | Decode a zero-length Counter64 as zero. |
+//! | `empty_counter64_as_zero` | on | Decode a zero-length Counter64 as zero. SET requests always reject this encoding. |
 //! | `empty_object_identifier` | on | Decode a zero-length OBJECT IDENTIFIER as [`Oid::empty`]. |
 //! | `clamp_bounded_strings` | on | Clamp an over-declared OCTET STRING or Opaque length to its enclosing varbind. SET requests always reject these lengths to prevent shortened writes. SNMPv2c and SNMPv3 reject OCTET STRING varbinds declaring more than 65,535 octets before clamping. |
 //! | `negative_command_error_index` | on | Retain a negative error-index on v2c/v3 GET, GETNEXT and SET with a diagnostic. Strict decoding rejects it. Both profiles preserve Response indexes. |

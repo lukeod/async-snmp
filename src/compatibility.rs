@@ -188,7 +188,8 @@ pub struct DecodeConfig {
     pub missing_unsigned_sign_octet: bool,
     /// Accept leading zero base-128 groups in OID subidentifiers. Default: enabled.
     pub leading_zero_oid_groups: bool,
-    /// Interpret a zero-length Counter64 as zero. Default: enabled.
+    /// Interpret a zero-length Counter64 as zero. SET requests always reject
+    /// zero-length Counter64 values. Default: enabled.
     pub empty_counter64_as_zero: bool,
     /// Accept a zero-length OBJECT IDENTIFIER as [`crate::Oid::empty`].
     /// Default: enabled for receive compatibility.

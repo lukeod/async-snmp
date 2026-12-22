@@ -895,7 +895,8 @@ impl Pdu {
         let mut config = decoder.decode_config();
         if pdu_type == PduType::SetRequest {
             // Reject incomplete assignments during decoding (RFC 3416 §4.2.5(5)).
-            // Clamping would let the writer commit a shorter value.
+            // The writer must not receive a synthesized zero or a shortened value.
+            config.empty_counter64_as_zero = false;
             config.clamp_bounded_strings = false;
         }
         let mut pdu_decoder = decoder.sub_decoder(len)?.with_decode_config(config);

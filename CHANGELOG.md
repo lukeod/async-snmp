@@ -235,7 +235,8 @@ For the upgrade from 0.19.1 to 0.20.0, see the
   from `noSuchObject` for built-in scalars and custom scalars declared through
   `MibHandler::scalar_objects`. Found variables with NULL, raw exceptions
   or invalid wire values produce an indexed `genErr`.
-- SET decoding rejects over-declared OCTET STRING and Opaque lengths.
+- SET decoding rejects zero-length Counter64 values and over-declared
+  OCTET STRING and Opaque lengths.
   Agents discard unsupported value tags even in ignored command fields.
 - SNMPv3 GET and GETNEXT check response size before reserving a privacy salt.
 - Agents check room for the widest SET error fields before invoking the
