@@ -1074,24 +1074,6 @@ impl EngineCache {
                 }
             }
 
-            let evicted = if let Some(cap) = self.max_capacity
-                && !inner.targets.contains_key(&target)
-                && inner.targets.len() >= cap
-            {
-                inner
-                    .targets
-                    .iter()
-                    .min_by_key(|(_, cached)| cached.refreshed_at)
-                    .map(|(target, cached)| (*target, cached.discovered.engine_id().clone()))
-            } else {
-                None
-            };
-
-            let replaced_engine = inner
-                .targets
-                .get(&target)
-                .filter(|cached| cached.discovered.engine_id() != state.engine_id())
-                .map(|cached| cached.discovered.engine_id().clone());
             if let Some(authenticated) = &state.authenticated_time {
                 merge_authenticated_time(
                     &mut inner.authenticated_times,
@@ -1101,34 +1083,56 @@ impl EngineCache {
                 #[cfg(test)]
                 self.mutation_checkpoint(CacheMutationStage::AuthenticatedTimeStored);
             }
-            inner.targets.insert(
-                target,
-                CachedTarget {
-                    discovered: state.discovered,
-                    off_target_discovery: state.off_target_discovery,
-                    refreshed_at: now,
-                },
-            );
-            #[cfg(test)]
-            self.mutation_checkpoint(CacheMutationStage::TargetStored);
-            if let Some((oldest_target, oldest_engine)) = evicted {
-                inner.targets.remove(&oldest_target);
-                #[cfg(test)]
-                self.mutation_checkpoint(CacheMutationStage::TargetRemoved);
-                remove_orphaned_time(inner, &oldest_engine);
-                #[cfg(test)]
-                self.mutation_checkpoint(CacheMutationStage::AuthenticatedTimeRemoved);
-            }
-            if let Some(replaced_engine) = replaced_engine {
-                remove_orphaned_time(inner, &replaced_engine);
-                #[cfg(test)]
-                self.mutation_checkpoint(CacheMutationStage::AuthenticatedTimeRemoved);
-            }
+            self.store_target(inner, target, state, now);
             StoreOutcome::Stored(
                 compose_cached_state(inner, &target)
                     .expect("stored target must compose into cached state"),
             )
         })
+    }
+
+    // The caller has checked the identity and published any authenticated time.
+    fn store_target(
+        &self,
+        inner: &mut EngineCacheInner,
+        target: (TransportKind, SocketAddr),
+        state: EngineState,
+        now: Instant,
+    ) {
+        let existing = inner.targets.get(&target);
+        let evicted = if let Some(cap) = self.max_capacity
+            && existing.is_none()
+            && inner.targets.len() >= cap
+        {
+            inner
+                .targets
+                .iter()
+                .min_by_key(|(_, cached)| cached.refreshed_at)
+                .map(|(target, _)| *target)
+        } else {
+            None
+        };
+        let replaced_engine = existing
+            .filter(|cached| cached.discovered.engine_id() != state.engine_id())
+            .map(|cached| cached.discovered.engine_id().clone());
+
+        // Install first: the evicted target may be the last alias for this clock.
+        inner.targets.insert(
+            target,
+            CachedTarget {
+                discovered: state.discovered,
+                off_target_discovery: state.off_target_discovery,
+                refreshed_at: now,
+            },
+        );
+        #[cfg(test)]
+        self.mutation_checkpoint(CacheMutationStage::TargetStored);
+        if let Some(oldest_target) = evicted {
+            self.remove_target(inner, &oldest_target);
+        }
+        if let Some(engine_id) = replaced_engine {
+            self.remove_orphaned_time(inner, &engine_id);
+        }
     }
 
     /// Update time after internal processing authenticated the message and
@@ -1249,37 +1253,7 @@ impl EngineCache {
             let timely = state.in_remote_time_window_at(msg_boots, msg_time, now);
             if timely && stage == TimelinessStage::AcceptedResponse {
                 if mapping_missing {
-                    let evicted = if let Some(cap) = self.max_capacity
-                        && inner.targets.len() >= cap
-                    {
-                        inner
-                            .targets
-                            .iter()
-                            .min_by_key(|(_, cached)| cached.refreshed_at)
-                            .map(|(target, cached)| {
-                                (*target, cached.discovered.engine_id().clone())
-                            })
-                    } else {
-                        None
-                    };
-                    inner.targets.insert(
-                        *target,
-                        CachedTarget {
-                            discovered: local_state.discovered.clone(),
-                            off_target_discovery: local_state.off_target_discovery,
-                            refreshed_at: now,
-                        },
-                    );
-                    #[cfg(test)]
-                    self.mutation_checkpoint(CacheMutationStage::TargetStored);
-                    if let Some((oldest_target, oldest_engine)) = evicted {
-                        inner.targets.remove(&oldest_target);
-                        #[cfg(test)]
-                        self.mutation_checkpoint(CacheMutationStage::TargetRemoved);
-                        remove_orphaned_time(inner, &oldest_engine);
-                        #[cfg(test)]
-                        self.mutation_checkpoint(CacheMutationStage::AuthenticatedTimeRemoved);
-                    }
+                    self.store_target(inner, *target, state, now);
                 } else {
                     inner
                         .targets
@@ -1298,9 +1272,7 @@ impl EngineCache {
             }
 
             if mapping_missing {
-                remove_orphaned_time(inner, &engine_id);
-                #[cfg(test)]
-                self.mutation_checkpoint(CacheMutationStage::AuthenticatedTimeRemoved);
+                self.remove_orphaned_time(inner, &engine_id);
             } else {
                 state = compose_cached_state(inner, target)
                     .expect("existing target must compose into cached state");
@@ -1323,12 +1295,7 @@ impl EngineCache {
         let target = &Self::canonical_target(target);
         self.with_inner(|inner| {
             let state = compose_cached_state(inner, target)?;
-            let cached = inner.targets.remove(target)?;
-            #[cfg(test)]
-            self.mutation_checkpoint(CacheMutationStage::TargetRemoved);
-            remove_orphaned_time(inner, cached.discovered.engine_id());
-            #[cfg(test)]
-            self.mutation_checkpoint(CacheMutationStage::AuthenticatedTimeRemoved);
+            self.remove_target(inner, target);
             Some(state)
         })
     }
@@ -1373,20 +1340,33 @@ impl EngineCache {
         target: &(TransportKind, SocketAddr),
         now: Instant,
     ) {
-        let expired_engine = inner.targets.get(target).and_then(|cached| {
-            (now.checked_duration_since(cached.refreshed_at)
+        if inner.targets.get(target).is_some_and(|cached| {
+            now.checked_duration_since(cached.refreshed_at)
                 .unwrap_or_default()
-                > self.ttl)
-                .then(|| cached.discovered.engine_id().clone())
-        });
-        if let Some(engine_id) = expired_engine {
-            inner.targets.remove(target);
+                > self.ttl
+        }) {
+            self.remove_target(inner, target);
+        }
+    }
+
+    fn remove_target(&self, inner: &mut EngineCacheInner, target: &(TransportKind, SocketAddr)) {
+        if let Some(cached) = inner.targets.remove(target) {
             #[cfg(test)]
             self.mutation_checkpoint(CacheMutationStage::TargetRemoved);
-            remove_orphaned_time(inner, &engine_id);
-            #[cfg(test)]
-            self.mutation_checkpoint(CacheMutationStage::AuthenticatedTimeRemoved);
+            self.remove_orphaned_time(inner, cached.discovered.engine_id());
         }
+    }
+
+    fn remove_orphaned_time(&self, inner: &mut EngineCacheInner, engine_id: &Bytes) {
+        if !inner
+            .targets
+            .values()
+            .any(|cached| cached.discovered.engine_id() == engine_id)
+        {
+            inner.authenticated_times.remove(engine_id);
+        }
+        #[cfg(test)]
+        self.mutation_checkpoint(CacheMutationStage::AuthenticatedTimeRemoved);
     }
 }
 
@@ -1432,16 +1412,6 @@ fn merge_authenticated_time(
         None => {
             authenticated_times.insert(engine_id.clone(), incoming.clone());
         }
-    }
-}
-
-fn remove_orphaned_time(inner: &mut EngineCacheInner, engine_id: &Bytes) {
-    if !inner
-        .targets
-        .values()
-        .any(|cached| cached.discovered.engine_id() == engine_id)
-    {
-        inner.authenticated_times.remove(engine_id);
     }
 }
 
@@ -2449,6 +2419,39 @@ mod tests {
             cache
                 .get_at(&addr, now + Duration::from_secs(2))
                 .unwrap()
+                .authenticated_time()
+                .unwrap()
+                .latest_received_time(),
+            1100
+        );
+    }
+
+    #[test]
+    fn restoring_a_target_preserves_the_evicted_alias_clock() {
+        let cache = EngineCache::new().with_max_capacity(1);
+        let target = (TransportKind::Udp, "192.0.2.1:161".parse().unwrap());
+        let alias = (TransportKind::Udp, "192.0.2.2:161".parse().unwrap());
+        let engine_id = Bytes::from_static(b"shared-engine");
+        let local = EngineState::new(engine_id.clone(), 1, 1000);
+        cache.insert_state(alias, EngineState::new(engine_id.clone(), 1, 1100));
+
+        // An older in-window response restores the mapping without advancing the clock.
+        let outcome = cache.check_and_update_timeliness(
+            &target,
+            &local,
+            &engine_id,
+            1,
+            1050,
+            TimelinessStage::AcceptedResponse,
+        );
+        assert!(matches!(
+            outcome,
+            TimelinessPublicationOutcome::RestoredMapping(_)
+        ));
+        assert!(cache.get(alias).is_none());
+        let restored = cache.get(target).unwrap();
+        assert_eq!(
+            restored
                 .authenticated_time()
                 .unwrap()
                 .latest_received_time(),
