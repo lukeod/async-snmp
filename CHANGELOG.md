@@ -12,6 +12,10 @@ For the upgrade from 0.19.1 to 0.20.0, see the
 
 ### Added
 
+- `LocalEngine` exposes `snmpInPkts`, `snmpInBadVersions`,
+  `snmpInBadCommunityNames` and `snmpInBadCommunityUses`. Delivery counts
+  start at the selected processor, discovery helper or configured client
+  validator. Transport-only drops and speculative checks are excluded.
 - `Target::resolve_until` returns addresses in resolver order.
   `TcpTransportBuilder::connect_until` applies one absolute Tokio deadline
   to lookup and successive connection attempts.
@@ -34,9 +38,11 @@ For the upgrade from 0.19.1 to 0.20.0, see the
 
 - **Breaking.** `ResponseShapeAnomaly::UnexpectedException` replaces
   `GetNextUnexpectedException`. It also covers `endOfMibView` on GET and
-  all exception values on SNMPv1 GET and GETNEXT. Walks fail on invalid
-  exceptions under both response shape policies, even when a v1 reply
-  also reports `noSuchName`.
+  all exception values on SNMPv1 GET and GETNEXT. `InvalidInstanceValue`
+  flags SNMPv1 Counter64 and SNMPv2c/v3 NULL on successful GET and GETNEXT.
+  Walks reject these values and unexpected exceptions under both policies.
+  SNMPv1 walk completion with `noSuchName` requires index 1 and an exact
+  echo of the single cursor and NULL binding.
 - **Breaking.** `Target` replaces its public variants with checked parsing.
   Pass addresses, strings or host/port tuples directly to client builders.
   Replace `Into<Target>` bounds with `IntoTarget`.
@@ -61,7 +67,8 @@ For the upgrade from 0.19.1 to 0.20.0, see the
   `UdpStats::expired_registrations` counts at most one expiry per window,
   even when the client retries several times.
 - **Breaking.** `ReceivedResponse` is non-exhaustive and records
-  `error_status`, including `tooBig` before a successful retry or split.
+  `error_status`, including `tooBig` before a successful retry or split,
+  and the signed `error_index` even on success. Reports have neither.
   `Error::Snmp` replaces `index` and `oid` with `SnmpErrorLocation` to
   distinguish a binding in the transmitted chunk, zero and invalid indexes.
 - **Breaking.** `Error::Timeout(timeout)` replaces the struct variant.
@@ -84,6 +91,12 @@ For the upgrade from 0.19.1 to 0.20.0, see the
 - Clients sharing a cache only share an in-flight discovery when their
   target, response source policy, decode settings, remote engine ID policy
   and any provisioned engine binding match.
+- A Response that passes security checks at the requested level but has
+  the wrong context retires its msgID. Later Responses and Reports for
+  that ID are ignored. The configured timeout retry policy still applies.
+- Agents and receivers require persisted `AuthoritativeEngine` state to
+  send Reports, including discovery replies. Community-only operation
+  remains available without it.
 - Authenticated exchanges keep waiting for a verified reply after an
   unauthenticated unknown-user or wrong-digest Report. Timeout rejections
   preserve those hints. With unauthenticated time correction enabled,
@@ -175,16 +188,21 @@ For the upgrade from 0.19.1 to 0.20.0, see the
 
 ### Fixed
 
-- SNMPv3 plaintext construction and encoding reject a `reportableFlag`
-  inconsistent with the PDU class. Inbound processing still uses the
+- SNMPv3 plaintext construction and encoding validate the USM engine
+  fields and `reportableFlag` against the PDU class. Inbound processing uses the
   decoded class. An unsupported security model takes precedence over
   privacy without authentication when counting header failures.
 - Unauthenticated SNMPv3 commands and Informs send zero engine boots and
   time even with a cached authenticated clock.
 - Strict decoding rejects negative error-index values in SNMPv2c/v3 GET,
-  GETNEXT and SET requests. Compatible decoding records
-  `DecodeAnomaly::NegativeCommandErrorIndex` and retains the wire value.
-- DISPLAY-HINT preserves minus signs in hexadecimal, octal and binary,
+  GETNEXT, SET, Trap and Inform PDUs. Compatible decoding retains the value
+  and records `DecodeAnomaly::NegativeCommandErrorIndex` or
+  `NegativeNotificationErrorIndex`. Use `negative_notification_error_index`
+  on `DecodeConfig` to configure notifications separately.
+- SNMPv1 enterprise-specific Trap conversion requires a valid enterprise OID.
+- `MasterKeys::with_privacy_same_password` clears any separate privacy key.
+- DISPLAY-HINT handles Gauge32 and Unsigned32 through `u32::MAX`.
+  It preserves minus signs in hexadecimal, octal and binary,
   handles decimal and octal octet fields wider than eight bytes without
   truncating high bits, and suppresses generated trailing punctuation
   even after empty groups. Zero-width repeats omit the separator before
@@ -199,6 +217,11 @@ For the upgrade from 0.19.1 to 0.20.0, see the
   can refresh a shared engine clock after their mapping expires or is evicted.
 - SNMPv3 clients update authenticated USM time before checking timeliness
   or decoding the scoped PDU, even when maximum boots causes rejection.
+- Once a receiver selects remote authority and verifies the HMAC, the
+  remote clock can advance even if decryption or scoped-PDU decoding fails.
+- Clients with a shared local engine count each final HMAC mismatch once
+  in `usmStatsWrongDigests`. Unhandled community requests and notifications
+  count toward `snmpUnknownPDUHandlers` after community validation.
 - GETBULK walks require positive repetitions, even with a zero result limit.
   Empty successful batches abort with `WalkAbortReason::NoProgress`.
   Excess bindings, GET exceptions and invalid `endOfMibView` sequences
@@ -207,9 +230,13 @@ For the upgrade from 0.19.1 to 0.20.0, see the
   Relaxed walks reject backward subtree exits and re-entry after a forward
   exit. GETNEXT walks honor `AllowNonIncreasing` within the subtree and
   report an empty result-limit probe as a shape error.
-- Missing built-in scalar instances use visibility of the canonical `.0`
-  to distinguish `noSuchInstance` from `noSuchObject`. Found variables with
-  NULL, raw exceptions or invalid wire values produce an indexed `genErr`.
+- GET uses visibility of the canonical `.0` to distinguish `noSuchInstance`
+  from `noSuchObject` for built-in scalars and custom scalars declared through
+  `MibHandler::scalar_objects`. Found variables with NULL, raw exceptions
+  or invalid wire values produce an indexed `genErr`.
+- SET decoding rejects over-declared OCTET STRING and Opaque lengths.
+  Agents discard unsupported value tags even in ignored command fields.
+- SNMPv3 GET and GETNEXT check response size before reserving a privacy salt.
 - Agents check room for the widest SET error fields before invoking the
   writer. SNMPv3 reserves room for the widest clock fields and uses the
   current clock after processing. A near-limit SET may receive `tooBig`.

@@ -335,18 +335,23 @@
 //! RFC 3414 Step 7(b) processing.
 //!
 //! Incoming authentication/privacy flags select the received security level.
-//! HMAC and timeliness processing precede decryption, scoped-PDU parsing, and
-//! msgID correlation. Ordinary Responses then require exact identity,
-//! security, context, PDU type, and request-id matches. Reports also require a
-//! current-exchange msgID and exact shape; terminal statuses are returned as
-//! [`Error::Report`].
+//! Shared dispatch may authenticate and decrypt a reply to classify it.
+//! For an authenticated reply, the client verifies the HMAC or reuses a
+//! matching verification result, then checks timeliness before using the
+//! plaintext or reporting a decryption failure.
+//! Ordinary Responses require exact identity, security, context, PDU type
+//! and request-id matches. Reports require an outstanding msgID and exact
+//! shape. Terminal statuses return [`Error::Report`].
 //!
-//! On an SNMPv3 timeout, each transmission uses a fresh outer msgID while the
-//! PDU request-id remains stable, and any msgID in the current exchange can
-//! correlate. Stable request-id reuse is a deliberate RFC 3414 Section 11.1
-//! interoperability deviation. One authenticated time-window Report may cause
-//! a corrected request with fresh message and PDU IDs independently of timeout
-//! retry policy. In an authenticated exchange, correlated unauthenticated
+//! Each SNMPv3 timeout retry uses a fresh outer msgID and keeps the PDU
+//! request-id, a deliberate RFC 3414 Section 11.1 interoperability deviation.
+//! A Response that passes security checks at the requested level but has
+//! the wrong contextEngineID or contextName retires that msgID. Other
+//! transmissions remain eligible under the existing [`Retry`] policy.
+//!
+//! One authenticated time-window Report can trigger a corrected request
+//! with fresh message and PDU IDs independently of timeout retry policy.
+//! In an authenticated exchange, correlated unauthenticated
 //! unknown-user and wrong-digest Reports can appear in timeout diagnostics as
 //! [`RejectionReason::UnverifiedUnknownUserName`] or
 //! [`RejectionReason::UnverifiedWrongDigest`]. The request stays open for a
@@ -364,12 +369,14 @@
 //! injector can choose that packet's time fields; enable strict UDP source
 //! checking where possible.
 //!
-//! Agents with USM users or v3 trap sinks, notification receivers with USM
-//! users, and clients originating v3 traps are locally authoritative and need
-//! a persisted [`AuthoritativeEngine`]. For trap clients, prepare it with
-//! [`LocalEngine::new`] and pass the result to [`TargetClientBuilder::local_engine`]
-//! or [`ClientBuilder::local_engine`]. Polling clients and v3 Inform originators
-//! use the remote responder as authoritative.
+//! Agents and receivers with USM users need a persisted [`AuthoritativeEngine`].
+//! Community-only services without persisted state count discovery probes
+//! but send no Reports.
+//! An agent's SNMPv3 `NotificationSender` requires persisted local state even
+//! when it sends only Informs. For standalone SNMPv3 Trap clients, prepare the
+//! engine with [`LocalEngine::new`] and pass it to [`ClientBuilder::local_engine`]
+//! or [`TargetClientBuilder::local_engine`]. Polling clients and Inform senders
+//! use the remote responder as the USM authority.
 //!
 //! Notification trust depends on the wire security level. V1/v2c community
 //! strings and content are cleartext; a receiver without a configured
@@ -546,7 +553,9 @@
 //! an exchange (v3 discovery, correction Reports, then the final response).
 //! Each record retains its actual PDU kind, original receive metadata and decode
 //! anomalies. [`ReceivedResponse::error_status`] preserves the status of each
-//! Response, including a recovered [`ErrorStatus::TooBig`]. Reports have `None`.
+//! Response, including a recovered [`ErrorStatus::TooBig`].
+//! [`ReceivedResponse::error_index`] preserves its signed wire index even on
+//! success. Reports have `None` in both fields.
 //! [`ResponseMetadata::decode_anomalies`] borrows a flattened iterator
 //! over those records. Within a v3 message the deterministic logical order is
 //! outer header/security fields, plaintext or decrypted scoped-PDU fields, and

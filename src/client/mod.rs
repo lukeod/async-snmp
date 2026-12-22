@@ -449,7 +449,7 @@ pub struct ClientConfig {
     /// unauthenticated and can cause one authenticated packet to be sent with
     /// attacker-selected time fields. The tuple is never stored as trusted
     /// engine state. Authenticated messages from the established engine can
-    /// advance trusted time before decryption and scoped-PDU correlation.
+    /// advance trusted time even if decryption or scoped-PDU correlation fails.
     pub allow_unauthenticated_v3_time_correction: bool,
     /// Default walk method, repetitions, ordering, and result limit.
     pub walk_options: WalkOptions,

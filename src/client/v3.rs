@@ -1202,7 +1202,8 @@ impl<T: crate::ManagerPeer> Client<T> {
             context.hmac_verified = received_level.requires_auth();
 
             // RFC 3414 §3.2 Step 7(b): publish the authenticated clock and
-            // test the window before decrypting or processing the scoped PDU.
+            // test the window before using plaintext (possibly cached by
+            // shared dispatch) or reporting a decryption failure.
             if context.hmac_verified {
                 let reason = match self.process_authenticated_time(
                     &validated_generation,

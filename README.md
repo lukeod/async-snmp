@@ -181,8 +181,9 @@ deferred Inform response. Managed attached roles share their configured context.
 Caller-owned I/O may select a logical processor explicitly, using untrusted routing
 hints before security processing. Pass each message once to the selected
 `NotificationProcessor::process`, including SNMPv3 discovery probes. If the
-endpoint selects no listener, it can answer discovery using its designated
-`LocalEngine::report_unknown_engine(input, decode_config)`.
+endpoint selects no listener, use
+`LocalEngine::report_unknown_engine(input, decode_config)`. Sending a Report
+requires persisted `AuthoritativeEngine` state, even for discovery.
 
 `LocalEngine::snmp_in_pkts()` counts messages entering a command or notification
 processor, the discovery helper, or a client validator configured with that
@@ -194,15 +195,21 @@ role. A manager's response correlation mismatch leaves both counters unchanged.
 translated to indexed `noSuchName` errors.
 
 Receivers use the SNMPv3 PDU type to distinguish an Inform naming a stale
-receiver engine ID from a trap using the sender's engine ID. When the type is
-unavailable, `reportableFlag` supplies the fallback. Only a recognized,
-authenticated trap advances the remote engine clock. Send Report bytes on the
-original UDP route or exact TCP session. `NotificationProcessor::process`
-returns Reports in a `NotificationReply`, alongside the original message and
-request IDs when available. The request ID is `None` when unavailable, even
-if the Report encodes zero. The originator decides whether to
-rediscover after a stale-engine Report. An established async-snmp `Client`
-can explicitly call `rediscover_engine()`.
+receiver engine ID from a Trap using the sender's engine ID. If the type is
+unreadable, a foreign engine ID selects remote authority only when
+`reportableFlag` is clear and the receiver accepts that engine ID through
+exact enrollment, a wildcard user or Trap engine discovery. Otherwise the
+receiver treats the foreign ID as an unknown engine.
+Once the receiver selects remote authority and verifies the HMAC, it checks
+timeliness and can advance the remote clock even if decryption or scoped-PDU
+decoding fails. Speculative checks during routing leave the clock unchanged.
+
+Send Report bytes on the original UDP route or exact TCP session.
+`NotificationProcessor::process` returns Reports in a `NotificationReply`,
+alongside the original message and request IDs when available. A missing
+request ID appears as `None` even if the Report encodes zero. The originator
+decides whether to rediscover after a stale-engine Report. An established
+async-snmp `Client` can explicitly call `rediscover_engine()`.
 
 Managed and socketless events expose the incoming SNMPv3 USM parameters
 through `wire_identity.v3`. For a Trap, `authoritative_engine_id`,
@@ -289,9 +296,10 @@ Call `agent.notification_sender().build(peer, credentials)` with a prepared
 UDP peer or TCP session and `NotificationCredentials`. The sender shares the
 agent's engine, notify views and shutdown token. For an independent lifetime,
 use `NotificationSender::builder(engine).build(peer, credentials)`. The
-application owns the transport and supervises its reader. SNMPv3 Traps use
-the sender's persisted engine and Informs discover the receiver's authoritative
-engine.
+application owns the transport and supervises its reader. An SNMPv3
+`NotificationSender` requires persisted local engine state even for
+Inform-only destinations. The Trap sender and the Inform receiver are
+the respective USM authorities.
 
 For multiple destinations, build one sender per destination and schedule
 their sends together. Keep labels alongside the senders and associate them

@@ -440,8 +440,8 @@ impl ClientBuilder {
     /// Report with the established engine ID and exact status shape may supply
     /// the boots/time tuple for one authenticated corrected packet. The tuple
     /// is never stored as trusted time. Authenticated messages from the
-    /// established engine can advance trusted time before decryption and
-    /// scoped-PDU correlation. After a correction, another unauthenticated
+    /// established engine can advance trusted time even if decryption or
+    /// scoped-PDU correlation fails. After a correction, another unauthenticated
     /// time-window Report leaves the request open for a verified reply.
     ///
     /// Enabling this weakens spoof resistance: an attacker able to inject a

@@ -325,8 +325,10 @@
 //! Receivers use the PDU type when readable to distinguish a stale Inform from
 //! a remote-authoritative trap. For an encrypted PDU, classification uses
 //! authenticated decryption with the selected credentials when available. If
-//! the type remains unknown, a foreign engine ID with `reportableFlag` set
-//! takes the local unknown-engine path. A clear flag selects remote authority.
+//! the type remains unknown, a foreign engine ID selects remote authority
+//! only when `reportableFlag` is clear and the receiver accepts the ID through
+//! exact enrollment, a wildcard user or Trap engine discovery. Otherwise the
+//! receiver treats the foreign ID as an unknown engine.
 //! The flag also determines Report eligibility when the PDU type is unknown.
 //! Once the remote engine and credentials are selected, authenticated input
 //! can advance its clock even if decryption or scoped-PDU decoding fails
