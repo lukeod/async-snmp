@@ -892,8 +892,13 @@ impl Pdu {
         }
 
         let len = decoder.read_length()?;
-        let config = decoder.decode_config();
-        let mut pdu_decoder = decoder.sub_decoder(len)?;
+        let mut config = decoder.decode_config();
+        if pdu_type == PduType::SetRequest {
+            // Reject incomplete assignments during decoding (RFC 3416 §4.2.5(5)).
+            // Clamping would let the writer commit a shorter value.
+            config.clamp_bounded_strings = false;
+        }
+        let mut pdu_decoder = decoder.sub_decoder(len)?.with_decode_config(config);
 
         // These are protocol Integer32 fields, so decode the complete width
         // without consulting generic value-truncation compatibility.

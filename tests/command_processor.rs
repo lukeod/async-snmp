@@ -1405,6 +1405,62 @@ fn transaction_input(
 }
 
 #[tokio::test]
+async fn overdeclared_second_set_value_rejects_the_entire_transaction() {
+    use async_snmp::{DecodeConfig, DecodeErrorKind, SetOutcome};
+
+    struct Writer(AtomicUsize);
+    impl SetHandler for Writer {
+        fn set<'a>(&'a self, _: SetRequest<'a>) -> BoxFuture<'a, SetResult> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    for config in [DecodeConfig::DEFAULT, DecodeConfig::STRICT] {
+        let writer = Arc::new(Writer(AtomicUsize::new(0)));
+        let processor = CommandProcessor::builder()
+            .local_engine(local_engine())
+            .security_context(
+                UsmSecurityContext::new([UsmUserEntry::new(UsmUser::new("user"))]).unwrap(),
+            )
+            .community("public")
+            .decode_config(config)
+            .set_handler(writer.clone())
+            .allow_all_access()
+            .build()
+            .unwrap();
+        let endpoint = tcp_endpoint(&processor);
+        for version in [Version::V1, Version::V2c, Version::V3] {
+            let bytes = Bytes::from_static(b"ab");
+            for value in [Value::OctetString(bytes.clone()), Value::Opaque(bytes)] {
+                let mut bindings = transaction_bindings();
+                bindings[1].value = value;
+                let request = RequestPdu::set(version, 12, bindings).unwrap().into_raw();
+                let valid = transaction_input(&endpoint, &processor, version, request);
+                let mut malformed = valid.bytes().to_vec();
+                assert!(malformed.ends_with(&[2, b'a', b'b']));
+                let length = malformed.len() - 3;
+                malformed[length] = 3;
+
+                let result = endpoint
+                    .process(received(malformed.into(), &endpoint))
+                    .await;
+                assert_eq!(writer.0.load(Ordering::SeqCst), 0);
+                assert!(matches!(
+                    *result.unwrap_err(),
+                    Error::Decode(ref error)
+                        if error.kind == DecodeErrorKind::InsufficientData { needed: 3, available: 2 }
+                ));
+
+                let reply = endpoint.process(valid).await.unwrap().unwrap();
+                assert!(matches!(reply.set_outcome(), Some(SetOutcome::Committed)));
+                assert_eq!(writer.0.swap(0, Ordering::SeqCst), 1);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn socketless_set_outcomes_keep_backend_cause_and_version_mapping() {
     use async_snmp::{ErrorStatus, SetFailure, SetOutcome};
 

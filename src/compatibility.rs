@@ -189,8 +189,9 @@ pub struct DecodeConfig {
     /// Default: enabled for receive compatibility.
     pub empty_object_identifier: bool,
     /// Clamp an over-declared OCTET STRING or Opaque length to the enclosing
-    /// varbind boundary. SNMPv2c and SNMPv3 reject OCTET STRING varbinds with a
-    /// declared length above 65,535 octets before clamping. Default: enabled.
+    /// varbind boundary. SET requests always reject over-declared lengths.
+    /// SNMPv2c and SNMPv3 reject OCTET STRING varbinds with a declared length
+    /// above 65,535 octets before clamping. Default: enabled.
     pub clamp_bounded_strings: bool,
     /// Accept a negative error-index on v2c/v3 GET, GETNEXT and SET commands.
     /// Response indexes are preserved independently. Default: enabled.
