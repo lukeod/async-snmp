@@ -4300,6 +4300,82 @@ async fn v3_auth_no_priv_client_rejects_auth_priv_without_time_mutation() {
     );
 }
 
+#[tokio::test]
+async fn v3_manager_counts_wrong_digest_lengths_only_for_eligible_users() {
+    let level = SecurityLevel::AuthNoPriv;
+    let engine = engine_for(level);
+    let local =
+        crate::LocalEngine::new(crate::AuthoritativeEngine::for_test("local-engine", 1)).unwrap();
+    let mut config = client_config(Auth::Usm(user_for(level)), Retry::none(), false);
+    config.local_engine = Some(local.clone());
+
+    let mut no_key = config.clone();
+    no_key.auth = Auth::usm(USERNAME);
+    for digest in [b"".as_slice(), b"x", &[0xaa; 25]] {
+        for (client_config, engine_id, username, reason) in [
+            (&config, ENGINE_ID, USERNAME, RejectionReason::HmacMismatch),
+            (
+                &config,
+                ENGINE_ID,
+                b"unknown",
+                RejectionReason::SecurityNameMismatch,
+            ),
+            (
+                &config,
+                b"other-engine",
+                USERNAME,
+                RejectionReason::AuthoritativeEngineMismatch,
+            ),
+            (
+                &no_key,
+                ENGINE_ID,
+                USERNAME,
+                RejectionReason::MissingAuthenticationKey,
+            ),
+        ] {
+            let reply_engine = engine.clone();
+            let reply = ScriptStep::reply(move |request| {
+                // Set the auth flag on an unsigned Response so the builder
+                // preserves the supplied digest instead of signing it.
+                V3ReplyBuilder::response_to(request, &reply_engine)
+                    .security_level(SecurityLevel::NoAuthNoPriv)
+                    .raw_msg_flags(level.to_flags())
+                    .engine_id(engine_id)
+                    .username(username)
+                    .auth_params(digest)
+                    .build()
+            });
+            let transport = ScriptedTransport::new(
+                engine.clone(),
+                vec![discovery_step(engine.clone()), reply],
+                100,
+                false,
+            );
+            let client = Client::new(transport, client_config.clone()).unwrap();
+            let before = local.usm_stats().wrong_digests;
+            let err = client
+                .get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0))
+                .await
+                .unwrap_err();
+            let Error::Timeout(timeout) = err.exchange_source() else {
+                panic!("expected timeout, got {err}");
+            };
+            let summary = timeout.rejections().unwrap();
+            assert_eq!(summary.count(), 1);
+            let rejection = summary.representative();
+            assert_eq!(rejection.stage(), RejectionStage::Authentication);
+            assert!(!rejection.hmac_verified());
+            assert_eq!(
+                local.usm_stats().wrong_digests - before,
+                u32::from(reason == RejectionReason::HmacMismatch),
+                "digest length {}, expected {reason:?}",
+                digest.len()
+            );
+            assert_eq!(rejection.reason(), &reason);
+        }
+    }
+}
+
 /// A failed HMAC must stop processing before malformed plaintext ScopedPDU
 /// bytes are parsed or their claimed time can mutate local state.
 #[tokio::test]

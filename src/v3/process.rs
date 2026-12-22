@@ -87,8 +87,8 @@ pub struct UsmStatsSnapshot {
     pub unknown_engine_ids: u32,
     /// usmStatsUnknownUserNames.
     pub unknown_usernames: u32,
-    /// usmStatsWrongDigests, including local HMAC failures on manager
-    /// exchanges. A peer's wrong-digest Report describes its own counter.
+    /// usmStatsWrongDigests, including wrong digest lengths and HMAC mismatches
+    /// on manager exchanges. A peer's wrong-digest Report describes its own counter.
     pub wrong_digests: u32,
     /// usmStatsNotInTimeWindows (local-authoritative failures).
     pub not_in_time_windows: u32,

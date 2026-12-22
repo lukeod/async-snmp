@@ -220,9 +220,10 @@ For the upgrade from 0.19.1 to 0.20.0, see the
   or decoding the scoped PDU, even when maximum boots causes rejection.
 - Once a receiver selects remote authority and verifies the HMAC, the
   remote clock can advance even if decryption or scoped-PDU decoding fails.
-- Clients with a shared local engine count each final HMAC mismatch once
-  in `usmStatsWrongDigests`. Unhandled community requests and notifications
-  count toward `snmpUnknownPDUHandlers` after community validation.
+- Clients with a shared local engine increment `usmStatsWrongDigests` once
+  per failed authentication, including empty or wrong-length digests.
+  Unhandled community requests and notifications count toward
+  `snmpUnknownPDUHandlers` after community validation.
 - GETBULK walks require positive repetitions, even with a zero result limit.
   Empty successful batches abort with `WalkAbortReason::NoProgress`.
   Excess bindings, GET exceptions and invalid `endOfMibView` sequences

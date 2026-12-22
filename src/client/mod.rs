@@ -455,7 +455,8 @@ pub struct ClientConfig {
     pub walk_options: WalkOptions,
     /// Shared local engine state (default: None). Delivered response and
     /// discovery candidates contribute to [`crate::LocalEngine::snmp_in_pkts`].
-    /// Failed HMAC checks increment the engine's `usmStatsWrongDigests` counter.
+    /// Wrong digest lengths and HMAC mismatches during response authentication
+    /// increment the engine's `usmStatsWrongDigests` counter.
     ///
     /// SNMPv3 traps require a [`crate::LocalEngine`] prepared from a persisted
     /// [`crate::v3::AuthoritativeEngine`].

@@ -606,6 +606,9 @@ pub fn verify_message(
 ) -> CryptoResult<bool> {
     #[cfg(test)]
     crate::v3::prepared::test_counts::record(|counts| counts.auth += 1);
+    if auth_len != key.mac_len() {
+        return Ok(false);
+    }
     let Some(zeros) = ZERO_MAC.get(..auth_len) else {
         return Ok(false);
     };

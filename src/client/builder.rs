@@ -329,8 +329,9 @@ impl ClientBuilder {
     }
 
     /// Share local authoritative time, health and privacy-sender state with
-    /// other clients, agents or notification receivers. Failed HMAC checks
-    /// during response validation increment the engine's `usmStatsWrongDigests`.
+    /// other clients, agents or notification receivers. During response validation,
+    /// a wrong digest length or HMAC mismatch increments `usmStatsWrongDigests`
+    /// once after the client selects the engine, user and required keys.
     ///
     /// RFC 3414 Section 1.5.1 defines the trap sender as the authoritative
     /// engine. For SNMPv3 traps, use [`crate::LocalEngine::new`] with a persisted

@@ -936,7 +936,7 @@ impl<T: crate::ManagerPeer> Client<T> {
         response_data: &[u8],
         response_usm: &UsmSecurityParams,
         received_level: SecurityLevel,
-        prepared: Option<&crate::v3::prepared::PreparedV3>,
+        prepared: Option<&PreparedV3>,
     ) -> ValidationResult<Arc<()>> {
         let reject = |reason| ValidationFailure::Reject(RejectionStage::Authentication, reason);
         let security = self
@@ -950,9 +950,6 @@ impl<T: crate::ManagerPeer> Client<T> {
             .remote_engine_id_policy
             .validate(&response_usm.engine_id)
             .map_err(|_| reject(RejectionReason::InvalidEngineId))?;
-        response_usm
-            .validate_fields_for_level(received_level)
-            .map_err(|_| reject(RejectionReason::InvalidSecurityParameters))?;
 
         if response_usm.username != security.username() {
             return Err(reject(RejectionReason::SecurityNameMismatch));
@@ -969,12 +966,28 @@ impl<T: crate::ManagerPeer> Client<T> {
         if *engine.state.engine_id() != response_usm.engine_id {
             return Err(reject(RejectionReason::AuthoritativeEngineMismatch));
         }
-        let generation = Arc::clone(&engine.generation);
 
-        if !received_level.requires_auth() {
-            return Ok(generation);
+        if received_level.requires_auth() {
+            self.verify_response_hmac(engine, response_data, received_level, prepared)?;
         }
 
+        // Check field consistency after authentication: even an empty digest
+        // is a protocol-specific length failure (RFC 7860 §4.2.2 step 1).
+        response_usm
+            .validate_fields_for_level(received_level)
+            .map_err(|_| reject(RejectionReason::InvalidSecurityParameters))?;
+
+        Ok(Arc::clone(&engine.generation))
+    }
+
+    fn verify_response_hmac(
+        &self,
+        engine: &ClientEngine,
+        response_data: &[u8],
+        received_level: SecurityLevel,
+        prepared: Option<&PreparedV3>,
+    ) -> ValidationResult<()> {
+        let reject = |reason| ValidationFailure::Reject(RejectionStage::Authentication, reason);
         let derived = &engine.derived_keys;
         let auth_key = derived
             .auth_key
@@ -986,9 +999,9 @@ impl<T: crate::ManagerPeer> Client<T> {
 
         if prepared
             .and_then(|p| p.crypto.as_ref())
-            .is_some_and(|crypto| crypto.matches_keys(derived, &response_usm.engine_id))
+            .is_some_and(|crypto| crypto.matches_keys(derived, engine.state.engine_id()))
         {
-            return Ok(generation);
+            return Ok(());
         }
 
         let (offset, len) = UsmSecurityParams::find_auth_params_offset(response_data)
@@ -1005,7 +1018,7 @@ impl<T: crate::ManagerPeer> Client<T> {
             return Err(reject(RejectionReason::HmacMismatch));
         }
 
-        Ok(generation)
+        Ok(())
     }
 
     /// Only the generation that supplied the verified HMAC key may receive
