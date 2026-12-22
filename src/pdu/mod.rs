@@ -899,7 +899,25 @@ impl Pdu {
         // without consulting generic value-truncation compatibility.
         let request_id = pdu_decoder.read_bounded_integer(i32::MIN, i32::MAX)?;
         let mut first_field = pdu_decoder.read_bounded_integer(i32::MIN, i32::MAX)?;
+        let index_offset = pdu_decoder.local_offset();
         let mut second_field = pdu_decoder.read_bounded_integer(i32::MIN, i32::MAX)?;
+        // RFC 3416 §§3, 4.2 constrain even ignored command fields. Keep
+        // Response indexes intact for peer diagnostics and Net-SNMP interop.
+        if second_field < 0
+            && matches!(version, Some(Version::V2c | Version::V3))
+            && matches!(
+                pdu_type,
+                PduType::GetRequest | PduType::GetNextRequest | PduType::SetRequest
+            )
+        {
+            if !config.negative_command_error_index {
+                return Err(pdu_decoder.malformed_at(index_offset, DecodeErrorKind::InvalidValue));
+            }
+            tracing::warn!(target: "async_snmp::pdu", anomaly = "negative_command_error_index", value = second_field, "accepted negative command error-index");
+            pdu_decoder.record_anomaly(crate::DecodeAnomaly::NegativeCommandErrorIndex {
+                original: second_field,
+            });
+        }
         let smi_v2 = match version {
             Some(version) => version != Version::V1,
             None => !pdu_type_valid_for_version(pdu_type, Version::V1),
@@ -952,8 +970,6 @@ impl Pdu {
             }
         };
 
-        // For standard PDUs, error_index is not validated here. net-snmp
-        // performs no bounds checking on this field.
         Ok(Pdu {
             request_id,
             body,
@@ -3152,6 +3168,39 @@ mod tests {
         let trap = Pdu::standard(crate::pdu::StandardPduType::TrapV2, 1, 0, 0, vec![]);
         assert!(!trap.is_confirmed());
         assert!(trap.is_notification());
+    }
+
+    #[test]
+    fn command_error_index_policy_depends_on_version_and_pdu_type() {
+        for kind in [
+            PduType::GetRequest,
+            PduType::GetNextRequest,
+            PduType::SetRequest,
+            PduType::Response,
+        ] {
+            let mut raw = RawPdu::response(-1, 0, -1, vec![]);
+            raw.pdu_type = kind.tag();
+            for version in [Version::V1, Version::V2c, Version::V3] {
+                let invalid = version != Version::V1 && kind != PduType::Response;
+                let anomalies = std::cell::RefCell::default();
+                let mut decoder = Decoder::new(raw.encode()).with_anomaly_sink(&anomalies);
+                let decoded = Pdu::decode_with_version(&mut decoder, Some(version)).unwrap();
+                assert_eq!(decoded.error_fields(), Some((0, -1)));
+                let expected = invalid
+                    .then_some(crate::DecodeAnomaly::NegativeCommandErrorIndex { original: -1 });
+                assert_eq!(anomalies.borrow().as_slice(), expected.as_slice());
+
+                let mut strict =
+                    Decoder::new(raw.encode()).with_decode_config(DecodeConfig::STRICT);
+                assert_eq!(
+                    Pdu::decode_with_version(&mut strict, Some(version)).is_err(),
+                    invalid
+                );
+            }
+            raw.error_index = i32::MAX;
+            let mut strict = Decoder::new(raw.encode()).with_decode_config(DecodeConfig::STRICT);
+            Pdu::decode_with_version(&mut strict, Some(Version::V3)).unwrap();
+        }
     }
 
     #[test]

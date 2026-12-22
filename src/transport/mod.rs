@@ -103,12 +103,11 @@ fn request_id_seed_with(
     i32::from_ne_bytes(buf)
 }
 
-/// Allocate a globally unique request ID.
+/// Allocate a positive request ID from a process-wide wrapping counter.
 ///
-/// Returns a positive non-zero i32 (range 1..=2,147,483,647) that is unique
-/// within this process. Per RFC 1157/3412, request-id/msgID is defined as
-/// INTEGER (0..2,147,483,647), and some implementations may not handle negative
-/// values correctly.
+/// SNMPv1 uses INTEGER (RFC 1157 §4.1.1). SNMPv2c and SNMPv3 request IDs
+/// span signed i32 (RFC 3416 §3, erratum 2757). Choosing 1..=i32::MAX
+/// also fits the nonnegative SNMPv3 msgID range (RFC 3412 §6.2).
 ///
 /// The counter is seeded with random bytes to minimize collision risk across
 /// process restarts.
@@ -171,6 +170,8 @@ pub(crate) struct RequestRegistration {
     send_deadline: tokio::time::Instant,
     /// A sent SNMPv3 request can keep receiving candidates during retry backoff.
     pub(crate) response_deadline: tokio::time::Instant,
+    /// The operation requires endpoint equality even on a permissive peer.
+    require_target_source: bool,
     /// Protocol-specific response identity.
     correlation: ResponseCorrelation,
     /// Decode configuration snapshot used by correlation and validation.
@@ -209,6 +210,7 @@ impl RequestRegistration {
             decode_config: DecodeConfig::DEFAULT,
             correlation_window: None,
             classification_security: None,
+            require_target_source: false,
         }
     }
 
@@ -223,6 +225,7 @@ impl RequestRegistration {
             decode_config: DecodeConfig::DEFAULT,
             correlation_window: None,
             classification_security: None,
+            require_target_source: false,
         }
     }
 
@@ -239,7 +242,14 @@ impl RequestRegistration {
             decode_config: DecodeConfig::DEFAULT,
             correlation_window: None,
             classification_security: None,
+            require_target_source: false,
         }
+    }
+
+    /// RFC 3413 §3.3(6)(c) requires the Inform target to acknowledge it.
+    pub(crate) fn for_operation(mut self, kind: crate::PduType) -> Self {
+        self.require_target_source = kind == crate::PduType::InformRequest;
+        self
     }
 
     pub(crate) fn with_classification_usm(

@@ -26,6 +26,8 @@ use crate::format::hex;
 ///
 /// Parses the hint string and applies it to the data in a single pass.
 /// On any parse error or empty input, falls back to lowercase hex encoding.
+/// Decimal and octal fields are unsigned big-endian values. If a field
+/// exceeds `u128::MAX`, the entire input is shown as `0x`-prefixed hex.
 ///
 /// # Format specification
 ///
@@ -37,12 +39,16 @@ use crate::format::hex;
 /// - `separator` (optional): Character to emit between formatted segments
 /// - `terminator` (optional): Character after repeat group (only with `*`)
 ///
-/// The last format specification repeats until all data is exhausted (implicit
-/// repetition rule). Trailing separators are suppressed.
+/// For devices that send non-ASCII text in an `a` field, preserve valid
+/// UTF-8 within each field. Otherwise map each byte to its Latin-1 character.
 ///
-/// An octet length of zero is permitted (RFC 2579 3.1(2)): a zero-width spec
-/// consumes no data and emits only its literal separator/terminator. A trailing
-/// zero-width spec is not implicitly repeated (loop guard).
+/// The last format specification repeats until all data is exhausted (implicit
+/// repetition rule). A zero-width field consumes only its optional repeat
+/// count and produces no digits. A final zero-width field stops repetition.
+///
+/// RFC 2579 §3.1 suppresses a separator immediately before its repeat
+/// terminator. Generated separators and terminators after the last rendered
+/// field are discarded. Punctuation in the data is preserved.
 ///
 /// # Examples
 ///
@@ -66,12 +72,20 @@ use crate::format::hex;
 /// ```
 #[must_use]
 pub fn apply(hint: &str, data: &[u8]) -> String {
+    try_apply(hint, data).unwrap_or_else(|| hex::encode(data))
+}
+
+// MIB formatting has its own fallback for missing or malformed hints.
+pub(crate) fn try_apply(hint: &str, data: &[u8]) -> Option<String> {
     if hint.is_empty() || data.is_empty() {
-        return hex::encode(data);
+        return None;
     }
 
     let hint = hint.as_bytes();
     let mut result = String::with_capacity(data.len() * 4);
+    // Later repeats can consume bytes without producing text. Remember
+    // where actual content ends so trailing hint punctuation can be removed.
+    let mut display_end = 0;
     let mut hint_pos = 0;
     let mut data_pos = 0;
     let mut last_spec_start = 0;
@@ -94,29 +108,25 @@ pub fn apply(hint: &str, data: &[u8]) -> String {
 
         // (2) Octet length - one or more decimal digits (required)
         if hint_pos >= hint.len() || !is_digit(hint[hint_pos]) {
-            return hex::encode(data);
+            return None;
         }
 
         let mut take = 0usize;
         while hint_pos < hint.len() && is_digit(hint[hint_pos]) {
-            take = match take
-                .checked_mul(10)
-                .and_then(|value| value.checked_add((hint[hint_pos] - b'0') as usize))
-            {
-                Some(value) => value,
-                None => return hex::encode(data),
-            };
+            take = take
+                .checked_mul(10)?
+                .checked_add((hint[hint_pos] - b'0') as usize)?;
             hint_pos += 1;
         }
 
         // (3) Format character (required)
         if hint_pos >= hint.len() {
-            return hex::encode(data);
+            return None;
         }
 
         let fmt_char = hint[hint_pos];
         if !matches!(fmt_char, b'd' | b'x' | b'o' | b'a' | b't') {
-            return hex::encode(data);
+            return None;
         }
         hint_pos += 1;
 
@@ -155,31 +165,10 @@ pub fn apply(hint: &str, data: &[u8]) -> String {
             1
         };
 
-        // Zero-width spec: RFC 2579 3.1(2) permits an octet length of zero. Such
-        // a spec consumes no data bytes (a leading `*` still consumed one byte
-        // above as the repeat count) and emits only its literal separator (once
-        // per repeat) and terminator, mirroring net-snmp snmplib/mib.c:517-545.
-        if take == 0 {
-            let is_last_spec = hint_pos >= hint.len();
-            if has_sep {
-                for r in 0..repeat_count {
-                    // Suppress the trailing separator on the last spec
-                    // (net-snmp: is_last_spec && repeat == 0).
-                    if is_last_spec && r + 1 == repeat_count {
-                        break;
-                    }
-                    result.push(sep as char);
-                }
-            }
-            if has_term && !is_last_spec {
-                result.push(term as char);
-            }
-            if is_last_spec {
-                // Loop guard: a trailing zero-width spec never advances the data
-                // cursor, so it must not be implicitly repeated (infinite loop).
-                break;
-            }
-            continue;
+        // A final zero-width spec can only add trailing punctuation.
+        // Stop here even if more repeat counts remain in the input.
+        if take == 0 && hint_pos == hint.len() {
+            break;
         }
 
         for r in 0..repeat_count {
@@ -193,28 +182,30 @@ pub fn apply(hint: &str, data: &[u8]) -> String {
                 .min(data.len());
             let chunk = &data[data_pos..end];
 
-            // Format the chunk
+            let start = result.len();
             match fmt_char {
-                b'd' => {
-                    // Big-endian unsigned integer
-                    let val = chunk.iter().fold(0u64, |acc, &b| (acc << 8) | u64::from(b));
-                    let _ = write!(result, "{val}");
-                }
-                b'x' => {
-                    // Hex encoding - zero-padded per byte
-                    hex::write_to(&mut result, chunk);
-                }
-                b'o' => {
-                    // Big-endian octal
-                    let val = chunk.iter().fold(0u64, |acc, &b| (acc << 8) | u64::from(b));
-                    let _ = write!(result, "{val:o}");
-                }
-                b'a' => {
-                    // ASCII - write bytes directly (single-byte characters)
-                    for &b in chunk {
-                        result.push(b as char);
+                _ if chunk.is_empty() => {}
+                b'd' | b'o' => {
+                    let Some(value) = chunk.iter().try_fold(0u128, |acc, &byte| {
+                        acc.checked_mul(256).map(|high| high | u128::from(byte))
+                    }) else {
+                        // Keep work linear even for very wide numeric fields.
+                        result.clear();
+                        result.push_str("0x");
+                        hex::write_to(&mut result, data);
+                        return Some(result);
+                    };
+                    if fmt_char == b'd' {
+                        let _ = write!(result, "{value}");
+                    } else {
+                        let _ = write!(result, "{value:o}");
                     }
                 }
+                b'x' => hex::write_to(&mut result, chunk),
+                b'a' => match std::str::from_utf8(chunk) {
+                    Ok(text) => result.push_str(text),
+                    Err(_) => result.extend(chunk.iter().copied().map(char::from)),
+                },
                 b't' => {
                     // UTF-8 text. Per RFC 2579 3.1 (3), trailing octets which do not form a
                     // valid UTF-8 encoded character are discarded. Interior invalid sequences
@@ -259,26 +250,26 @@ pub fn apply(hint: &str, data: &[u8]) -> String {
                 _ => unreachable!(),
             }
             data_pos = end;
-
-            // Emit separator (suppressed if at end of data)
-            let more_data = data_pos < data.len();
-            if has_sep && more_data {
-                // Suppress separator before terminator
-                if has_term && r == repeat_count - 1 {
-                    // Don't emit separator, terminator will follow
-                } else {
-                    result.push(sep as char);
-                }
+            if result.len() > start {
+                display_end = result.len();
+            }
+            if has_sep && !(has_term && r + 1 == repeat_count) {
+                result.push(sep as char);
             }
         }
 
-        // Emit terminator after repeat group
-        if has_term && data_pos < data.len() {
+        if has_term {
             result.push(term as char);
         }
     }
 
-    result
+    result.truncate(display_end);
+    // Empty groups can leave a short value holding the entire input's
+    // allocation. Avoid reallocating for ordinary punctuation trims.
+    if result.len() < result.capacity() / 4 {
+        result.shrink_to_fit();
+    }
+    Some(result)
 }
 
 #[inline]
@@ -317,10 +308,12 @@ fn is_digit(c: u8) -> bool {
 /// ```
 #[must_use]
 pub fn apply_integer(hint: &str, value: i32) -> Option<String> {
+    let sign = if value < 0 { "-" } else { "" };
+    let magnitude = value.unsigned_abs();
     match hint {
-        "x" => Some(format!("{value:x}")),
-        "o" => Some(format!("{value:o}")),
-        "b" => Some(format!("{value:b}")),
+        "x" => Some(format!("{sign}{magnitude:x}")),
+        "o" => Some(format!("{sign}{magnitude:o}")),
+        "b" => Some(format!("{sign}{magnitude:b}")),
         "d" => Some(format!("{value}")),
         hint if hint.starts_with("d-") => {
             let places = usize::from(hint[2..].parse::<u8>().ok()?);
@@ -440,6 +433,19 @@ mod tests {
     }
 
     #[test]
+    fn wide_unsigned_numeric_fields() {
+        let two_to_64 = [1, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(apply("9d", &two_to_64), "18446744073709551616");
+        assert_eq!(apply("9o", &two_to_64), "2000000000000000000000");
+        assert_eq!(apply("16d", &[0xff; 16]), u128::MAX.to_string());
+        assert_eq!(apply("16o", &[0xff; 16]), format!("{:o}", u128::MAX));
+        assert_eq!(apply("17d", &[0; 17]), "0");
+        for hint in ["1d.17d", "1d.17o"] {
+            assert_eq!(apply(hint, &[0xff; 18]), format!("0x{}", "ff".repeat(18)));
+        }
+    }
+
+    #[test]
     fn octal_format() {
         assert_eq!(apply("1o", &[8]), "10");
     }
@@ -479,6 +485,28 @@ mod tests {
         // Same zero-count behavior with a `d` format char, showing it is
         // independent of the format character.
         assert_eq!(apply("*1d", &[0x00]), "");
+    }
+
+    #[test]
+    fn trailing_punctuation_depends_on_rendered_content() {
+        assert_eq!(apply("*1d./", &[2, 1, 2, 0]), "1.2");
+        assert_eq!(apply("*1d./", &[2, 1, 2, 0, 0]), "1.2");
+        assert_eq!(apply("1d.*1d", &[1, 0]), "1");
+        assert_eq!(apply("1d.1t", &[1, 0xff]), "1");
+        assert_eq!(apply("1a/", b"/"), "/");
+        assert_eq!(apply("1d.*0a,/*1d", &[42, 2, 0]), "42");
+        assert_eq!(apply("*1d./*1d", &[1, 42, 0]), "42");
+        assert_eq!(apply("*1d./", &[0, 0]), "");
+        assert_eq!(apply("2a.*1d", b"A.\0"), "A.");
+        assert_eq!(apply("*2t./*1d", b"\x01A/\0"), "A/");
+    }
+
+    #[test]
+    fn punctuation_between_fields_survives_empty_groups() {
+        assert_eq!(apply("*1d./1d", &[0, 42]), "/42");
+        assert_eq!(apply("1d:*1d./1d", &[42, 0, 7]), "42:/7");
+        assert_eq!(apply("1d.*1d", &[42, 0, 1, 7]), "42.7");
+        assert_eq!(apply("*1d./*1d", &[1, 42, 0, 1, 7]), "42/7");
     }
 
     #[test]
@@ -624,22 +652,48 @@ mod tests {
     }
 
     #[test]
-    fn zero_width_emits_separator_then_real_spec() {
-        // Zero-width `0d` is not the last spec, so it emits its `.` separator;
-        // `1d` then formats the single byte.
-        assert_eq!(apply("0d.1d", &[5]), ".5");
+    fn zero_width_fields_emit_no_digits() {
+        for hint in ["0d[1d", "0o[1d", "0x[1d", "0a[1d", "0t[1d"] {
+            assert_eq!(apply(hint, &[42]), "[42");
+            assert_eq!(apply(hint, &[0]), "[0");
+        }
+        assert_eq!(apply("0o[1o", &[42]), "[52");
+        assert_eq!(apply("0o[1o", &[0]), "[0");
+        assert_eq!(apply("1d", &[0]), "0");
     }
 
     #[test]
-    fn zero_width_star_repeat_suppresses_trailing_separator() {
-        // `*` reads repeat=3 from the data byte; the zero-width spec is last, so
-        // the 3rd (trailing) separator is suppressed -> two commas.
-        assert_eq!(apply("*0d,", &[3]), ",,");
+    fn zero_width_repeats_follow_the_same_punctuation_rules() {
+        assert_eq!(apply("*0a./1d", &[2, 9]), "./9");
+        assert_eq!(apply("*0a./1d", &[2]), "");
+        assert_eq!(apply("*0d,", &[3]), "");
+        assert_eq!(
+            apply("1a*0a./1a", &[b'A', 255, b'B']),
+            format!("A{}/B", ".".repeat(254))
+        );
     }
 
     #[test]
-    fn zero_width_control_normal_hint_unchanged() {
-        assert_eq!(apply("1d.1d", &[10, 20]), "10.20");
+    fn empty_repeat_tails_do_not_retain_large_buffers() {
+        for (hint, count) in [("1a*0a./", 255), ("1a*1d./", 0)] {
+            let mut data = vec![count; 1025];
+            data[0] = b'A';
+            let rendered = apply(hint, &data);
+            assert_eq!(rendered, "A");
+            assert!(rendered.capacity() < data.len());
+        }
+    }
+
+    #[test]
+    fn transport_address_ipv6_uses_zero_width_brackets_and_port_separator() {
+        // RFC 3419 TransportAddressIPv6
+        let data = [
+            0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 80,
+        ];
+        assert_eq!(
+            apply("0a[2x:2x:2x:2x:2x:2x:2x:2x]0a:2d", &data),
+            "[2001:0db8:0000:0000:0000:0000:0000:0001]:80"
+        );
     }
 
     // ========================================================================
@@ -677,12 +731,13 @@ mod tests {
         assert_eq!(apply_integer("x", 255), Some("ff".to_string()));
         assert_eq!(apply_integer("x", 0), Some("0".to_string()));
         assert_eq!(apply_integer("x", 16), Some("10".to_string()));
-        // Negative values show as two's complement representation
-        assert_eq!(apply_integer("x", -1), Some("ffffffff".to_string()));
+        assert_eq!(apply_integer("x", -10).as_deref(), Some("-a"));
+        assert_eq!(apply_integer("x", i32::MIN).as_deref(), Some("-80000000"));
     }
 
     #[test]
     fn integer_hint_octal() {
+        assert_eq!(apply_integer("o", -10).as_deref(), Some("-12"));
         assert_eq!(apply_integer("o", 8), Some("10".to_string()));
         assert_eq!(apply_integer("o", 64), Some("100".to_string()));
         assert_eq!(apply_integer("o", 0), Some("0".to_string()));
@@ -690,6 +745,7 @@ mod tests {
 
     #[test]
     fn integer_hint_binary() {
+        assert_eq!(apply_integer("b", -10).as_deref(), Some("-1010"));
         assert_eq!(apply_integer("b", 5), Some("101".to_string()));
         assert_eq!(apply_integer("b", 255), Some("11111111".to_string()));
         assert_eq!(apply_integer("b", 0), Some("0".to_string()));

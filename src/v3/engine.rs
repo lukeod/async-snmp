@@ -71,6 +71,12 @@ pub const MIN_ENGINE_ID_LEN: usize = 5;
 /// Maximum valid SnmpEngineID length in octets (RFC 3411 Section 5).
 pub const MAX_ENGINE_ID_LEN: usize = 32;
 
+/// RFC 5343 §3.1 `localEngineID`, a selector for the default scoped context.
+///
+/// Use with [`ScopedContext::new`](super::ScopedContext::new) and an empty
+/// context name. This value cannot identify an authoritative engine.
+pub const LOCAL_ENGINE_ID: &[u8] = &[0x80, 0, 0, 0, 6];
+
 /// Number of random octets in a generated engine ID.
 const GENERATED_ENGINE_ID_LEN: usize = 17;
 
@@ -117,7 +123,7 @@ pub enum RemoteEngineIdPolicy {
     /// Require the RFC 3411 range of 5–32 octets.
     #[default]
     Standard,
-    /// Also accept 1–4 octets. All-zero and all-ones values remain reserved.
+    /// Also accept 1–4 octets. Reserved values remain invalid.
     AllowShort,
 }
 
@@ -156,6 +162,12 @@ impl RemoteEngineIdPolicy {
         if engine_id.iter().all(|&b| b == 0xff) {
             return Err(Error::Config("engine ID must not be all 0xff".into()).boxed());
         }
+        if engine_id == LOCAL_ENGINE_ID {
+            return Err(Error::Config(
+                "RFC 5343 localEngineID is reserved for context discovery".into(),
+            )
+            .boxed());
+        }
         Ok(())
     }
 }
@@ -178,7 +190,8 @@ impl RemoteEngineId {
     }
 }
 
-/// Validate an RFC 3411 SnmpEngineID, including length and reserved values.
+/// Validate an authoritative SnmpEngineID, excluding the RFC 3411 reserved
+/// values and the RFC 5343 [`LOCAL_ENGINE_ID`] context selector.
 pub fn validate_engine_id(engine_id: &[u8]) -> Result<()> {
     RemoteEngineIdPolicy::Standard.validate(engine_id)
 }
@@ -1525,6 +1538,30 @@ mod tests {
                 .is_err()
         );
         assert!(crate::v3::UsmSecurityParams::new("abcd", 0, 0, "user").is_err());
+    }
+
+    #[test]
+    fn local_engine_id_selects_only_the_default_context_and_never_an_authority() {
+        assert_eq!(LOCAL_ENGINE_ID, b"\x80\0\0\0\x06");
+        let context = crate::ScopedContext::new(LOCAL_ENGINE_ID, "").unwrap();
+        assert_eq!(context.engine_id().as_ref(), LOCAL_ENGINE_ID);
+        assert!(crate::ScopedContext::new(LOCAL_ENGINE_ID, "named").is_err());
+        for policy in [
+            RemoteEngineIdPolicy::Standard,
+            RemoteEngineIdPolicy::AllowShort,
+        ] {
+            assert!(policy.admit(LOCAL_ENGINE_ID).is_err());
+            assert!(policy.admit(&b"\x80\0\0\0\x06x"[..]).is_ok());
+        }
+        assert!(crate::v3::PersistedAuthoritativeEngine::new(LOCAL_ENGINE_ID, 1).is_err());
+        assert!(
+            crate::AuthoritativeEngine::install::<std::convert::Infallible, _>(
+                LOCAL_ENGINE_ID,
+                |_| panic!("invalid authority reached persistence")
+            )
+            .is_err()
+        );
+        assert!(crate::v3::UsmSecurityParams::new(LOCAL_ENGINE_ID, 0, 0, "user").is_err());
     }
 
     #[test]

@@ -492,6 +492,8 @@ mod tests {
 
         let mut non_discovery =
             UsmSecurityParams::new(b"engine".as_slice(), 0, 0, Bytes::new()).unwrap();
+        non_discovery.engine_id = Bytes::from_static(crate::v3::LOCAL_ENGINE_ID);
+        assert!(non_discovery.encode().is_err());
         non_discovery.engine_id = Bytes::new();
         assert!(non_discovery.encode().is_err());
 

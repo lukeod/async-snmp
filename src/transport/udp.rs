@@ -1085,7 +1085,8 @@ impl UdpHandle {
 
     /// Require responses to originate from this handle's target address.
     ///
-    /// By default (false), a source mismatch does not reject a response (see
+    /// Inform exchanges always require the target IP and port. For polling
+    /// and discovery the default (false) accepts a source mismatch (see
     /// [`warn_on_source_mismatch`](UdpEndpointBuilder::warn_on_source_mismatch)),
     /// because multihomed agents may legitimately reply from a different
     /// address. When enabled, a response from any other address is dropped

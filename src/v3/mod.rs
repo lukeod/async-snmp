@@ -105,9 +105,9 @@ pub use config::{LocalizedUsmKeys, UsmConfig, UsmUser};
 pub use crypto::{CryptoBackend, CryptoError, CryptoResult};
 pub use engine::report_oids;
 pub use engine::{
-    AuthenticatedEngineTime, DiscoveredEngine, EngineCache, EngineState, MAX_ENGINE_ID_LEN,
-    MAX_ENGINE_TIME, MIN_ENGINE_ID_LEN, RemoteEngineId, RemoteEngineIdPolicy, TIME_WINDOW,
-    compute_engine_boots_time, generate_engine_id, in_authoritative_time_window,
+    AuthenticatedEngineTime, DiscoveredEngine, EngineCache, EngineState, LOCAL_ENGINE_ID,
+    MAX_ENGINE_ID_LEN, MAX_ENGINE_TIME, MIN_ENGINE_ID_LEN, RemoteEngineId, RemoteEngineIdPolicy,
+    TIME_WINDOW, compute_engine_boots_time, generate_engine_id, in_authoritative_time_window,
     validate_engine_id,
 };
 pub(crate) use engine::{TimelinessPublicationOutcome, TimelinessStage};

@@ -865,7 +865,12 @@ impl<T: crate::ManagerPeer> Client<T> {
             snmp.elapsed_ms = tracing::field::Empty,
         )
     )]
-    async fn send_and_recv(&self, request_id: i32, data: bytes::Bytes) -> Result<DecodedResponse> {
+    async fn send_and_recv(
+        &self,
+        request_id: i32,
+        kind: PduType,
+        data: bytes::Bytes,
+    ) -> Result<DecodedResponse> {
         use crate::{RejectionReason, RejectionStage};
         use rejection::{CandidateContext, Rejections, ValidationFailure};
 
@@ -897,6 +902,7 @@ impl<T: crate::ManagerPeer> Client<T> {
                 community.clone(),
                 self.inner.config.community_response_policy,
             )
+            .for_operation(kind)
             .with_decode_config(self.inner.config.decode_config);
             if tokio::time::Instant::now() >= attempt_deadline {
                 break;
@@ -1027,13 +1033,19 @@ impl<T: crate::ManagerPeer> Client<T> {
         Err(rejections.timeout(self.peer_addr(), elapsed, retries))
     }
 
-    /// Send a standard request (GET, GETNEXT, SET) and wait for response.
+    /// Send a command or community Inform and wait for a response.
     async fn send_request(&self, pdu: Pdu) -> Result<DecodedResponse> {
         // Dispatch to V3 handler if configured
         if self.is_v3() {
             return self.send_v3_and_recv(pdu, v3::RequestScope::Command).await;
         }
 
+        let (request, response) = self.exchange_community(pdu).await?;
+        response.finish(self.peer_addr(), &request)
+    }
+
+    /// Retain the request for error attribution until the caller interprets the status.
+    async fn exchange_community(&self, pdu: Pdu) -> Result<(Pdu, DecodedResponse)> {
         tracing::debug!(target: "async_snmp::client", { snmp.pdu_type = ?pdu.pdu_type(), snmp.varbind_count = pdu.varbinds.len() }, "sending {} request", pdu.pdu_type());
 
         let request_id = pdu.request_id;
@@ -1043,10 +1055,11 @@ impl<T: crate::ManagerPeer> Client<T> {
             pdu,
         )?;
         let data = message.encode()?;
-        let response = self.send_and_recv(request_id, data).await?;
-
-        let request = message.pdu().standard().expect("standard request PDU");
-        response.finish(self.peer_addr(), request)
+        let request = message.into_pdu().expect("standard request PDU");
+        let response = self
+            .send_and_recv(request_id, request.pdu_type(), data)
+            .await?;
+        Ok((request, response))
     }
 
     fn apply_response_shape_policy(
@@ -1068,7 +1081,7 @@ impl<T: crate::ManagerPeer> Client<T> {
     /// GET a single OID.
     ///
     /// Compatible mode preserves every returned binding and describes empty,
-    /// excess, or renamed responses in `anomalies`.
+    /// excess, renamed responses, or invalid exceptions in `anomalies`.
     #[instrument(skip(self), fields(snmp.target = %self.peer_addr(), snmp.oid = %oid))]
     pub async fn get(&self, oid: &Oid) -> Result<FixedCardinalityResponse> {
         let request_id = self.next_request_id();
@@ -1080,6 +1093,7 @@ impl<T: crate::ManagerPeer> Client<T> {
         .into_raw();
         let response = self.send_request(pdu).await?;
         let mut classified = classify(
+            self.version(),
             RequestShape::Get(std::slice::from_ref(oid)),
             response.pdu.varbinds,
             0,
@@ -1157,12 +1171,16 @@ impl<T: crate::ManagerPeer> Client<T> {
 
     /// GETNEXT for a single OID.
     pub async fn get_next(&self, oid: &Oid) -> Result<FixedCardinalityResponse> {
-        let response = self.get_next_classified(oid).await?;
+        let response = self.get_next_classified(oid, false).await?;
         self.apply_response_shape_policy(response)
     }
 
     #[instrument(name = "get_next", skip(self), fields(snmp.target = %self.peer_addr(), snmp.oid = %oid))]
-    async fn get_next_classified(&self, oid: &Oid) -> Result<FixedCardinalityResponse> {
+    async fn get_next_classified(
+        &self,
+        oid: &Oid,
+        walking: bool,
+    ) -> Result<FixedCardinalityResponse> {
         let request_id = self.next_request_id();
         let pdu = RequestPdu::get_next(
             self.inner.config.version(),
@@ -1170,8 +1188,24 @@ impl<T: crate::ManagerPeer> Client<T> {
             std::slice::from_ref(oid),
         )?
         .into_raw();
-        let response = self.send_request(pdu).await?;
+        let response = if walking && self.version() == Version::V1 {
+            let (request, response) = self.exchange_community(pdu).await?;
+            // A walk treats noSuchName as completion. Check for illegal exception
+            // bindings before finish() discards the echo (RFC 1157 §4.1.3).
+            let (status, _) = response.pdu.error_fields().expect("response PDU layout");
+            let bindings = &response.pdu.varbinds;
+            if status == ErrorStatus::NoSuchName.as_i32()
+                && bindings.iter().any(|vb| vb.value.is_exception())
+            {
+                response
+            } else {
+                response.finish(self.peer_addr(), &request)?
+            }
+        } else {
+            self.send_request(pdu).await?
+        };
         let mut classified = classify(
+            self.version(),
             RequestShape::GetNext(std::slice::from_ref(oid)),
             response.pdu.varbinds,
             0,
@@ -1244,7 +1278,13 @@ impl<T: crate::ManagerPeer> Client<T> {
         )?
         .into_raw();
         let response = self.send_request(pdu).await?;
-        let mut classified = classify(RequestShape::Set(&requested), response.pdu.varbinds, 0, 0);
+        let mut classified = classify(
+            self.version(),
+            RequestShape::Set(&requested),
+            response.pdu.varbinds,
+            0,
+            0,
+        );
         classified.metadata = response.metadata;
         self.apply_response_shape_policy(classified)
     }
@@ -1309,7 +1349,13 @@ impl<T: crate::ManagerPeer> Client<T> {
             .collect();
         let pdu = RequestPdu::set(self.inner.config.version(), request_id, vbs)?.into_raw();
         let response = self.send_request(pdu).await?;
-        let mut classified = classify(RequestShape::Set(varbinds), response.pdu.varbinds, 0, 0);
+        let mut classified = classify(
+            self.version(),
+            RequestShape::Set(varbinds),
+            response.pdu.varbinds,
+            0,
+            0,
+        );
         classified.metadata = response.metadata;
         self.apply_response_shape_policy(classified)
     }
@@ -1444,7 +1490,9 @@ impl<T: crate::ManagerPeer> Client<T> {
     /// Constructs an `InformRequest` PDU with the mandatory sysUpTime.0 and
     /// snmpTrapOID.0 prefix, sends it to the target, and waits for a Response
     /// PDU that echoes the request variable bindings. Uses the same retry and
-    /// timeout logic as other request types.
+    /// timeout logic as other request types. Only the target endpoint can
+    /// acknowledge the Inform. UDP replies from a different IP or port are
+    /// ignored even when polling accepts off-target replies.
     ///
     /// Returns metadata for discovery, correction Reports, and the
     /// acknowledgement in exchange order. A noError acknowledgement with a
@@ -1622,8 +1670,9 @@ impl<T: crate::ManagerPeer> Client<T> {
     /// Returns an async stream that yields each variable binding in the subtree.
     /// Terminal errors can retain metadata for the failing exchange. Use
     /// [`Self::walk_with_metadata`] for the complete response history.
-    /// The walk completes on an OID lexicographically beyond the subtree or a
-    /// valid `EndOfMibView`. SNMPv1 also uses `noSuchName` to signal completion.
+    /// The walk completes on an OID lexicographically beyond the subtree,
+    /// `noSuchName` in SNMPv1, or a valid `EndOfMibView` in SNMPv2c/v3.
+    /// An SNMPv1 exception binding fails the walk under either response-shape policy.
     /// An ordinary OID before the subtree root is an error under either ordering
     /// policy. A GETBULK response that leaves and then re-enters the subtree
     /// fails with [`WalkAbortReason::NonIncreasing`](crate::WalkAbortReason::NonIncreasing)

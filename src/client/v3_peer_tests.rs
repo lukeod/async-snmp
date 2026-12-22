@@ -1121,6 +1121,42 @@ async fn authenticated_candidate_advances_time_before_scope_validation() {
 }
 
 #[tokio::test]
+async fn authenticated_inform_ignores_an_ack_from_another_port() {
+    let level = SecurityLevel::AuthNoPriv;
+    let engine = engine_for(level);
+    let peer = ScriptedV3Peer::udp(
+        engine.clone(),
+        vec![
+            discovery_step(engine.clone()),
+            ScriptStep::reply_from_other_source(move |request| {
+                V3ReplyBuilder::response_to(request, &engine).build()
+            }),
+        ],
+    )
+    .await;
+    let client = Client::builder(peer.addr(), auth_for(level))
+        .request_timeout(LOOPBACK_TIMEOUT)
+        .retry(Retry::none())
+        .connect()
+        .await
+        .unwrap();
+    let scope = async_snmp::ScopedContext::new("origin-engine", "").unwrap();
+    let error = client
+        .send_inform_with_scope(&scope, &oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1), 0, vec![])
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.exchange_source(),
+        async_snmp::Error::Timeout(_)
+    ));
+    assert_eq!(
+        error.response_metadata().unwrap().received_messages.len(),
+        1
+    );
+    peer.finish().await.unwrap();
+}
+
+#[tokio::test]
 async fn v3_inform_missing_scope_fails_before_discovery() {
     let level = SecurityLevel::AuthNoPriv;
     let transport = ScriptedTransport::new(engine_for(level), vec![], 100, true);
@@ -1363,6 +1399,41 @@ async fn proxy_command_scope_survives_retries_and_shares_gateway_state() {
     assert_eq!(cached.usm.engine_boots(), 7);
     peer.finish().await.unwrap();
     endpoint.control().shutdown().await;
+}
+
+#[tokio::test]
+async fn unauthenticated_get_leaves_a_shared_authenticated_clock_intact() {
+    let level = SecurityLevel::NoAuthNoPriv;
+    let engine = engine_for(level);
+    let transport = ScriptedTransport::new(
+        engine.clone(),
+        vec![response_step(engine, "reply")],
+        100,
+        false,
+    );
+    let cache = Arc::new(EngineCache::new());
+    let target = (TransportKind::Udp, transport.peer_addr());
+    let discovered =
+        DiscoveredEngine::new(ENGINE_ID, crate::MessageSize::new(1472).unwrap()).unwrap();
+    cache
+        .seed_authenticated(target, discovered, 7, 123)
+        .unwrap();
+    let client = Client::with_engine_cache(
+        transport.clone(),
+        client_config(auth_for(level), Retry::none(), false),
+        cache.clone(),
+    )
+    .unwrap();
+    client.get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)).await.unwrap();
+
+    let requests = transport.log().snapshot();
+    let [get] = requests.as_slice() else {
+        panic!("expected one GET without discovery")
+    };
+    assert_eq!((get.usm.engine_boots(), get.usm.engine_time()), (0, 0));
+    let state = cache.get(target).unwrap();
+    assert_eq!(state.authenticated_time().unwrap().boots(), 7);
+    assert!(state.estimated_boots_time().1 >= 123);
 }
 
 #[tokio::test]
@@ -1857,6 +1928,10 @@ async fn v3_discovery_rejects_noncanonical_security_and_report_shapes() {
         (
             "all-ff engine ID",
             Box::new(|reply| reply.engine_id(Bytes::from_static(b"\xff\xff\xff\xff\xff"))),
+        ),
+        (
+            "RFC 5343 localEngineID",
+            Box::new(|reply| reply.engine_id(Bytes::from_static(crate::v3::LOCAL_ENGINE_ID))),
         ),
         (
             "overlong engine ID",

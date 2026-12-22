@@ -418,7 +418,7 @@ fn v3_input_with_scope(
         MsgGlobalData::new(
             71,
             MessageSize::new(8192).unwrap(),
-            MsgFlags::new(SecurityLevel::NoAuthNoPriv, true),
+            MsgFlags::new(SecurityLevel::NoAuthNoPriv, request.is_confirmed()),
         )
         .unwrap(),
         usm.encode().unwrap(),

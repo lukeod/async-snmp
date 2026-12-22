@@ -34,6 +34,42 @@ fn response(data: Bytes, too_big: bool) -> Bytes {
 }
 
 #[tokio::test]
+async fn udp_inform_waits_for_the_target_even_on_a_permissive_polling_client() {
+    let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = target.local_addr().unwrap();
+    let alternate = other.local_addr().unwrap();
+    let client = Client::builder(address, Auth::v2c("public"))
+        .retry(Retry::none())
+        .request_timeout(Duration::from_secs(1))
+        .connect()
+        .await
+        .unwrap();
+    let server = tokio::spawn(async move {
+        let mut buffer = [0; 4096];
+        for inform in [false, true] {
+            let (len, source) = target.recv_from(&mut buffer).await.unwrap();
+            let reply = response(Bytes::copy_from_slice(&buffer[..len]), false);
+            other.send_to(&reply, source).await.unwrap();
+            if inform {
+                target.send_to(&reply, source).await.unwrap();
+            }
+        }
+    });
+    let poll = client.get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)).await.unwrap();
+    assert_eq!(
+        poll.metadata.received_messages[0].info.peer_addr(),
+        alternate
+    );
+    let ack = client
+        .send_inform(&oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 1), 1, vec![])
+        .await
+        .unwrap();
+    assert_eq!(ack.received_messages[0].info.peer_addr(), address);
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn udp_batch_error_and_inform_histories_keep_each_input_length() {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let address = socket.local_addr().unwrap();

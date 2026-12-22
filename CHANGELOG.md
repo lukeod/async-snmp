@@ -32,6 +32,11 @@ For the upgrade from 0.19.1 to 0.20.0, see the
 
 #### Clients and transports
 
+- **Breaking.** `ResponseShapeAnomaly::UnexpectedException` replaces
+  `GetNextUnexpectedException`. It also covers `endOfMibView` on GET and
+  all exception values on SNMPv1 GET and GETNEXT. Walks fail on invalid
+  exceptions under both response shape policies, even when a v1 reply
+  also reports `noSuchName`.
 - **Breaking.** `Target` replaces its public variants with checked parsing.
   Pass addresses, strings or host/port tuples directly to client builders.
   Replace `Into<Target>` bounds with `IntoTarget`.
@@ -126,6 +131,9 @@ For the upgrade from 0.19.1 to 0.20.0, see the
 
 #### Notifications
 
+- **Breaking.** UDP Inform senders ignore replies from another IP or port
+  and keep waiting for the target. Polling and SNMPv3 discovery retain
+  the configurable `strict_source` policy.
 - **Breaking.** Configure standalone and attached receivers with
   `NotificationRoleConfig`. Managed receivers always attempt the Inform
   reply before delivery. For application-controlled acknowledgement,
@@ -167,6 +175,23 @@ For the upgrade from 0.19.1 to 0.20.0, see the
 
 ### Fixed
 
+- SNMPv3 plaintext construction and encoding reject a `reportableFlag`
+  inconsistent with the PDU class. Inbound processing still uses the
+  decoded class. An unsupported security model takes precedence over
+  privacy without authentication when counting header failures.
+- Unauthenticated SNMPv3 commands and Informs send zero engine boots and
+  time even with a cached authenticated clock.
+- Strict decoding rejects negative error-index values in SNMPv2c/v3 GET,
+  GETNEXT and SET requests. Compatible decoding records
+  `DecodeAnomaly::NegativeCommandErrorIndex` and retains the wire value.
+- DISPLAY-HINT preserves minus signs in hexadecimal, octal and binary,
+  handles decimal and octal octet fields wider than eight bytes without
+  truncating high bits, and suppresses generated trailing punctuation
+  even after empty groups. Zero-width repeats omit the separator before
+  their terminator. For example, `*0a./1d` on `[2, 9]` renders as `./9`.
+  A decimal or octal field above `u128::MAX` renders the full input as
+  `0x`-prefixed hex. ASCII fields preserve valid UTF-8 and otherwise use
+  Latin-1. Explicit and MIB-derived hints share these rules.
 - TCP clients accept a final reply before EOF. IPv6 targeting and reply
   matching preserve meaningful zones and ignore flow information.
 - Strict-source clients skip off-target UDP discoveries, including concurrent
@@ -190,9 +215,11 @@ For the upgrade from 0.19.1 to 0.20.0, see the
   current clock after processing. A near-limit SET may receive `tooBig`.
 - GETBULK returns an empty success when no binding fits. Oversized empty
   and error responses increment `snmpSilentDrops`.
-- Discarded SNMPv1 requests containing a native Counter64 increment
+- Discarded SNMPv1 requests containing a native Counter64 or exception increment
   `snmpInASNParseErrs` once per request.
-- SNMPv3 counts empty or mismatched command engine IDs under
+- SNMPv3 accepts the RFC 5343 selector `80 00 00 00 06` for the default
+  context and rejects it as a local or remote authoritative engine ID.
+- SNMPv3 counts empty or unrecognized command engine IDs under
   `snmpUnknownPDUHandlers` and undeclared context names under
   `snmpUnknownContexts`. Clients classify these Reports as
   `ReportStatus::UnknownPduHandler` and `ReportStatus::UnknownContext`.

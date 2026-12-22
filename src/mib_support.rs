@@ -9,9 +9,8 @@
 //! The module re-exports the mib-rs types needed for loading MIBs and decoding
 //! table indexes, so applications do not need a direct mib-rs dependency.
 
-use crate::format::hex;
+use crate::format::{display_hint, hex};
 use crate::{Oid, Value, VarBind};
-use mib_rs::mib::display_hint::HexCase;
 use smallvec::SmallVec;
 
 // Re-export core mib-rs types so users don't need a direct mib-rs dependency.
@@ -126,7 +125,9 @@ fn format_object_value(mib: &Mib, object: &mib_rs::Object<'_>, value: &Value) ->
                 return format!("{}({})", nv.label, v);
             }
             // Try integer display hint
-            if let Some(formatted) = object.format_integer(*v as i64, HexCase::Lower) {
+            if let Some(formatted) =
+                display_hint::apply_integer(object.effective_display_hint(), *v)
+            {
                 return formatted;
             }
             format!("{}", v)
@@ -134,7 +135,8 @@ fn format_object_value(mib: &Mib, object: &mib_rs::Object<'_>, value: &Value) ->
 
         Value::OctetString(bytes) => {
             // Try display hint formatting
-            if let Some(formatted) = object.format_octets(bytes, HexCase::Lower) {
+            if let Some(formatted) = display_hint::try_apply(object.effective_display_hint(), bytes)
+            {
                 return formatted;
             }
             // Fall back to UTF-8, then hex
@@ -156,21 +158,9 @@ fn format_object_value(mib: &Mib, object: &mib_rs::Object<'_>, value: &Value) ->
         Value::Gauge32(v) => format!("{}", v),
         Value::UInteger32(v) => format!("{}", v),
 
-        Value::Opaque(bytes) => {
-            // Try display hint formatting (same as OctetString)
-            if let Some(formatted) = object.format_octets(bytes, HexCase::Lower) {
-                return formatted;
-            }
-            format_hex(bytes)
-        }
-
-        Value::Nsap(bytes) => {
-            // NSAP addresses are binary; honor an explicit DISPLAY-HINT,
-            // otherwise always render hex (matches net-snmp).
-            if let Some(formatted) = object.format_octets(bytes, HexCase::Lower) {
-                return formatted;
-            }
-            format_hex(bytes)
+        Value::Opaque(bytes) | Value::Nsap(bytes) => {
+            display_hint::try_apply(object.effective_display_hint(), bytes)
+                .unwrap_or_else(|| format_hex(bytes))
         }
 
         Value::IpAddress(bytes) => {
@@ -218,7 +208,7 @@ mod tests {
 IMPORTS
     MODULE-IDENTITY, OBJECT-TYPE, Integer32, enterprises
         FROM SNMPv2-SMI
-    DisplayString
+    DisplayString, TEXTUAL-CONVENTION
         FROM SNMPv2-TC;
 
 testMib MODULE-IDENTITY
@@ -241,6 +231,19 @@ testStatus OBJECT-TYPE
     STATUS current
     DESCRIPTION "A test status."
     ::= { testMib 2 }
+
+TestNumbers ::= TEXTUAL-CONVENTION
+    DISPLAY-HINT "*9d./*0a,/*1d"
+    STATUS current
+    DESCRIPTION "Test numbers."
+    SYNTAX OCTET STRING
+
+testNumbers OBJECT-TYPE
+    SYNTAX TestNumbers
+    MAX-ACCESS read-only
+    STATUS current
+    DESCRIPTION "A test list."
+    ::= { testMib 3 }
 
 END
 "#,
@@ -277,6 +280,37 @@ END
         let formatted = format_varbind(&mib, &vb);
         assert!(formatted.contains("testScalar"), "got: {}", formatted);
         assert!(formatted.contains("hello"), "got: {}", formatted);
+    }
+
+    #[test]
+    fn display_string_preserves_utf8_and_falls_back_to_single_bytes() {
+        let mib = test_mib();
+        let oid = resolve_oid(&mib, "testScalar.0").unwrap();
+        for bytes in ["München".as_bytes(), b"M\xfcnchen"] {
+            let value = Value::OctetString(bytes.into());
+            assert_eq!(format_value(&mib, &oid, &value), "München");
+            assert_eq!(value.format_with_hint("255a").as_deref(), Some("München"));
+        }
+    }
+
+    #[test]
+    fn mib_and_explicit_hints_use_the_same_numeric_and_punctuation_rules() {
+        let mib = test_mib();
+        let oid = resolve_oid(&mib, "testNumbers.0").unwrap();
+        // A wide integer followed by a zero-width group and an optional suffix.
+        for (suffix, expected) in [
+            (&[2, 0][..], "18446744073709551616"),
+            (&[2, 1, 7][..], "18446744073709551616/,/7"),
+        ] {
+            let mut data = vec![1, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+            data.extend_from_slice(suffix);
+            let value = Value::OctetString(data.into());
+            assert_eq!(
+                value.format_with_hint("*9d./*0a,/*1d").as_deref(),
+                Some(expected)
+            );
+            assert_eq!(format_value(&mib, &oid, &value), expected);
+        }
     }
 
     #[test]

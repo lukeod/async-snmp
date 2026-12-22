@@ -11,13 +11,11 @@ mod community;
 mod v3;
 
 pub use community::{CommunityMessage, CommunityPdu};
-pub(crate) use v3::{
-    MpdFailure, classify_mpd_failure, combine_staged_v3_anomalies, decode_scoped_pdu,
-};
 pub use v3::{
     MsgFlags, MsgGlobalData, RawMsgData, RawV3Message, ScopedPdu, SecurityLevel, V3Message,
     V3MessageData, V3SecurityModel,
 };
+pub(crate) use v3::{combine_staged_v3_anomalies, decode_scoped_pdu};
 
 use crate::ber::Decoder;
 use crate::compatibility::{DecodeAnomaly, DecodeConfig};

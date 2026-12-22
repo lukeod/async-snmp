@@ -859,7 +859,7 @@ async fn command_listeners_count_enrolled_remote_traps_without_reporting() {
         MsgGlobalData::new(
             41,
             MessageSize::new(2048).unwrap(),
-            MsgFlags::new(SecurityLevel::AuthNoPriv, true),
+            MsgFlags::new(SecurityLevel::AuthNoPriv, false),
         )
         .unwrap(),
         usm.encode().unwrap(),
@@ -869,6 +869,13 @@ async fn command_listeners_count_enrolled_remote_traps_without_reporting() {
     .encode()
     .unwrap()
     .to_vec();
+    // Simulate a peer setting reportableFlag on a Trap. Sign the actual
+    // wire bytes so both listeners can verify the authenticated sender.
+    let flags = wire
+        .windows(6)
+        .position(|w| w == [4, 1, 1, 2, 1, 3])
+        .unwrap();
+    wire[flags + 2] |= 0x04;
     let (offset, len) = UsmSecurityParams::find_auth_params_offset(&wire).unwrap();
     authenticate_message(auth_key, &mut wire, offset, len).unwrap();
 

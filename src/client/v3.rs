@@ -877,17 +877,22 @@ impl<T: crate::ManagerPeer> Client<T> {
                 .resolve(engine.state.engine_id()),
             RequestScope::Inform(originator) => originator.clone(),
         };
-        let (engine_boots, engine_time) = if let Some(engine_time) = engine_time_override {
-            // Keep the untrusted tuple bound to the engine generation that
-            // supplied it. Concurrent explicit rediscovery must not combine
-            // one engine's tuple with another engine's identity/localized keys.
-            if engine_time.engine_id != *engine.state.engine_id() {
-                return Err(Error::MalformedResponse {
-                    target: self.peer_addr(),
-                }
-                .boxed());
+        // Bind a correction to the generation that supplied it, even if
+        // another client rediscovered the target between attempts.
+        if let Some(correction) = engine_time_override
+            && correction.engine_id != *engine.state.engine_id()
+        {
+            return Err(Error::MalformedResponse {
+                target: self.peer_addr(),
             }
-            (engine_time.boots, engine_time.time)
+            .boxed());
+        }
+        // RFC 3414 §3.1 step 6. A shared authenticated clock can exist
+        // even when this command or Inform uses noAuthNoPriv.
+        let (engine_boots, engine_time) = if !security.security_level().requires_auth() {
+            (0, 0)
+        } else if let Some(correction) = engine_time_override {
+            (correction.boots, correction.time)
         } else {
             engine.state.estimated_boots_time()
         };
@@ -1395,6 +1400,7 @@ impl<T: crate::ManagerPeer> Client<T> {
                     attempt_deadline,
                     Some(&request.authoritative_engine_id),
                 )
+                .for_operation(pdu.pdu_type())
                 .with_response_deadline(registration_deadline)
                 .with_correlation_window(Arc::clone(&window.transport_window));
             if tokio::time::Instant::now() >= attempt_deadline {
@@ -2574,6 +2580,7 @@ mod tests {
             panic!("expected plaintext Inform");
         };
 
+        assert_eq!((usm.engine_boots(), usm.engine_time()), (0, 0));
         assert_eq!(first.scope.engine_id(), &scoped.context_engine_id);
         assert_eq!(first.scope.context_name(), &scoped.context_name);
         assert!(second.response_identity_mismatch(&usm, &scoped).is_none());
@@ -4628,7 +4635,7 @@ mod response_validation_tests {
         let global = MsgGlobalData::new(
             99,
             crate::MessageSize::new(65507).unwrap(),
-            MsgFlags::new(security_level, false),
+            MsgFlags::new(security_level, pdu_type.is_confirmed()),
         )
         .unwrap();
         let mut usm = UsmSecurityParams::new(

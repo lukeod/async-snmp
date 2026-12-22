@@ -481,7 +481,7 @@ fn retrieval_requests_reencode_ignored_non_null_values_for_each_version() {
                     let global = MsgGlobalData::new(
                         9,
                         async_snmp::MessageSize::new(65_507).unwrap(),
-                        MsgFlags::new(SecurityLevel::NoAuthNoPriv, false),
+                        MsgFlags::new(SecurityLevel::NoAuthNoPriv, true),
                     )
                     .unwrap();
                     let security = UsmSecurityParams::new(b"engine".as_slice(), 0, 0, Bytes::new())

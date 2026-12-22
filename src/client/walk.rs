@@ -282,7 +282,7 @@ impl<T: crate::ManagerPeer + 'static> GetNextDriver<T> {
             let client = self.client.clone();
             let oid = self.current_oid.clone();
 
-            let fut = Box::pin(async move { client.get_next_classified(&oid).await });
+            let fut = Box::pin(async move { client.get_next_classified(&oid, true).await });
             self.pending = Some(fut);
         }
 
@@ -1282,7 +1282,7 @@ mod tests {
     enum WalkReply {
         Response(Vec<VarBind>),
         ResponseWithSuffix(Vec<VarBind>, usize),
-        RawResponseVarbinds(&'static [u8]),
+        RawResponseVarbinds(ErrorStatus, &'static [u8]),
         Status(ErrorStatus),
         StatusWithSuffix(ErrorStatus, usize),
         Timeout,
@@ -1360,7 +1360,7 @@ mod tests {
                     WalkReply::ResponseWithSuffix(varbinds, suffix_len) => {
                         encode_response(varbinds, suffix_len)
                     }
-                    WalkReply::RawResponseVarbinds(varbinds) => {
+                    WalkReply::RawResponseVarbinds(status, varbinds) => {
                         let mut buf = crate::ber::EncodeBuf::new();
                         buf.push_sequence(|buf| {
                             buf.push_constructed(PduType::Response.tag(), |buf| {
@@ -1368,8 +1368,8 @@ mod tests {
                                     buf.push_bytes(varbinds);
                                     Ok(())
                                 })?;
-                                buf.push_integer(0);
-                                buf.push_integer(0);
+                                buf.push_integer(i32::from(status != ErrorStatus::NoError));
+                                buf.push_integer(status.as_i32());
                                 buf.push_integer(request_id);
                                 Ok(())
                             })?;
@@ -1588,6 +1588,141 @@ mod tests {
         crate::DecodeAnomaly::TrailingBytes {
             original_length: length,
             canonical_length: 0,
+        }
+    }
+
+    // Same-name endOfMibView for walk_base(), including the invalid v1 wire case.
+    fn end_of_mib_reply(status: ErrorStatus) -> WalkReply {
+        WalkReply::RawResponseVarbinds(
+            status,
+            &[0x30, 0x0a, 0x06, 0x06, 43, 6, 1, 2, 1, 1, 0x82, 0x00],
+        )
+    }
+
+    #[tokio::test]
+    async fn invalid_end_of_mib_is_diagnosed_and_cannot_complete_a_v1_walk() {
+        let reply = || end_of_mib_reply(ErrorStatus::NoError);
+        for policy in [ResponseShapePolicy::Compatible, ResponseShapePolicy::Strict] {
+            for (version, auth) in [
+                (Version::V1, crate::Auth::v1("public")),
+                (Version::V2c, crate::Auth::v2c("public")),
+            ] {
+                let (transport, _) =
+                    ScriptedWalkTransport::new(version, vec![reply(), reply(), reply()]);
+                let client = Client::new(
+                    transport,
+                    ClientConfig {
+                        auth,
+                        response_shape_policy: policy,
+                        decode_config: crate::DecodeConfig::STRICT,
+                        ..ClientConfig::default()
+                    },
+                )
+                .unwrap();
+                let check = |result: Result<FixedCardinalityResponse>| {
+                    let response = match policy {
+                        ResponseShapePolicy::Compatible => result.unwrap(),
+                        ResponseShapePolicy::Strict => match *result.unwrap_err() {
+                            Error::ResponseShape { response, .. } => *response,
+                            error => panic!("expected shape error, got {error:?}"),
+                        },
+                    };
+                    assert_eq!(
+                        response.varbinds,
+                        [VarBind::new(walk_base(), Value::EndOfMibView)]
+                    );
+                    assert!(matches!(
+                        response.anomalies.as_slice(),
+                        [ResponseShapeAnomaly::UnexpectedException {
+                            request_index: 0,
+                            response_index: 0,
+                            value: Value::EndOfMibView,
+                        }]
+                    ));
+                };
+                check(client.get(&walk_base()).await);
+                let next = client.get_next_many(&[walk_base()]).await;
+                if version == Version::V1 {
+                    check(next);
+                    let error = client
+                        .walk_with_metadata(walk_base())
+                        .unwrap()
+                        .collect()
+                        .await
+                        .unwrap_err();
+                    assert_eq!(error.metadata.received_messages.len(), 1);
+                    assert!(matches!(*error.source, Error::ResponseShape { .. }));
+                } else {
+                    assert!(next.unwrap().anomalies.is_empty());
+                    assert!(
+                        client
+                            .walk_getnext(walk_base())
+                            .unwrap()
+                            .collect()
+                            .await
+                            .unwrap()
+                            .is_empty()
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn v1_walk_rejects_exceptions_even_with_no_such_name() {
+        let reply = || end_of_mib_reply(ErrorStatus::NoSuchName);
+        for policy in [ResponseShapePolicy::Compatible, ResponseShapePolicy::Strict] {
+            let (transport, _) = ScriptedWalkTransport::new(
+                Version::V1,
+                vec![reply(), reply(), WalkReply::Status(ErrorStatus::NoSuchName)],
+            );
+            let client = Client::new(
+                transport,
+                ClientConfig {
+                    auth: crate::Auth::v1("public"),
+                    response_shape_policy: policy,
+                    decode_config: crate::DecodeConfig::STRICT,
+                    ..ClientConfig::default()
+                },
+            )
+            .unwrap();
+
+            // Direct requests still report the original protocol error and index.
+            assert!(matches!(
+                *client.get_next(&walk_base()).await.unwrap_err(),
+                Error::Snmp { status: ErrorStatus::NoSuchName, location, .. } if location.raw_index() == 1
+            ));
+            let error = client
+                .walk_with_metadata(walk_base())
+                .unwrap()
+                .collect()
+                .await
+                .unwrap_err();
+            let Error::ResponseShape { response, .. } = *error.source else {
+                panic!("expected a shape error");
+            };
+            assert_eq!(response.metadata, error.metadata);
+            assert_eq!(response.metadata.received_messages.len(), 1);
+            assert_eq!(
+                response.metadata.received_messages[0].error_status,
+                Some(ErrorStatus::NoSuchName)
+            );
+            assert!(matches!(
+                response.anomalies.as_slice(),
+                [ResponseShapeAnomaly::UnexpectedException {
+                    value: Value::EndOfMibView,
+                    ..
+                }]
+            ));
+            assert!(
+                client
+                    .walk(walk_base())
+                    .unwrap()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
         }
     }
 
@@ -2666,7 +2801,10 @@ mod tests {
             for (reply, empty_oid) in [
                 (WalkReply::Response(vec![]), false),
                 (
-                    WalkReply::RawResponseVarbinds(&[0x30, 0x04, 0x06, 0x00, 0x82, 0x00]),
+                    WalkReply::RawResponseVarbinds(
+                        ErrorStatus::NoError,
+                        &[0x30, 0x04, 0x06, 0x00, 0x82, 0x00],
+                    ),
                     true,
                 ),
             ] {

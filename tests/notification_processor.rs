@@ -85,23 +85,29 @@ fn v3_scoped(
         )
         .unwrap()
     };
-    V3Message::new(
-        MsgGlobalData::new(
-            71,
-            MessageSize::new(8192).unwrap(),
-            MsgFlags::new(SecurityLevel::NoAuthNoPriv, reportable),
-        )
-        .unwrap(),
-        usm.encode().unwrap(),
-        ScopedPdu::new(
-            Bytes::copy_from_slice(context_engine),
-            Bytes::copy_from_slice(context_name),
-            pdu,
-        ),
+    // Some inbound fixtures deliberately contradict the PDU class.
+    // Write those wire fields directly, bypassing outbound class validation.
+    let header = MsgGlobalData::new(
+        71,
+        MessageSize::new(8192).unwrap(),
+        MsgFlags::new(SecurityLevel::NoAuthNoPriv, reportable),
     )
-    .unwrap()
-    .encode()
-    .unwrap()
+    .unwrap();
+    let scoped = ScopedPdu::new(
+        Bytes::copy_from_slice(context_engine),
+        Bytes::copy_from_slice(context_name),
+        pdu,
+    );
+    let mut wire = async_snmp::ber::EncodeBuf::new();
+    wire.push_sequence(|buf| {
+        scoped.encode(buf)?;
+        buf.push_octet_string(&usm.encode()?)?;
+        header.encode(buf)?;
+        buf.push_integer(3);
+        Ok(())
+    })
+    .unwrap();
+    wire.finish()
 }
 
 fn accepted_trap(result: NotificationProcessResult) -> async_snmp::ProcessedNotification {

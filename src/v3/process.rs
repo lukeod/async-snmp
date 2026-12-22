@@ -378,17 +378,16 @@ pub(crate) fn process_prepared_v3_inbound(
     let decoded = match decode {
         Ok(outcome) => outcome,
         Err(e) => {
-            // RFC 3412 Section 7.2.4/7.2.7: invalid msgFlags and unknown
-            // security models are counted before the message is discarded.
-            if let Some(mpd) = &ctx.mpd {
-                match crate::message::classify_mpd_failure(data, ctx.decode_config) {
-                    Some(crate::message::MpdFailure::InvalidMsgFlags) => {
-                        mpd.invalid_msgs.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Some(crate::message::MpdFailure::UnknownSecurityModel) => {
+            // Count the decoder's first failure exactly once (RFC 3412 §7.2).
+            if let (Some(mpd), Error::Decode(error)) = (&ctx.mpd, &*e) {
+                match error.kind {
+                    crate::DecodeErrorKind::UnknownSecurityModel(_) => {
                         mpd.unknown_security_models.fetch_add(1, Ordering::Relaxed);
                     }
-                    None => {}
+                    crate::DecodeErrorKind::InvalidMsgFlags => {
+                        mpd.invalid_msgs.fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => {}
                 }
             }
             return Err(e);
@@ -946,7 +945,7 @@ mod tests {
         Bytes::from(bytes)
     }
 
-    /// RFC 3412 Section 7.2.7: msgFlags with priv-without-auth (0x02) is
+    /// RFC 3412 §7.2 step 5: msgFlags with priv-without-auth (0x02) is
     /// counted as snmpInvalidMsgs before the message is discarded.
     #[test]
     fn test_invalid_msg_flags_counts_snmp_invalid_msgs() {
@@ -975,7 +974,7 @@ mod tests {
         assert_eq!(unknown_models.load(Ordering::Relaxed), 0);
     }
 
-    /// RFC 3412 Section 7.2.4: an unrecognized msgSecurityModel is counted
+    /// RFC 3412 §7.2 step 4: an unrecognized msgSecurityModel is counted
     /// as snmpUnknownSecurityModels before the message is discarded.
     #[test]
     fn test_unknown_security_model_counts_snmp_unknown_security_models() {
@@ -1672,7 +1671,9 @@ mod tests {
         let users = HashMap::new();
         let stats = UsmStats::default();
         let ctx = test_ctx(&engine_id, &users, &stats, None);
-        let message = build_msg(b"foreign-engine", b"user", false);
+        let message = build_msg(b"foreign-engine", b"user", true);
+        // Simulate a peer clearing reportableFlag on a confirmed PDU.
+        let message = patch(&message, &[0x04, 0x01, 0x04, 0x02, 0x01, 0x03], 2, 0);
         let message = patch(&message, &[0x02, 0x01, 42, 0x02, 0x01, 0], 0, 0x04);
         let V3Inbound::Failed {
             failure: UsmFailure::UnknownEngineIds,

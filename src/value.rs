@@ -1043,7 +1043,8 @@ impl Value {
     /// For Integer, uses the INTEGER hint format (e.g., "d-2" for decimal places).
     ///
     /// Returns `None` for other value types or invalid hint syntax.
-    /// On invalid OCTET STRING hint syntax, falls back to hex encoding.
+    /// Invalid OCTET STRING hints fall back to hex. A decimal or octal
+    /// field above `u128::MAX` renders the entire input as `0x`-prefixed hex.
     ///
     /// # Example
     ///

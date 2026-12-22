@@ -548,9 +548,10 @@ impl TargetClientBuilder {
         self
     }
 
-    /// Require UDP responses to originate from the configured target.
+    /// Require UDP polling and discovery replies to come from the configured target.
     ///
-    /// By default, a UDP source mismatch only logs a warning, which permits
+    /// Inform exchanges always require the target IP and port. For polling
+    /// and discovery a source mismatch defaults to a warning, which permits
     /// multihomed agents to reply from another address. Enabling this option
     /// drops off-target datagrams while leaving the request pending for a
     /// response from the configured target. TCP is inherently connected to one

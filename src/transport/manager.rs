@@ -272,7 +272,8 @@ impl<I> MessagePeer<I> {
         .boxed())
     }
 
-    /// Require a datagram response from the configured peer. Sessions always do.
+    /// Require datagram responses from the configured peer for polling and discovery.
+    /// Inform exchanges and sessions always require the configured peer.
     #[must_use]
     pub fn strict_source(mut self, strict: bool) -> Self {
         self.strict = strict || self.inner.session.is_some();

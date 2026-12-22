@@ -90,6 +90,11 @@ pub enum DecodeAnomaly {
         /// Retained content length.
         canonical_length: usize,
     },
+    /// A v2c/v3 command carried a negative, ignored error-index.
+    NegativeCommandErrorIndex {
+        /// Signed wire value retained in the decoded PDU.
+        original: i32,
+    },
     /// A negative GETBULK field was normalized to zero.
     NegativeGetBulkField {
         /// Affected field.
@@ -187,6 +192,9 @@ pub struct DecodeConfig {
     /// varbind boundary. SNMPv2c and SNMPv3 reject OCTET STRING varbinds with a
     /// declared length above 65,535 octets before clamping. Default: enabled.
     pub clamp_bounded_strings: bool,
+    /// Accept a negative error-index on v2c/v3 GET, GETNEXT and SET commands.
+    /// Response indexes are preserved independently. Default: enabled.
+    pub negative_command_error_index: bool,
     /// Normalize negative GETBULK non-repeaters/max-repetitions fields to zero
     /// while decoding. Default: enabled.
     pub normalize_negative_get_bulk_fields: bool,
@@ -206,6 +214,7 @@ impl DecodeConfig {
         empty_counter64_as_zero: false,
         empty_object_identifier: false,
         clamp_bounded_strings: false,
+        negative_command_error_index: false,
         normalize_negative_get_bulk_fields: false,
         malformed_exception_payloads: false,
     };
@@ -221,6 +230,7 @@ impl DecodeConfig {
         empty_counter64_as_zero: true,
         empty_object_identifier: true,
         clamp_bounded_strings: true,
+        negative_command_error_index: true,
         normalize_negative_get_bulk_fields: true,
         malformed_exception_payloads: false,
     };
@@ -247,6 +257,7 @@ mod tests {
         assert!(config.empty_counter64_as_zero);
         assert!(config.empty_object_identifier);
         assert!(config.clamp_bounded_strings);
+        assert!(config.negative_command_error_index);
         assert!(config.normalize_negative_get_bulk_fields);
         assert!(!config.malformed_exception_payloads);
     }

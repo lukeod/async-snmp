@@ -256,6 +256,7 @@ impl<T: crate::ManagerPeer + 'static> Stream for FixedCardinalityChunkStream<T> 
                         }
                     };
                     let mut response = classify(
+                        this.client.version(),
                         request,
                         pdu.varbinds,
                         request_range.start,

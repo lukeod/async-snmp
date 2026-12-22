@@ -417,6 +417,7 @@ impl UdpCore {
         strict_source: bool,
         mut permit: Option<OwnedSemaphorePermit>,
     ) -> Result<UdpRegistration> {
+        let strict_source = strict_source || registration.require_target_source;
         let id = registration.request_id();
         let deadline = registration.response_deadline;
         // The immutable owner can outlive the client while dispatch classifies

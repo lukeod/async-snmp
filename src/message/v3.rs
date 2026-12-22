@@ -262,22 +262,23 @@ impl MsgGlobalData {
                 },
             ));
         }
-        let msg_flags = MsgFlags::from_byte(flags_bytes[0])
-            .map_err(|_| seq.malformed_at(flags_offset, DecodeErrorKind::InvalidMsgFlags))?;
-
         let msg_security_model_raw = seq.read_bounded_integer(1, i32::MAX)?;
-        // Reject unknown security models per RFC 3412 Section 7.2
+        if !seq.is_empty() {
+            return Err(seq.malformed(DecodeErrorKind::TrailingData {
+                remaining: seq.remaining(),
+            }));
+        }
+
+        // RFC 3412 §7.2 steps 4–5. Once HeaderData is structurally valid,
+        // model support takes precedence over the auth/priv flag combination.
         let msg_security_model =
             V3SecurityModel::from_i32(msg_security_model_raw).ok_or_else(|| {
                 tracing::trace!(target: "async_snmp::v3", { offset = seq.offset(), model = msg_security_model_raw, kind = %DecodeErrorKind::UnknownSecurityModel(msg_security_model_raw) }, "decode error");
                 seq.malformed(DecodeErrorKind::UnknownSecurityModel(msg_security_model_raw))
             })?;
 
-        if !seq.is_empty() {
-            return Err(seq.malformed(DecodeErrorKind::TrailingData {
-                remaining: seq.remaining(),
-            }));
-        }
+        let msg_flags = MsgFlags::from_byte(flags_bytes[0])
+            .map_err(|_| seq.malformed_at(flags_offset, DecodeErrorKind::InvalidMsgFlags))?;
 
         Ok(Self {
             msg_id,
@@ -591,6 +592,14 @@ impl V3Message {
         self.validate_inbound_envelope()?;
         if let V3MessageData::Plaintext(scoped_pdu) = &self.data {
             scoped_pdu.validate_outbound()?;
+            // RFC 3412 §6.4. Receivers use the decoded class even when the
+            // peer sent a contradictory flag, so this check is outbound only.
+            if self.global_data.msg_flags.reportable != scoped_pdu.pdu.pdu_type().is_confirmed() {
+                return Err(Error::InvalidMessage(
+                    "SNMPv3 reportableFlag contradicts the PDU class".into(),
+                )
+                .boxed());
+            }
         }
         Ok(())
     }
@@ -949,52 +958,6 @@ impl RawV3Message {
     }
 }
 
-/// RFC 3412 MPD failures that must be counted before the message is
-/// discarded (Sections 7.2.4 and 7.2.7).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MpdFailure {
-    /// Invalid msgFlags (priv without auth) - snmpInvalidMsgs.
-    InvalidMsgFlags,
-    /// Unrecognized msgSecurityModel - snmpUnknownSecurityModels.
-    UnknownSecurityModel,
-}
-
-/// Classify a failed [`V3Message::decode`] as an MPD-countable failure.
-///
-/// Re-parses only the header path so it stays in lockstep with
-/// [`MsgGlobalData::decode`]: the first countable defect wins, and `None`
-/// means the failure was some other malformation.
-pub(crate) fn classify_mpd_failure(data: Bytes, config: DecodeConfig) -> Option<MpdFailure> {
-    let mut decoder = Decoder::new(data).with_decode_config(config);
-    let mut seq = decoder.read_sequence().ok()?;
-    if seq.inspect_bounded_integer(0, i32::MAX).ok()? != 3 {
-        return None;
-    }
-    let mut global = seq.read_sequence().ok()?;
-    // Mirror `MsgGlobalData::decode`'s fail-fast order so a failure is only
-    // attributed to the field that actually caused decode to reject. A
-    // countable defect at a later field is unreachable once decode would have
-    // stopped at an earlier one (out-of-range msgID/msgMaxSize, wrong-length
-    // msgFlags), and those earlier rejections are ASN.1/header errors rather
-    // than snmpInvalidMsgs/snmpUnknownSecurityModels, so they return None.
-    global.inspect_bounded_integer(0, i32::MAX).ok()?;
-    global
-        .inspect_bounded_integer(MESSAGE_SIZE_MINIMUM as i32, i32::MAX)
-        .ok()?;
-    let flags_bytes = global.read_octet_string().ok()?;
-    if flags_bytes.len() != 1 {
-        return None;
-    }
-    if MsgFlags::from_byte(flags_bytes[0]).is_err() {
-        return Some(MpdFailure::InvalidMsgFlags);
-    }
-    let model = global.inspect_bounded_integer(1, i32::MAX).ok()?;
-    if V3SecurityModel::from_i32(model).is_none() {
-        return Some(MpdFailure::UnknownSecurityModel);
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1058,6 +1021,38 @@ mod tests {
             params
         };
         params.encode().unwrap()
+    }
+
+    #[test]
+    fn contradictory_reportable_flag_is_decodable_but_cannot_be_sent() {
+        for pdu in [Pdu::get_request(42, &[]), Pdu::response(42, 0, 0, vec![])] {
+            let confirmed = pdu.pdu_type().is_confirmed();
+            let global = MsgGlobalData::new(
+                1,
+                MessageSize::new(65507).unwrap(),
+                MsgFlags::new(SecurityLevel::NoAuthNoPriv, !confirmed),
+            )
+            .unwrap();
+            let scoped = ScopedPdu::with_empty_context(pdu);
+            let params = no_auth_security_params();
+            assert!(matches!(
+                *V3Message::new(global.clone(), params.clone(), scoped.clone()).unwrap_err(),
+                Error::InvalidMessage(_)
+            ));
+
+            let peer = V3Message {
+                global_data: global,
+                security_params: params,
+                data: V3MessageData::Plaintext(scoped),
+            };
+            let wire = peer.encode_fields().unwrap().finish();
+            let decoded = V3Message::decode(wire, DecodeConfig::STRICT).unwrap().value;
+            assert_eq!(decoded, peer);
+            assert!(matches!(
+                *decoded.encode().unwrap_err(),
+                Error::InvalidMessage(_)
+            ));
+        }
     }
 
     #[test]
@@ -1630,7 +1625,7 @@ mod tests {
         let global = MsgGlobalData::new(
             1,
             crate::MessageSize::new(65_507).unwrap(),
-            MsgFlags::new(SecurityLevel::NoAuthNoPriv, false),
+            MsgFlags::new(SecurityLevel::NoAuthNoPriv, true),
         )
         .unwrap();
         let error = V3Message::new(global, no_auth_security_params(), scoped).unwrap_err();
@@ -1646,7 +1641,7 @@ mod tests {
         let global = MsgGlobalData::new(
             1,
             crate::MessageSize::new(65_507).unwrap(),
-            MsgFlags::new(SecurityLevel::NoAuthNoPriv, false),
+            MsgFlags::new(SecurityLevel::NoAuthNoPriv, true),
         )
         .unwrap();
         let error = V3Message::new(global, no_auth_security_params(), scoped).unwrap_err();
@@ -1726,85 +1721,49 @@ mod tests {
         assert!(decoded.reportable);
     }
 
-    /// `classify_mpd_failure` must attribute a failure only to the field that
-    /// actually caused `MsgGlobalData::decode` to reject, matching its
-    /// fail-fast order: a message rejected at an earlier field (here a
-    /// negative msgID) must not be blamed on a later unknown security model.
     #[test]
-    fn classify_mpd_failure_mirrors_decode_fail_fast() {
-        use crate::pdu::Pdu;
-        use crate::v3::UsmSecurityParams;
-
-        // Valid noAuthNoPriv v3 message; single-byte msgID and model keep the
-        // byte patches below length-preserving.
-        let global = MsgGlobalData::new(
-            1,
-            crate::MessageSize::new(65507).unwrap(),
-            MsgFlags::new(SecurityLevel::NoAuthNoPriv, true),
-        )
-        .unwrap();
-        let usm = UsmSecurityParams::new(
-            Bytes::from_static(b"engine"),
-            0,
-            0,
-            Bytes::from_static(b"u"),
-        )
-        .unwrap();
-        let scoped = ScopedPdu::new(
-            Bytes::from_static(b"engine"),
-            Bytes::new(),
-            Pdu::get_request(42, &[]),
-        );
-        let base = V3Message::new(global, usm.encode().unwrap(), scoped)
-            .unwrap()
-            .encode()
-            .unwrap();
-
-        let patch = |data: &Bytes, pattern: &[u8], off: usize, val: u8| -> Bytes {
-            let mut b = data.to_vec();
-            let pos = b
-                .windows(pattern.len())
-                .position(|w| w == pattern)
-                .expect("pattern not found");
-            b[pos + off] = val;
-            Bytes::from(b)
+    fn header_structure_precedes_model_and_flag_semantics() {
+        let decode_error = |header: Bytes, config| {
+            let mut decoder = Decoder::new(header).with_decode_config(config);
+            let Error::Decode(error) = *MsgGlobalData::decode(&mut decoder).unwrap_err() else {
+                panic!("expected a header decode error");
+            };
+            error.kind
         };
-
-        // Only the security model is unknown -> UnknownSecurityModel.
-        let model_pattern = [0x04, 0x01, 0x04, 0x02, 0x01, 0x03];
-        let unknown_model = patch(&base, &model_pattern, 5, 99);
+        let negative = global_data_with_integer_contents(&[0xff], &[0x20, 0], &[99]);
+        assert!(matches!(
+            decode_error(negative, DecodeConfig::DEFAULT),
+            DecodeErrorKind::IntegerOutOfRange { .. }
+        ));
+        let padded = global_data_with_integer_contents(&[0, 1], &[0x20, 0], &[99]);
         assert_eq!(
-            classify_mpd_failure(unknown_model, DecodeConfig::DEFAULT),
-            Some(MpdFailure::UnknownSecurityModel)
+            decode_error(padded.clone(), DecodeConfig::DEFAULT),
+            DecodeErrorKind::UnknownSecurityModel(99)
+        );
+        assert_eq!(
+            decode_error(padded, DecodeConfig::STRICT),
+            DecodeErrorKind::RedundantIntegerSignOctets
         );
 
-        // Decode rejects at the negative msgID before reaching the model, so
-        // the unknown model must not be attributed.
-        let neg_id = patch(&base, &[0x02, 0x01, 0x01, 0x02, 0x03], 2, 0x81);
-        let neg_id_unknown_model = patch(&neg_id, &model_pattern, 5, 99);
-        assert_eq!(
-            classify_mpd_failure(neg_id_unknown_model, DecodeConfig::DEFAULT),
-            None
-        );
-    }
-
-    #[test]
-    fn mpd_classification_applies_strict_sign_padding_policy() {
-        let global = global_data_with_integer_contents(&[0, 1], &[0x20, 0], &[99]);
-        let mut packet = EncodeBuf::new();
-        packet
-            .push_sequence(|buf| {
-                buf.push_bytes(&global);
-                buf.push_integer(3);
-                Ok(())
-            })
-            .unwrap();
-        let packet = packet.finish();
-        assert_eq!(
-            classify_mpd_failure(packet.clone(), DecodeConfig::DEFAULT),
-            Some(MpdFailure::UnknownSecurityModel)
-        );
-        assert_eq!(classify_mpd_failure(packet, DecodeConfig::STRICT), None);
+        for (model, expected) in [
+            (3, DecodeErrorKind::InvalidMsgFlags),
+            (99, DecodeErrorKind::UnknownSecurityModel(99)),
+        ] {
+            let mut header = EncodeBuf::new();
+            header
+                .push_sequence(|buf| {
+                    buf.push_integer(model);
+                    buf.push_octet_string(&[0x02])?;
+                    buf.push_integer(1472);
+                    buf.push_integer(1);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(
+                decode_error(header.finish(), DecodeConfig::STRICT),
+                expected
+            );
+        }
     }
 
     /// A valid envelope around a malformed plaintext scoped PDU must decode
@@ -1974,7 +1933,7 @@ mod tests {
         let global = MsgGlobalData::new(
             1,
             crate::MessageSize::new(65507).unwrap(),
-            MsgFlags::new(SecurityLevel::AuthNoPriv, false),
+            MsgFlags::new(SecurityLevel::AuthNoPriv, true),
         )
         .unwrap();
         let pdu = Pdu::get_request(1, &[]);
@@ -1987,7 +1946,7 @@ mod tests {
         let mut bytes = msg.encode().unwrap().to_vec();
         let pos = bytes
             .windows(3)
-            .position(|w| w == [0x04, 0x01, 0x01])
+            .position(|w| w == [0x04, 0x01, 0x05])
             .expect("msgFlags not found");
         // auth + reportable + a reserved bit
         bytes[pos + 2] = 0x01 | 0x04 | 0x08;
@@ -2004,7 +1963,7 @@ mod tests {
         let global = MsgGlobalData::new(
             17,
             crate::MessageSize::new(1472).unwrap(),
-            MsgFlags::new(SecurityLevel::NoAuthNoPriv, false),
+            MsgFlags::new(SecurityLevel::NoAuthNoPriv, true),
         )
         .unwrap();
         let scoped = ScopedPdu::with_empty_context(Pdu::get_request(23, &[]));

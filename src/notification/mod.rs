@@ -2471,7 +2471,7 @@ mod tests {
 
         let error = receiver
             .handle_v3(
-                build_v3_discovery_request(1, true),
+                build_v3_discovery_request(1),
                 "127.0.0.1:1162".parse().unwrap(),
             )
             .await
@@ -3609,25 +3609,14 @@ mod tests {
     }
 
     /// Build a V3 discovery request message (empty engine ID, noAuthNoPriv).
-    fn build_v3_discovery_request(msg_id: i32, reportable: bool) -> Bytes {
-        use crate::message::{MsgFlags, MsgGlobalData, ScopedPdu, V3Message};
-        use crate::pdu::Pdu;
-        use crate::v3::UsmSecurityParams;
-
-        let pdu = Pdu::standard(crate::pdu::StandardPduType::GetRequest, 0, 0, 0, vec![]);
-
-        let global = MsgGlobalData::new(
+    fn build_v3_discovery_request(msg_id: i32) -> Bytes {
+        crate::message::V3Message::discovery_request(
             msg_id,
             crate::MessageSize::new(65507).unwrap(),
-            MsgFlags::new(SecurityLevel::NoAuthNoPriv, reportable),
         )
-        .unwrap();
-
-        let usm_params = UsmSecurityParams::discovery();
-
-        let scoped = ScopedPdu::new(Bytes::new(), Bytes::new(), pdu);
-        let msg = V3Message::new(global, usm_params.encode().unwrap(), scoped).unwrap();
-        msg.encode().unwrap()
+        .unwrap()
+        .encode()
+        .unwrap()
     }
 
     fn build_noauth_v3_inform(engine_id: &[u8], username: &[u8]) -> Bytes {
@@ -3687,51 +3676,60 @@ mod tests {
         let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let client_addr = client.local_addr().unwrap();
 
-        let discovery_msg = build_v3_discovery_request(42, true);
-        let result = receiver.handle_v3(discovery_msg, client_addr).await;
+        // A decoded GET remains confirmed even if a peer clears reportableFlag.
+        let request = build_v3_discovery_request(42);
+        let mut cleared = request.to_vec();
+        let flags = cleared
+            .windows(6)
+            .position(|w| w == [4, 1, 4, 2, 1, 3])
+            .unwrap();
+        cleared[flags + 2] = 0;
+        for (count, discovery_msg) in [(1, request), (2, Bytes::from(cleared))] {
+            let result = receiver.handle_v3(discovery_msg, client_addr).await;
 
-        // Discovery should return Ok(None) - not a notification
-        assert!(result.is_ok());
-        assert!(result.unwrap().is_none());
+            // Discovery should return Ok(None) - not a notification
+            assert!(result.is_ok());
+            assert!(result.unwrap().is_none());
 
-        // Counter should be incremented
-        assert_eq!(receiver.usm_unknown_engine_ids(), 1);
+            // Counter should be incremented
+            assert_eq!(receiver.usm_unknown_engine_ids(), count);
 
-        // The Report must carry usmStatsUnknownEngineIDs with the counter
-        // value and the receiver's engine ID (RFC 3414 Section 4).
-        let mut buf = vec![0u8; 4096];
-        let (len, _) = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            client.recv_from(&mut buf),
-        )
-        .await
-        .expect("expected a discovery Report")
-        .unwrap();
+            // The Report must carry usmStatsUnknownEngineIDs with the counter
+            // value and the receiver's engine ID (RFC 3414 Section 4).
+            let mut buf = vec![0u8; 4096];
+            let (len, _) = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                client.recv_from(&mut buf),
+            )
+            .await
+            .expect("expected a discovery Report")
+            .unwrap();
 
-        let report = V3Message::decode(
-            Bytes::copy_from_slice(&buf[..len]),
-            crate::DecodeConfig::default(),
-        )
-        .unwrap()
-        .value;
-        assert_eq!(
-            report.global_data.msg_flags.security_level,
-            SecurityLevel::NoAuthNoPriv
-        );
-        let report_usm = UsmSecurityParams::decode(
-            report.security_params.clone(),
-            crate::DecodeConfig::default(),
-        )
-        .unwrap()
-        .value;
-        assert_eq!(report_usm.engine_id.as_ref(), b"test-discovery-engine");
-        let scoped = report.scoped_pdu().expect("report should be plaintext");
-        assert_eq!(scoped.pdu.pdu_type(), crate::pdu::PduType::Report);
-        assert_eq!(
-            scoped.pdu.varbinds[0].oid,
-            crate::v3::report_oids::unknown_engine_ids()
-        );
-        assert_eq!(scoped.pdu.varbinds[0].value, Value::Counter32(1));
+            let report = V3Message::decode(
+                Bytes::copy_from_slice(&buf[..len]),
+                crate::DecodeConfig::default(),
+            )
+            .unwrap()
+            .value;
+            assert_eq!(
+                report.global_data.msg_flags.security_level,
+                SecurityLevel::NoAuthNoPriv
+            );
+            let report_usm = UsmSecurityParams::decode(
+                report.security_params.clone(),
+                crate::DecodeConfig::default(),
+            )
+            .unwrap()
+            .value;
+            assert_eq!(report_usm.engine_id.as_ref(), b"test-discovery-engine");
+            let scoped = report.scoped_pdu().expect("report should be plaintext");
+            assert_eq!(scoped.pdu.pdu_type(), crate::pdu::PduType::Report);
+            assert_eq!(
+                scoped.pdu.varbinds[0].oid,
+                crate::v3::report_oids::unknown_engine_ids()
+            );
+            assert_eq!(scoped.pdu.varbinds[0].value, Value::Counter32(count));
+        }
     }
 
     #[tokio::test]
@@ -3748,7 +3746,7 @@ mod tests {
 
         client.send_to(&[0x30, 0], destination).await.unwrap();
         client
-            .send_to(&build_v3_discovery_request(42, true), destination)
+            .send_to(&build_v3_discovery_request(42), destination)
             .await
             .unwrap();
 
@@ -3821,28 +3819,6 @@ mod tests {
         assert_eq!(receiver.usm_unknown_usernames(), 1);
 
         receiver.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn test_v3_discovery_non_reportable_ignored() {
-        let receiver = NotificationReceiver::builder()
-            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
-            .engine_id(b"test-discovery-engine".to_vec())
-            .spawn()
-            .await
-            .unwrap();
-
-        let source: SocketAddr = "127.0.0.1:9999".parse().unwrap();
-        let discovery_msg = build_v3_discovery_request(42, false);
-
-        let result = receiver.handle_v3(discovery_msg, source).await;
-
-        // A non-reportable message with an unknown (empty) engine ID gets no
-        // response, but the counter tracks the occurrence like every other
-        // usmStats counter.
-        assert!(result.is_ok());
-        assert!(result.unwrap().is_none());
-        assert_eq!(receiver.usm_unknown_engine_ids(), 1);
     }
 
     /// RFC 3414 Section 1.5.1: the receiver of a Confirmed-class PDU is the
@@ -6519,7 +6495,7 @@ mod tests {
 
         let receive_task = tokio::spawn(async move { receiver.recv().await });
         client
-            .send_to(&build_v3_discovery_request(42, true), destination)
+            .send_to(&build_v3_discovery_request(42), destination)
             .await
             .unwrap();
 

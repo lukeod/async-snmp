@@ -1,6 +1,6 @@
 //! Fixed-cardinality response-shape validation.
 
-use crate::{ErrorStatus, Oid, Pdu, PduBody, StandardPduType, Value, VarBind};
+use crate::{ErrorStatus, Oid, Pdu, PduBody, StandardPduType, Value, VarBind, Version};
 use std::ops::Range;
 
 /// Receive-side handling for malformed fixed-cardinality responses.
@@ -219,8 +219,8 @@ pub enum ResponseShapeAnomaly {
         cursor: Oid,
         actual: Oid,
     },
-    /// GETNEXT returned a non-EndOfMibView exception.
-    GetNextUnexpectedException {
+    /// The exception is invalid for this operation or SNMP version.
+    UnexpectedException {
         request_index: usize,
         response_index: usize,
         value: Value,
@@ -276,7 +276,7 @@ impl std::fmt::Display for ShapeSummary<'_> {
                     response_index.saturating_add(1)
                 )?;
             }
-            ResponseShapeAnomaly::GetNextUnexpectedException { response_index, .. } => {
+            ResponseShapeAnomaly::UnexpectedException { response_index, .. } => {
                 write!(
                     f,
                     " used an unexpected exception at binding {}",
@@ -331,6 +331,7 @@ impl RequestShape<'_> {
 /// Classify one successful response batch. Count mismatches deliberately skip
 /// semantic checks because positional correspondence is then ambiguous.
 pub(crate) fn classify(
+    version: Version,
     request: RequestShape<'_>,
     varbinds: Vec<VarBind>,
     request_offset: usize,
@@ -373,20 +374,7 @@ pub(crate) fn classify(
                 .iter()
                 .enumerate()
                 .all(|(index, varbind)| varbind.oid == *request.oid(index));
-            if positionally_ordered {
-                if let RequestShape::Set(values) = &request {
-                    for (index, vb) in varbinds.iter().enumerate() {
-                        if vb.value != values[index].1 {
-                            anomalies.push(ResponseShapeAnomaly::SetValueMismatch {
-                                request_index: request_offset + index,
-                                response_index: response_offset + index,
-                                expected: values[index].1.clone(),
-                                actual: vb.value.clone(),
-                            });
-                        }
-                    }
-                }
-            } else if unique_permutation(&request, &varbinds) {
+            if !positionally_ordered && unique_permutation(&request, &varbinds) {
                 anomalies.push(ResponseShapeAnomaly::Reordered {
                     request_range,
                     response_range,
@@ -400,6 +388,15 @@ pub(crate) fn classify(
                             response_index: response_offset + index,
                             expected: expected_oid.clone(),
                             actual: vb.oid.clone(),
+                        });
+                    } else if matches!(request, RequestShape::Get(_))
+                        && (vb.value == Value::EndOfMibView
+                            || (version == Version::V1 && vb.value.is_exception()))
+                    {
+                        anomalies.push(ResponseShapeAnomaly::UnexpectedException {
+                            request_index: request_offset + index,
+                            response_index: response_offset + index,
+                            value: vb.value.clone(),
                         });
                     } else if let RequestShape::Set(values) = &request
                         && vb.value != values[index].1
@@ -419,7 +416,7 @@ pub(crate) fn classify(
                 let request_index = request_offset + index;
                 let response_index = response_offset + index;
                 match vb.value {
-                    Value::EndOfMibView if vb.oid != *cursor => {
+                    Value::EndOfMibView if version != Version::V1 && vb.oid != *cursor => {
                         anomalies.push(ResponseShapeAnomaly::GetNextEndOfMibNameMismatch {
                             request_index,
                             response_index,
@@ -427,9 +424,9 @@ pub(crate) fn classify(
                             actual: vb.oid.clone(),
                         });
                     }
-                    Value::EndOfMibView => {}
-                    Value::NoSuchObject | Value::NoSuchInstance => {
-                        anomalies.push(ResponseShapeAnomaly::GetNextUnexpectedException {
+                    Value::EndOfMibView if version != Version::V1 => {}
+                    Value::NoSuchObject | Value::NoSuchInstance | Value::EndOfMibView => {
+                        anomalies.push(ResponseShapeAnomaly::UnexpectedException {
                             request_index,
                             response_index,
                             value: vb.value.clone(),
@@ -587,7 +584,7 @@ mod tests {
                 cursor: oid(1),
                 actual: oid(2),
             },
-            ResponseShapeAnomaly::GetNextUnexpectedException {
+            ResponseShapeAnomaly::UnexpectedException {
                 request_index: 0,
                 response_index: 0,
                 value: Value::NoSuchInstance,
@@ -613,6 +610,7 @@ mod tests {
     #[test]
     fn count_mismatch_does_not_infer_positional_semantics() {
         let response = classify(
+            Version::V2c,
             RequestShape::Get(&[oid(1), oid(2)]),
             vec![VarBind::null(oid(9))],
             4,
@@ -633,6 +631,7 @@ mod tests {
     #[test]
     fn unique_reorder_is_distinguished_from_ambiguous_duplicates() {
         let reordered = classify(
+            Version::V2c,
             RequestShape::Get(&[oid(1), oid(2)]),
             vec![VarBind::null(oid(2)), VarBind::null(oid(1))],
             0,
@@ -644,6 +643,7 @@ mod tests {
         ));
 
         let ambiguous = classify(
+            Version::V2c,
             RequestShape::Get(&[oid(1), oid(1)]),
             vec![VarBind::null(oid(1)), VarBind::null(oid(2))],
             0,
@@ -656,9 +656,45 @@ mod tests {
     }
 
     #[test]
+    fn get_missing_object_exceptions_require_v2c_or_v3() {
+        for version in [Version::V1, Version::V2c, Version::V3] {
+            let response = classify(
+                version,
+                RequestShape::Get(&[oid(1), oid(2)]),
+                vec![
+                    VarBind::new(oid(1), Value::NoSuchInstance),
+                    VarBind::new(oid(2), Value::NoSuchObject),
+                ],
+                4,
+                7,
+            );
+            if version == Version::V1 {
+                assert!(matches!(
+                    response.anomalies.as_slice(),
+                    [
+                        ResponseShapeAnomaly::UnexpectedException {
+                            request_index: 4,
+                            response_index: 7,
+                            ..
+                        },
+                        ResponseShapeAnomaly::UnexpectedException {
+                            request_index: 5,
+                            response_index: 8,
+                            ..
+                        }
+                    ]
+                ));
+            } else {
+                assert!(response.anomalies.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn getnext_exception_and_successor_rules_are_checked() {
         let cursors = [oid(1), oid(2), oid(3), oid(4), oid(6)];
         let response = classify(
+            Version::V2c,
             RequestShape::GetNext(&cursors),
             vec![
                 VarBind::new(oid(1), Value::Null),
@@ -681,7 +717,7 @@ mod tests {
         ));
         assert!(matches!(
             response.anomalies[2],
-            ResponseShapeAnomaly::GetNextUnexpectedException { .. }
+            ResponseShapeAnomaly::UnexpectedException { .. }
         ));
         assert!(matches!(
             &response.anomalies[3],
@@ -693,6 +729,7 @@ mod tests {
     fn set_changed_value_is_reported() {
         let requested = [(oid(1), Value::Integer(1))];
         let response = classify(
+            Version::V2c,
             RequestShape::Set(&requested),
             vec![VarBind::new(oid(1), Value::Integer(2))],
             0,
@@ -705,6 +742,7 @@ mod tests {
 
         let requested = [(oid(1), Value::Integer(1)), (oid(2), Value::Integer(2))];
         let reordered = classify(
+            Version::V2c,
             RequestShape::Set(&requested),
             vec![
                 VarBind::new(oid(2), Value::Integer(9)),

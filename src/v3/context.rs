@@ -2,7 +2,7 @@
 
 use bytes::Bytes;
 
-use super::{LocalEngine, validate_engine_id};
+use super::{LOCAL_ENGINE_ID, LocalEngine, validate_engine_id};
 use crate::Result;
 
 /// The engine and name identifying a management context in a scoped PDU.
@@ -18,14 +18,18 @@ pub struct ScopedContext {
 impl ScopedContext {
     /// Select a scoped engine ID and the name within it.
     ///
-    /// The engine ID must pass [`validate_engine_id`]. An empty name selects
-    /// the engine's default context.
+    /// An empty name selects the default context. The engine ID must pass
+    /// [`validate_engine_id`] unless it is the RFC 5343 [`LOCAL_ENGINE_ID`]
+    /// selector with an empty name.
     pub fn new(engine_id: impl Into<Bytes>, context_name: impl Into<Bytes>) -> Result<Self> {
         let engine_id = engine_id.into();
-        validate_engine_id(&engine_id)?;
+        let context_name = context_name.into();
+        if engine_id != LOCAL_ENGINE_ID || !context_name.is_empty() {
+            validate_engine_id(&engine_id)?;
+        }
         Ok(Self {
             engine_id,
-            context_name: context_name.into(),
+            context_name,
         })
     }
 

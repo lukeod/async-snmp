@@ -160,19 +160,20 @@ impl AgentProcessor {
             return Ok(None);
         };
 
-        // RFC 3584 §4.2.2.1 counts one ASN parse error per discarded request.
+        // SNMPv1 ObjectSyntax excludes Counter64 and exception tags, even in
+        // ignored request fields (RFC 1155 §6, RFC 3584 §4.2.2.1).
         if version == Version::V1
             && pdu
                 .varbinds
                 .iter()
-                .any(|vb| matches!(vb.value, crate::Value::Counter64(_)))
+                .any(|vb| matches!(vb.value, crate::Value::Counter64(_)) || vb.value.is_exception())
         {
             state.local_engine.increment_asn_parse_errs();
             tracing::debug!(
                 target: "async_snmp::agent",
                 source = %source,
                 pdu_type = ?pdu.pdu_type(),
-                "dropping SNMPv1 request containing Counter64"
+                "dropping SNMPv1 request containing a v2-only value"
             );
             return Ok(None);
         }
@@ -370,7 +371,11 @@ impl AgentProcessor {
 
         // Select the registered command application before checking the
         // context name or invoking VACM (RFC 3413 §3.2).
-        if !accepts_request_pdu(pdu.pdu_type()) || scoped_pdu.context_engine_id != engine.engine_id
+        // RFC 5343 §§3.1, 5 registers an alias for the default context
+        // under the same access controls as the engine's own ID.
+        let local_alias = scoped_pdu.context_engine_id == crate::v3::LOCAL_ENGINE_ID;
+        if !accepts_request_pdu(pdu.pdu_type())
+            || (!local_alias && scoped_pdu.context_engine_id != engine.engine_id)
         {
             return Ok(CommandReply::from_reply(
                 DispatchFailure::UnknownPduHandler.report(
@@ -385,10 +390,11 @@ impl AgentProcessor {
             ));
         }
         if !scoped_pdu.context_name.is_empty()
-            && !self
-                .inner
-                .command_contexts
-                .contains(&scoped_pdu.context_name)
+            && (local_alias
+                || !self
+                    .inner
+                    .command_contexts
+                    .contains(&scoped_pdu.context_name))
         {
             return Ok(CommandReply::from_reply(
                 DispatchFailure::UnknownContext.report(
@@ -974,24 +980,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v1_counter64_requests_count_one_asn_parse_error_per_discarded_pdu() {
+    async fn v1_invalid_values_count_one_asn_parse_error_per_discarded_pdu() {
         let callbacks = Arc::new(CallbackCounts::default());
         let (agent, _runner, _) = community_test_agent(Arc::clone(&callbacks))
             .await
             .into_parts();
         let source: SocketAddr = "127.0.0.1:9999".parse().unwrap();
 
-        for (pdu_type, expected_errors) in [
-            (PduType::GetRequest, 1),
-            (PduType::GetNextRequest, 2),
-            (PduType::SetRequest, 3),
+        for (expected_errors, pdu_type, value) in [
+            (1, PduType::GetRequest, Value::Counter64(1_u64 << 40)),
+            (2, PduType::GetNextRequest, Value::Counter64(1_u64 << 40)),
+            (3, PduType::SetRequest, Value::Counter64(1_u64 << 40)),
+            (4, PduType::GetRequest, Value::EndOfMibView),
+            (5, PduType::GetNextRequest, Value::NoSuchInstance),
+            (6, PduType::SetRequest, Value::NoSuchObject),
         ] {
-            let request = community_request(
-                Version::V1,
-                pdu_type,
-                b"public",
-                Value::Counter64(1_u64 << 40),
-            );
+            let request = community_request(Version::V1, pdu_type, b"public", value);
             assert!(
                 agent
                     .processor()
@@ -1027,7 +1031,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(agent.snmp_in_asn_parse_errs(), 4);
+        assert_eq!(agent.snmp_in_asn_parse_errs(), 7);
         assert_eq!(agent.snmp_silent_drops(), 0);
         assert_no_callbacks(&callbacks);
     }
@@ -1102,16 +1106,19 @@ mod tests {
         assert_eq!(agent.snmp_in_asn_parse_errs(), 0);
 
         let unknown_model = patch_first(&request, &[0x04, 0x01, 0x04, 0x02, 0x01, 0x03], 5, 99);
-        assert!(
-            agent
-                .processor()
-                .handle_request(unknown_model, source)
-                .await
-                .is_err()
-        );
-        assert_eq!(agent.snmp_invalid_msgs(), 1);
-        assert_eq!(agent.snmp_unknown_security_models(), 1);
-        assert_eq!(agent.snmp_in_asn_parse_errs(), 0);
+        let both = patch_first(&unknown_model, &[0x04, 0x01, 0x04], 2, 0x02);
+        for (count, packet) in [(1, unknown_model), (2, both)] {
+            assert!(
+                agent
+                    .processor()
+                    .handle_request(packet, source)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(agent.snmp_invalid_msgs(), 1);
+            assert_eq!(agent.snmp_unknown_security_models(), count);
+            assert_eq!(agent.snmp_in_asn_parse_errs(), 0);
+        }
 
         let invalid_flags_length = patch_first(&request, &[0x04, 0x01, 0x04], 1, 0);
         assert!(
@@ -1122,7 +1129,7 @@ mod tests {
                 .is_err()
         );
         assert_eq!(agent.snmp_invalid_msgs(), 1);
-        assert_eq!(agent.snmp_unknown_security_models(), 1);
+        assert_eq!(agent.snmp_unknown_security_models(), 2);
         assert_eq!(agent.snmp_in_asn_parse_errs(), 1);
     }
 
@@ -1473,7 +1480,7 @@ mod tests {
         let global = MsgGlobalData::new(
             1,
             crate::MessageSize::from_i32(msg_max_size).unwrap(),
-            MsgFlags::new(SecurityLevel::NoAuthNoPriv, true),
+            MsgFlags::new(SecurityLevel::NoAuthNoPriv, pdu.pdu_type().is_confirmed()),
         )
         .unwrap();
         let usm_params = UsmSecurityParams::new(
@@ -1589,10 +1596,8 @@ mod tests {
         assert_eq!(scoped.context_engine_id.as_ref(), engine_id.as_slice());
     }
 
-    /// A request whose scopedPDU contextEngineID matches the local engine is
-    /// dispatched normally (no snmpUnknownContexts increment).
     #[tokio::test]
-    async fn test_v3_matching_context_engine_id_dispatched() {
+    async fn v3_default_context_echoes_selector_and_reports_real_engine_id() {
         let engine_id = b"\x80\x00\x00\x00\x01agenteng".to_vec();
         let (agent, _runner, _) = Agent::builder()
             .listener(crate::ListenerSource::udp("127.0.0.1:0"))
@@ -1604,21 +1609,35 @@ mod tests {
             .unwrap()
             .into_parts();
 
-        let msg = build_noauth_msg(&engine_id, b"noauthuser", &engine_id);
         let source: SocketAddr = "127.0.0.1:9999".parse().unwrap();
-
-        let response = agent
-            .processor()
-            .handle_v3(msg, source)
-            .await
-            .unwrap()
-            .expect("matching contextEngineID must produce a Response");
-        assert_eq!(agent.snmp_unknown_contexts(), 0);
-
-        let decoded = V3Message::decode(response, crate::DecodeConfig::default())
+        for selector in [engine_id.as_slice(), crate::v3::LOCAL_ENGINE_ID] {
+            let get = Pdu::get_request(77, &[oid!(1, 3, 6, 1, 6, 3, 10, 2, 1, 1, 0)]);
+            let msg = build_noauth_pdu(&engine_id, b"noauthuser", selector, 0, 0, get, 65507);
+            let response = agent
+                .processor()
+                .handle_v3(msg, source)
+                .await
+                .unwrap()
+                .unwrap();
+            let decoded = V3Message::decode(response, crate::DecodeConfig::STRICT)
+                .unwrap()
+                .value;
+            let usm = UsmSecurityParams::decode(
+                decoded.security_params().clone(),
+                crate::DecodeConfig::STRICT,
+            )
             .unwrap()
             .value;
-        assert_eq!(decoded.pdu().unwrap().pdu_type(), PduType::Response);
+            assert_eq!(usm.engine_id().as_ref(), engine_id);
+            let scoped = decoded.scoped_pdu().unwrap();
+            assert_eq!(scoped.context_engine_id.as_ref(), selector);
+            assert_eq!(scoped.pdu.pdu_type(), PduType::Response);
+            assert_eq!(
+                scoped.pdu.varbinds[0].value,
+                Value::OctetString(Bytes::copy_from_slice(&engine_id))
+            );
+        }
+        assert_eq!(agent.snmp_unknown_contexts(), 0);
     }
 
     #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
