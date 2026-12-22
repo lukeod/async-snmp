@@ -4,7 +4,7 @@ use std::future::Future;
 use std::ops::Range;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use futures_core::Stream;
 
@@ -81,8 +81,7 @@ pub struct FixedCardinalityChunkStream<T: crate::ManagerPeer> {
     // Leaves run left to right, so completed_request_count is always the
     // next start. Only bisected requests need explicit end positions.
     split_ends: Vec<usize>,
-    active_range: Option<Range<usize>>,
-    pending: Option<PendingResponse>,
+    pending: Option<(Range<usize>, PendingResponse)>,
     completed_request_count: usize,
     completed_response_count: usize,
     deferred_metadata: super::ResponseMetadata,
@@ -104,7 +103,6 @@ impl<T: crate::ManagerPeer + 'static> FixedCardinalityChunkStream<T> {
             oids: Arc::from(oids),
             operation,
             split_ends: Vec::new(),
-            active_range: None,
             pending: None,
             completed_request_count: 0,
             completed_response_count: 0,
@@ -156,24 +154,22 @@ impl<T: crate::ManagerPeer + 'static> FixedCardinalityChunkStream<T> {
         Ok(response)
     }
 
-    fn start_next_request(&mut self) -> bool {
+    fn next_request(&mut self) -> Option<(Range<usize>, PendingResponse)> {
         let start = self.completed_request_count;
         if start == self.oids.len() {
             self.done = true;
-            return false;
+            return None;
         }
         let end = self.split_ends.pop().unwrap_or_else(|| {
             start
                 .saturating_add(self.client.inner.config.max_oids_per_request)
                 .min(self.oids.len())
         });
-        let range = start..end;
         let client = self.client.clone();
         let oids = Arc::clone(&self.oids);
         let operation = self.operation;
-        let request_range = range.clone();
-        self.active_range = Some(range);
-        self.pending = Some(Box::pin(async move {
+        let pending = Box::pin(async move {
+            let request_range = start..end;
             let request_id = client.next_request_id();
             let pdu = match operation {
                 FixedCardinalityOperation::Get => {
@@ -188,8 +184,8 @@ impl<T: crate::ManagerPeer + 'static> FixedCardinalityChunkStream<T> {
                 }
             };
             client.send_request(pdu).await
-        }));
-        true
+        });
+        Some((start..end, pending))
     }
 
     fn terminal_error(
@@ -230,22 +226,17 @@ impl<T: crate::ManagerPeer + 'static> Stream for FixedCardinalityChunkStream<T> 
         }
 
         loop {
-            if this.pending.is_none() && !this.start_next_request() {
-                return Poll::Ready(None);
+            if this.pending.is_none() {
+                this.pending = this.next_request();
             }
-
-            let result = match this.pending.as_mut() {
-                Some(pending) => match pending.as_mut().poll(cx) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(result) => result,
-                },
-                None => unreachable!("a request range must have a pending future"),
+            let Some((_, pending)) = &mut this.pending else {
+                return Poll::Ready(None);
             };
-            this.pending = None;
-            let request_range = this
-                .active_range
+            let result = ready!(pending.as_mut().poll(cx));
+            let (request_range, _) = this
+                .pending
                 .take()
-                .expect("a pending request must have an active range");
+                .expect("just polled the pending request");
 
             match result {
                 Ok(decoded) => {
