@@ -1934,10 +1934,11 @@ impl TrapV1Pdu {
     /// - For enterprise-specific traps (`generic_trap` = 6):
     ///   The trap OID is `enterprise.0.specific_trap`
     ///
-    /// Received nonnegative unknown generic-trap values use the arithmetic
-    /// `snmpTraps.{generic_trap + 1}` extension implemented by net-snmp, even
-    /// though RFC 3584 defines the standard mapping only for values 0 through
-    /// 6. This compatibility applies only to decoded/receive-side conversion;
+    /// For unknown generic-trap values from 7 through `i32::MAX - 1`, use
+    /// `snmpTraps.{generic_trap + 1}` as in SNMP4J's `SnmpConstants.getTrapOID`.
+    /// RFC 3584 defines only codes 0 through 6. Net-SNMP's
+    /// `netsnmp_build_trap_oid` rejects unknown codes.
+    /// This compatibility applies only to decoded/receive-side conversion.
     /// [`TrapV1Notification::new`] and structured encoding reject unknown
     /// generic-trap values for direct origination.
     ///
@@ -1946,7 +1947,7 @@ impl TrapV1Pdu {
     /// Returns [`Error::InvalidOid`] if:
     /// - `generic_trap` is `Unknown` with a negative value (undefined per RFC 1157)
     /// - `generic_trap` is `Unknown` with value `i32::MAX` (would overflow when adding 1)
-    /// - `specific_trap < 0` for enterprise-specific traps (OID arcs must be non-negative)
+    /// - an enterprise-specific trap has an invalid enterprise OID or negative specific code
     /// - the complete synthesized OID violates outbound OID constraints
     ///
     /// # Example
@@ -1979,6 +1980,8 @@ impl TrapV1Pdu {
     /// ```
     pub fn v2_trap_oid(&self) -> crate::Result<Oid> {
         if self.is_enterprise_specific() {
+            // Appending .0.specific could turn an empty enterprise into a valid OID.
+            self.enterprise.validate_for_wire()?;
             if self.specific_trap < 0 {
                 return Err(Error::InvalidOid("specific_trap cannot be negative".into()).boxed());
             }
@@ -3680,7 +3683,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_v1_generic_trap_seven_uses_net_snmp_arithmetic_mapping() {
+    fn unknown_v1_generic_trap_seven_uses_snmp4j_arithmetic_mapping() {
         let trap = TrapV1Pdu::from_raw_parts(
             oid!(1, 3, 6, 1, 4, 1, 9999),
             [192, 0, 2, 1],

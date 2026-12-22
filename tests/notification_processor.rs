@@ -132,6 +132,76 @@ fn ordinary_bytes(inform: async_snmp::ProcessedInform) -> Bytes {
 }
 
 #[test]
+fn empty_v1_enterprise_cannot_supply_an_enterprise_specific_identity() {
+    use async_snmp::{DecodeAnomaly, Error, NotificationAdmissionDecision};
+
+    let receive = |generic| {
+        let wire = Bytes::from(vec![
+            0x30, 32, 2, 1, 0, 4, 6, b'p', b'u', b'b', b'l', b'i', b'c', // v1, public
+            0xa4, 19, 6, 0, // Trap-PDU with an empty enterprise OID
+            0x40, 4, 192, 0, 2, 2, // agent-addr
+            2, 1, generic, 2, 1, 7, // generic-trap, specific-trap
+            0x43, 1, 0, 0x30, 0, // timestamp and empty binding list
+        ]);
+        assert!(CommunityMessage::decode(wire.clone(), DecodeConfig::STRICT).is_err());
+        let processor = NotificationProcessor::builder()
+            .community("public")
+            .admission_policy(move |info| {
+                if info.trap_oid().is_err() == (generic == 6) {
+                    NotificationAdmissionDecision::Admit
+                } else {
+                    NotificationAdmissionDecision::Reject
+                }
+            })
+            .build()
+            .unwrap();
+        accepted_trap(
+            processor
+                .process(input(wire, ProcessingLimits::UDP, false))
+                .unwrap(),
+        )
+        .notification
+    };
+
+    let event = receive(6);
+    assert!(matches!(
+        *event.trap_oid().unwrap_err(),
+        Error::InvalidOid(_)
+    ));
+    assert!(matches!(
+        event.decode_anomalies(),
+        [DecodeAnomaly::EmptyObjectIdentifier {
+            original_length: 0,
+            canonical_arc_count: 0
+        }]
+    ));
+    let Notification::TrapV1 { trap, .. } = event else {
+        unreachable!()
+    };
+    assert!(trap.enterprise().is_empty());
+    assert_eq!(trap.specific_trap(), 7);
+    assert!(matches!(
+        *trap.v2_trap_oid().unwrap_err(),
+        Error::InvalidOid(_)
+    ));
+    assert!(matches!(
+        *trap.to_v2_pdu().unwrap_err(),
+        Error::InvalidOid(_)
+    ));
+
+    let generic = receive(2);
+    let link_down = oid!(1, 3, 6, 1, 6, 3, 1, 1, 5, 3);
+    assert_eq!(generic.trap_oid().unwrap(), link_down);
+    let Notification::TrapV1 { trap, .. } = generic else {
+        unreachable!()
+    };
+    assert_eq!(
+        trap.to_v2_pdu().unwrap().varbinds()[1].value,
+        Value::ObjectIdentifier(link_down)
+    );
+}
+
+#[test]
 fn public_processor_build_process_and_encode_require_no_tokio_runtime() {
     assert!(tokio::runtime::Handle::try_current().is_err());
     let processor = NotificationProcessor::builder()

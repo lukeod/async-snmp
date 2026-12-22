@@ -410,7 +410,7 @@ To upgrade from v0.18, see the [v0.19 migration guide].
   `Oid::to_ber_checked` is removed; `Oid::to_ber` is the sole checked BER
   content encoder.
 - Received unknown, nonnegative SNMPv1 generic-trap values retain the
-  net-snmp-compatible `snmpTraps.{value + 1}` conversion extension. Structured
+  SNMP4J-compatible `snmpTraps.{value + 1}` conversion extension. Structured
   direct V1 origination continues to reject unknown generic-trap values.
 
 - **Breaking:** Walks now expose exactly two opaque stream types:
