@@ -1170,40 +1170,22 @@ impl<T: crate::ManagerPeer> Client<T> {
     }
 
     /// GETNEXT for a single OID.
+    #[instrument(skip(self), fields(snmp.target = %self.peer_addr(), snmp.oid = %oid))]
     pub async fn get_next(&self, oid: &Oid) -> Result<FixedCardinalityResponse> {
-        let response = self.get_next_classified(oid, false).await?;
-        self.apply_response_shape_policy(response)
+        let response = self.send_request(self.get_next_request(oid)?).await?;
+        self.apply_response_shape_policy(self.classify_get_next(oid, response))
     }
 
-    #[instrument(name = "get_next", skip(self), fields(snmp.target = %self.peer_addr(), snmp.oid = %oid))]
-    async fn get_next_classified(
-        &self,
-        oid: &Oid,
-        walking: bool,
-    ) -> Result<FixedCardinalityResponse> {
-        let request_id = self.next_request_id();
-        let pdu = RequestPdu::get_next(
-            self.inner.config.version(),
-            request_id,
+    fn get_next_request(&self, oid: &Oid) -> Result<Pdu> {
+        Ok(RequestPdu::get_next(
+            self.version(),
+            self.next_request_id(),
             std::slice::from_ref(oid),
         )?
-        .into_raw();
-        let response = if walking && self.version() == Version::V1 {
-            let (request, response) = self.exchange_community(pdu).await?;
-            // A walk treats noSuchName as completion. Check for illegal exception
-            // bindings before finish() discards the echo (RFC 1157 §4.1.3).
-            let (status, _) = response.pdu.error_fields().expect("response PDU layout");
-            let bindings = &response.pdu.varbinds;
-            if status == ErrorStatus::NoSuchName.as_i32()
-                && bindings.iter().any(|vb| vb.value.is_exception())
-            {
-                response
-            } else {
-                response.finish(self.peer_addr(), &request)?
-            }
-        } else {
-            self.send_request(pdu).await?
-        };
+        .into_raw())
+    }
+
+    fn classify_get_next(&self, oid: &Oid, response: DecodedResponse) -> FixedCardinalityResponse {
         let mut classified = classify(
             self.version(),
             RequestShape::GetNext(std::slice::from_ref(oid)),
@@ -1212,7 +1194,7 @@ impl<T: crate::ManagerPeer> Client<T> {
             0,
         );
         classified.metadata = response.metadata;
-        Ok(classified)
+        classified
     }
 
     /// GETNEXT for multiple OIDs.
@@ -1672,7 +1654,9 @@ impl<T: crate::ManagerPeer> Client<T> {
     /// [`Self::walk_with_metadata`] for the complete response history.
     /// The walk completes on an OID lexicographically beyond the subtree,
     /// `noSuchName` in SNMPv1, or a valid `EndOfMibView` in SNMPv2c/v3.
-    /// An SNMPv1 exception binding fails the walk under either response-shape policy.
+    /// SNMPv1 requires `noSuchName` to carry index 1 and echo the single
+    /// cursor and NULL binding. An invalid index, changed echo or exception
+    /// binding fails the walk under either response-shape policy.
     /// An ordinary OID before the subtree root is an error under either ordering
     /// policy. A GETBULK response that leaves and then re-enters the subtree
     /// fails with [`WalkAbortReason::NonIncreasing`](crate::WalkAbortReason::NonIncreasing)
@@ -1873,6 +1857,7 @@ mod tests {
             };
             assert_eq!(status, ErrorStatus::Unknown(99));
             assert_eq!(metadata.received_messages[0].error_status, Some(status));
+            assert_eq!(metadata.received_messages[0].error_index, Some(raw));
             assert_eq!(location.raw_index(), raw);
             assert_eq!(location, expected);
         }

@@ -314,6 +314,8 @@ async fn v3_udp_suffix_policy(level: SecurityLevel, config: DecodeConfig) {
             .collect::<Vec<_>>(),
         [async_snmp::PduType::Report, async_snmp::PduType::Response]
     );
+    assert_eq!(records[0].error_index, None);
+    assert_eq!(records[1].error_index, Some(0));
     assert_ne!(
         records[0].info.reception_id(),
         records[1].info.reception_id()

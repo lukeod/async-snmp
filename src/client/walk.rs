@@ -218,6 +218,50 @@ fn retain_response_metadata(history: Option<&mut ResponseMetadata>, metadata: &R
     }
 }
 
+enum GetNextStep {
+    Response(FixedCardinalityResponse),
+    End(ResponseMetadata),
+}
+
+impl<T: crate::ManagerPeer> Client<T> {
+    #[tracing::instrument(name = "get_next", skip(self), fields(snmp.target = %self.peer_addr(), snmp.oid = %oid))]
+    async fn get_next_step(&self, oid: &Oid) -> Result<GetNextStep> {
+        let pdu = self.get_next_request(oid)?;
+        let response = if self.version() == Version::V1 {
+            let (request, response) = self.exchange_community(pdu).await?;
+            // RFC 1157 §4.1.3(1) requires the original bindings and the
+            // failing position. Validate both before finish discards the echo.
+            let (status, error_index) = response.pdu.error_fields().expect("response PDU layout");
+            if status == crate::ErrorStatus::NoSuchName.as_i32() {
+                if error_index == 1 && response.pdu.varbinds == request.varbinds {
+                    return Ok(GetNextStep::End(response.metadata));
+                }
+                let anomaly = match response.pdu.varbinds.as_slice() {
+                    [vb] if vb.value.is_exception() => ResponseShapeAnomaly::UnexpectedException {
+                        request_index: 0,
+                        response_index: 0,
+                        value: vb.value.clone(),
+                    },
+                    _ => ResponseShapeAnomaly::InvalidNoSuchName {
+                        cursor: oid.clone(),
+                        error_index,
+                    },
+                };
+                return Ok(GetNextStep::Response(FixedCardinalityResponse {
+                    operation: super::FixedCardinalityOperation::GetNext,
+                    varbinds: response.pdu.varbinds,
+                    anomalies: vec![anomaly],
+                    metadata: response.metadata,
+                }));
+            }
+            response.finish(self.peer_addr(), &request)?
+        } else {
+            self.send_request(pdu).await?
+        };
+        Ok(GetNextStep::Response(self.classify_get_next(oid, response)))
+    }
+}
+
 /// Private GETNEXT walk state machine.
 struct GetNextDriver<T: crate::ManagerPeer> {
     client: Client<T>,
@@ -228,8 +272,7 @@ struct GetNextDriver<T: crate::ManagerPeer> {
     /// Count of results returned so far.
     count: usize,
     done: bool,
-    pending:
-        Option<Pin<Box<dyn std::future::Future<Output = Result<FixedCardinalityResponse>> + Send>>>,
+    pending: Option<Pin<Box<dyn std::future::Future<Output = Result<GetNextStep>> + Send>>>,
 }
 
 impl<T: crate::ManagerPeer> GetNextDriver<T> {
@@ -282,7 +325,7 @@ impl<T: crate::ManagerPeer + 'static> GetNextDriver<T> {
             let client = self.client.clone();
             let oid = self.current_oid.clone();
 
-            let fut = Box::pin(async move { client.get_next_classified(&oid, true).await });
+            let fut = Box::pin(async move { client.get_next_step(&oid).await });
             self.pending = Some(fut);
         }
 
@@ -294,7 +337,12 @@ impl<T: crate::ManagerPeer + 'static> GetNextDriver<T> {
                 self.pending = None;
 
                 match result {
-                    Ok(response) if self.accepts_response(&response) => {
+                    Ok(GetNextStep::End(metadata)) => {
+                        retain_response_metadata(history, &metadata);
+                        self.done = true;
+                        Poll::Ready(None)
+                    }
+                    Ok(GetNextStep::Response(response)) if self.accepts_response(&response) => {
                         let item_metadata = response.metadata;
                         retain_response_metadata(history, &item_metadata);
                         let vb = response.varbinds.into_iter().next().unwrap();
@@ -332,7 +380,7 @@ impl<T: crate::ManagerPeer + 'static> GetNextDriver<T> {
                             metadata: item_metadata,
                         })))
                     }
-                    Ok(response) => {
+                    Ok(GetNextStep::Response(response)) => {
                         retain_response_metadata(history, &response.metadata);
                         self.done = true;
                         Poll::Ready(Some(Err(Error::ResponseShape {
@@ -345,19 +393,6 @@ impl<T: crate::ManagerPeer + 'static> GetNextDriver<T> {
                         if let Some(metadata) = e.response_metadata() {
                             retain_response_metadata(history, metadata);
                         }
-                        if self.client.inner.config.version() == Version::V1
-                            && matches!(
-                                &*e,
-                                Error::Snmp {
-                                    status: crate::error::ErrorStatus::NoSuchName,
-                                    ..
-                                }
-                            )
-                        {
-                            self.done = true;
-                            return Poll::Ready(None);
-                        }
-
                         self.done = true;
                         Poll::Ready(Some(Err(e)))
                     }
@@ -1282,7 +1317,7 @@ mod tests {
     enum WalkReply {
         Response(Vec<VarBind>),
         ResponseWithSuffix(Vec<VarBind>, usize),
-        RawResponseVarbinds(ErrorStatus, &'static [u8]),
+        RawResponseVarbinds(ErrorStatus, i32, Bytes),
         Status(ErrorStatus),
         StatusWithSuffix(ErrorStatus, usize),
         Timeout,
@@ -1360,15 +1395,15 @@ mod tests {
                     WalkReply::ResponseWithSuffix(varbinds, suffix_len) => {
                         encode_response(varbinds, suffix_len)
                     }
-                    WalkReply::RawResponseVarbinds(status, varbinds) => {
+                    WalkReply::RawResponseVarbinds(status, error_index, varbinds) => {
                         let mut buf = crate::ber::EncodeBuf::new();
                         buf.push_sequence(|buf| {
                             buf.push_constructed(PduType::Response.tag(), |buf| {
                                 buf.push_sequence(|buf| {
-                                    buf.push_bytes(varbinds);
+                                    buf.push_bytes(&varbinds);
                                     Ok(())
                                 })?;
-                                buf.push_integer(i32::from(status != ErrorStatus::NoError));
+                                buf.push_integer(error_index);
                                 buf.push_integer(status.as_i32());
                                 buf.push_integer(request_id);
                                 Ok(())
@@ -1595,7 +1630,8 @@ mod tests {
     fn end_of_mib_reply(status: ErrorStatus) -> WalkReply {
         WalkReply::RawResponseVarbinds(
             status,
-            &[0x30, 0x0a, 0x06, 0x06, 43, 6, 1, 2, 1, 1, 0x82, 0x00],
+            i32::from(status != ErrorStatus::NoError),
+            Bytes::from_static(&[0x30, 0x0a, 0x06, 0x06, 43, 6, 1, 2, 1, 1, 0x82, 0x00]),
         )
     }
 
@@ -1663,6 +1699,109 @@ mod tests {
                             .unwrap()
                             .is_empty()
                     );
+                }
+            }
+        }
+    }
+
+    fn raw_walk_reply(status: ErrorStatus, index: i32, bindings: &[VarBind]) -> WalkReply {
+        let mut buf = crate::ber::EncodeBuf::new();
+        for binding in bindings.iter().rev() {
+            binding.encode(&mut buf).unwrap();
+        }
+        WalkReply::RawResponseVarbinds(status, index, buf.finish())
+    }
+
+    #[tokio::test]
+    async fn v1_walk_requires_an_indexed_cursor_echo_even_at_the_result_limit() {
+        for policy in [ResponseShapePolicy::Compatible, ResponseShapePolicy::Strict] {
+            for (progress, limit) in [(false, None), (true, None), (true, Some(1))] {
+                let cursor = if progress {
+                    walk_binding(1).oid
+                } else {
+                    walk_base()
+                };
+                let echo = VarBind::null(cursor.clone());
+                let client = |index, bindings: &[VarBind]| {
+                    let mut replies = vec![];
+                    if progress {
+                        // Preserve the raw index even when the peer reports success.
+                        replies.push(raw_walk_reply(ErrorStatus::NoError, -3, &[walk_binding(1)]));
+                    }
+                    replies.push(raw_walk_reply(ErrorStatus::NoSuchName, index, bindings));
+                    let (transport, _) = ScriptedWalkTransport::new(Version::V1, replies);
+                    Client::new(
+                        transport,
+                        ClientConfig {
+                            auth: crate::Auth::v1("public"),
+                            response_shape_policy: policy,
+                            decode_config: crate::DecodeConfig::STRICT,
+                            walk_options: WalkOptions {
+                                result_limit: limit,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap()
+                };
+                let valid = client(1, std::slice::from_ref(&echo))
+                    .walk_with_metadata(walk_base())
+                    .unwrap()
+                    .collect()
+                    .await
+                    .unwrap();
+                assert_eq!(valid.varbinds.len(), usize::from(progress));
+                let history = valid.metadata.received_messages;
+                if progress {
+                    assert_eq!(history[0].error_index, Some(-3));
+                }
+                assert_eq!(history.last().unwrap().error_index, Some(1));
+
+                for (index, bindings) in [
+                    (-1, vec![echo.clone()]),
+                    (0, vec![echo.clone()]),
+                    (2, vec![echo.clone()]),
+                    (1, vec![]),
+                    (1, vec![echo.clone(), echo.clone()]),
+                    (1, vec![VarBind::null(cursor.child(1))]),
+                    (1, vec![VarBind::new(cursor.clone(), Value::Integer(42))]),
+                ] {
+                    let error = client(index, &bindings)
+                        .walk_with_metadata(walk_base())
+                        .unwrap()
+                        .collect()
+                        .await
+                        .unwrap_err();
+                    let history = error.metadata.received_messages;
+                    assert_eq!(history.len(), usize::from(progress) + 1);
+                    assert_eq!(history.last().unwrap().error_index, Some(index));
+                    let Error::ResponseShape { response, .. } = *error.source else {
+                        panic!("expected invalid noSuchName");
+                    };
+                    assert_eq!(response.varbinds, bindings);
+                    assert_eq!(
+                        response.anomalies,
+                        [ResponseShapeAnomaly::InvalidNoSuchName {
+                            cursor: cursor.clone(),
+                            error_index: index,
+                        }]
+                    );
+                    assert!(
+                        client(index, &bindings)
+                            .walk(walk_base())
+                            .unwrap()
+                            .collect()
+                            .await
+                            .is_err()
+                    );
+                    if !progress {
+                        assert!(matches!(
+                            *client(index, &bindings).get_next(&cursor).await.unwrap_err(),
+                            Error::Snmp { status: ErrorStatus::NoSuchName, location, .. }
+                                if location.raw_index() == index
+                        ));
+                    }
                 }
             }
         }
@@ -2803,7 +2942,8 @@ mod tests {
                 (
                     WalkReply::RawResponseVarbinds(
                         ErrorStatus::NoError,
-                        &[0x30, 0x04, 0x06, 0x00, 0x82, 0x00],
+                        0,
+                        Bytes::from_static(&[0x30, 0x04, 0x06, 0x00, 0x82, 0x00]),
                     ),
                     true,
                 ),

@@ -50,6 +50,9 @@ pub struct ReceivedResponse {
     /// success and [`ErrorStatus::TooBig`] even when a smaller request succeeds.
     /// Reports carry their reason in a variable binding and have `None` here.
     pub error_status: Option<ErrorStatus>,
+    /// Raw signed Response error-index, including zero, invalid indexes and
+    /// values accompanying noError. Reports have `None` here.
+    pub error_index: Option<i32>,
     /// Accepted BER/value deviations for this message, in decode order.
     pub decode_anomalies: Vec<crate::DecodeAnomaly>,
 }
@@ -71,19 +74,23 @@ impl ResponseMetadata {
         pdu: &Pdu,
         decode_anomalies: Vec<crate::DecodeAnomaly>,
     ) -> Self {
-        let error_status = match pdu.raw_body() {
+        let (error_status, error_index) = match pdu.raw_body() {
             PduBody::Standard {
                 pdu_type: StandardPduType::Response,
                 error_status,
-                ..
-            } => Some(ErrorStatus::from_i32(*error_status)),
-            _ => None,
+                error_index,
+            } => (
+                Some(ErrorStatus::from_i32(*error_status)),
+                Some(*error_index),
+            ),
+            _ => (None, None),
         };
         Self {
             received_messages: vec![ReceivedResponse {
                 info,
                 pdu_type: pdu.pdu_type(),
                 error_status,
+                error_index,
                 decode_anomalies,
             }],
         }
@@ -219,6 +226,9 @@ pub enum ResponseShapeAnomaly {
         cursor: Oid,
         actual: Oid,
     },
+    /// A single-cursor SNMPv1 walk received noSuchName without index 1
+    /// and an exact echo of the cursor's NULL binding.
+    InvalidNoSuchName { cursor: Oid, error_index: i32 },
     /// The exception is invalid for this operation or SNMP version.
     UnexpectedException {
         request_index: usize,
@@ -275,6 +285,16 @@ impl std::fmt::Display for ShapeSummary<'_> {
                     " changed the endOfMibView OID of binding {}",
                     response_index.saturating_add(1)
                 )?;
+            }
+            ResponseShapeAnomaly::InvalidNoSuchName { error_index, .. } => {
+                if *error_index == 1 {
+                    f.write_str(" did not echo the cursor and NULL binding for noSuchName")?;
+                } else {
+                    write!(
+                        f,
+                        " used noSuchName with error-index {error_index} instead of 1"
+                    )?;
+                }
             }
             ResponseShapeAnomaly::UnexpectedException { response_index, .. } => {
                 write!(
@@ -583,6 +603,10 @@ mod tests {
                 response_index: 0,
                 cursor: oid(1),
                 actual: oid(2),
+            },
+            ResponseShapeAnomaly::InvalidNoSuchName {
+                cursor: oid(1),
+                error_index: -1,
             },
             ResponseShapeAnomaly::UnexpectedException {
                 request_index: 0,
