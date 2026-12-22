@@ -3,7 +3,6 @@
 use bytes::Bytes;
 use std::net::SocketAddr;
 
-#[cfg(test)]
 use crate::Value;
 use crate::error::{Error, Result};
 use crate::handler::{RequestContext, RequestLifecycle, SetOutcome};
@@ -160,21 +159,7 @@ impl AgentProcessor {
             return Ok(None);
         };
 
-        // SNMPv1 ObjectSyntax excludes Counter64 and exception tags, even in
-        // ignored request fields (RFC 1155 §6, RFC 3584 §4.2.2.1).
-        if version == Version::V1
-            && pdu
-                .varbinds
-                .iter()
-                .any(|vb| matches!(vb.value, crate::Value::Counter64(_)) || vb.value.is_exception())
-        {
-            state.local_engine.increment_asn_parse_errs();
-            tracing::debug!(
-                target: "async_snmp::agent",
-                source = %source,
-                pdu_type = ?pdu.pdu_type(),
-                "dropping SNMPv1 request containing a v2-only value"
-            );
+        if !self.accepts_command_values(version, pdu, source) {
             return Ok(None);
         }
 
@@ -409,6 +394,10 @@ impl AgentProcessor {
             ));
         }
 
+        if !self.accepts_command_values(Version::V3, pdu, source) {
+            return Ok(None);
+        }
+
         // Build request context
         let mut ctx = RequestContext::usm_with_lifecycle(
             source,
@@ -476,6 +465,31 @@ impl AgentProcessor {
             pdu.request_id,
             message_id,
         ))
+    }
+
+    // Even ignored values need valid syntax (RFC 3416 §§3, 4.2). Raw
+    // decoding preserves unknown and historic tags for inspection. SNMPv1
+    // also excludes Counter64 and exceptions (RFC 1155 §6, RFC 3584 §4.2.2.1).
+    fn accepts_command_values(&self, version: Version, pdu: &Pdu, source: SocketAddr) -> bool {
+        let unsupported = pdu.varbinds.iter().any(|vb| match vb.value {
+            Value::Unknown { .. } | Value::Nsap(_) | Value::UInteger32(_) => true,
+            Value::Counter64(_)
+            | Value::NoSuchObject
+            | Value::NoSuchInstance
+            | Value::EndOfMibView => version == Version::V1,
+            _ => false,
+        });
+        if unsupported {
+            self.inner.state.local_engine.increment_asn_parse_errs();
+            tracing::debug!(
+                target: "async_snmp::agent",
+                source = %source,
+                ?version,
+                pdu_type = ?pdu.pdu_type(),
+                "dropping command containing an unsupported value tag"
+            );
+        }
+        !unsupported
     }
 
     async fn process_command(
@@ -977,6 +991,111 @@ mod tests {
         assert!(!accepts_request_pdu(PduType::Response));
         assert!(!accepts_request_pdu(PduType::TrapV2));
         assert!(!accepts_request_pdu(PduType::InformRequest));
+    }
+
+    #[tokio::test]
+    async fn unsupported_command_tags_are_inspectable_but_never_reach_callbacks() {
+        let source = "127.0.0.1:9999".parse().unwrap();
+        let name = oid!(1, 3, 6, 1, 4, 1, 99999, 1, 0);
+        for config in [crate::DecodeConfig::STRICT, crate::DecodeConfig::DEFAULT] {
+            let callbacks = Arc::new(CallbackCounts::default());
+            let (agent, _runner, _) = Agent::builder()
+                .listener(crate::ListenerSource::udp("127.0.0.1:0"))
+                .community(b"public")
+                .engine_id(BULK_ENGINE_ID.to_vec())
+                .usm_user(crate::UsmUserEntry::new(crate::UsmUser::new("bulkuser")))
+                .read_handler(oid!(1, 3, 6, 1, 4, 1, 99999), callbacks.clone())
+                .set_handler(callbacks.clone())
+                .allow_all_access()
+                .decode_config(config)
+                .prepare()
+                .await
+                .unwrap()
+                .into_parts();
+            let mut discarded = 0;
+            for version in [Version::V1, Version::V2c, Version::V3] {
+                let encode = |pdu: Pdu| match version {
+                    Version::V1 | Version::V2c => encode_community_pdu(version, b"public", &pdu),
+                    Version::V3 => build_noauth_pdu(
+                        BULK_ENGINE_ID,
+                        b"bulkuser",
+                        BULK_ENGINE_ID,
+                        0,
+                        0,
+                        pdu,
+                        65507,
+                    ),
+                };
+                let mut requests = vec![
+                    Pdu::get_request(41, std::slice::from_ref(&name)),
+                    Pdu::get_next_request(42, std::slice::from_ref(&name)),
+                    Pdu::set_request(
+                        43,
+                        vec![VarBind::new(name.clone(), Value::OctetString(Bytes::new()))],
+                    ),
+                ];
+                if version != Version::V1 {
+                    requests
+                        .push(Pdu::get_bulk(44, 0, 1, vec![VarBind::null(name.clone())]).unwrap());
+                }
+                for mut request in requests {
+                    let calls = match request.pdu_type() {
+                        PduType::GetRequest => &callbacks.get,
+                        PduType::SetRequest => &callbacks.set_calls,
+                        _ => &callbacks.get_next,
+                    };
+                    let empty = encode(request.clone());
+                    request.varbinds[0].value = Value::Integer(23);
+                    let integer = encode(request);
+
+                    // Only replace the tag, preserving the enclosing lengths.
+                    for (tag, template, width) in [
+                        (0x00, &empty, 2),   // end-of-contents
+                        (0x22, &empty, 2),   // constructed INTEGER
+                        (0x48, &empty, 2),   // unknown application tag
+                        (0x45, &empty, 2),   // historic Nsap
+                        (0x47, &integer, 3), // historic UInteger32
+                    ] {
+                        let mut wire = template.to_vec();
+                        let offset = wire.len() - width;
+                        wire[offset] = tag;
+                        let wire = Bytes::from(wire);
+                        if tag == 0x48 && version == Version::V2c {
+                            let raw = CommunityMessage::decode(wire.clone(), config)
+                                .unwrap()
+                                .value;
+                            assert!(matches!(
+                                raw.pdu().standard().unwrap().varbinds[0].value,
+                                Value::Unknown { tag: 0x48, .. }
+                            ));
+                        }
+                        assert!(
+                            agent
+                                .processor()
+                                .handle_request(wire, source)
+                                .await
+                                .unwrap()
+                                .is_none()
+                        );
+                        discarded += 1;
+                        assert_eq!(agent.snmp_in_asn_parse_errs(), discarded);
+                        assert_no_callbacks(&callbacks);
+                    }
+
+                    // Retrieval ignores both NULL and concrete values.
+                    for valid in [empty, integer] {
+                        let reply = agent
+                            .processor()
+                            .handle_request(valid, source)
+                            .await
+                            .unwrap();
+                        assert!(reply.is_some());
+                        assert_eq!(calls.swap(0, Ordering::Relaxed), 1);
+                    }
+                    callbacks.commit_set.store(0, Ordering::Relaxed);
+                }
+            }
+        }
     }
 
     #[tokio::test]

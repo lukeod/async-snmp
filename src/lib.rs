@@ -515,8 +515,9 @@
 //! before checking the width of a signed identity field. Full decoding applies
 //! the selected role's padding policy.
 //!
-//! Unknown BER value tags remain preserved as [`Value::Unknown`] for receive
-//! compatibility, but structured encoders reject that receive-only variant.
+//! Raw decoding preserves unknown BER value tags as [`Value::Unknown`].
+//! Structured encoders and command agents reject unknown tags and the
+//! historic `Nsap` and `UInteger32` tags, even in ignored command fields.
 //!
 //! ### Other policy layers
 //!
