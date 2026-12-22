@@ -15,6 +15,8 @@ COPY snmpd.users.conf /var/lib/snmp/snmpd.conf
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 
+USER Debian-snmp
+
 EXPOSE 161/udp 161/tcp
 
 # Health check verifies snmpd is responding to requests
