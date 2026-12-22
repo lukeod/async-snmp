@@ -745,8 +745,9 @@ impl NotificationProcessor {
         input: ProcessingInput,
         failed_reply_ids: &mut Option<(Option<i32>, Option<i32>)>,
     ) -> Result<NotificationProcessResult> {
-        let version =
-            crate::message::peek_version(input.bytes().clone(), input.info().peer_addr())?;
+        let version = self.inner.local_engine.receive(|| {
+            crate::message::peek_version(input.bytes().clone(), input.info().peer_addr())
+        })?;
         if version == Version::V3 {
             let info = input.info();
             let limits = input.limits();
@@ -906,6 +907,7 @@ impl NotificationProcessor {
             community.as_bytes(),
             crate::util::EmptyCommunityPolicy::Allow,
         ) {
+            self.inner.local_engine.count_bad_community_name();
             return Ok(reject_notification(
                 info,
                 pdu.standard().map(Pdu::request_id),

@@ -537,6 +537,8 @@ async fn shared_udp_counts_discarded_responses_without_consuming_request() {
         .unwrap();
         assert_eq!(endpoint.stats().discarded_datagrams, index as u64 + 1);
         assert_eq!(endpoint.stats().correlated_datagrams, 0);
+        assert_eq!(service.local_engine().snmp_in_pkts(), 0);
+        assert_eq!(service.local_engine().snmp_in_bad_community_names(), 0);
         assert!(!pending.is_finished());
     }
 
@@ -1442,7 +1444,15 @@ async fn combined_application_failures_publish_shared_counters_once() {
     invalid_flags[header + 2] = 2;
     let mut unknown_model = valid.to_vec();
     unknown_model[header + 5] = 4;
+    let local = service.local_engine();
+    let wrong_community =
+        CommunityMessage::v2c("private", crate::Pdu::get_request(1, &[get_oid()]))
+            .unwrap()
+            .encode()
+            .unwrap();
     for bytes in [
+        &wrong_community[..],
+        &[0x30, 3, 2, 1, 2],
         &invalid_flags[..],
         &unknown_model[..],
         &[0x30, 0x03, 0x02][..],
@@ -1452,7 +1462,9 @@ async fn combined_application_failures_publish_shared_counters_once() {
             .unwrap();
     }
     tokio::time::timeout(Duration::from_secs(1), async {
-        while service.snmp_invalid_msgs() == 0
+        while local.snmp_in_bad_community_names() == 0
+            || local.snmp_in_bad_versions() == 0
+            || service.snmp_invalid_msgs() == 0
             || service.snmp_unknown_security_models() == 0
             || service.snmp_in_asn_parse_errs() == 0
         {
@@ -1461,6 +1473,9 @@ async fn combined_application_failures_publish_shared_counters_once() {
     })
     .await
     .unwrap();
+    assert_eq!(local.snmp_in_pkts(), 5);
+    assert_eq!(local.snmp_in_bad_versions(), 1);
+    assert_eq!(local.snmp_in_bad_community_names(), 1);
     assert_eq!(service.snmp_invalid_msgs(), 1);
     assert_eq!(service.snmp_unknown_security_models(), 1);
     assert_eq!(service.snmp_in_asn_parse_errs(), 1);

@@ -1109,12 +1109,12 @@ impl<T: crate::ManagerPeer> Client<T> {
     ) -> ValidationResult<DecodeOutcome<RawV3Message>> {
         let maximum = self.inner.transport.receive_limits().accepted();
         let config = self.inner.config.decode_config;
-        let decoded = match prepared {
+        let decoded = self.receive_candidate(|| match prepared {
             Some(prepared) => prepared.decode_raw(data, maximum, source, config, message_id),
             None => {
                 RawV3Message::decode_bounded_with_target(data, maximum, source, config, message_id)
             }
-        };
+        });
         decoded.map_err(|error| match error.as_ref() {
             Error::Decode(error)
                 if matches!(

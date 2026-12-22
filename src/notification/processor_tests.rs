@@ -95,6 +95,9 @@ fn notification_role_counts_only_unhandled_community_commands() {
             assert_eq!(local.snmp_unknown_pdu_handlers(), expected);
         }
     }
+    assert_eq!(local.snmp_in_pkts(), 6);
+    assert_eq!(local.snmp_in_bad_community_names(), 2);
+    assert_eq!(local.snmp_in_bad_community_uses(), 0);
 }
 
 #[test]
@@ -1483,8 +1486,46 @@ async fn managed_and_custom_processing_count_decode_errors_once() {
         local.inner.snmp_in_asn_parse_errs.load(Ordering::Relaxed),
         2
     );
+    assert_eq!(local.snmp_in_pkts(), 2);
+    assert_eq!(local.snmp_in_bad_versions(), 0);
     drop(receiver);
     drop(runner);
+}
+
+#[test]
+fn notification_and_unclaimed_inputs_count_unsupported_versions_once() {
+    let local = engine();
+    let processor = NotificationProcessor::builder()
+        .local_engine(local.clone())
+        .build()
+        .unwrap();
+    let unsupported = Bytes::from_static(&[0x30, 3, 2, 1, 2]);
+    assert!(
+        processor
+            .process(input(unsupported.clone(), ProcessingLimits::UDP))
+            .is_err()
+    );
+    assert_eq!(local.snmp_in_bad_versions(), 1);
+    let supported = CommunityMessage::v2c("public", pdu(Version::V2c))
+        .unwrap()
+        .encode()
+        .unwrap();
+    for wire in [unsupported, supported] {
+        assert!(
+            local
+                .report_unknown_engine(
+                    input(wire, ProcessingLimits::UDP),
+                    crate::DecodeConfig::DEFAULT
+                )
+                .is_err()
+        );
+        assert_eq!(local.snmp_in_bad_versions(), 2);
+    }
+    assert_eq!(local.snmp_in_pkts(), 3);
+    assert_eq!(
+        local.inner.snmp_in_asn_parse_errs.load(Ordering::Relaxed),
+        0
+    );
 }
 
 #[test]

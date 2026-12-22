@@ -71,6 +71,10 @@ pub(crate) struct LocalEngineInner {
     #[cfg(test)]
     pub(crate) authoritative_elapsed_override: AtomicU64,
     pub(crate) usm_stats: Arc<UsmStats>,
+    snmp_in_pkts: AtomicU32,
+    snmp_in_bad_versions: AtomicU32,
+    snmp_in_bad_community_names: AtomicU32,
+    snmp_in_bad_community_uses: AtomicU32,
     pub(crate) snmp_in_asn_parse_errs: Arc<AtomicU32>,
     pub(crate) snmp_invalid_msgs: Arc<AtomicU32>,
     pub(crate) snmp_unknown_security_models: Arc<AtomicU32>,
@@ -151,6 +155,10 @@ impl LocalEngine {
                 #[cfg(test)]
                 authoritative_elapsed_override: AtomicU64::new(u64::MAX),
                 usm_stats: Arc::new(UsmStats::default()),
+                snmp_in_pkts: AtomicU32::new(0),
+                snmp_in_bad_versions: AtomicU32::new(0),
+                snmp_in_bad_community_names: AtomicU32::new(0),
+                snmp_in_bad_community_uses: AtomicU32::new(0),
                 snmp_in_asn_parse_errs: Arc::new(AtomicU32::new(0)),
                 snmp_invalid_msgs: Arc::new(AtomicU32::new(0)),
                 snmp_unknown_security_models: Arc::new(AtomicU32::new(0)),
@@ -207,7 +215,8 @@ impl LocalEngine {
             }),
             source: info.peer_addr(),
         };
-        let result = process_prepared_v3_inbound(data, &context, &V3Role::Unclaimed, prepared)
+        let result = self
+            .receive(|| process_prepared_v3_inbound(data, &context, &V3Role::Unclaimed, prepared))
             .and_then(|inbound| match inbound {
                 V3Inbound::Failed { report, .. } => Ok(report),
                 V3Inbound::ReportConstructionFailed { cause, .. } => Err(cause),
@@ -215,6 +224,35 @@ impl LocalEngine {
             });
         self.count_asn_parse_error(&result);
         result
+    }
+
+    /// RFC 3412 §4.2.1. Wrap the selected role's initial decode exactly once.
+    /// A version-specific decoder can reject another supported version.
+    pub(crate) fn receive<T>(&self, decode: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.inner.snmp_in_pkts.fetch_add(1, Ordering::Relaxed);
+        decode().inspect_err(|error| {
+            if let Error::Decode(error) = error.as_ref()
+                && let crate::DecodeErrorKind::UnknownVersion(version) = error.kind
+                && crate::Version::from_i32(version).is_none()
+            {
+                self.inner
+                    .snmp_in_bad_versions
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        })
+    }
+
+    pub(crate) fn count_bad_community_name(&self) {
+        self.inner
+            .snmp_in_bad_community_names
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "agent")]
+    pub(crate) fn count_bad_community_use(&self) {
+        self.inner
+            .snmp_in_bad_community_uses
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     // RFC 3412 §4.2.2.1 and RFC 3584 §5.2.1. Count only requests and
@@ -328,6 +366,42 @@ impl LocalEngine {
     /// Current shared authoritative persistence health.
     pub fn health(&self) -> LocalEngineHealth {
         *self.inner.health.borrow()
+    }
+
+    /// Messages delivered to this engine (`snmpInPkts`, 1.3.6.1.2.1.11.1.0).
+    ///
+    /// Counts each input entering command or notification processing,
+    /// [`Self::report_unknown_engine`], or a client validator configured with
+    /// this engine, including discovery and malformed inputs. Transport-only
+    /// drops and speculative routing checks are excluded.
+    pub fn snmp_in_pkts(&self) -> u32 {
+        self.inner.snmp_in_pkts.load(Ordering::Relaxed)
+    }
+
+    /// Unsupported SNMP versions (`snmpInBadVersions`, 1.3.6.1.2.1.11.3.0).
+    /// A malformed version or a different supported version than expected
+    /// does not increment this counter.
+    pub fn snmp_in_bad_versions(&self) -> u32 {
+        self.inner.snmp_in_bad_versions.load(Ordering::Relaxed)
+    }
+
+    /// Failed community lookups (`snmpInBadCommunityNames`, 1.3.6.1.2.1.11.4.0).
+    /// Includes command and notification community authentication failures.
+    /// Manager response correlation and notification admission are separate.
+    pub fn snmp_in_bad_community_names(&self) -> u32 {
+        self.inner
+            .snmp_in_bad_community_names
+            .load(Ordering::Relaxed)
+    }
+
+    /// SNMPv1 authorization translations (`snmpInBadCommunityUses`, 1.3.6.1.2.1.11.5.0).
+    /// Counts whole-request VACM denials translated from `authorizationError`
+    /// to an indexed `noSuchName` (RFC 3584 §4.4). Empty requests, individual
+    /// view misses and SNMPv2c authorization errors are excluded.
+    pub fn snmp_in_bad_community_uses(&self) -> u32 {
+        self.inner
+            .snmp_in_bad_community_uses
+            .load(Ordering::Relaxed)
     }
 
     /// Sample the shared snmpUnknownPDUHandlers counter (1.3.6.1.6.3.11.2.1.3.0).

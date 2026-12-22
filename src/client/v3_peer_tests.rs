@@ -4435,6 +4435,8 @@ async fn shared_manager_counts_failed_auth_priv_once_and_excludes_remote_digest_
         if matches!(status.as_ref(), ReportStatus::WrongDigest { counter: 8 }))
     );
     assert_eq!(service.usm_wrong_digests(), 2);
+    // Discovery, two failed encrypted candidates and two Reports.
+    assert_eq!(service.local_engine().snmp_in_pkts(), 5);
     peer.finish().await.unwrap();
     service.shutdown().await.unwrap();
 }

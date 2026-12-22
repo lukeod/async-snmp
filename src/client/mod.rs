@@ -453,8 +453,9 @@ pub struct ClientConfig {
     pub allow_unauthenticated_v3_time_correction: bool,
     /// Default walk method, repetitions, ordering, and result limit.
     pub walk_options: WalkOptions,
-    /// Shared local engine state (default: None). Failed HMAC checks during
-    /// response validation increment the engine's `usmStatsWrongDigests` counter.
+    /// Shared local engine state (default: None). Delivered response and
+    /// discovery candidates contribute to [`crate::LocalEngine::snmp_in_pkts`].
+    /// Failed HMAC checks increment the engine's `usmStatsWrongDigests` counter.
     ///
     /// SNMPv3 traps require a [`crate::LocalEngine`] prepared from a persisted
     /// [`crate::v3::AuthoritativeEngine`].
@@ -727,6 +728,13 @@ impl<T: crate::ManagerPeer> Client<T> {
         self.inner.config.local_engine.clone()
     }
 
+    fn receive_candidate<D>(&self, decode: impl FnOnce() -> Result<D>) -> Result<D> {
+        match &self.inner.config.local_engine {
+            Some(engine) => engine.receive(decode),
+            None => decode(),
+        }
+    }
+
     fn des_salt_state(&self) -> Option<DesSaltState> {
         self.inner.config.local_engine.as_ref().map_or_else(
             || self.inner.config.des_salt_state.clone(),
@@ -925,16 +933,19 @@ impl<T: crate::ManagerPeer> Client<T> {
                     tracing::trace!(target: "async_snmp::client", { snmp.bytes = response_data.len() }, "received response candidate");
                     let context = CandidateContext::new(info, Some(request_id));
                     let validate = || {
-                        let decoded = Message::decode_bounded_matching_version(
-                            response_data,
-                            self.inner.transport.receive_limits().accepted(),
-                            Some(source),
-                            self.inner.config.decode_config,
-                            Some(version),
-                        )
-                        .map_err(|error| {
-                            ValidationFailure::decode(RejectionStage::Envelope, error)
-                        })?;
+                        let decoded = self
+                            .receive_candidate(|| {
+                                Message::decode_bounded_matching_version(
+                                    response_data,
+                                    self.inner.transport.receive_limits().accepted(),
+                                    Some(source),
+                                    self.inner.config.decode_config,
+                                    Some(version),
+                                )
+                            })
+                            .map_err(|error| {
+                                ValidationFailure::decode(RejectionStage::Envelope, error)
+                            })?;
                         let Some(decoded) = decoded else {
                             return Err(ValidationFailure::Reject(
                                 RejectionStage::Envelope,
@@ -4007,6 +4018,33 @@ mod tests {
             ..Default::default()
         };
         Client::new(transport, config).expect("valid client config")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn manager_counts_unsupported_versions_separately_from_correlation_failures() {
+        let local =
+            crate::LocalEngine::new(crate::AuthoritativeEngine::for_test("local-engine", 1))
+                .unwrap();
+        for wrong_version in [false, true] {
+            let mut transport =
+                AdversarialTransport::new(PduType::Response, b"other", wrong_version);
+            transport.first_candidate = Some(Bytes::from_static(&[0x30, 3, 2, 1, 2]));
+            let client = Client::new(
+                transport,
+                ClientConfig {
+                    auth: crate::Auth::v2c("public"),
+                    local_engine: Some(local.clone()),
+                    retry: Retry::none(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let error = client.get(&oid!(1, 3, 6, 1, 1)).await.unwrap_err();
+            assert!(matches!(*error, Error::Timeout(_)));
+        }
+        assert_eq!(local.snmp_in_pkts(), 4);
+        assert_eq!(local.snmp_in_bad_versions(), 2);
+        assert_eq!(local.snmp_in_bad_community_names(), 0);
     }
 
     /// Control: the adversarial transport is otherwise well-formed, so a

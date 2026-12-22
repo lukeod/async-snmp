@@ -184,6 +184,15 @@ hints before security processing. Pass each message once to the selected
 endpoint selects no listener, it can answer discovery using its designated
 `LocalEngine::report_unknown_engine(input, decode_config)`.
 
+`LocalEngine::snmp_in_pkts()` counts messages entering a command or notification
+processor, the discovery helper, or a client validator configured with that
+engine. Transport-only drops and speculative classification are excluded.
+`snmp_in_bad_versions()` counts unsupported version numbers.
+`snmp_in_bad_community_names()` counts failed community lookups on the receiving
+role. A manager's response correlation mismatch leaves both counters unchanged.
+`snmp_in_bad_community_uses()` counts whole-request SNMPv1 VACM denials
+translated to indexed `noSuchName` errors.
+
 Receivers use the SNMPv3 PDU type to distinguish an Inform naming a stale
 receiver engine ID from a trap using the sender's engine ID. When the type is
 unavailable, `reportableFlag` supplies the fallback. Only a recognized,

@@ -145,6 +145,7 @@ impl AgentProcessor {
 
         // Validate community
         if !self.validate_community(msg.community().as_bytes()) {
+            state.local_engine.count_bad_community_name();
             let transport = lifecycle.receive_info.map(|info| info.transport());
             let request_id = msg.pdu().standard().map(Pdu::request_id);
             tracing::debug!(target: "async_snmp::agent", stage = "security", reason = "community_mismatch", peer = %source, transport = transport.map(tracing::field::debug), request_id, "command security validation failed");
@@ -225,6 +226,8 @@ impl AgentProcessor {
                 if pdu.varbinds.is_empty() {
                     return Ok(None);
                 }
+                // RFC 3584 §4.4 applies only when translating authorizationError.
+                state.local_engine.count_bad_community_use();
                 (crate::error::ErrorStatus::NoSuchName, 1)
             } else {
                 (crate::error::ErrorStatus::AuthorizationError, 0)
@@ -2457,6 +2460,63 @@ mod tests {
             bytes.len(),
         );
         crate::ReceivedPacket::new(bytes, info)
+    }
+
+    #[tokio::test]
+    async fn command_delivery_counts_bad_names_and_only_translated_v1_denials() {
+        let processor = crate::CommandProcessor::builder()
+            .community("public")
+            .vacm(|vacm| vacm)
+            .build()
+            .unwrap();
+        let local = processor.local_engine();
+        let endpoint = processor.endpoint(crate::EndpointId::new(), crate::ProcessingLimits::UDP);
+        let peer = "127.0.0.1:9999".parse().unwrap();
+        let send = |bytes| endpoint.process(socketless_udp_input(&endpoint, bytes, peer));
+        let get = Pdu::get_request(42, &[oid!(1, 3, 6, 1), oid!(1, 3, 6, 2)]);
+        for version in [CommunityVersion::V1, CommunityVersion::V2c] {
+            let wire = CommunityMessage::new(version, "private", get.clone())
+                .unwrap()
+                .encode()
+                .unwrap();
+            assert!(send(wire).await.unwrap().is_none());
+        }
+        assert_eq!(local.snmp_in_bad_community_names(), 2);
+        let empty = CommunityMessage::v1("public", Pdu::get_request(43, &[]))
+            .unwrap()
+            .encode()
+            .unwrap();
+        assert!(send(empty).await.unwrap().is_none());
+        assert_eq!(local.snmp_in_bad_community_uses(), 0);
+        for (version, fields) in [
+            (
+                CommunityVersion::V2c,
+                (crate::ErrorStatus::AuthorizationError.as_i32(), 0),
+            ),
+            (
+                CommunityVersion::V1,
+                (crate::ErrorStatus::NoSuchName.as_i32(), 1),
+            ),
+        ] {
+            let wire = CommunityMessage::new(version, "public", get.clone())
+                .unwrap()
+                .encode()
+                .unwrap();
+            let response = send(wire).await.unwrap().unwrap();
+            let reply = CommunityMessage::decode(response.bytes, crate::DecodeConfig::STRICT)
+                .unwrap()
+                .value
+                .into_pdu()
+                .unwrap();
+            assert_eq!(reply.error_fields(), Some(fields));
+            assert_eq!(
+                local.snmp_in_bad_community_uses(),
+                u32::from(version == CommunityVersion::V1)
+            );
+        }
+        assert_eq!(local.snmp_in_pkts(), 5);
+        assert_eq!(local.snmp_in_bad_community_names(), 2);
+        assert_eq!(local.snmp_in_bad_versions(), 0);
     }
 
     #[tokio::test]

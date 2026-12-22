@@ -2142,7 +2142,12 @@ impl AgentProcessor {
         lifecycle: RequestLifecycle,
         prepared: Option<Box<crate::v3::prepared::PreparedV3>>,
     ) -> Result<Option<request::CommandReply>> {
-        match crate::message::peek_version(data.clone(), source)? {
+        let version = self
+            .inner
+            .state
+            .local_engine
+            .receive(|| crate::message::peek_version(data.clone(), source))?;
+        match version {
             Version::V1 => self.handle_v1_with_lifecycle(data, source, lifecycle).await,
             Version::V2c => {
                 self.handle_v2c_with_lifecycle(data, source, lifecycle)
@@ -7711,6 +7716,8 @@ mod tests {
             );
             assert_eq!(pdu.varbinds, request.varbinds);
         }
+        assert_eq!(agent.local_engine().snmp_in_pkts(), 3);
+        assert_eq!(agent.local_engine().snmp_in_bad_community_uses(), 0);
     }
 
     #[tokio::test]
