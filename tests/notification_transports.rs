@@ -375,7 +375,7 @@ async fn runner_abort_wakes_pending_informs_and_blocks_external_peer_traps() {
     .send_trap(&cold(), 0, vec![])
     .await
     .unwrap();
-    tokio::time::timeout(WAIT, target.recv_from(&mut [0; 32]))
+    tokio::time::timeout(WAIT, target.recv_from(&mut [0; 2048]))
         .await
         .unwrap()
         .unwrap();
