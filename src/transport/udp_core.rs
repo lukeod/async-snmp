@@ -105,9 +105,7 @@ impl RegistrationOwner {
 }
 
 struct ResponseCandidate {
-    data: Bytes,
-    info: crate::ReceivedMessageInfo,
-    prepared: Option<Box<crate::v3::prepared::PreparedV3>>,
+    packet: crate::ReceivedPacket,
     // Retained through validation; accepted public values are caller-owned and
     // no longer count against transport buffering.
     _permit: Option<super::framing::BufferPermits>,
@@ -514,9 +512,7 @@ impl UdpCore {
             request_id,
             None,
             ResponseCandidate {
-                data,
-                info,
-                prepared: None,
+                packet: crate::ReceivedPacket::new(data, info),
                 _permit: None,
             },
         )
@@ -533,9 +529,7 @@ impl UdpCore {
             request_id,
             Some(envelope),
             ResponseCandidate {
-                data,
-                info,
-                prepared: None,
+                packet: crate::ReceivedPacket::new(data, info),
                 _permit: None,
             },
         )
@@ -548,14 +542,11 @@ impl UdpCore {
         packet: crate::ReceivedPacket,
         permit: super::framing::BufferPermits,
     ) -> bool {
-        let (data, info, prepared) = packet.into_prepared();
         self.deliver_with_envelope(
             request_id,
             Some(envelope),
             ResponseCandidate {
-                data,
-                info,
-                prepared,
+                packet,
                 _permit: Some(permit),
             },
         )
@@ -589,7 +580,6 @@ impl UdpCore {
         permit: super::framing::BufferPermits,
     ) -> Delivery {
         let pending = self.shard(token.primary).pending.lock().unwrap();
-        let (data, info, prepared) = packet.into_prepared();
         self.deliver_locked(
             pending,
             token.primary,
@@ -600,9 +590,7 @@ impl UdpCore {
                 checked: Some(token.identity),
             },
             ResponseCandidate {
-                data,
-                info,
-                prepared,
+                packet,
                 _permit: Some(permit),
             },
         )
@@ -629,7 +617,7 @@ impl UdpCore {
             } else {
                 (pending, request_id, None)
             };
-        let info = candidate.info;
+        let info = candidate.packet.info();
         let delivered = self.deliver_locked(
             pending,
             primary,
@@ -680,12 +668,8 @@ impl UdpCore {
         identity: CandidateIdentity,
         candidate: ResponseCandidate,
     ) -> Delivery {
-        let ResponseCandidate {
-            data,
-            info,
-            prepared,
-            _permit,
-        } = candidate;
+        let info = candidate.packet.info();
+        let data = candidate.packet.bytes();
         let CandidateIdentity {
             request_id,
             envelope,
@@ -718,7 +702,7 @@ impl UdpCore {
             }
             let identity = checked_identity.unwrap_or_else(|| {
                 slot.owner.registration.evaluate_with_envelope(
-                    &data,
+                    data,
                     envelope,
                     source_is_target,
                     request_id,
@@ -732,10 +716,9 @@ impl UdpCore {
                 return Delivery::Rejected(reason);
             }
             if (self.deduplicate_candidates
-                && slot
-                    .responses
-                    .iter()
-                    .any(|parked| parked.info.peer_matches(source) && parked.data == data))
+                && slot.responses.iter().any(|parked| {
+                    parked.packet.info().peer_matches(source) && parked.packet.bytes() == data
+                }))
                 || slot.responses.len() >= MAX_PARKED_CANDIDATES
             {
                 // Ignore exact duplicates and bound per-exchange memory if
@@ -747,12 +730,7 @@ impl UdpCore {
                     .fetch_add(1, Ordering::Relaxed);
                 return Delivery::Unmatched;
             }
-            slot.responses.push_back(ResponseCandidate {
-                data,
-                info,
-                prepared,
-                _permit,
-            });
+            slot.responses.push_back(candidate);
             let owner = slot.owner.clone();
             self.observation
                 .disposition(info, super::MessageDisposition::CandidateQueued);
@@ -907,18 +885,11 @@ impl UdpCore {
                 }
             };
 
-            if let Some(ResponseCandidate {
-                data,
-                info,
-                prepared,
-                _permit,
-            }) = response
-            {
+            if let Some(ResponseCandidate { packet, _permit }) = response {
+                let info = packet.info();
                 let trace_data =
                     tracing::enabled!(target: "async_snmp::transport", tracing::Level::DEBUG)
-                        .then(|| data.clone());
-                let mut packet = crate::ReceivedPacket::new(data, info);
-                packet.prepared = prepared;
+                        .then(|| packet.bytes().clone());
                 match validate(packet) {
                     Ok(Candidate::Accept(value)) => {
                         self.observation
