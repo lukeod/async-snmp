@@ -1037,12 +1037,13 @@ impl Value {
         }
     }
 
-    /// Format an `OctetString`, Opaque, or Integer value using RFC 2579 DISPLAY-HINT.
+    /// Format a value using an RFC 2579 DISPLAY-HINT.
     ///
-    /// For `OctetString` and Opaque, uses the OCTET STRING hint format (e.g., "1x:").
-    /// For Integer, uses the INTEGER hint format (e.g., "d-2" for decimal places).
+    /// `Integer`, `Gauge32` (including `Unsigned32`) and historic `UInteger32`
+    /// use INTEGER hints such as `d-2` for two implied decimal places.
+    /// `OctetString`, `Opaque` and `Nsap` use OCTET STRING hints such as `1x:`.
     ///
-    /// Returns `None` for other value types or invalid hint syntax.
+    /// Returns `None` for other value types or invalid INTEGER hints.
     /// Invalid OCTET STRING hints fall back to hex. A decimal or octal
     /// field above `u128::MAX` renders the entire input as `0x`-prefixed hex.
     ///
@@ -1070,6 +1071,9 @@ impl Value {
                 Some(crate::format::display_hint::apply(hint, bytes))
             }
             Value::Integer(v) => crate::format::display_hint::apply_integer(hint, *v),
+            Value::Gauge32(v) | Value::UInteger32(v) => {
+                crate::format::display_hint::apply_integer(hint, *v)
+            }
             _ => None,
         }
     }
@@ -2430,8 +2434,29 @@ mod tests {
         // Invalid hint
         assert_eq!(Value::Integer(42).format_with_hint("invalid"), None);
 
-        // Counter32 etc. still return None (only Integer supported for INTEGER hints)
+        // RFC 2579 §3.1 excludes counters.
         assert_eq!(Value::Counter32(42).format_with_hint("d-2"), None);
+        assert_eq!(Value::Counter64(42).format_with_hint("d-2"), None);
+    }
+
+    #[test]
+    fn unsigned_integer_hints_cover_the_full_range() {
+        for value in [Value::Gauge32(u32::MAX), Value::UInteger32(u32::MAX)] {
+            for (hint, expected) in [
+                ("d", "4294967295"),
+                ("d-2", "42949672.95"),
+                ("d-3", "4294967.295"),
+                ("x", "ffffffff"),
+            ] {
+                assert_eq!(value.format_with_hint(hint).as_deref(), Some(expected));
+            }
+            assert_eq!(value.format_with_hint(""), None);
+            assert_eq!(value.format_with_hint("d-256"), None);
+        }
+        assert_eq!(
+            Value::Gauge32(5).format_with_hint("d-2").as_deref(),
+            Some("0.05")
+        );
     }
 
     #[test]

@@ -19,9 +19,11 @@
 /// Used by `SNMPv2-TC::MacAddress` and many physical address fields.
 pub const MAC_ADDRESS: &str = "1x:";
 
-/// Display string (UTF-8): "255a" - up to 255 ASCII/UTF-8 characters.
+/// RFC 2579 defines `SNMPv2-TC::DisplayString` as up to 255 octets of NVT ASCII.
 ///
-/// Used by `SNMPv2-TC::DisplayString`, `SNMPv2-MIB::sysDescr`, etc.
+/// For compatibility with devices that send non-ASCII text, the formatter
+/// preserves valid UTF-8 in each `a` field. If a field contains invalid UTF-8,
+/// the formatter interprets that entire field as Latin-1.
 pub const DISPLAY_STRING: &str = "255a";
 
 /// Date and time: "2d-1d-1d,1d:1d:1d.1d,1a1d:1d".
@@ -45,9 +47,7 @@ pub const HEX_STRING_SPACED: &str = "1x ";
 /// Used for IP addresses and similar dotted notations.
 pub const DOTTED_DECIMAL: &str = "1d.";
 
-/// UTF-8 string: "255t" - up to 255 UTF-8 encoded characters.
-///
-/// For explicitly UTF-8 encoded strings.
+/// Explicit UTF-8 text with up to 255 octets per `t` field.
 pub const UTF8_STRING: &str = "255t";
 
 /// Integer as hex: "x" - integer value in lowercase hexadecimal.

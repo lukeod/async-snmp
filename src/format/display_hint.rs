@@ -1,4 +1,4 @@
-//! RFC 2579 DISPLAY-HINT formatting for OCTET STRING values.
+//! RFC 2579 DISPLAY-HINT formatting for INTEGER and OCTET STRING values.
 //!
 //! Parses and applies DISPLAY-HINT format strings to raw bytes, such as MAC
 //! addresses, IP addresses, and other structured binary data.
@@ -277,7 +277,7 @@ fn is_digit(c: u8) -> bool {
     c.is_ascii_digit()
 }
 
-/// Apply RFC 2579 DISPLAY-HINT formatting to an integer value.
+/// Apply RFC 2579 DISPLAY-HINT formatting to a signed or unsigned integer.
 ///
 /// INTEGER hints have the form: `<format>[-<decimal-places>]`
 ///
@@ -305,9 +305,11 @@ fn is_digit(c: u8) -> bool {
 /// assert_eq!(display_hint::apply_integer("d-2", 5), Some("0.05".to_string()));
 /// assert_eq!(display_hint::apply_integer("d-2", -500), Some("-5.00".to_string()));
 /// assert_eq!(display_hint::apply_integer("d-1", 255), Some("25.5".to_string()));
+/// assert_eq!(display_hint::apply_integer("d-3", u32::MAX).as_deref(), Some("4294967.295"));
 /// ```
 #[must_use]
-pub fn apply_integer(hint: &str, value: i32) -> Option<String> {
+pub fn apply_integer(hint: &str, value: impl Into<i64>) -> Option<String> {
+    let value = value.into();
     let sign = if value < 0 { "-" } else { "" };
     let magnitude = value.unsigned_abs();
     match hint {
@@ -329,7 +331,7 @@ pub fn apply_integer(hint: &str, value: i32) -> Option<String> {
 /// Format an integer with an implied decimal point.
 ///
 /// Uses pure string manipulation to avoid floating-point rounding issues.
-fn format_with_decimal_point(value: i32, places: usize) -> String {
+fn format_with_decimal_point(value: i64, places: usize) -> String {
     let is_negative = value < 0;
     let abs_value = value.unsigned_abs();
     let abs_str = abs_value.to_string();
@@ -420,6 +422,11 @@ mod tests {
     #[test]
     fn display_string() {
         assert_eq!(apply("255a", b"Hello, World!"), "Hello, World!");
+    }
+
+    #[test]
+    fn ascii_compatibility_is_applied_per_field() {
+        assert_eq!(apply("2a:2a", b"\xc3\xa9\xf6k"), "é:ök");
     }
 
     #[test]
@@ -770,6 +777,10 @@ mod tests {
         assert_eq!(apply_integer("d-2", -500), Some("-5.00".to_string()));
         assert_eq!(apply_integer("d-2", -5), Some("-0.05".to_string()));
         assert_eq!(apply_integer("d-1", -42), Some("-4.2".to_string()));
+        assert_eq!(
+            apply_integer("d-2", i32::MIN).as_deref(),
+            Some("-21474836.48")
+        );
 
         // d-0 is just decimal
         assert_eq!(apply_integer("d-0", 1234), Some("1234".to_string()));

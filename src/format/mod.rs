@@ -5,8 +5,8 @@
 //! ## Display hints
 //!
 //! The [`display_hint`] module implements RFC 2579 DISPLAY-HINT formatting
-//! for OCTET STRING values. This is commonly used to format MAC addresses,
-//! IP addresses, and other structured binary data.
+//! for INTEGER and OCTET STRING values. Common uses include scaled
+//! measurements, MAC addresses and IP addresses.
 //!
 //! ```
 //! use async_snmp::format::display_hint;

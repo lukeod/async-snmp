@@ -124,13 +124,9 @@ fn format_object_value(mib: &Mib, object: &mib_rs::Object<'_>, value: &Value) ->
             if let Some(nv) = enums.iter().find(|nv| nv.value == *v as i64) {
                 return format!("{}({})", nv.label, v);
             }
-            // Try integer display hint
-            if let Some(formatted) =
-                display_hint::apply_integer(object.effective_display_hint(), *v)
-            {
-                return formatted;
-            }
-            format!("{}", v)
+            value
+                .format_with_hint(object.effective_display_hint())
+                .unwrap_or_else(|| v.to_string())
         }
 
         Value::OctetString(bytes) => {
@@ -155,8 +151,9 @@ fn format_object_value(mib: &Mib, object: &mib_rs::Object<'_>, value: &Value) ->
 
         Value::Counter32(v) => format!("{}", v),
         Value::Counter64(v) => format!("{}", v),
-        Value::Gauge32(v) => format!("{}", v),
-        Value::UInteger32(v) => format!("{}", v),
+        Value::Gauge32(v) | Value::UInteger32(v) => value
+            .format_with_hint(object.effective_display_hint())
+            .unwrap_or_else(|| v.to_string()),
 
         Value::Opaque(bytes) | Value::Nsap(bytes) => {
             display_hint::try_apply(object.effective_display_hint(), bytes)
@@ -206,7 +203,7 @@ mod tests {
             "TEST-MIB",
             r#"TEST-MIB DEFINITIONS ::= BEGIN
 IMPORTS
-    MODULE-IDENTITY, OBJECT-TYPE, Integer32, enterprises
+    MODULE-IDENTITY, OBJECT-TYPE, Gauge32, Unsigned32, enterprises
         FROM SNMPv2-SMI
     DisplayString, TEXTUAL-CONVENTION
         FROM SNMPv2-TC;
@@ -244,6 +241,40 @@ testNumbers OBJECT-TYPE
     STATUS current
     DESCRIPTION "A test list."
     ::= { testMib 3 }
+
+TestVoltage ::= TEXTUAL-CONVENTION
+    DISPLAY-HINT "d-3"
+    STATUS current
+    DESCRIPTION "Voltage in millivolts."
+    SYNTAX Gauge32
+
+testVoltage OBJECT-TYPE
+    SYNTAX TestVoltage
+    UNITS "V"
+    MAX-ACCESS read-only
+    STATUS current
+    DESCRIPTION "Supply voltage."
+    ::= { testMib 4 }
+
+TestHundredths ::= TEXTUAL-CONVENTION
+    DISPLAY-HINT "d-2"
+    STATUS current
+    DESCRIPTION "Hundredths."
+    SYNTAX Unsigned32
+
+testHundredths OBJECT-TYPE
+    SYNTAX TestHundredths
+    MAX-ACCESS read-only
+    STATUS current
+    DESCRIPTION "Measurement in hundredths."
+    ::= { testMib 5 }
+
+testGauge OBJECT-TYPE
+    SYNTAX Gauge32
+    MAX-ACCESS read-only
+    STATUS current
+    DESCRIPTION "Gauge without a display hint."
+    ::= { testMib 6 }
 
 END
 "#,
@@ -310,6 +341,27 @@ END
                 Some(expected)
             );
             assert_eq!(format_value(&mib, &oid, &value), expected);
+        }
+    }
+
+    #[test]
+    fn unsigned_measurements_use_inherited_integer_hints() {
+        let mib = test_mib();
+        let voltage = resolve_oid(&mib, "testVoltage.0").unwrap();
+        let hundredths = resolve_oid(&mib, "testHundredths.0").unwrap();
+        let plain = resolve_oid(&mib, "testGauge.0").unwrap();
+        let vb = VarBind::new(voltage.clone(), Value::Gauge32(3300));
+        let info = describe_varbind(&mib, &vb).unwrap();
+        assert_eq!(info.formatted_value, "3.300");
+        assert_eq!(info.units, "V");
+        for value in [Value::Gauge32(u32::MAX), Value::UInteger32(u32::MAX)] {
+            assert_eq!(format_value(&mib, &voltage, &value), "4294967.295");
+            assert_eq!(format_value(&mib, &hundredths, &value), "42949672.95");
+            assert_eq!(format_value(&mib, &plain, &value), "4294967295");
+        }
+        assert_eq!(format_value(&mib, &voltage, &Value::Integer(-5)), "-0.005");
+        for value in [Value::Counter32(3300), Value::Counter64(3300)] {
+            assert_eq!(format_value(&mib, &voltage, &value), "3300");
         }
     }
 
