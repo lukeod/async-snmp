@@ -383,7 +383,7 @@ impl AgentRunner {
             .inner
             .received_datagrams
             .fetch_add(1, Ordering::Relaxed);
-        requests.spawn(phase, async move {
+        requests.spawn(phase, move || async move {
             let InboundWork { message, _admission, _session, _buffers } = work;
             let request = async {
                 let info = message.info;

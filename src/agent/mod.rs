@@ -343,7 +343,10 @@ impl RequestTasks {
         self.tasks.is_empty()
     }
 
-    fn spawn(&mut self, phase: Arc<AtomicU8>, task: impl Future<Output = ()> + Send + 'static) {
+    fn spawn<F>(&mut self, phase: Arc<AtomicU8>, make_task: impl FnOnce() -> F + Send + 'static)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
         debug_assert_eq!(
             phase.load(Ordering::Relaxed),
             RequestTaskPhase::Unclassified as u8
@@ -371,7 +374,9 @@ impl RequestTasks {
         let abort = self.tasks.spawn(async move {
             let mut activity = activity;
             if start_rx.await.is_ok() {
-                task.await;
+                // Capturing an already-built request future would reserve space
+                // for it twice in this task, as a capture and as the await operand.
+                make_task().await;
                 activity.completed = true;
             }
         });

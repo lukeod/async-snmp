@@ -430,7 +430,7 @@ impl CommandEndpoint {
             );
             let core = core.clone();
             let task_cancel = cancellation.clone();
-            tasks.spawn(phase, async move {
+            tasks.spawn(phase, move || async move {
                 let (_permit, _capacity) = (permit, capacity);
                 let request = core.handle_processing_input_with_lifecycle(input, lifecycle);
                 tokio::pin!(request);
