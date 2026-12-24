@@ -684,7 +684,14 @@ mod tests {
         assert!(old.lookup(b"engine-one", b"old").is_some());
         assert!(context.snapshot().lookup(b"engine-one", b"old").is_none());
         assert!(context.snapshot().lookup(b"engine-one", b"new").is_some());
-        assert!(UsmSecurityContext::with_trap_engine_discovery([], 0).is_err());
+    }
+
+    #[test]
+    fn trap_engine_discovery_accepts_any_nonzero_limit() {
+        let error = UsmSecurityContext::with_trap_engine_discovery([], 0).unwrap_err();
+        assert!(matches!(*error, Error::Config(_)));
+
+        UsmSecurityContext::with_trap_engine_discovery([], usize::MAX).unwrap();
     }
 
     #[test]

@@ -27,7 +27,8 @@ where
     pub(crate) fn new(capacity: usize) -> Self {
         assert!(capacity > 0, "RecencyMap capacity must be non-zero");
         Self {
-            entries: HashMap::with_capacity(capacity),
+            // The eviction limit can be large even when the cache stays empty.
+            entries: HashMap::new(),
             order: BTreeSet::new(),
             capacity,
         }
