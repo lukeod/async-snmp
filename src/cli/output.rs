@@ -188,10 +188,10 @@ fn decode_value(value: &Value, force_hex: bool) -> DecodedValue {
 
         Value::OctetString(bytes) => {
             let compact_hex = hex::encode(bytes);
-            let spaced_hex = format_hex_string(bytes);
             let size = Some(bytes.len());
 
             if force_hex || !hex::is_printable(bytes) {
+                let spaced_hex = format_hex_string(bytes);
                 DecodedValue {
                     type_name: "Hex-STRING".into(),
                     display: spaced_hex.clone(),
@@ -793,7 +793,15 @@ mod tests {
     }
 
     #[test]
-    fn test_format_hex_string() {
-        assert_eq!(format_hex_string(&[0x00, 0x1A, 0x2B]), "00 1A 2B");
+    fn octet_strings_keep_compact_hex_for_both_display_formats() {
+        let text = decode_value(&Value::from("ok"), false);
+        assert_eq!(text.display, r#""ok""#);
+        assert_eq!(text.formatted, None);
+        assert_eq!(text.raw_hex.as_deref(), Some("6f6b"));
+
+        let binary = decode_value(&Value::from(&[0x00, 0x1A, 0x2B][..]), false);
+        assert_eq!(binary.display, "00 1A 2B");
+        assert_eq!(binary.formatted.as_deref(), Some("00 1A 2B"));
+        assert_eq!(binary.raw_hex.as_deref(), Some("001a2b"));
     }
 }

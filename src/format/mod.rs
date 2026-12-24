@@ -72,11 +72,17 @@ pub fn format_timeticks(centiseconds: u32) -> String {
 /// Format bytes as space-separated uppercase hex (e.g., "0A 1B 2C").
 #[must_use]
 pub fn format_hex_display(bytes: &[u8]) -> String {
-    bytes
-        .iter()
-        .map(|b| format!("{b:02X}"))
-        .collect::<Vec<_>>()
-        .join(" ")
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+
+    let mut out = String::with_capacity(bytes.len().saturating_mul(3).saturating_sub(1));
+    for &b in bytes {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -92,7 +98,8 @@ mod tests {
 
     #[test]
     fn test_format_hex_display() {
-        assert_eq!(format_hex_display(&[0x00, 0x1A, 0x2B]), "00 1A 2B");
         assert_eq!(format_hex_display(&[]), "");
+        assert_eq!(format_hex_display(&[0x0F]), "0F");
+        assert_eq!(format_hex_display(&[0x00, 0x1A, 0x2B, 0xFF]), "00 1A 2B FF");
     }
 }
