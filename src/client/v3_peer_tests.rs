@@ -20,7 +20,8 @@ use async_snmp::{
 };
 use bytes::Bytes;
 use common::v3::{
-    ScriptStep, ScriptedTransport, ScriptedV3Peer, TestV3Engine, V3ReplyBuilder, raw_ber,
+    CapturedV3Request, ScriptStep, ScriptedTransport, ScriptedV3Peer, TestV3Engine, V3ReplyBuilder,
+    raw_ber,
 };
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1273,6 +1274,23 @@ async fn v3_inform_error_identifies_generated_trap_oid_binding() {
     );
 }
 
+fn request_id(request: &CapturedV3Request) -> i32 {
+    request.scoped_pdu.as_ref().unwrap().pdu.request_id()
+}
+
+fn assert_encrypted_retry_and_correction(
+    first: &CapturedV3Request,
+    retry: &CapturedV3Request,
+    correction: &CapturedV3Request,
+) {
+    assert_eq!(first.scoped_pdu, retry.scoped_pdu);
+    assert_ne!(request_id(retry), request_id(correction));
+    for (previous, next) in [(first, retry), (retry, correction), (first, correction)] {
+        assert_ne!(previous.global_data.msg_id(), next.global_data.msg_id());
+        assert_ne!(previous.usm.priv_params(), next.usm.priv_params());
+    }
+}
+
 #[tokio::test]
 async fn v3_inform_keeps_independent_scope_on_timeout_and_clock_correction() {
     let level = SecurityLevel::AuthPriv;
@@ -1341,15 +1359,7 @@ async fn v3_inform_keeps_independent_scope_on_timeout_and_clock_correction() {
         assert_eq!(&scoped.context_engine_id, scope.engine_id());
         assert_eq!(&scoped.context_name, scope.context_name());
     }
-    let request_id = |request: &common::v3::CapturedV3Request| {
-        request.scoped_pdu.as_ref().unwrap().pdu.request_id()
-    };
-    assert_eq!(first.scoped_pdu, retry.scoped_pdu);
-    assert_ne!(request_id(retry), request_id(correction));
-    for (previous, next) in [(first, retry), (retry, correction)] {
-        assert_ne!(previous.global_data.msg_id(), next.global_data.msg_id());
-        assert_ne!(previous.usm.priv_params(), next.usm.priv_params());
-    }
+    assert_encrypted_retry_and_correction(first, retry, correction);
     peer.finish().await.unwrap();
 }
 
@@ -1466,6 +1476,7 @@ async fn proxy_command_scope_survives_retries_and_shares_gateway_state() {
         assert_eq!(&scoped.context_engine_id, scope.engine_id());
         assert_eq!(&scoped.context_name, scope.context_name());
     }
+    assert_encrypted_retry_and_correction(initial, retry, corrected);
     assert_eq!(corrected.usm.engine_boots(), 7);
     assert_eq!(cached.usm.engine_boots(), 7);
     peer.finish().await.unwrap();
@@ -3027,9 +3038,6 @@ async fn time_correction_resets_candidate_evidence_but_retains_reports() {
             let initial = &requests[1];
             let corrected = &requests[2];
             assert_ne!(initial.global_data.msg_id(), corrected.global_data.msg_id());
-            let request_id = |request: &common::v3::CapturedV3Request| {
-                request.scoped_pdu.as_ref().unwrap().pdu.request_id()
-            };
             assert_ne!(request_id(initial), request_id(corrected));
             if reject_after_correction {
                 let summary = timeout.rejections().expect("corrected request evidence");
@@ -4922,24 +4930,15 @@ async fn v3_scripted_udp_timeout_retry_count() {
 
     peer.finish().await.unwrap();
     let requests = log.snapshot();
-    assert_eq!(requests.len(), 4);
-    let attempts = &requests[1..];
-    assert_ne!(
-        attempts[0].global_data.msg_id(),
-        attempts[1].global_data.msg_id()
-    );
-    assert_ne!(
-        attempts[1].global_data.msg_id(),
-        attempts[2].global_data.msg_id()
-    );
-    assert_eq!(
-        attempts[0].scoped_pdu.as_ref().unwrap().pdu.request_id(),
-        attempts[1].scoped_pdu.as_ref().unwrap().pdu.request_id()
-    );
-    assert_eq!(
-        attempts[1].scoped_pdu.as_ref().unwrap().pdu.request_id(),
-        attempts[2].scoped_pdu.as_ref().unwrap().pdu.request_id()
-    );
+    let [_, first, second, third] = requests.as_slice() else {
+        panic!("expected discovery and three GET transmissions");
+    };
+    for (previous, next) in [(first, second), (second, third), (first, third)] {
+        assert_ne!(previous.global_data.msg_id(), next.global_data.msg_id());
+    }
+    let scoped = first.scoped_pdu.as_ref().unwrap();
+    assert_eq!(second.scoped_pdu.as_ref(), Some(scoped));
+    assert_eq!(third.scoped_pdu.as_ref(), Some(scoped));
 }
 
 #[tokio::test]

@@ -29,7 +29,13 @@ use crate::varbind::VarBind;
 /// retransmissions encode the borrowed PDU after reserving any DES salt.
 pub(crate) enum OutboundPdu<'a> {
     Structured(&'a Pdu),
-    Prepared { request_id: i32, buf: EncodeBuf },
+    Prepared(PreparedRequest),
+}
+
+/// Keep the correlation ID paired with the bytes produced by request validation.
+pub(crate) struct PreparedRequest {
+    request_id: i32,
+    buf: EncodeBuf,
 }
 
 impl<'a> From<&'a Pdu> for OutboundPdu<'a> {
@@ -46,16 +52,16 @@ impl OutboundPdu<'_> {
             crate::Version::V3,
             crate::pdu::PduDirection::Request,
         )?;
-        Ok(Self::Prepared {
+        Ok(Self::Prepared(PreparedRequest {
             request_id: pdu.request_id,
             buf,
-        })
+        }))
     }
 
     pub(crate) fn request_id(&self) -> i32 {
         match self {
             Self::Structured(pdu) => pdu.request_id,
-            Self::Prepared { request_id, .. } => *request_id,
+            Self::Prepared(request) => request.request_id,
         }
     }
 
@@ -66,7 +72,7 @@ impl OutboundPdu<'_> {
                 pdu.encode_for(&mut buf, crate::Version::V3, pdu.outbound_direction())?;
                 buf
             }
-            Self::Prepared { buf, .. } => buf,
+            Self::Prepared(request) => request.buf,
         };
         ScopedPdu::encode_context(&mut buf, scope.engine_id(), scope.context_name())?;
         buf.wrap_sequence()?;
