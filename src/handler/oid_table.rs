@@ -189,23 +189,18 @@ impl<V> FromIterator<(Oid, V)> for OidTable<V> {
     /// retained, matching repeated calls to [`OidTable::insert`].
     fn from_iter<T: IntoIterator<Item = (Oid, V)>>(iter: T) -> Self {
         let mut entries = iter.into_iter().collect::<Vec<_>>();
-        // Stable sorting preserves iteration order among duplicate OIDs so the
-        // final duplicate can replace the earlier values below.
+        // Stable sorting keeps duplicate OIDs in iteration order.
         entries.sort_by(|(left, _), (right, _)| left.cmp(right));
-
-        let mut deduplicated: Vec<(Oid, V)> = Vec::with_capacity(entries.len());
-        for entry in entries {
-            if let Some(previous) = deduplicated.last_mut()
-                && previous.0 == entry.0
-            {
-                *previous = entry;
-                continue;
+        entries.dedup_by(|later, earlier| {
+            if later.0 != earlier.0 {
+                return false;
             }
-            deduplicated.push(entry);
-        }
-        Self {
-            entries: deduplicated,
-        }
+            // dedup_by drops its first argument. Swap to keep the last pair.
+            std::mem::swap(later, earlier);
+            true
+        });
+        entries.shrink_to_fit();
+        Self { entries }
     }
 }
 
@@ -339,14 +334,17 @@ mod tests {
         let second = oid!(1, 3, 6, 1, 2);
         let third = oid!(1, 3, 6, 1, 3);
         let table = OidTable::from_iter([
-            (third.clone(), "third"),
+            (third.clone(), "old third"),
             (first.clone(), "old first"),
             (second.clone(), "second"),
+            (first.clone(), "middle first"),
+            (third.clone(), "new third"),
             (first.clone(), "new first"),
         ]);
 
         assert_eq!(table.len(), 3);
         assert_eq!(table.get(&first), Some(&"new first"));
+        assert_eq!(table.get(&third), Some(&"new third"));
         assert_eq!(
             table.iter().map(|(oid, _)| oid).collect::<Vec<_>>(),
             [&first, &second, &third]
