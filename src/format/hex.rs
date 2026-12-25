@@ -100,7 +100,7 @@ pub fn decode_relaxed(s: &str) -> Result<Vec<u8>, DecodeError> {
     decode(&clean)
 }
 
-/// Check if bytes are printable ASCII or valid UTF-8 with only printable characters.
+/// Check whether every byte is an ASCII graphic or ASCII whitespace.
 ///
 /// Returns `true` for empty slices.
 ///

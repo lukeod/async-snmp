@@ -135,9 +135,8 @@ fn format_object_value(mib: &Mib, object: &mib_rs::Object<'_>, value: &Value) ->
             {
                 return formatted;
             }
-            // Fall back to UTF-8, then hex
-            if hex::is_printable(bytes) {
-                return String::from_utf8_lossy(bytes).into_owned();
+            if let Some(text) = hex::printable_str(bytes) {
+                return text.to_owned();
             }
             format_hex(bytes)
         }
@@ -276,6 +275,13 @@ testGauge OBJECT-TYPE
     DESCRIPTION "Gauge without a display hint."
     ::= { testMib 6 }
 
+testBytes OBJECT-TYPE
+    SYNTAX OCTET STRING
+    MAX-ACCESS read-only
+    STATUS current
+    DESCRIPTION "Octets without a display hint."
+    ::= { testMib 7 }
+
 END
 "#,
         );
@@ -311,6 +317,19 @@ END
         let formatted = format_varbind(&mib, &vb);
         assert!(formatted.contains("testScalar"), "got: {}", formatted);
         assert!(formatted.contains("hello"), "got: {}", formatted);
+    }
+
+    #[test]
+    fn octets_without_a_display_hint_use_printable_text_or_hex() {
+        let mib = test_mib();
+        let oid = resolve_oid(&mib, "testBytes.0").unwrap();
+        for (bytes, expected) in [
+            (b"ok".as_slice(), "ok"),
+            (b"\0\xff", "00 FF"),
+            ("ü".as_bytes(), "C3 BC"),
+        ] {
+            assert_eq!(format_value(&mib, &oid, &Value::from(bytes)), expected);
+        }
     }
 
     #[test]
