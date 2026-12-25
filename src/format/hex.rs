@@ -108,15 +108,14 @@ pub fn decode_relaxed(s: &str) -> Result<Vec<u8>, DecodeError> {
 /// ```
 #[must_use]
 pub fn is_printable(bytes: &[u8]) -> bool {
-    if bytes.is_empty() {
-        return true;
-    }
-    match std::str::from_utf8(bytes) {
-        Ok(s) => s
-            .chars()
-            .all(|c| c.is_ascii_graphic() || c.is_ascii_whitespace()),
-        Err(_) => false,
-    }
+    printable_str(bytes).is_some()
+}
+
+pub(crate) fn printable_str(bytes: &[u8]) -> Option<&str> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    text.chars()
+        .all(|c| c.is_ascii_graphic() || c.is_ascii_whitespace())
+        .then_some(text)
 }
 
 /// Error type for hex decoding.

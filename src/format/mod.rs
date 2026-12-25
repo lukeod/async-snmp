@@ -54,6 +54,14 @@ pub mod hints;
 /// ```
 #[must_use]
 pub fn format_timeticks(centiseconds: u32) -> String {
+    let mut out = String::with_capacity(16);
+    write_timeticks(&mut out, centiseconds);
+    out
+}
+
+pub(crate) fn write_timeticks(out: &mut String, centiseconds: u32) {
+    use std::fmt::Write;
+
     let total_seconds = centiseconds / 100;
     let cs = centiseconds % 100;
 
@@ -63,26 +71,29 @@ pub fn format_timeticks(centiseconds: u32) -> String {
     let seconds = total_seconds % 60;
 
     if days > 0 {
-        format!("{days}d {hours:02}:{minutes:02}:{seconds:02}.{cs:02}")
-    } else {
-        format!("{hours:02}:{minutes:02}:{seconds:02}.{cs:02}")
+        let _ = write!(out, "{days}d ");
     }
+    let _ = write!(out, "{hours:02}:{minutes:02}:{seconds:02}.{cs:02}");
 }
 
 /// Format bytes as space-separated uppercase hex (e.g., "0A 1B 2C").
 #[must_use]
 pub fn format_hex_display(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().saturating_mul(3).saturating_sub(1));
+    write_hex_display(&mut out, bytes);
+    out
+}
+
+pub(crate) fn write_hex_display(out: &mut String, bytes: &[u8]) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
 
-    let mut out = String::with_capacity(bytes.len().saturating_mul(3).saturating_sub(1));
-    for &b in bytes {
-        if !out.is_empty() {
+    for (i, &b) in bytes.iter().enumerate() {
+        if i != 0 {
             out.push(' ');
         }
         out.push(HEX[(b >> 4) as usize] as char);
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
-    out
 }
 
 #[cfg(test)]

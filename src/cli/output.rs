@@ -5,10 +5,11 @@
 use crate::cli::args::{OutputArgs, OutputFormat};
 use crate::cli::hints;
 use crate::client::Auth;
-use crate::format::hex;
+use crate::format::{hex, write_hex_display, write_timeticks};
 use crate::{Oid, Value, ValueKind, VarBind, Version};
 use serde::Serialize;
-use std::io::{self, Write};
+use std::fmt::Write as _;
+use std::io::{self, BufWriter, Write};
 use std::time::Duration;
 
 /// Operation type for verbose output.
@@ -138,21 +139,6 @@ pub fn write_verbose_response(
     }
 }
 
-/// Decoded representation of a Value, used by both verbose and normal output paths.
-struct DecodedValue {
-    type_name: String,
-    /// Human-readable display string (used by verbose output).
-    display: String,
-    /// JSON-serializable representation (used by structured output).
-    json_value: serde_json::Value,
-    /// Formatted display string for human output (timeticks, error messages, hex display).
-    formatted: Option<String>,
-    /// Compact hex encoding of raw bytes (used by JSON/structured output).
-    raw_hex: Option<String>,
-    /// Byte length (used by verbose output for byte types).
-    size: Option<usize>,
-}
-
 fn fixed_type_name(kind: ValueKind) -> &'static str {
     match kind {
         ValueKind::Integer => "INTEGER",
@@ -174,198 +160,113 @@ fn fixed_type_name(kind: ValueKind) -> &'static str {
     }
 }
 
-/// Decode a Value into its display components.
-fn decode_value(value: &Value, force_hex: bool) -> DecodedValue {
-    match value {
-        Value::Integer(v) => DecodedValue {
-            type_name: fixed_type_name(value.kind()).into(),
-            display: v.to_string(),
-            json_value: (*v).into(),
-            formatted: None,
-            raw_hex: None,
-            size: None,
-        },
+/// Classify an OCTET STRING once for both its type label and its value.
+struct CliValue<'a> {
+    value: &'a Value,
+    text: Option<&'a str>,
+}
 
-        Value::OctetString(bytes) => {
-            let compact_hex = hex::encode(bytes);
-            let size = Some(bytes.len());
+impl<'a> CliValue<'a> {
+    fn new(value: &'a Value, force_hex: bool) -> Self {
+        let text = match value {
+            Value::OctetString(bytes) if !force_hex => hex::printable_str(bytes),
+            _ => None,
+        };
+        Self { value, text }
+    }
 
-            if force_hex || !hex::is_printable(bytes) {
-                let spaced_hex = format_hex_string(bytes);
-                DecodedValue {
-                    type_name: "Hex-STRING".into(),
-                    display: spaced_hex.clone(),
-                    json_value: serde_json::Value::String(compact_hex.clone()),
-                    formatted: Some(spaced_hex),
-                    raw_hex: Some(compact_hex),
-                    size,
+    fn write_type(&self, out: &mut String) {
+        match self.value {
+            Value::OctetString(_) if self.text.is_none() => out.push_str("Hex-STRING"),
+            Value::Unknown { tag, .. } => {
+                let _ = write!(out, "Unknown(0x{tag:02X})");
+            }
+            value => out.push_str(fixed_type_name(value.kind())),
+        }
+    }
+
+    fn bytes(&self) -> Option<&[u8]> {
+        match self.value {
+            Value::Unknown { data, .. } => Some(data),
+            value => value.as_bytes(),
+        }
+    }
+
+    fn write_raw(&self, out: &mut String) {
+        if let Some(text) = self.text {
+            out.push_str(text);
+        } else if let Some(bytes) = self.bytes() {
+            hex::write_to(out, bytes);
+        } else if let Value::TimeTicks(ticks) = self.value {
+            let _ = write!(out, "{ticks}");
+        } else if !matches!(self.value, Value::Null) && !self.value.is_exception() {
+            let _ = write!(out, "{}", self.value);
+        }
+    }
+
+    fn write_human(&self, out: &mut String) {
+        match self.value {
+            Value::OctetString(bytes)
+            | Value::Opaque(bytes)
+            | Value::Nsap(bytes)
+            | Value::Unknown { data: bytes, .. } => {
+                if let Some(text) = self.text {
+                    let _ = write!(out, r#""{text}""#);
+                } else {
+                    write_hex_display(out, bytes);
                 }
-            } else {
-                let s = String::from_utf8_lossy(bytes).to_string();
-                DecodedValue {
-                    type_name: "STRING".into(),
-                    display: format!("\"{}\"", s),
-                    json_value: serde_json::Value::String(s),
-                    formatted: None,
-                    raw_hex: Some(compact_hex),
-                    size,
-                }
+            }
+            Value::ObjectIdentifier(_) | Value::IpAddress(_) => {
+                let _ = write!(out, r#""{}""#, self.value);
+            }
+            Value::Integer(_)
+            | Value::Counter32(_)
+            | Value::Gauge32(_)
+            | Value::UInteger32(_)
+            | Value::Counter64(_) => {
+                let _ = write!(out, "{}", self.value);
+            }
+            Value::TimeTicks(ticks) => {
+                let _ = write!(out, "({ticks}) ");
+                write_timeticks(out, *ticks);
+            }
+            Value::Null => {}
+            Value::NoSuchObject => out.push_str("No Such Object available"),
+            Value::NoSuchInstance => out.push_str("No Such Instance currently exists"),
+            Value::EndOfMibView => out.push_str("No more variables left in this MIB View"),
+        }
+    }
+
+    fn json_value(&self, raw_hex: Option<&str>) -> serde_json::Value {
+        match self.value {
+            Value::Integer(v) => (*v).into(),
+            Value::Counter32(v)
+            | Value::Gauge32(v)
+            | Value::UInteger32(v)
+            | Value::TimeTicks(v) => (*v).into(),
+            Value::Counter64(v) => (*v).into(),
+            Value::ObjectIdentifier(_) | Value::IpAddress(_) => self.value.to_string().into(),
+            Value::OctetString(_) | Value::Opaque(_) | Value::Nsap(_) | Value::Unknown { .. } => {
+                self.text.or(raw_hex).into()
+            }
+            Value::Null | Value::NoSuchObject | Value::NoSuchInstance | Value::EndOfMibView => {
+                serde_json::Value::Null
             }
         }
+    }
 
-        Value::Null => DecodedValue {
-            type_name: fixed_type_name(value.kind()).into(),
-            display: "(null)".into(),
-            json_value: serde_json::Value::Null,
-            formatted: None,
-            raw_hex: None,
-            size: None,
-        },
-
-        Value::ObjectIdentifier(oid) => {
-            let s = oid.to_string();
-            let hint = hints::lookup(oid);
-            let display = if let Some(h) = hint {
-                format!("{} ({})", s, h)
-            } else {
-                s.clone()
-            };
-            DecodedValue {
-                type_name: fixed_type_name(value.kind()).into(),
-                display,
-                json_value: serde_json::Value::String(s),
-                formatted: None,
-                raw_hex: None,
-                size: None,
-            }
+    fn formatted(&self) -> Option<String> {
+        if self.text.is_none()
+            && let Some(bytes) = self.bytes()
+        {
+            return Some(crate::format::format_hex_display(bytes));
         }
-
-        Value::IpAddress(bytes) => {
-            let s = format!("{}.{}.{}.{}", bytes[0], bytes[1], bytes[2], bytes[3]);
-            DecodedValue {
-                type_name: fixed_type_name(value.kind()).into(),
-                display: s.clone(),
-                json_value: serde_json::Value::String(s),
-                formatted: None,
-                raw_hex: None,
-                size: None,
-            }
-        }
-
-        Value::Counter32(v) => DecodedValue {
-            type_name: fixed_type_name(value.kind()).into(),
-            display: v.to_string(),
-            json_value: (*v).into(),
-            formatted: None,
-            raw_hex: None,
-            size: None,
-        },
-
-        Value::Gauge32(v) => DecodedValue {
-            type_name: fixed_type_name(value.kind()).into(),
-            display: v.to_string(),
-            json_value: (*v).into(),
-            formatted: None,
-            raw_hex: None,
-            size: None,
-        },
-
-        Value::UInteger32(v) => DecodedValue {
-            type_name: fixed_type_name(value.kind()).into(),
-            display: v.to_string(),
-            json_value: (*v).into(),
-            formatted: None,
-            raw_hex: None,
-            size: None,
-        },
-
-        Value::TimeTicks(v) => {
-            let human = format_timeticks(*v);
-            DecodedValue {
-                type_name: fixed_type_name(value.kind()).into(),
-                display: format!("({}) {}", v, human),
-                json_value: (*v).into(),
-                formatted: Some(format!("({}) {}", v, human)),
-                raw_hex: None,
-                size: None,
-            }
-        }
-
-        Value::Opaque(bytes) => {
-            let compact_hex = hex::encode(bytes);
-            let spaced_hex = format_hex_string(bytes);
-            DecodedValue {
-                type_name: fixed_type_name(value.kind()).into(),
-                display: spaced_hex.clone(),
-                json_value: serde_json::Value::String(compact_hex.clone()),
-                formatted: Some(spaced_hex),
-                raw_hex: Some(compact_hex),
-                size: Some(bytes.len()),
-            }
-        }
-
-        // NSAP addresses are binary; always render hex (matches net-snmp).
-        Value::Nsap(bytes) => {
-            let compact_hex = hex::encode(bytes);
-            let spaced_hex = format_hex_string(bytes);
-
-            DecodedValue {
-                type_name: fixed_type_name(value.kind()).into(),
-                display: spaced_hex.clone(),
-                json_value: serde_json::Value::String(compact_hex.clone()),
-                formatted: Some(spaced_hex),
-                raw_hex: Some(compact_hex),
-                size: Some(bytes.len()),
-            }
-        }
-
-        Value::Counter64(v) => DecodedValue {
-            type_name: fixed_type_name(value.kind()).into(),
-            display: v.to_string(),
-            json_value: (*v).into(),
-            formatted: None,
-            raw_hex: None,
-            size: None,
-        },
-
-        Value::NoSuchObject => DecodedValue {
-            type_name: fixed_type_name(value.kind()).into(),
-            display: "No Such Object available".into(),
-            json_value: serde_json::Value::Null,
-            formatted: Some("No Such Object available".into()),
-            raw_hex: None,
-            size: None,
-        },
-
-        Value::NoSuchInstance => DecodedValue {
-            type_name: fixed_type_name(value.kind()).into(),
-            display: "No Such Instance currently exists".into(),
-            json_value: serde_json::Value::Null,
-            formatted: Some("No Such Instance currently exists".into()),
-            raw_hex: None,
-            size: None,
-        },
-
-        Value::EndOfMibView => DecodedValue {
-            type_name: fixed_type_name(value.kind()).into(),
-            display: "No more variables left in this MIB View".into(),
-            json_value: serde_json::Value::Null,
-            formatted: Some("No more variables left in this MIB View".into()),
-            raw_hex: None,
-            size: None,
-        },
-
-        Value::Unknown { tag, data } => {
-            let compact_hex = hex::encode(data);
-            let spaced_hex = format_hex_string(data);
-            DecodedValue {
-                type_name: format!("Unknown(0x{:02X})", tag),
-                display: spaced_hex.clone(),
-                json_value: serde_json::Value::String(compact_hex.clone()),
-                formatted: Some(spaced_hex),
-                raw_hex: Some(compact_hex),
-                size: Some(data.len()),
-            }
+        if self.value.is_exception() || matches!(self.value, Value::TimeTicks(_)) {
+            let mut out = String::new();
+            self.write_human(&mut out);
+            Some(out)
+        } else {
+            None
         }
     }
 }
@@ -384,17 +285,29 @@ fn write_verbose_varbind<W: Write>(w: &mut W, vb: &VarBind, show_hints: bool, fo
         let _ = writeln!(w, "  {}", vb.oid);
     }
 
-    let decoded = decode_value(&vb.value, force_hex);
-
-    let _ = writeln!(w, "    Type:    {}", decoded.type_name);
-    let _ = writeln!(w, "    Value:   {}", decoded.display);
-
-    if let Some(ref raw) = decoded.raw_hex {
-        let _ = writeln!(w, "    Raw:     {}", raw);
+    let value = CliValue::new(&vb.value, force_hex);
+    let mut display = String::new();
+    value.write_type(&mut display);
+    let _ = writeln!(w, "    Type:    {display}");
+    display.clear();
+    match &vb.value {
+        Value::Null => display.push_str("(null)"),
+        Value::ObjectIdentifier(oid) => {
+            let _ = write!(display, "{oid}");
+            if let Some(hint) = hints::lookup(oid) {
+                let _ = write!(display, " ({hint})");
+            }
+        }
+        Value::IpAddress(_) => value.write_raw(&mut display),
+        _ => value.write_human(&mut display),
     }
+    let _ = writeln!(w, "    Value:   {display}");
 
-    if let Some(s) = decoded.size {
-        let _ = writeln!(w, "    Size:    {} bytes", s);
+    if let Some(bytes) = value.bytes() {
+        display.clear();
+        hex::write_to(&mut display, bytes);
+        let _ = writeln!(w, "    Raw:     {display}");
+        let _ = writeln!(w, "    Size:    {} bytes", bytes.len());
     }
 }
 
@@ -408,6 +321,15 @@ pub struct OperationResult {
     pub timing_ms: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retries: Option<u32>,
+}
+
+impl OperationResult {
+    fn write_json(&self, w: impl Write) -> io::Result<()> {
+        let mut writer = BufWriter::new(w);
+        serde_json::to_writer_pretty(&mut writer, self)?;
+        writeln!(writer)?;
+        writer.flush()
+    }
 }
 
 /// A single varbind result.
@@ -470,6 +392,9 @@ impl<'a> OutputContext<'a> {
     }
 
     /// Write operation results to stdout.
+    ///
+    /// With a custom formatter, human and raw output lock stdout one row at
+    /// a time so formatter callbacks can wait for other threads using stdout.
     pub fn write_results(
         &self,
         target: &str,
@@ -478,141 +403,117 @@ impl<'a> OutputContext<'a> {
         elapsed: Option<Duration>,
         retries: Option<u32>,
     ) -> io::Result<()> {
-        let result = self.build_result(target, version, varbinds, elapsed, retries);
-        let mut stdout = io::stdout().lock();
-
+        let timing_ms = elapsed.map(|d| d.as_secs_f64() * 1000.0);
+        let stdout = io::stdout();
         match self.format {
-            OutputFormat::Human => self.write_human(&mut stdout, &result),
-            OutputFormat::Json => self.write_json(&mut stdout, &result),
-            OutputFormat::Raw => self.write_raw(&mut stdout, &result),
+            OutputFormat::Json => {
+                let result = self.json_result(target, version, varbinds, timing_ms, retries);
+                result.write_json(stdout.lock())
+            }
+            _ if self.formatter.is_some() => self.write_text(stdout, varbinds, timing_ms, retries),
+            _ => self.write_text(stdout.lock(), varbinds, timing_ms, retries),
         }
     }
 
-    fn build_result(
+    fn json_result(
         &self,
         target: &str,
         version: Version,
         varbinds: &[VarBind],
-        elapsed: Option<Duration>,
+        timing_ms: Option<f64>,
         retries: Option<u32>,
     ) -> OperationResult {
-        let results = varbinds.iter().map(|vb| self.format_varbind(vb)).collect();
-
         OperationResult {
             target: target.to_string(),
-            version: format!("{:?}", version),
-            results,
-            timing_ms: elapsed.map(|d| d.as_secs_f64() * 1000.0),
+            version: format!("{version:?}"),
+            results: varbinds.iter().map(|vb| self.format_varbind(vb)).collect(),
+            timing_ms,
             retries,
         }
     }
 
-    fn format_varbind(&self, vb: &VarBind) -> VarBindResult {
-        if let Some(fmt) = self.formatter {
-            return self.format_varbind_with_formatter(fmt, vb);
-        }
-
-        let oid_str = vb.oid.to_string();
-        let hint = if self.show_hints {
-            hints::lookup(&vb.oid).map(String::from)
-        } else {
-            None
-        };
-
-        let decoded = decode_value(&vb.value, self.force_hex);
-
-        VarBindResult {
-            oid: oid_str,
-            hint,
-            value_type: decoded.type_name,
-            value: decoded.json_value,
-            formatted: decoded.formatted,
-            raw_hex: decoded.raw_hex,
-        }
-    }
-
-    fn format_varbind_with_formatter(
+    fn write_text(
         &self,
-        fmt: &dyn VarBindFormatter,
-        vb: &VarBind,
-    ) -> VarBindResult {
-        let oid_str = fmt.format_oid(&vb.oid);
-        let formatted_value = fmt.format_value(&vb.oid, &vb.value);
-        let decoded = decode_value(&vb.value, self.force_hex);
-
-        VarBindResult {
-            oid: oid_str,
-            hint: None, // Formatter provides the OID name directly
-            value_type: decoded.type_name,
-            value: decoded.json_value,
-            formatted: Some(formatted_value),
-            raw_hex: decoded.raw_hex,
-        }
-    }
-
-    fn write_human<W: Write>(&self, w: &mut W, result: &OperationResult) -> io::Result<()> {
-        for vb in &result.results {
-            // OID with optional hint
-            if let Some(ref hint) = vb.hint {
-                write!(w, "{} ({})", vb.oid, hint)?;
+        mut w: impl Write,
+        varbinds: &[VarBind],
+        timing_ms: Option<f64>,
+        retries: Option<u32>,
+    ) -> io::Result<()> {
+        let raw = matches!(self.format, OutputFormat::Raw);
+        let mut line = String::with_capacity(128);
+        for vb in varbinds {
+            line.clear();
+            if let Some(fmt) = self.formatter {
+                line.push_str(&fmt.format_oid(&vb.oid));
             } else {
-                write!(w, "{}", vb.oid)?;
-            }
-
-            // Type and value
-            write!(w, " = {}: ", vb.value_type)?;
-
-            // Value - prefer formatted for display
-            if let Some(ref formatted) = vb.formatted {
-                writeln!(w, "{}", formatted)?;
-            } else {
-                match &vb.value {
-                    serde_json::Value::String(s) => writeln!(w, "\"{}\"", s)?,
-                    serde_json::Value::Null => writeln!(w)?,
-                    other => writeln!(w, "{}", other)?,
+                let _ = write!(line, "{}", vb.oid);
+                if !raw
+                    && self.show_hints
+                    && let Some(hint) = hints::lookup(&vb.oid)
+                {
+                    let _ = write!(line, " ({hint})");
                 }
             }
+
+            let value = CliValue::new(&vb.value, self.force_hex);
+            if raw {
+                line.push('\t');
+                value.write_raw(&mut line);
+            } else {
+                line.push_str(" = ");
+                value.write_type(&mut line);
+                line.push_str(": ");
+                if let Some(fmt) = self.formatter {
+                    line.push_str(&fmt.format_value(&vb.oid, &vb.value));
+                } else {
+                    value.write_human(&mut line);
+                }
+            }
+            line.push('\n');
+            w.write_all(line.as_bytes())?;
         }
 
-        if self.show_timing
-            && let Some(ms) = result.timing_ms
+        if !raw
+            && self.show_timing
+            && let Some(ms) = timing_ms
         {
-            if let Some(retries) = result.retries {
-                writeln!(w, "\nTiming: {:.1}ms ({} retries)", ms, retries)?;
+            if let Some(retries) = retries {
+                writeln!(w, "\nTiming: {ms:.1}ms ({retries} retries)")?;
             } else {
-                writeln!(w, "\nTiming: {:.1}ms", ms)?;
+                writeln!(w, "\nTiming: {ms:.1}ms")?;
             }
         }
-
         Ok(())
     }
 
-    fn write_json<W: Write>(&self, w: &mut W, result: &OperationResult) -> io::Result<()> {
-        let json = serde_json::to_string_pretty(result).map_err(io::Error::other)?;
-        writeln!(w, "{}", json)
-    }
-
-    fn write_raw<W: Write>(&self, w: &mut W, result: &OperationResult) -> io::Result<()> {
-        for vb in &result.results {
-            let value_str = match &vb.value {
-                serde_json::Value::String(s) => s.clone(),
-                serde_json::Value::Null => String::new(),
-                other => other.to_string(),
+    fn format_varbind(&self, vb: &VarBind) -> VarBindResult {
+        let value = CliValue::new(&vb.value, self.force_hex);
+        let mut value_type = String::new();
+        value.write_type(&mut value_type);
+        let raw_hex = value.bytes().map(hex::encode);
+        let (oid, hint, formatted) = if let Some(fmt) = self.formatter {
+            (
+                fmt.format_oid(&vb.oid),
+                None,
+                Some(fmt.format_value(&vb.oid, &vb.value)),
+            )
+        } else {
+            let hint = if self.show_hints {
+                hints::lookup(&vb.oid).map(String::from)
+            } else {
+                None
             };
-            writeln!(w, "{}\t{}", vb.oid, value_str)?;
+            (vb.oid.to_string(), hint, value.formatted())
+        };
+        VarBindResult {
+            oid,
+            hint,
+            value_type,
+            value: value.json_value(raw_hex.as_deref()),
+            formatted,
+            raw_hex,
         }
-        Ok(())
     }
-}
-
-/// Format bytes as spaced hex for display.
-fn format_hex_string(bytes: &[u8]) -> String {
-    crate::format::format_hex_display(bytes)
-}
-
-/// Format TimeTicks as human-readable duration.
-fn format_timeticks(centiseconds: u32) -> String {
-    crate::format::format_timeticks(centiseconds)
 }
 
 /// Build display security data from a constructed authentication configuration.
@@ -662,27 +563,180 @@ mod tests {
         }
     }
 
+    fn render_text(ctx: &OutputContext, rows: &[VarBind]) -> String {
+        let mut out = Vec::new();
+        ctx.write_text(&mut out, rows, Some(12.0), Some(2)).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
     #[test]
-    fn payload_specific_cli_type_names_are_preserved() {
-        assert_eq!(
-            decode_value(&Value::from("text"), false).type_name,
-            "STRING"
-        );
-        assert_eq!(
-            decode_value(&Value::from(&[0, 1][..]), false).type_name,
-            "Hex-STRING"
-        );
-        assert_eq!(
-            decode_value(
-                &Value::Unknown {
+    fn human_and_raw_render_each_value_kind() {
+        let oid = crate::oid!(1, 3, 6, 1);
+        let cases = [
+            (Value::Integer(-1), "INTEGER: -1", "-1"),
+            (Value::from("ok"), r#"STRING: "ok""#, "ok"),
+            (Value::from(&[0, 0x1a][..]), "Hex-STRING: 00 1A", "001a"),
+            (Value::Null, "NULL: ", ""),
+            (
+                Value::ObjectIdentifier(oid.clone()),
+                r#"OID: "1.3.6.1""#,
+                "1.3.6.1",
+            ),
+            (
+                Value::IpAddress([1, 2, 3, 4]),
+                r#"IpAddress: "1.2.3.4""#,
+                "1.2.3.4",
+            ),
+            (Value::Counter32(1), "Counter32: 1", "1"),
+            (Value::Gauge32(2), "Gauge32: 2", "2"),
+            (Value::UInteger32(3), "UInteger32: 3", "3"),
+            (
+                Value::TimeTicks(12345678),
+                "TimeTicks: (12345678) 1d 10:17:36.78",
+                "12345678",
+            ),
+            (
+                Value::Opaque(b"hi".as_slice().into()),
+                "Opaque: 68 69",
+                "6869",
+            ),
+            (Value::Nsap(b"hi".as_slice().into()), "Nsap: 68 69", "6869"),
+            (
+                Value::Counter64(u64::MAX),
+                "Counter64: 18446744073709551615",
+                "18446744073709551615",
+            ),
+            (
+                Value::NoSuchObject,
+                "NoSuchObject: No Such Object available",
+                "",
+            ),
+            (
+                Value::NoSuchInstance,
+                "NoSuchInstance: No Such Instance currently exists",
+                "",
+            ),
+            (
+                Value::EndOfMibView,
+                "EndOfMibView: No more variables left in this MIB View",
+                "",
+            ),
+            (
+                Value::Unknown {
                     tag: 0x1e,
-                    data: bytes::Bytes::new(),
+                    data: vec![0xff].into(),
                 },
-                false,
-            )
-            .type_name,
-            "Unknown(0x1E)"
+                "Unknown(0x1E): FF",
+                "ff",
+            ),
+        ];
+        let mut human = String::new();
+        let mut raw = String::new();
+        let mut rows = Vec::new();
+        for (value, display, plain) in cases {
+            rows.push(VarBind::new(oid.clone(), value));
+            writeln!(human, "{oid} = {display}").unwrap();
+            writeln!(raw, "{oid}\t{plain}").unwrap();
+        }
+        assert_eq!(
+            render_text(&OutputContext::new(OutputFormat::Human), &rows),
+            human
         );
+        assert_eq!(
+            render_text(&OutputContext::new(OutputFormat::Raw), &rows),
+            raw
+        );
+    }
+
+    #[test]
+    fn formatters_can_wait_for_another_thread_to_use_stdout() {
+        // Exercise the real stdout lock without mixing rows into the test runner's output.
+        const CHILD: &str = "ASYNC_SNMP_FORMATTER_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "cli::output::tests::formatters_can_wait_for_another_thread_to_use_stdout",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(stdout.contains("1.3.6.1 = INTEGER: 1"));
+            assert!(stdout.contains("1.3.6.1\t1"));
+            assert!(stdout.contains(r#""formatted": "1""#));
+            return;
+        }
+
+        struct Formatter;
+
+        fn check_stdout() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                tx.send(()).unwrap();
+                io::stdout().flush().unwrap();
+                let _ = tx.send(());
+            });
+            rx.recv().unwrap();
+            // On failure, unwind out of write_results before waiting for the worker.
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("formatter called with stdout locked");
+            worker.join().unwrap();
+        }
+
+        impl VarBindFormatter for Formatter {
+            fn format_oid(&self, oid: &Oid) -> String {
+                check_stdout();
+                oid.to_string()
+            }
+
+            fn format_value(&self, _: &Oid, value: &Value) -> String {
+                check_stdout();
+                value.to_string()
+            }
+        }
+
+        let rows = [VarBind::new(crate::oid!(1, 3, 6, 1), Value::Integer(1))];
+        for format in [OutputFormat::Human, OutputFormat::Raw, OutputFormat::Json] {
+            let mut ctx = OutputContext::new(format);
+            ctx.formatter = Some(&Formatter);
+            ctx.write_results("host", Version::V2c, &rows, None, None)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn raw_keeps_symbolic_names_but_omits_hints_timing_and_formatted_values() {
+        struct Symbolic;
+        impl VarBindFormatter for Symbolic {
+            fn format_oid(&self, _: &Oid) -> String {
+                "MIB::name.0".into()
+            }
+            fn format_value(&self, _: &Oid, _: &Value) -> String {
+                "custom".into()
+            }
+        }
+
+        let rows = [VarBind::new(
+            crate::oid!(1, 3, 6, 1, 2, 1, 1, 1, 0),
+            Value::from("ok"),
+        )];
+        let mut ctx = OutputContext::new(OutputFormat::Human);
+        ctx.show_timing = true;
+        ctx.force_hex = true;
+        assert_eq!(
+            render_text(&ctx, &rows),
+            "1.3.6.1.2.1.1.1.0 (sysDescr.0) = Hex-STRING: 6F 6B\n\nTiming: 12.0ms (2 retries)\n"
+        );
+        ctx.formatter = Some(&Symbolic);
+        assert_eq!(
+            render_text(&ctx, &rows),
+            "MIB::name.0 = Hex-STRING: custom\n\nTiming: 12.0ms (2 retries)\n"
+        );
+        ctx.format = OutputFormat::Raw;
+        assert_eq!(render_text(&ctx, &rows), "MIB::name.0\t6f6b\n");
     }
 
     #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
@@ -767,41 +821,62 @@ mod tests {
     }
 
     #[test]
-    fn test_format_timeticks() {
-        // 1 day, 10 hours, 17 minutes, 36.78 seconds = 123456.78 seconds = 12345678 centiseconds
-        assert_eq!(format_timeticks(12345678), "1d 10:17:36.78");
-
-        // Less than a day
-        assert_eq!(format_timeticks(360000), "01:00:00.00");
-
-        // Zero
-        assert_eq!(format_timeticks(0), "00:00:00.00");
+    fn pretty_json_keeps_octet_string_fields_and_trailing_newline() {
+        let oid = crate::oid!(1, 3, 6, 1, 2, 1, 1, 1, 0);
+        let rows = [
+            VarBind::new(oid.clone(), Value::from("ok")),
+            VarBind::new(oid, Value::from(&[0x00, 0x1A, 0x2B][..])),
+        ];
+        let mut out = Vec::new();
+        OutputContext::new(OutputFormat::Json)
+            .json_result("host", Version::V2c, &rows, Some(12.0), Some(2))
+            .write_json(&mut out)
+            .unwrap();
+        let output = String::from_utf8(out).unwrap();
+        assert!(output.starts_with("{\n  \"target\": "));
+        assert!(output.ends_with("}\n"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&output).unwrap(),
+            serde_json::json!({
+                "target": "host", "version": "V2c", "timing_ms": 12.0, "retries": 2,
+                "results": [
+                    {"oid":"1.3.6.1.2.1.1.1.0", "hint":"sysDescr.0", "type":"STRING", "value":"ok", "raw_hex":"6f6b"},
+                    {"oid":"1.3.6.1.2.1.1.1.0", "hint":"sysDescr.0", "type":"Hex-STRING", "value":"001a2b", "formatted":"00 1A 2B", "raw_hex":"001a2b"}
+                ]
+            })
+        );
     }
 
     #[test]
-    fn test_is_printable() {
-        assert!(hex::is_printable(b"Hello World"));
-        assert!(hex::is_printable(b"Line 1\nLine 2"));
-        assert!(hex::is_printable(b""));
-        assert!(!hex::is_printable(&[0x00, 0x01, 0x02]));
-        assert!(!hex::is_printable(&[0x80, 0x81]));
-    }
+    fn json_preserves_write_and_flush_errors() {
+        struct FailingWriter {
+            fail_on_flush: bool,
+        }
 
-    #[test]
-    fn test_hex_encode() {
-        assert_eq!(hex::encode(&[0x00, 0x1A, 0x2B]), "001a2b");
-    }
+        impl Write for FailingWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.fail_on_flush {
+                    Ok(buf.len())
+                } else {
+                    Err(io::Error::from_raw_os_error(28))
+                }
+            }
 
-    #[test]
-    fn octet_strings_keep_compact_hex_for_both_display_formats() {
-        let text = decode_value(&Value::from("ok"), false);
-        assert_eq!(text.display, r#""ok""#);
-        assert_eq!(text.formatted, None);
-        assert_eq!(text.raw_hex.as_deref(), Some("6f6b"));
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::from_raw_os_error(28))
+            }
+        }
 
-        let binary = decode_value(&Value::from(&[0x00, 0x1A, 0x2B][..]), false);
-        assert_eq!(binary.display, "00 1A 2B");
-        assert_eq!(binary.formatted.as_deref(), Some("00 1A 2B"));
-        assert_eq!(binary.raw_hex.as_deref(), Some("001a2b"));
+        let context = OutputContext::new(OutputFormat::Json);
+        // Force a write during serialization, then exercise the final flush separately.
+        for (len, fail_on_flush) in [(32_768, false), (0, true)] {
+            let writer = FailingWriter { fail_on_flush };
+            let target = "x".repeat(len);
+            let error = context
+                .json_result(&target, Version::V2c, &[], None, None)
+                .write_json(writer)
+                .unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(28));
+        }
     }
 }
