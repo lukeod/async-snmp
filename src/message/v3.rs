@@ -22,7 +22,7 @@
 use bytes::Bytes;
 use std::net::SocketAddr;
 
-use crate::ber::{Decoder, EncodeBuf};
+use crate::ber::{Decoder, EncodeBuf, tag};
 use crate::compatibility::{DecodeConfig, HeaderWarnings};
 use crate::error::internal::{DecodeErrorKind, DecodeErrorOrigin};
 use crate::error::{DecodeError, Error, Result};
@@ -191,6 +191,22 @@ impl MsgGlobalData {
         })
     }
 
+    fn validate_data(&self, encrypted: bool) -> Result<()> {
+        self.validate()?;
+        if self.msg_flags.security_level.requires_priv() != encrypted {
+            return Err(Error::InvalidMessage(
+                "SNMPv3 privacy flag contradicts the msgData representation".into(),
+            )
+            .boxed());
+        }
+        Ok(())
+    }
+
+    fn validate_usm_security_level(&self, usm: &crate::v3::UsmSecurityParams) -> Result<()> {
+        usm.validate_for_security_level(self.msg_flags.security_level)
+            .map_err(|error| Error::InvalidMessage(error.to_string().into()).boxed())
+    }
+
     /// Return the message identifier.
     #[must_use]
     pub fn msg_id(&self) -> i32 {
@@ -339,17 +355,24 @@ impl ScopedPdu {
         buf.push_sequence(|buf| {
             self.pdu
                 .encode_for(buf, crate::Version::V3, self.pdu.outbound_direction())?;
-            buf.push_octet_string(&self.context_name)?;
-            buf.push_octet_string(&self.context_engine_id)?;
-            Ok(())
+            Self::encode_context(buf, &self.context_engine_id, &self.context_name)
         })
+    }
+
+    pub(crate) fn encode_context(buf: &mut EncodeBuf, engine_id: &[u8], name: &[u8]) -> Result<()> {
+        buf.push_octet_string(name)?;
+        buf.push_octet_string(engine_id)
     }
 
     /// Encode to bytes.
     pub fn encode_to_bytes(&self) -> Result<Bytes> {
+        Ok(self.encode_to_buf()?.finish())
+    }
+
+    pub(crate) fn encode_to_buf(&self) -> Result<EncodeBuf> {
         let mut buf = EncodeBuf::new();
         self.encode(&mut buf)?;
-        Ok(buf.finish())
+        Ok(buf)
     }
 
     /// Decode from decoder.
@@ -499,6 +522,19 @@ pub enum V3MessageData {
     Encrypted(Bytes),
 }
 
+/// The encoded scoped PDU supplies the buffer for the rest of the message.
+/// Plaintext is still in reverse BER order. Encryption uses wire order.
+pub(crate) enum EncodedScopedPdu {
+    Plaintext(EncodeBuf),
+    Encrypted(Vec<u8>),
+}
+
+impl EncodedScopedPdu {
+    pub(crate) fn plaintext(scoped: &ScopedPdu) -> Result<Self> {
+        Ok(Self::Plaintext(scoped.encode_to_buf()?))
+    }
+}
+
 impl V3Message {
     /// Create a validated V3 message with plaintext scoped data.
     ///
@@ -565,31 +601,15 @@ impl V3Message {
         &self.data
     }
 
-    fn validate_header_and_data(&self) -> Result<()> {
-        self.global_data.validate()?;
-        let level = self.global_data.msg_flags.security_level;
-        if level.requires_priv() != matches!(self.data, V3MessageData::Encrypted(_)) {
-            return Err(Error::InvalidMessage(
-                "SNMPv3 privacy flag contradicts the msgData representation".into(),
-            )
-            .boxed());
-        }
-        Ok(())
-    }
-
-    fn validate_usm_security_level(&self, usm: &crate::v3::UsmSecurityParams) -> Result<()> {
-        usm.validate_for_security_level(self.global_data.msg_flags.security_level)
-            .map_err(|error| Error::InvalidMessage(error.to_string().into()).boxed())
-    }
-
     fn validate_outbound(&self) -> Result<()> {
-        self.validate_header_and_data()?;
+        self.global_data
+            .validate_data(matches!(self.data, V3MessageData::Encrypted(_)))?;
         let usm = crate::v3::UsmSecurityParams::decode(
             self.security_params.clone(),
             DecodeConfig::STRICT,
         )?
         .value;
-        self.validate_usm_security_level(&usm)?;
+        self.global_data.validate_usm_security_level(&usm)?;
         if let V3MessageData::Plaintext(scoped_pdu) = &self.data {
             scoped_pdu.validate_outbound()?;
             // RFC 3412 §6.4. Receivers use the decoded class even when the
@@ -675,55 +695,50 @@ impl V3Message {
     pub(crate) fn encode_reply(
         global_data: MsgGlobalData,
         usm: &crate::v3::UsmSecurityParams,
-        data: V3MessageData,
+        data: EncodedScopedPdu,
     ) -> Result<Vec<u8>> {
-        let msg = Self {
-            global_data,
-            security_params: usm.encode()?,
-            data,
-        };
-        msg.validate_header_and_data()?;
-        msg.validate_usm_security_level(usm)?;
-        Ok(msg.encode_fields()?.finish_vec())
+        global_data.validate_usm_security_level(usm)?;
+        Self::encode_structured(global_data, data, |buf| usm.encode_to_buf(buf))
     }
 
     /// Encode USM fields for an admitted authority at this header's security level.
     pub(crate) fn encode_with_usm(
         global_data: MsgGlobalData,
         usm: crate::v3::OutboundUsm,
-        data: V3MessageData,
+        data: EncodedScopedPdu,
     ) -> Result<Vec<u8>> {
-        let security_params = usm.encode(global_data.msg_flags.security_level)?;
-        let msg = Self {
-            global_data,
-            security_params,
-            data,
+        let level = global_data.msg_flags.security_level;
+        Self::encode_structured(global_data, data, |buf| usm.encode_to_buf(level, buf))
+    }
+
+    fn encode_structured(
+        global: MsgGlobalData,
+        data: EncodedScopedPdu,
+        encode_usm: impl FnOnce(&mut EncodeBuf) -> Result<()>,
+    ) -> Result<Vec<u8>> {
+        global.validate_data(matches!(data, EncodedScopedPdu::Encrypted(_)))?;
+        let mut buf = match data {
+            EncodedScopedPdu::Plaintext(buf) => buf,
+            EncodedScopedPdu::Encrypted(data) => EncodeBuf::from_octet_string(data)?,
         };
-        msg.validate_header_and_data()?;
-        Ok(msg.encode_fields()?.finish_vec())
+        buf.push_constructed(tag::universal::OCTET_STRING, encode_usm)?;
+        Ok(Self::finish_message(&global, buf)?.finish_vec())
     }
 
     fn encode_fields(&self) -> Result<EncodeBuf> {
         let mut buf = EncodeBuf::new();
+        match &self.data {
+            V3MessageData::Plaintext(scoped) => scoped.encode(&mut buf)?,
+            V3MessageData::Encrypted(ciphertext) => buf.push_octet_string(ciphertext)?,
+        }
+        buf.push_octet_string(&self.security_params)?;
+        Self::finish_message(&self.global_data, buf)
+    }
 
-        buf.push_sequence(|buf| {
-            // msgData
-            match &self.data {
-                V3MessageData::Plaintext(scoped_pdu) => scoped_pdu.encode(buf)?,
-                V3MessageData::Encrypted(ciphertext) => buf.push_octet_string(ciphertext)?,
-            }
-
-            // msgSecurityParameters (as OCTET STRING)
-            buf.push_octet_string(&self.security_params)?;
-
-            // msgGlobalData
-            self.global_data.encode(buf)?;
-
-            // version
-            buf.push_integer(3);
-            Ok(())
-        })?;
-
+    fn finish_message(global: &MsgGlobalData, mut buf: EncodeBuf) -> Result<EncodeBuf> {
+        global.encode(&mut buf)?;
+        buf.push_integer(3);
+        buf.wrap_sequence()?;
         Ok(buf)
     }
 
@@ -788,7 +803,7 @@ impl V3Message {
             security_params,
             data,
         };
-        value.validate_usm_security_level(&usm)?;
+        value.global_data.validate_usm_security_level(&usm)?;
         Ok(value)
     }
 
@@ -1326,7 +1341,11 @@ mod tests {
                 V3Message::new(global.clone(), usm.encode().unwrap(), scoped.clone())
             }
             .unwrap();
-            let encoded = V3Message::encode_reply(global.clone(), &usm, msg.data.clone()).unwrap();
+            let data = || match &msg.data {
+                V3MessageData::Plaintext(scoped) => EncodedScopedPdu::plaintext(scoped).unwrap(),
+                V3MessageData::Encrypted(bytes) => EncodedScopedPdu::Encrypted(bytes.to_vec()),
+            };
+            let encoded = V3Message::encode_reply(global.clone(), &usm, data()).unwrap();
             assert_eq!(encoded, msg.encode().unwrap());
 
             let contradictory = if level.requires_auth() {
@@ -1334,7 +1353,7 @@ mod tests {
             } else {
                 base.clone().with_auth_placeholder(24).unwrap()
             };
-            let err = V3Message::encode_reply(global, &contradictory, msg.data).unwrap_err();
+            let err = V3Message::encode_reply(global, &contradictory, data()).unwrap_err();
             assert!(matches!(*err, Error::InvalidMessage(_)));
         }
     }

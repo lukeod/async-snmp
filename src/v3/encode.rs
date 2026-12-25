@@ -8,9 +8,12 @@ use std::net::SocketAddr;
 use bytes::Bytes;
 
 use super::{DerivedKeys, UsmConfig};
+use crate::ber::EncodeBuf;
 use crate::error::internal::{AuthErrorKind, CryptoErrorKind, EncodeErrorKind};
 use crate::error::{Error, Result};
-use crate::message::{MsgFlags, MsgGlobalData, ScopedPdu, SecurityLevel, V3Message, V3MessageData};
+use crate::message::{
+    EncodedScopedPdu, MsgFlags, MsgGlobalData, ScopedPdu, SecurityLevel, V3Message,
+};
 use crate::message_size::MessageSize;
 use crate::oid::Oid;
 use crate::pdu::{Pdu, ResponsePdu};
@@ -21,6 +24,55 @@ use crate::v3::{
 };
 use crate::value::Value;
 use crate::varbind::VarBind;
+
+/// Commands and Informs can reuse their pre-discovery encoding. Traps and
+/// retransmissions encode the borrowed PDU after reserving any DES salt.
+pub(crate) enum OutboundPdu<'a> {
+    Structured(&'a Pdu),
+    Prepared { request_id: i32, buf: EncodeBuf },
+}
+
+impl<'a> From<&'a Pdu> for OutboundPdu<'a> {
+    fn from(pdu: &'a Pdu) -> Self {
+        Self::Structured(pdu)
+    }
+}
+
+impl OutboundPdu<'_> {
+    pub(crate) fn prepare_request(pdu: &Pdu) -> Result<Self> {
+        let mut buf = EncodeBuf::new();
+        pdu.encode_for(
+            &mut buf,
+            crate::Version::V3,
+            crate::pdu::PduDirection::Request,
+        )?;
+        Ok(Self::Prepared {
+            request_id: pdu.request_id,
+            buf,
+        })
+    }
+
+    pub(crate) fn request_id(&self) -> i32 {
+        match self {
+            Self::Structured(pdu) => pdu.request_id,
+            Self::Prepared { request_id, .. } => *request_id,
+        }
+    }
+
+    fn encode_scoped(self, scope: &crate::ScopedContext) -> Result<EncodeBuf> {
+        let mut buf = match self {
+            Self::Structured(pdu) => {
+                let mut buf = EncodeBuf::new();
+                pdu.encode_for(&mut buf, crate::Version::V3, pdu.outbound_direction())?;
+                buf
+            }
+            Self::Prepared { buf, .. } => buf,
+        };
+        ScopedPdu::encode_context(&mut buf, scope.engine_id(), scope.context_name())?;
+        buf.wrap_sequence()?;
+        Ok(buf)
+    }
+}
 
 /// Encode fixtures in the authoritative engine's default context.
 #[cfg(test)]
@@ -41,7 +93,7 @@ pub fn encode_v3_message(
 ) -> Result<Vec<u8>> {
     let scope = crate::ScopedContext::new(Bytes::copy_from_slice(engine_id), "")?;
     encode_v3_message_scoped(
-        pdu,
+        pdu.into(),
         msg_id,
         &crate::RemoteEngineIdPolicy::Standard.admit_slice(engine_id)?,
         engine_boots,
@@ -64,7 +116,7 @@ pub fn encode_v3_message(
 /// DES-family privacy. `msg_max_size` advertises the sender's receive limit.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_v3_message_scoped(
-    pdu: &Pdu,
+    pdu: OutboundPdu<'_>,
     msg_id: i32,
     engine_id: &crate::RemoteEngineId,
     engine_boots: u32,
@@ -80,11 +132,11 @@ pub(crate) fn encode_v3_message_scoped(
 ) -> Result<Vec<u8>> {
     let security_level = security.security_level();
 
-    let privacy_context = if security_level.requires_priv() {
+    let privacy = if security_level.requires_priv() {
         let priv_key = derived_keys
             .and_then(|d| d.priv_key.as_ref())
             .ok_or_else(|| Error::Config("privacy key not available".into()).boxed())?;
-        Some(match priv_key.protocol() {
+        let context = match priv_key.protocol() {
             PrivProtocol::Des | PrivProtocol::Des3 => {
                 let state = des_salt_state.ok_or_else(|| {
                     Error::Config(
@@ -114,34 +166,17 @@ pub(crate) fn encode_v3_message_scoped(
                     Error::Config("AES privacy salt counter not initialized".into()).boxed()
                 })?,
             },
-        })
+        };
+        Some((priv_key, context))
     } else {
         None
     };
 
     // Build scoped PDU after DES allocation so any later failure burns it.
-    let scoped_pdu = ScopedPdu::new(
-        scope.engine_id().clone(),
-        scope.context_name().clone(),
-        pdu.clone(),
-    );
-
-    // Handle encryption if needed
-    let (msg_data, priv_params) = if security_level.requires_priv() {
-        let priv_key = derived_keys
-            .and_then(|d| d.priv_key.as_ref())
-            .ok_or_else(|| Error::Config("privacy key not available".into()).boxed())?;
-        let scoped_pdu_bytes = scoped_pdu.encode_to_bytes()?;
-        let (ciphertext, salt) = priv_key
-            .encrypt_with_context(
-                &scoped_pdu_bytes,
-                privacy_context.expect("privacy context prepared for authPriv"),
-            )
-            .map_err(|error| Error::Privacy(error).boxed())?;
-
-        (V3MessageData::Encrypted(ciphertext), salt)
-    } else {
-        (V3MessageData::Plaintext(scoped_pdu), Bytes::new())
+    let scoped = pdu.encode_scoped(scope)?;
+    let (msg_data, priv_params) = match privacy {
+        Some((key, context)) => encrypt_scoped(scoped, key, context)?,
+        None => (EncodedScopedPdu::Plaintext(scoped), Bytes::new()),
     };
 
     // Resolve auth key if authentication is required.
@@ -181,6 +216,17 @@ pub(crate) fn encode_v3_message_scoped(
     }
 
     Ok(encoded)
+}
+
+fn encrypt_scoped(
+    scoped: EncodeBuf,
+    key: &super::PrivKey,
+    context: PrivacyEncryptContext<'_>,
+) -> Result<(EncodedScopedPdu, Bytes)> {
+    let (ciphertext, salt) = key
+        .encrypt_with_context(scoped.finish_vec(), context)
+        .map_err(|error| Error::Privacy(error).boxed())?;
+    Ok((EncodedScopedPdu::Encrypted(ciphertext), salt))
 }
 
 /// Fill in the HMAC of an encoded V3 message built with an auth placeholder.
@@ -256,7 +302,7 @@ pub(crate) fn encode_v3_report(
     finish_reply(
         global,
         usm,
-        V3MessageData::Plaintext(scoped),
+        EncodedScopedPdu::plaintext(&scoped)?,
         auth_key,
         target,
     )
@@ -265,7 +311,7 @@ pub(crate) fn encode_v3_report(
 fn finish_reply(
     global: MsgGlobalData,
     usm: UsmSecurityParams,
-    data: V3MessageData,
+    data: EncodedScopedPdu,
     auth_key: Option<&LocalizedKey>,
     target: SocketAddr,
 ) -> Result<Bytes> {
@@ -383,11 +429,11 @@ pub(crate) fn encode_v3_response(
     let scoped = ScopedPdu::new(context_engine_id, context_name, response_pdu);
 
     let (usm, data, auth_key) = match security_level {
-        SecurityLevel::NoAuthNoPriv => (usm, V3MessageData::Plaintext(scoped), None),
+        SecurityLevel::NoAuthNoPriv => (usm, EncodedScopedPdu::plaintext(&scoped)?, None),
         SecurityLevel::AuthNoPriv => {
             let (_, auth_key) = require_auth_key(derived_keys, target)?;
             let usm = usm.with_auth_placeholder(auth_key.mac_len())?;
-            (usm, V3MessageData::Plaintext(scoped), Some(auth_key))
+            (usm, EncodedScopedPdu::plaintext(&scoped)?, Some(auth_key))
         }
         SecurityLevel::AuthPriv => {
             let (keys, auth_key) = require_auth_key(derived_keys, target)?;
@@ -417,18 +463,16 @@ pub(crate) fn encode_v3_response(
             };
 
             // DES reservation deliberately precedes fallible scoped-PDU encoding.
-            let scoped_pdu_bytes = scoped.encode_to_bytes()?;
-            let (encrypted, priv_params) = priv_key
-                .encrypt_with_context(&scoped_pdu_bytes, privacy_context)
-                .map_err(|e| {
-                    tracing::trace!(target: "async_snmp::v3", "encryption failed for response");
-                    Error::Privacy(e).boxed()
-                })?;
+            let scoped = scoped.encode_to_buf()?;
+            let (data, priv_params) = encrypt_scoped(scoped, priv_key, privacy_context)
+                .inspect_err(
+                    |_| tracing::trace!(target: "async_snmp::v3", "encryption failed for response"),
+                )?;
 
             let usm = usm
                 .with_auth_placeholder(auth_key.mac_len())?
                 .with_priv_params(priv_params)?;
-            (usm, V3MessageData::Encrypted(encrypted), Some(auth_key))
+            (usm, data, Some(auth_key))
         }
     };
     finish_reply(global, usm, data, auth_key, target)
@@ -458,6 +502,34 @@ mod tests {
 
     fn message_size() -> MessageSize {
         MessageSize::new(65_507).unwrap()
+    }
+
+    #[test]
+    fn prepared_and_retransmitted_requests_match_the_scoped_encoder() {
+        let scope = crate::ScopedContext::new("proxy-engine", "site").unwrap();
+        for (id, len) in [(127, 0), (128, 128), (i32::MAX, 1024)] {
+            let pdu = Pdu::set_request(
+                id,
+                vec![VarBind::new(
+                    oid!(1, 3, 6, 1, 4, 1, 8072, 1, 0),
+                    Value::OctetString(vec![0x81; len].into()),
+                )],
+            );
+            let expected = ScopedPdu::new(
+                scope.engine_id().clone(),
+                scope.context_name().clone(),
+                pdu.clone(),
+            )
+            .encode_to_bytes()
+            .unwrap();
+            for outgoing in [
+                OutboundPdu::prepare_request(&pdu).unwrap(),
+                OutboundPdu::Structured(&pdu),
+            ] {
+                assert_eq!(outgoing.request_id(), id);
+                assert_eq!(outgoing.encode_scoped(&scope).unwrap().finish(), expected);
+            }
+        }
     }
 
     #[test]

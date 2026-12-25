@@ -108,6 +108,22 @@ impl EncodeBuf {
         self.push_constructed(tag::universal::SEQUENCE, f)
     }
 
+    /// Start a reverse buffer with an owned OCTET STRING as its last field.
+    pub(crate) fn from_octet_string(mut data: Vec<u8>) -> Result<Self> {
+        data.reverse();
+        let mut buf = Self { buf: data };
+        buf.push_length(buf.len())?;
+        buf.push_tag(tag::universal::OCTET_STRING);
+        Ok(buf)
+    }
+
+    /// Wrap all bytes already in this reverse buffer in a SEQUENCE.
+    pub(crate) fn wrap_sequence(&mut self) -> Result<()> {
+        self.push_length(self.len())?;
+        self.push_tag(tag::universal::SEQUENCE);
+        Ok(())
+    }
+
     /// Encode an INTEGER.
     pub fn push_integer(&mut self, value: i32) {
         let (arr, len) = encode_integer_stack(value);
@@ -303,6 +319,26 @@ mod tests {
     fn encode_unsigned32(value: u32) -> Vec<u8> {
         let (arr, len) = encode_unsigned32_stack(value);
         arr[5 - len..].to_vec()
+    }
+
+    #[test]
+    fn wrapping_owned_content_matches_nested_encoding() {
+        for len in [0, 1, 122, 123, 127, 128, 255, 256, 511, 512, 1024] {
+            let data: Vec<_> = (0..len).map(|i| i as u8).collect();
+            let mut expected = EncodeBuf::new();
+            expected
+                .push_sequence(|buf| {
+                    buf.push_octet_string(&data)?;
+                    buf.push_integer(3);
+                    Ok(())
+                })
+                .unwrap();
+
+            let mut actual = EncodeBuf::from_octet_string(data).unwrap();
+            actual.push_integer(3);
+            actual.wrap_sequence().unwrap();
+            assert_eq!(actual.finish(), expected.finish(), "payload length {len}");
+        }
     }
 
     #[cfg(target_pointer_width = "64")]

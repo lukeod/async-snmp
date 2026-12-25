@@ -718,7 +718,7 @@ impl NotificationSender {
 
                 let msg_id = crate::transport::alloc_request_id();
                 let encoded = crate::v3::encode::encode_v3_message_scoped(
-                    pdu.as_raw(),
+                    pdu.as_raw().into(),
                     msg_id,
                     &crate::RemoteEngineIdPolicy::Standard.admit(engine.inner.engine_id.clone())?,
                     engine_boots,

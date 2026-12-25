@@ -3,7 +3,6 @@
 //! Implements engine discovery, message construction, USM processing, protocol
 //! correction, and response validation for SNMPv3 clients.
 
-use crate::ber::EncodeBuf;
 use crate::error::{DecodeErrorKind, Error, RejectionReason, RejectionStage, Result};
 use crate::format::hex;
 use crate::message::{
@@ -12,6 +11,7 @@ use crate::message::{
 };
 use crate::pdu::{Pdu, PduType};
 use crate::transport::{Candidate, CorrelationWindow, RequestRegistration};
+use crate::v3::encode::OutboundPdu;
 use crate::v3::prepared::PreparedV3;
 use crate::v3::{
     DiscoveredEngine, EngineCache, EngineState, ReportStatus, TimelinessPublicationOutcome,
@@ -893,9 +893,9 @@ impl<T: crate::ManagerPeer> Client<T> {
     ///
     /// The `msg_id` parameter is separate from `pdu.request_id` per RFC 3412
     /// Section 6.2: retransmissions SHOULD use a new msgID for each attempt.
-    fn build_v3_message(
+    fn build_v3_message<'a>(
         &self,
-        pdu: &Pdu,
+        pdu: impl Into<OutboundPdu<'a>>,
         msg_id: i32,
         engine_time_override: Option<&PacketLocalEngineTime>,
         scope: RequestScope<'_>,
@@ -966,6 +966,8 @@ impl<T: crate::ManagerPeer> Client<T> {
         } else {
             engine.state.estimated_boots_time()
         };
+        let pdu = pdu.into();
+        let request_id = pdu.request_id();
         let data = crate::v3::encode::encode_v3_message_scoped(
             pdu,
             msg_id,
@@ -990,7 +992,7 @@ impl<T: crate::ManagerPeer> Client<T> {
         Ok(EncodedV3Request {
             authoritative_engine_id: engine.state.engine_id().clone(),
             data: Bytes::from(data),
-            request_id: pdu.request_id,
+            request_id,
             scope,
         })
     }
@@ -1409,15 +1411,9 @@ impl<T: crate::ManagerPeer> Client<T> {
     ) -> Result<DecodedResponse> {
         let start = Instant::now();
 
-        // Validate the caller's structured PDU before engine discovery, which
-        // may perform network I/O. The PDU is encoded again after discovery
-        // once the authoritative engine details are available.
-        let mut validation_buf = EncodeBuf::new();
-        pdu.encode_for(
-            &mut validation_buf,
-            crate::Version::V3,
-            crate::pdu::PduDirection::Request,
-        )?;
+        // Encode before discovery can perform I/O. The first transmission consumes
+        // this buffer. Retries encode the current PDU, including any corrected ID.
+        let mut prepared = Some(OutboundPdu::prepare_request(&pdu)?);
 
         let mut exchange_metadata = self.ensure_engine_discovered().await?;
         let exchange_deadline = self
@@ -1462,8 +1458,9 @@ impl<T: crate::ManagerPeer> Client<T> {
             // available to a timeout retransmission.
             let msg_id = self.next_request_id();
             let engine_time_override = packet_local_engine_time.take();
+            let outgoing = prepared.take().unwrap_or(OutboundPdu::Structured(&pdu));
             let request = self
-                .build_v3_message(&pdu, msg_id, engine_time_override.as_ref(), scope)
+                .build_v3_message(outgoing, msg_id, engine_time_override.as_ref(), scope)
                 .map_err(|error| error.with_prior_response_metadata(&exchange_metadata))?;
 
             let attempt_deadline = self
@@ -1817,7 +1814,7 @@ impl<T: crate::ManagerPeer> Client<T> {
             .and_then(|_| local_engine.des_salt_state());
 
         crate::v3::encode::encode_v3_message_scoped(
-            pdu,
+            pdu.into(),
             msg_id,
             &crate::RemoteEngineIdPolicy::Standard.admit(local_engine.inner.engine_id.clone())?,
             engine_boots,
@@ -2953,9 +2950,13 @@ mod tests {
             .unwrap();
         let usm = OutboundUsm::new(&authority, 1, 100, Bytes::new(), Bytes::new(), Bytes::new());
         let scoped = ScopedPdu::new(authority.as_bytes().clone(), Bytes::new(), report_pdu);
-        V3Message::encode_with_usm(global, usm, V3MessageData::Plaintext(scoped))
-            .unwrap()
-            .into()
+        V3Message::encode_with_usm(
+            global,
+            usm,
+            crate::message::EncodedScopedPdu::plaintext(&scoped).unwrap(),
+        )
+        .unwrap()
+        .into()
     }
 
     #[derive(Clone)]

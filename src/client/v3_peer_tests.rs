@@ -1344,8 +1344,12 @@ async fn v3_inform_keeps_independent_scope_on_timeout_and_clock_correction() {
     let request_id = |request: &common::v3::CapturedV3Request| {
         request.scoped_pdu.as_ref().unwrap().pdu.request_id()
     };
-    assert_eq!(request_id(first), request_id(retry));
+    assert_eq!(first.scoped_pdu, retry.scoped_pdu);
     assert_ne!(request_id(retry), request_id(correction));
+    for (previous, next) in [(first, retry), (retry, correction)] {
+        assert_ne!(previous.global_data.msg_id(), next.global_data.msg_id());
+        assert_ne!(previous.usm.priv_params(), next.usm.priv_params());
+    }
     peer.finish().await.unwrap();
 }
 

@@ -78,11 +78,9 @@ impl OutboundUsm {
         })
     }
 
-    pub(crate) fn encode(self, level: SecurityLevel) -> Result<Bytes> {
+    pub(crate) fn encode_to_buf(self, level: SecurityLevel, buf: &mut EncodeBuf) -> Result<()> {
         self.0.validate_fields_for_level(level)?;
-        let mut buf = EncodeBuf::new();
-        self.0.encode_fields(&mut buf)?;
-        Ok(buf.finish())
+        self.0.encode_fields(buf)
     }
 }
 

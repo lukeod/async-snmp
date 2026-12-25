@@ -741,61 +741,29 @@ impl PrivKey {
     /// Encrypt with already selected protocol-specific sender inputs.
     pub(crate) fn encrypt_with_context(
         &self,
-        plaintext: &[u8],
+        plaintext: impl Into<Vec<u8>>,
         context: PrivacyEncryptContext<'_>,
-    ) -> PrivacyResult<(Bytes, Bytes)> {
+    ) -> PrivacyResult<(Vec<u8>, Bytes)> {
         match (self.protocol, context) {
-            (PrivProtocol::Des, PrivacyEncryptContext::Des(reservation)) => self.encrypt_des_cbc(
-                plaintext,
-                reservation.engine_boots,
-                u64::from(reservation.salt),
-            ),
-            (PrivProtocol::Des3, PrivacyEncryptContext::Des(reservation)) => self.encrypt_des3_cbc(
-                plaintext,
-                reservation.engine_boots,
-                u64::from(reservation.salt),
-            ),
+            (PrivProtocol::Des | PrivProtocol::Des3, PrivacyEncryptContext::Des(reservation)) => {
+                self.encrypt_des_cbc(plaintext.into(), reservation)
+            }
             (
-                PrivProtocol::Aes128,
+                PrivProtocol::Aes128
+                | PrivProtocol::Aes192Blumenthal
+                | PrivProtocol::Aes192Reeder
+                | PrivProtocol::Aes256Blumenthal
+                | PrivProtocol::Aes256Reeder,
                 PrivacyEncryptContext::Aes {
                     engine_boots,
                     engine_time,
                     salt_counter,
                 },
             ) => self.encrypt_aes_cfb(
-                plaintext,
+                plaintext.into(),
                 engine_boots,
                 engine_time,
                 salt_counter.next(),
-                16,
-            ),
-            (
-                PrivProtocol::Aes192Blumenthal | PrivProtocol::Aes192Reeder,
-                PrivacyEncryptContext::Aes {
-                    engine_boots,
-                    engine_time,
-                    salt_counter,
-                },
-            ) => self.encrypt_aes_cfb(
-                plaintext,
-                engine_boots,
-                engine_time,
-                salt_counter.next(),
-                24,
-            ),
-            (
-                PrivProtocol::Aes256Blumenthal | PrivProtocol::Aes256Reeder,
-                PrivacyEncryptContext::Aes {
-                    engine_boots,
-                    engine_time,
-                    salt_counter,
-                },
-            ) => self.encrypt_aes_cfb(
-                plaintext,
-                engine_boots,
-                engine_time,
-                salt_counter.next(),
-                32,
             ),
             _ => Err(PrivacyError::SenderStateMismatch),
         }
@@ -818,7 +786,9 @@ impl PrivKey {
         state: &DesSaltState,
     ) -> PrivacyResult<(Bytes, Bytes)> {
         let reservation = state.reserve()?;
-        self.encrypt_with_context(plaintext, PrivacyEncryptContext::Des(reservation))
+        let (data, salt) =
+            self.encrypt_with_context(plaintext, PrivacyEncryptContext::Des(reservation))?;
+        Ok((Bytes::from(data), salt))
     }
 
     /// Encrypt with an AES privacy variant using authoritative boots/time.
@@ -834,14 +804,15 @@ impl PrivKey {
         engine_time: u32,
         salt_counter: &SaltCounter,
     ) -> PrivacyResult<(Bytes, Bytes)> {
-        self.encrypt_with_context(
+        let (data, salt) = self.encrypt_with_context(
             plaintext,
             PrivacyEncryptContext::Aes {
                 engine_boots,
                 engine_time,
                 salt_counter,
             },
-        )
+        )?;
+        Ok((Bytes::from(data), salt))
     }
 
     /// Decrypt data using the privParameters from the message.
@@ -885,23 +856,17 @@ impl PrivKey {
         }
     }
 
-    /// DES-CBC encryption (RFC 3414 Section 8.1.1).
+    /// DES and 3DES use the same salt and IV layout with different key lengths.
     fn encrypt_des_cbc(
         &self,
-        plaintext: &[u8],
-        engine_boots: u32,
-        salt_int: u64,
-    ) -> PrivacyResult<(Bytes, Bytes)> {
-        // DES key is first 8 bytes
-        let key = &self.key[..8];
-        // Pre-IV is last 8 bytes of 16-byte privKey
-        let pre_iv = &self.key[8..16];
-
-        // Salt = engineBoots (4 bytes MSB) || counter (4 bytes MSB)
-        // We use the lower 32 bits of salt_int as the counter
+        mut buffer: Vec<u8>,
+        reservation: DesSaltReservation,
+    ) -> PrivacyResult<(Vec<u8>, Bytes)> {
+        let key = self.encryption_key();
+        let pre_iv = &self.effective_key_bytes()[key.len()..];
         let mut salt = [0u8; 8];
-        salt[..4].copy_from_slice(&engine_boots.to_be_bytes());
-        salt[4..].copy_from_slice(&(salt_int as u32).to_be_bytes());
+        salt[..4].copy_from_slice(&reservation.engine_boots.to_be_bytes());
+        salt[4..].copy_from_slice(&reservation.salt.to_be_bytes());
 
         // IV = pre-IV XOR salt
         let mut iv = [0u8; 8];
@@ -909,11 +874,9 @@ impl PrivKey {
             iv[i] = pre_iv[i] ^ salt[i];
         }
 
-        let mut buffer = plaintext.to_vec();
-        self.backend
-            .encrypt(PrivProtocol::Des, key, &iv, &mut buffer)?;
+        self.backend.encrypt(self.protocol, key, &iv, &mut buffer)?;
 
-        Ok((Bytes::from(buffer), Bytes::copy_from_slice(&salt)))
+        Ok((buffer, Bytes::copy_from_slice(&salt)))
     }
 
     /// DES-CBC decryption (RFC 3414 Section 8.1.1).
@@ -945,36 +908,6 @@ impl PrivKey {
             .decrypt(PrivProtocol::Des, key, &iv, &mut buffer)?;
 
         Ok(Bytes::from(buffer))
-    }
-
-    /// 3DES-EDE CBC encryption (draft-reeder-snmpv3-usm-3desede-00 Section 5.1.1.2).
-    fn encrypt_des3_cbc(
-        &self,
-        plaintext: &[u8],
-        engine_boots: u32,
-        salt_int: u64,
-    ) -> PrivacyResult<(Bytes, Bytes)> {
-        // 3DES key is first 24 bytes (K1, K2, K3)
-        let key = &self.key[..24];
-        // Pre-IV is bytes 24-31 of the 32-byte privKey
-        let pre_iv = &self.key[24..32];
-
-        // Salt = engineBoots (4 bytes MSB) || counter (4 bytes MSB)
-        let mut salt = [0u8; 8];
-        salt[..4].copy_from_slice(&engine_boots.to_be_bytes());
-        salt[4..].copy_from_slice(&(salt_int as u32).to_be_bytes());
-
-        // IV = pre-IV XOR salt
-        let mut iv = [0u8; 8];
-        for i in 0..8 {
-            iv[i] = pre_iv[i] ^ salt[i];
-        }
-
-        let mut buffer = plaintext.to_vec();
-        self.backend
-            .encrypt(PrivProtocol::Des3, key, &iv, &mut buffer)?;
-
-        Ok((Bytes::from(buffer), Bytes::copy_from_slice(&salt)))
     }
 
     /// 3DES-EDE CBC decryption (draft-reeder-snmpv3-usm-3desede-00 Section 5.1.1.3).
@@ -1011,14 +944,12 @@ impl PrivKey {
     /// AES-CFB encryption (RFC 3826 Section 3.1).
     fn encrypt_aes_cfb(
         &self,
-        plaintext: &[u8],
+        mut buffer: Vec<u8>,
         engine_boots: u32,
         engine_time: u32,
         salt: u64,
-        key_len: usize,
-    ) -> PrivacyResult<(Bytes, Bytes)> {
-        // AES key is first key_len bytes
-        let key = &self.key[..key_len];
+    ) -> PrivacyResult<(Vec<u8>, Bytes)> {
+        let key = self.encryption_key();
 
         // Salt as 8 bytes (big-endian)
         let salt_bytes = salt.to_be_bytes();
@@ -1030,10 +961,9 @@ impl PrivKey {
         iv[4..8].copy_from_slice(&engine_time.to_be_bytes());
         iv[8..].copy_from_slice(&salt_bytes);
 
-        let mut buffer = plaintext.to_vec();
         self.backend.encrypt(self.protocol, key, &iv, &mut buffer)?;
 
-        Ok((Bytes::from(buffer), Bytes::copy_from_slice(&salt_bytes)))
+        Ok((buffer, Bytes::copy_from_slice(&salt_bytes)))
     }
 
     /// AES-CFB decryption (RFC 3826 Section 3.1.4).
