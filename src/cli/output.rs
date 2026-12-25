@@ -362,6 +362,7 @@ pub trait VarBindFormatter {
 pub struct OutputContext<'a> {
     pub format: OutputFormat,
     pub show_hints: bool,
+    /// Render OCTET STRINGs as hex even with a formatter. Symbolic OIDs are preserved.
     pub force_hex: bool,
     pub show_timing: bool,
     /// Optional formatter for symbolic OID names and type-aware values.
@@ -463,8 +464,8 @@ impl<'a> OutputContext<'a> {
                 line.push_str(" = ");
                 value.write_type(&mut line);
                 line.push_str(": ");
-                if let Some(fmt) = self.formatter {
-                    line.push_str(&fmt.format_value(&vb.oid, &vb.value));
+                if let Some(formatted) = self.custom_value(vb) {
+                    line.push_str(&formatted);
                 } else {
                     value.write_human(&mut line);
                 }
@@ -486,31 +487,35 @@ impl<'a> OutputContext<'a> {
         Ok(())
     }
 
+    fn custom_value(&self, vb: &VarBind) -> Option<String> {
+        if self.force_hex && matches!(vb.value, Value::OctetString(_)) {
+            return None;
+        }
+        self.formatter
+            .map(|fmt| fmt.format_value(&vb.oid, &vb.value))
+    }
+
     fn format_varbind(&self, vb: &VarBind) -> VarBindResult {
         let value = CliValue::new(&vb.value, self.force_hex);
         let mut value_type = String::new();
         value.write_type(&mut value_type);
         let raw_hex = value.bytes().map(hex::encode);
-        let (oid, hint, formatted) = if let Some(fmt) = self.formatter {
-            (
-                fmt.format_oid(&vb.oid),
-                None,
-                Some(fmt.format_value(&vb.oid, &vb.value)),
-            )
+        let (oid, hint) = if let Some(fmt) = self.formatter {
+            (fmt.format_oid(&vb.oid), None)
         } else {
             let hint = if self.show_hints {
                 hints::lookup(&vb.oid).map(String::from)
             } else {
                 None
             };
-            (vb.oid.to_string(), hint, value.formatted())
+            (vb.oid.to_string(), hint)
         };
         VarBindResult {
             oid,
             hint,
             value_type,
             value: value.json_value(raw_hex.as_deref()),
-            formatted,
+            formatted: self.custom_value(vb).or_else(|| value.formatted()),
             raw_hex,
         }
     }
@@ -707,18 +712,18 @@ mod tests {
         }
     }
 
+    struct Symbolic;
+    impl VarBindFormatter for Symbolic {
+        fn format_oid(&self, _: &Oid) -> String {
+            "MIB::name.0".into()
+        }
+        fn format_value(&self, _: &Oid, _: &Value) -> String {
+            "custom".into()
+        }
+    }
+
     #[test]
     fn raw_keeps_symbolic_names_but_omits_hints_timing_and_formatted_values() {
-        struct Symbolic;
-        impl VarBindFormatter for Symbolic {
-            fn format_oid(&self, _: &Oid) -> String {
-                "MIB::name.0".into()
-            }
-            fn format_value(&self, _: &Oid, _: &Value) -> String {
-                "custom".into()
-            }
-        }
-
         let rows = [VarBind::new(
             crate::oid!(1, 3, 6, 1, 2, 1, 1, 1, 0),
             Value::from("ok"),
@@ -731,12 +736,40 @@ mod tests {
             "1.3.6.1.2.1.1.1.0 (sysDescr.0) = Hex-STRING: 6F 6B\n\nTiming: 12.0ms (2 retries)\n"
         );
         ctx.formatter = Some(&Symbolic);
+        ctx.force_hex = false;
         assert_eq!(
             render_text(&ctx, &rows),
-            "MIB::name.0 = Hex-STRING: custom\n\nTiming: 12.0ms (2 retries)\n"
+            "MIB::name.0 = STRING: custom\n\nTiming: 12.0ms (2 retries)\n"
         );
         ctx.format = OutputFormat::Raw;
+        ctx.force_hex = true;
         assert_eq!(render_text(&ctx, &rows), "MIB::name.0\t6f6b\n");
+    }
+
+    #[test]
+    fn force_hex_overrides_only_octet_string_value_formatting() {
+        let mut ctx = OutputContext::new(OutputFormat::Human);
+        ctx.formatter = Some(&Symbolic);
+        ctx.force_hex = true;
+        let oid = crate::oid!(1, 3, 6, 1);
+        let rows = [
+            VarBind::new(oid.clone(), Value::from("ok")),
+            VarBind::new(oid.clone(), Value::from(&[0x00, 0xff][..])),
+            VarBind::new(oid, Value::Integer(7)),
+        ];
+        assert_eq!(
+            render_text(&ctx, &rows),
+            "MIB::name.0 = Hex-STRING: 6F 6B\nMIB::name.0 = Hex-STRING: 00 FF\nMIB::name.0 = INTEGER: custom\n"
+        );
+        let json = ctx.json_result("host", Version::V2c, &rows, None, None);
+        assert_eq!(
+            serde_json::to_value(json.results).unwrap(),
+            serde_json::json!([
+                {"oid":"MIB::name.0", "type":"Hex-STRING", "value":"6f6b", "formatted":"6F 6B", "raw_hex":"6f6b"},
+                {"oid":"MIB::name.0", "type":"Hex-STRING", "value":"00ff", "formatted":"00 FF", "raw_hex":"00ff"},
+                {"oid":"MIB::name.0", "type":"INTEGER", "value":7, "formatted":"custom"}
+            ])
+        );
     }
 
     #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]

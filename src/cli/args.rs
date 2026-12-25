@@ -443,7 +443,7 @@ pub struct OutputArgs {
     #[arg(long = "verbose")]
     pub verbose: bool,
 
-    /// Always display OctetString as hex.
+    /// Display OCTET STRING values as hex, overriding MIB display hints.
     #[arg(long = "hex")]
     pub hex: bool,
 
