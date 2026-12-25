@@ -25,7 +25,15 @@ pub fn encode(bytes: &[u8]) -> String {
 /// Write lowercase hex-encoded bytes into an existing String buffer.
 ///
 /// More efficient than [`encode`] when appending to an existing string.
-pub fn write_to(out: &mut String, bytes: &[u8]) {
+pub fn write_to(out: &mut String, mut bytes: &[u8]) {
+    // Fixed-size chunks let the compiler vectorize the digit conversion.
+    let digit = |n: u8| b'0' + n + u8::from(n > 9) * (b'a' - b'0' - 10);
+    while let Some((chunk, rest)) = bytes.split_first_chunk::<32>() {
+        let pairs = chunk.map(|b| [digit(b >> 4), digit(b & 0x0f)]);
+        out.push_str(std::str::from_utf8(pairs.as_flattened()).expect("hex digits are ASCII"));
+        bytes = rest;
+    }
+
     for &b in bytes {
         out.push(HEX_TABLE[(b >> 4) as usize] as char);
         out.push(HEX_TABLE[(b & 0x0f) as usize] as char);
@@ -301,5 +309,17 @@ mod tests {
         let mut out = String::from("prefix-");
         write_to(&mut out, &[0xde, 0xad]);
         assert_eq!(out, "prefix-dead");
+    }
+
+    #[test]
+    fn write_to_appends_full_chunks_and_every_tail_length() {
+        let data: Vec<u8> = (0..=255).collect();
+        let mut expected = String::from("prefix-");
+        for (i, byte) in data.iter().enumerate() {
+            write!(expected, "{byte:02x}").unwrap();
+            let mut out = String::from("prefix-");
+            write_to(&mut out, &data[..=i]);
+            assert_eq!(out, expected);
+        }
     }
 }
