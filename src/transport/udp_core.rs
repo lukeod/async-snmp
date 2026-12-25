@@ -754,13 +754,17 @@ impl UdpCore {
                 || slot.responses.len() >= MAX_PARKED_CANDIDATES
             {
                 // Ignore exact duplicates and bound per-exchange memory if
-                // candidates arrive faster than
-                // the waiting task can validate them.
+                // candidates arrive faster than the waiting task can validate them.
                 drop(pending);
                 self.stats
                     .discarded_datagrams
                     .fetch_add(1, Ordering::Relaxed);
                 return Delivery::Unmatched;
+            }
+            // Most requests get one reply. Allocate just that slot on first
+            // delivery, then reuse the queue after rejection or grow for bursts.
+            if slot.responses.capacity() == 0 {
+                slot.responses.reserve_exact(1);
             }
             slot.responses.push_back(candidate);
             let owner = slot.owner.clone();
@@ -1476,24 +1480,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn validator_rejection_keeps_registration_for_queued_candidate() {
+    async fn validator_rejection_preserves_candidate_order_across_refill() {
         let core = Arc::new(UdpCore::new());
         let addr = test_addr();
         let registration = register_v3(&core, 8, Duration::from_secs(30), false);
-        assert!(core.deliver(8, Bytes::from_static(b"reject"), addr));
-        assert!(core.deliver(8, Bytes::from_static(b"accept"), addr));
+        assert!(core.deliver(8, Bytes::from_static(b"first"), addr));
 
+        let mut seen = Vec::new();
         let accepted = core
             .wait_for_response_with(&registration, addr, |packet| {
                 let (data, _) = packet.into_parts();
-                if data.as_ref() == b"accept" {
-                    Ok(Candidate::Accept(data))
-                } else {
-                    Ok(Candidate::Reject)
+                if data.as_ref() == b"first" {
+                    assert!(core.deliver(8, Bytes::from_static(b"second"), addr));
+                    assert!(core.deliver(8, Bytes::from_static(b"accept"), addr));
                 }
+                if data.as_ref() == b"accept" {
+                    return Ok(Candidate::Accept(data));
+                }
+                seen.push(data);
+                Ok(Candidate::Reject)
             })
             .await
             .unwrap();
+        assert_eq!(
+            seen,
+            [Bytes::from_static(b"first"), Bytes::from_static(b"second")]
+        );
         assert_eq!(accepted.as_ref(), b"accept");
         assert_eq!(core.pending_counts(), (0, 0));
     }
