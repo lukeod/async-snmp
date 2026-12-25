@@ -417,6 +417,31 @@ fn bench_message_decode_throughput(c: &mut Criterion) {
         });
     });
 
+    // Same GETBULK shape with single- and multi-byte subidentifiers.
+    for (name, index) in [("small_index", 1), ("large_index", 100_001)] {
+        let counters = (0..40)
+            .map(|i| {
+                let oid =
+                    Oid::from_slice(&[1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 6 + i % 4, index + i / 4]);
+                VarBind::new(oid, Value::Counter64(123_456_789_012 + u64::from(i)))
+            })
+            .collect();
+        let pdu = ResponsePdu::success(Version::V2c, 12345, counters).unwrap();
+        let encoded = CommunityMessage::v2c("public", pdu)
+            .unwrap()
+            .encode()
+            .unwrap();
+        group.throughput(Throughput::Bytes(encoded.len() as u64));
+        group.bench_function(BenchmarkId::new("v2c_response_40_counters", name), |b| {
+            b.iter(|| {
+                black_box(
+                    CommunityMessage::decode(encoded.clone(), async_snmp::DecodeConfig::default())
+                        .unwrap(),
+                )
+            });
+        });
+    }
+
     group.finish();
 }
 

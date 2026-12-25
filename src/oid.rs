@@ -504,13 +504,29 @@ impl Oid {
             return Ok((Self::empty(), 0));
         }
 
-        let mut padding = count_leading_zero_groups(data, 0, allow_padding)?;
-        let mut arcs = SmallVec::new();
+        if data.len() <= 15
+            && let Some(&first) = data.first_chunk::<8>()
+            && let Some(&last) = data.last_chunk::<8>()
+            && (u64::from_ne_bytes(first) | u64::from_ne_bytes(last)) & 0x8080_8080_8080_8080 == 0
+        {
+            // The two overlapping words cover every byte. Without continuation
+            // bits each byte gives one arc, except the first which gives two.
+            let mut arcs = [0; 16];
+            arcs[1..9].copy_from_slice(&first.map(u32::from));
+            arcs[data.len() - 7..=data.len()].copy_from_slice(&last.map(u32::from));
+            arcs[0] = (arcs[1] / 40).min(2);
+            arcs[1] -= arcs[0] * 40;
+            let arcs = SmallVec::from_buf_and_len(arcs, data.len() + 1);
+            return Ok((Self { arcs }, 0));
+        }
+
+        let mut padding = 0;
 
         // Decode the combined first subidentifier with its wider valid range.
         let (first_subid, consumed) = if data[0] & 0x80 == 0 {
             (u64::from(data[0]), 1)
         } else {
+            padding = count_leading_zero_groups(data, 0, allow_padding)?;
             decode_first_subidentifier(data)?
         };
 
@@ -525,26 +541,26 @@ impl Oid {
         let arc2 = u32::try_from(arc2).map_err(|_| {
             Error::Decode(DecodeError::new(consumed, DecodeErrorKind::IntegerOverflow)).boxed()
         })?;
-        arcs.push(arc1);
-        arcs.push(arc2);
 
-        // Decode remaining arcs
+        // Fill inline storage directly. Only longer OIDs need vector growth
+        // and the check against MAX_OID_LEN.
+        let mut inline = [0; 16];
+        inline[0] = arc1;
+        inline[1] = arc2;
         let mut i = consumed;
+        let mut len = 2;
+        while i < data.len() && len < inline.len() {
+            let (arc, consumed) = decode_next_arc(data, i, allow_padding, &mut padding)?;
+            inline[len] = arc;
+            len += 1;
+            i += consumed;
+        }
+
+        let mut arcs = SmallVec::from_buf_and_len(inline, len);
         while i < data.len() {
-            padding += count_leading_zero_groups(&data[i..], i, allow_padding)?;
-            let (arc, bytes_consumed) = if data[i] & 0x80 == 0 {
-                (u32::from(data[i]), 1)
-            } else {
-                decode_subidentifier(&data[i..]).map_err(|error| match *error {
-                    Error::Decode(mut error) => {
-                        error.offset = i.saturating_add(error.offset);
-                        Error::Decode(error).boxed()
-                    }
-                    other => Box::new(other),
-                })?
-            };
+            let (arc, consumed) = decode_next_arc(data, i, allow_padding, &mut padding)?;
             arcs.push(arc);
-            i += bytes_consumed;
+            i += consumed;
 
             // RFC 2578 Section 3.5: "at most 128 sub-identifiers in a value"
             if arcs.len() > MAX_OID_LEN {
@@ -642,6 +658,28 @@ fn decode_first_subidentifier(data: &[u8]) -> Result<(u64, usize)> {
         if byte & 0x80 == 0 {
             return Ok((value, i));
         }
+    }
+}
+
+// Keep the single-byte case in both loops to avoid a call per arc.
+#[inline(always)]
+fn decode_next_arc(
+    data: &[u8],
+    i: usize,
+    allow_padding: bool,
+    padding: &mut usize,
+) -> Result<(u32, usize)> {
+    if data[i] & 0x80 == 0 {
+        Ok((u32::from(data[i]), 1))
+    } else {
+        *padding += count_leading_zero_groups(&data[i..], i, allow_padding)?;
+        decode_subidentifier(&data[i..]).map_err(|error| match *error {
+            Error::Decode(mut error) => {
+                error.offset = i.saturating_add(error.offset);
+                Error::Decode(error).boxed()
+            }
+            other => Box::new(other),
+        })
     }
 }
 
@@ -875,6 +913,53 @@ mod tests {
         let ber = oid.to_ber().unwrap();
         let decoded = Oid::from_ber(&ber).unwrap();
         assert_eq!(oid, decoded);
+    }
+
+    #[test]
+    fn decode_single_byte_subidentifiers() {
+        for len in 7..=16 {
+            let mut data: Vec<u8> = (0..len).map(|i| i * 7).collect();
+            for (first, prefix) in [
+                (0, [0, 0]),
+                (39, [0, 39]),
+                (40, [1, 0]),
+                (79, [1, 39]),
+                (80, [2, 0]),
+                (127, [2, 47]),
+            ] {
+                data[0] = first;
+                let mut expected = prefix.to_vec();
+                expected.extend(data[1..].iter().copied().map(u32::from));
+                for allow_padding in [false, true] {
+                    let (oid, padding) = Oid::decode_ber(&data, allow_padding).unwrap();
+                    assert_eq!(oid.arcs(), expected);
+                    assert_eq!(padding, 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decode_short_oid_checks_every_continuation_bit() {
+        for i in 0..15 {
+            let mut data = [1; 15];
+            data[i] = 0x80;
+            let err = Oid::decode_ber(&data, false).unwrap_err();
+            assert!(
+                matches!(*err, Error::Decode(e) if e.offset == i && e.kind == DecodeErrorKind::LeadingZeroOidGroup)
+            );
+
+            if i == data.len() - 1 {
+                let err = Oid::decode_ber(&data, true).unwrap_err();
+                assert!(
+                    matches!(*err, Error::Decode(e) if e.offset == data.len() && e.kind == DecodeErrorKind::TruncatedData)
+                );
+            } else {
+                let (oid, padding) = Oid::decode_ber(&data, true).unwrap();
+                assert_eq!(padding, 1);
+                assert_eq!(oid, Oid::from_ber(&[1; 14]).unwrap());
+            }
+        }
     }
 
     #[test]
