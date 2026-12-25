@@ -349,6 +349,116 @@ impl UdpRegistration {
         self.owner.note_expired(&self.core.stats);
         Error::Timeout(crate::Timeout::new(target, self.owner.elapsed(now), 0)).boxed()
     }
+
+    /// Own this attempt until completion or cancellation. Dropping it releases
+    /// the slot and permit unless a retry window owns them across attempts.
+    pub(super) async fn wait_for_response_with<T, F>(
+        self,
+        target: SocketAddr,
+        mut validate: F,
+    ) -> Result<T>
+    where
+        F: FnMut(crate::ReceivedPacket) -> Result<Candidate<T>>,
+    {
+        let primary = self.owner.registration.request_id();
+        let shard = self.core.shard(primary);
+        let (request_id, message_id) = self.diagnostic_ids();
+
+        loop {
+            // Enforce the absolute deadline before offering even an already
+            // parked candidate to the validator. In particular, a zero timeout
+            // is an immediate timeout rather than a race with response delivery.
+            let now = Instant::now();
+            if now >= self.deadline {
+                self.owner.note_expired(&self.core.stats);
+                let elapsed = self.owner.elapsed(now);
+                tracing::trace!(target: "async_snmp::transport", { request_id, message_id, %target, ?elapsed }, "transport timeout");
+                return Err(Error::Timeout(crate::Timeout::new(target, elapsed, 0)).boxed());
+            }
+
+            // Take a parked candidate without removing the registration. This
+            // allows validation to reject it while preserving the owner and
+            // original deadline.
+            let response = {
+                let mut pending = shard.pending.lock().unwrap();
+                if let Some(PendingEntry::Slot(slot)) = pending.get_mut(&primary)
+                    && Arc::ptr_eq(&slot.owner, &self.owner)
+                {
+                    // Decide closure while holding the queue lock. Once we
+                    // unlock, the reader can enqueue a final reply and close
+                    // before we wait. Either event leaves a notify permit.
+                    if slot.responses.is_empty() && self.core.closed.load(Ordering::Acquire) {
+                        drop(pending);
+                        tracing::trace!(target: "async_snmp::transport", { request_id, message_id, %target }, "transport shut down");
+                        return Err(Error::Closed { target }.boxed());
+                    }
+                    slot.responses.pop_front()
+                } else if self.core.closed.load(Ordering::Acquire) {
+                    tracing::trace!(target: "async_snmp::transport", { request_id, message_id, %target }, "transport shut down (slot missing)");
+                    return Err(Error::Closed { target }.boxed());
+                } else {
+                    let now = Instant::now();
+                    self.owner.note_expired(&self.core.stats);
+                    let elapsed = self.owner.elapsed(now);
+                    tracing::trace!(target: "async_snmp::transport", { request_id, message_id, %target, ?elapsed }, "transport timeout (slot missing)");
+                    return Err(Error::Timeout(crate::Timeout::new(target, elapsed, 0)).boxed());
+                }
+            };
+
+            if let Some(ResponseCandidate { packet, _permit }) = response {
+                let info = packet.info();
+                let trace_data =
+                    tracing::enabled!(target: "async_snmp::transport", tracing::Level::DEBUG)
+                        .then(|| packet.bytes().clone());
+                match validate(packet) {
+                    Ok(Candidate::Accept(value)) => {
+                        self.core
+                            .observation
+                            .disposition(info, MessageDisposition::CandidateValidated);
+                        if let Some(window) = &self.correlation_window {
+                            window.finish();
+                        }
+                        return Ok(value);
+                    }
+                    Ok(Candidate::Reject) => {
+                        self.core
+                            .observation
+                            .disposition(info, MessageDisposition::CandidateRejected);
+                        continue;
+                    }
+                    Err(error) => {
+                        self.core
+                            .observation
+                            .disposition(info, MessageDisposition::ValidatorFailed);
+                        if let Some(data) = trace_data {
+                            let (request_id, message_id) = diagnostic_ids(&data);
+                            tracing::debug!(target: "async_snmp::transport", stage = "validator", reason = %error.kind(), peer = %info.peer_addr(), transport = ?info.transport(), request_id, message_id, "response validator ended exchange");
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+
+            #[cfg(test)]
+            if let Some(hook) = self.after_empty_lookup {
+                hook(&self.core);
+            }
+
+            tokio::select! {
+                () = self.owner.notify.notified() => {}
+                () = tokio::time::sleep_until(self.deadline) => {}
+            }
+        }
+    }
+
+    #[cfg(test)]
+    async fn wait_for_response(self, target: SocketAddr) -> Result<(Bytes, SocketAddr)> {
+        self.wait_for_response_with(target, |packet| {
+            let (data, source) = packet.into_parts();
+            Ok(Candidate::Accept((data, source.peer_addr())))
+        })
+        .await
+    }
 }
 
 impl Drop for UdpRegistration {
@@ -866,119 +976,6 @@ impl UdpCore {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Wait until a response candidate is accepted for the given request.
-    pub async fn wait_for_response_with<T, F>(
-        &self,
-        registration: &UdpRegistration,
-        target: SocketAddr,
-        mut validate: F,
-    ) -> Result<T>
-    where
-        F: FnMut(crate::ReceivedPacket) -> Result<Candidate<T>>,
-    {
-        let primary = registration.owner.registration.request_id();
-        let shard = self.shard(primary);
-        let (request_id, message_id) = registration.diagnostic_ids();
-
-        loop {
-            // Enforce the absolute deadline before offering even an already
-            // parked candidate to the validator. In particular, a zero timeout
-            // is an immediate timeout rather than a race with response delivery.
-            let now = Instant::now();
-            if now >= registration.deadline {
-                registration.owner.note_expired(&self.stats);
-                let elapsed = registration.owner.elapsed(now);
-                tracing::trace!(target: "async_snmp::transport", { request_id, message_id, %target, ?elapsed }, "transport timeout");
-                return Err(Error::Timeout(crate::Timeout::new(target, elapsed, 0)).boxed());
-            }
-
-            // Take a parked candidate without removing the registration. This
-            // allows validation to reject it while preserving the owner and
-            // original deadline.
-            let response = {
-                let mut pending = shard.pending.lock().unwrap();
-                if let Some(PendingEntry::Slot(slot)) = pending.get_mut(&primary)
-                    && Arc::ptr_eq(&slot.owner, &registration.owner)
-                {
-                    // Decide closure while holding the queue lock. Once we
-                    // unlock, the reader can enqueue a final reply and close
-                    // before we wait. Either event leaves a notify permit.
-                    if slot.responses.is_empty() && self.closed.load(Ordering::Acquire) {
-                        drop(pending);
-                        tracing::trace!(target: "async_snmp::transport", { request_id, message_id, %target }, "transport shut down");
-                        return Err(Error::Closed { target }.boxed());
-                    }
-                    slot.responses.pop_front()
-                } else if self.closed.load(Ordering::Acquire) {
-                    tracing::trace!(target: "async_snmp::transport", { request_id, message_id, %target }, "transport shut down (slot missing)");
-                    return Err(Error::Closed { target }.boxed());
-                } else {
-                    let now = Instant::now();
-                    registration.owner.note_expired(&self.stats);
-                    let elapsed = registration.owner.elapsed(now);
-                    tracing::trace!(target: "async_snmp::transport", { request_id, message_id, %target, ?elapsed }, "transport timeout (slot missing)");
-                    return Err(Error::Timeout(crate::Timeout::new(target, elapsed, 0)).boxed());
-                }
-            };
-
-            if let Some(ResponseCandidate { packet, _permit }) = response {
-                let info = packet.info();
-                let trace_data =
-                    tracing::enabled!(target: "async_snmp::transport", tracing::Level::DEBUG)
-                        .then(|| packet.bytes().clone());
-                match validate(packet) {
-                    Ok(Candidate::Accept(value)) => {
-                        self.observation
-                            .disposition(info, MessageDisposition::CandidateValidated);
-                        if let Some(window) = &registration.correlation_window {
-                            window.finish();
-                        } else {
-                            self.remove_owned(primary, &registration.owner);
-                        }
-                        return Ok(value);
-                    }
-                    Ok(Candidate::Reject) => {
-                        self.observation
-                            .disposition(info, MessageDisposition::CandidateRejected);
-                        continue;
-                    }
-                    Err(error) => {
-                        self.observation
-                            .disposition(info, MessageDisposition::ValidatorFailed);
-                        if let Some(data) = trace_data {
-                            let (request_id, message_id) = diagnostic_ids(&data);
-                            tracing::debug!(target: "async_snmp::transport", stage = "validator", reason = %error.kind(), peer = %info.peer_addr(), transport = ?info.transport(), request_id, message_id, "response validator ended exchange");
-                        }
-                        return Err(error);
-                    }
-                }
-            }
-
-            #[cfg(test)]
-            if let Some(hook) = registration.after_empty_lookup {
-                hook(self);
-            }
-
-            tokio::select! {
-                () = registration.owner.notify.notified() => {}
-                () = tokio::time::sleep_until(registration.deadline) => {}
-            }
-        }
-    }
-
-    #[cfg(test)]
-    async fn wait_for_response(
-        &self,
-        registration: &UdpRegistration,
-        target: SocketAddr,
-    ) -> Result<(Bytes, SocketAddr)> {
-        self.wait_for_response_with(registration, target, |packet| {
-            let (data, source) = packet.into_parts();
-            Ok(Candidate::Accept((data, source.peer_addr())))
-        })
-        .await
-    }
-
     /// Snapshot current stats.
     pub fn stats(&self) -> UdpStats {
         UdpStats {
@@ -1162,10 +1159,7 @@ mod tests {
             // Exact duplicate candidates are still rejected after token lookup.
             assert_eq!(deliver_candidate(&core, token, packet), attempt == 0);
         }
-        let (accepted, source) = core
-            .wait_for_response(&registration, test_addr())
-            .await
-            .unwrap();
+        let (accepted, source) = registration.wait_for_response(test_addr()).await.unwrap();
         assert_eq!(accepted, bytes);
         assert_eq!(source, test_addr());
         assert_eq!(core.stats().correlated_datagrams, 1);
@@ -1316,7 +1310,7 @@ mod tests {
         let live = retry(&core, &window, 11).unwrap();
         assert!(core.deliver(11, v3_packet(11), test_addr()));
         assert_eq!(
-            core.wait_for_response(&live, test_addr()).await.unwrap().0,
+            live.wait_for_response(test_addr()).await.unwrap().0,
             v3_packet(11)
         );
         assert_eq!(core.pending_counts(), (0, 0));
@@ -1334,14 +1328,56 @@ mod tests {
             let token = lookup_candidate(&core, &packet);
             let next = retry(&core, &window, 11).unwrap();
             assert!(deliver_candidate(&core, token, packet));
-            let received = core
-                .wait_for_response_with(&next, test_addr(), |packet| {
-                    Ok(Candidate::Accept(packet.info()))
-                })
+            let received = next
+                .wait_for_response_with(test_addr(), |packet| Ok(Candidate::Accept(packet.info())))
                 .await
                 .unwrap();
             assert_eq!(received, info);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn single_attempt_releases_id_and_admission_when_wait_ends() {
+        let core = Arc::new(UdpCore::new());
+        let requests = Arc::new(tokio::sync::Semaphore::new(1));
+        let target = test_addr();
+        let register = || {
+            let permit = requests.clone().try_acquire_owned().unwrap();
+            core.register_admitted(
+                community_registration(30, b"public"),
+                target,
+                true,
+                Some(permit),
+            )
+            .unwrap()
+        };
+
+        let mut wait = Box::pin(register().wait_for_response(target));
+        assert!(futures::poll!(wait.as_mut()).is_pending());
+        assert_eq!(requests.available_permits(), 0);
+        assert_eq!(core.pending_counts(), (1, 0));
+        drop(wait);
+
+        let next = register();
+        let packet = community_packet(30, b"public");
+        assert!(core.deliver(30, packet.clone(), target));
+        let (accepted, _) = next.wait_for_response(target).await.unwrap();
+        assert_eq!(accepted, packet);
+
+        let next = register();
+        assert!(core.deliver(30, packet, target));
+        let error = next
+            .wait_for_response_with::<(), _>(target, |_| {
+                Err(Error::MalformedResponse { target }.boxed())
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(*error, Error::MalformedResponse { .. }));
+
+        let error = register().wait_for_response(target).await.unwrap_err();
+        assert!(matches!(*error, Error::Timeout(_)));
+        assert_eq!(requests.available_permits(), 1);
+        assert_eq!(core.pending_counts(), (0, 0));
     }
 
     #[tokio::test]
@@ -1350,8 +1386,8 @@ mod tests {
         let timeout = Duration::from_millis(50);
         let registration = register_v3(&core, 1, timeout, false);
 
-        let err = core
-            .wait_for_response(&registration, test_addr())
+        let err = registration
+            .wait_for_response(test_addr())
             .await
             .unwrap_err();
         match *err {
@@ -1363,7 +1399,6 @@ mod tests {
             }
             other => panic!("expected Timeout, got {other:?}"),
         }
-        drop(registration);
         assert_eq!(core.pending_counts(), (0, 0));
     }
 
@@ -1375,7 +1410,7 @@ mod tests {
         assert!(core.deliver(10, v3_packet(10), test_addr()));
 
         let second = retry(&core, &window, 11).unwrap();
-        let (accepted, source) = core.wait_for_response(&second, test_addr()).await.unwrap();
+        let (accepted, source) = second.wait_for_response(test_addr()).await.unwrap();
         assert_eq!(accepted, v3_packet(10));
         assert_eq!(source, test_addr());
         assert_eq!(core.pending_counts(), (0, 0));
@@ -1399,7 +1434,7 @@ mod tests {
 
         let second = retry(&core, &window, 11).unwrap();
         assert!(core.deliver(10, v3_packet(10), test_addr()));
-        core.wait_for_response(&second, test_addr()).await.unwrap();
+        second.wait_for_response(test_addr()).await.unwrap();
         assert_eq!(core.stats().expired_registrations, 1);
     }
 
@@ -1414,7 +1449,7 @@ mod tests {
 
         let second = retry(&core, &window, 11).unwrap();
         assert!(core.deliver(11, v3_packet(11), test_addr()));
-        let (accepted, _) = core.wait_for_response(&second, test_addr()).await.unwrap();
+        let (accepted, _) = second.wait_for_response(test_addr()).await.unwrap();
         assert_eq!(accepted, v3_packet(11));
     }
 
@@ -1423,22 +1458,15 @@ mod tests {
         let core = Arc::new(UdpCore::new());
         let window = CorrelationWindow::new(None);
         let first = retry(&core, &window, 10).unwrap();
-        let error = core
-            .wait_for_response(&first, test_addr())
-            .await
-            .unwrap_err();
+        let error = first.wait_for_response(test_addr()).await.unwrap_err();
         assert!(matches!(*error, Error::Timeout(_)));
-        drop(first);
         let second = retry(&core, &window, 11).unwrap();
         tokio::time::advance(Duration::from_secs(20)).await;
         core.cleanup_expired();
         assert!(core.deliver(10, v3_packet(10), test_addr()));
         tokio::time::advance(Duration::from_secs(10)).await;
         assert!(!core.deliver(11, v3_packet(11), test_addr()));
-        let error = core
-            .wait_for_response(&second, test_addr())
-            .await
-            .unwrap_err();
+        let error = second.wait_for_response(test_addr()).await.unwrap_err();
         assert!(matches!(*error, Error::Timeout(_)));
         assert_eq!(core.stats().expired_registrations, 1);
     }
@@ -1454,7 +1482,7 @@ mod tests {
         assert!(core.deliver(7, Bytes::from_static(b"second"), addr));
         assert_eq!(core.stats().correlated_datagrams, 2);
         assert_eq!(core.stats().discarded_datagrams, 0);
-        let (data, _) = core.wait_for_response(&registration, addr).await.unwrap();
+        let (data, _) = registration.wait_for_response(addr).await.unwrap();
         assert_eq!(data, first);
     }
 
@@ -1471,10 +1499,7 @@ mod tests {
             core.close();
         });
 
-        let (data, _) = core
-            .wait_for_response(&registration, test_addr())
-            .await
-            .unwrap();
+        let (data, _) = registration.wait_for_response(test_addr()).await.unwrap();
         assert_eq!(data, community_packet(7, b"public"));
         assert_eq!(core.pending_counts(), (0, 0));
     }
@@ -1487,8 +1512,8 @@ mod tests {
         assert!(core.deliver(8, Bytes::from_static(b"first"), addr));
 
         let mut seen = Vec::new();
-        let accepted = core
-            .wait_for_response_with(&registration, addr, |packet| {
+        let accepted = registration
+            .wait_for_response_with(addr, |packet| {
                 let (data, _) = packet.into_parts();
                 if data.as_ref() == b"first" {
                     assert!(core.deliver(8, Bytes::from_static(b"second"), addr));
@@ -1521,7 +1546,7 @@ mod tests {
         let last = MAX_PARKED_CANDIDATES as i32 + 1;
         let attempt = retry(&core, &window, last).unwrap();
         assert!(!core.deliver(last, v3_packet(last as u8), test_addr()));
-        let (first, _) = core.wait_for_response(&attempt, test_addr()).await.unwrap();
+        let (first, _) = attempt.wait_for_response(test_addr()).await.unwrap();
         assert_eq!(first, v3_packet(1));
         assert_eq!(core.pending_counts(), (0, 0));
     }
@@ -1546,7 +1571,7 @@ mod tests {
         assert_eq!(core.pending_counts(), (1, 0));
         assert!(core.deliver(12, v3_packet(12), test_addr()));
         assert_eq!(
-            core.wait_for_response(&live, test_addr()).await.unwrap().0,
+            live.wait_for_response(test_addr()).await.unwrap().0,
             v3_packet(12)
         );
     }
@@ -1581,8 +1606,8 @@ mod tests {
 
         core.cleanup_expired();
         core.cleanup_expired();
-        let error = core
-            .wait_for_response(&registration, test_addr())
+        let error = registration
+            .wait_for_response(test_addr())
             .await
             .unwrap_err();
         match *error {
@@ -1617,10 +1642,7 @@ mod tests {
         let registration = register_v3(&core, 51, Duration::ZERO, false);
 
         assert!(!core.deliver(51, Bytes::from_static(b"candidate"), target));
-        let error = core
-            .wait_for_response(&registration, target)
-            .await
-            .unwrap_err();
+        let error = registration.wait_for_response(target).await.unwrap_err();
         assert!(matches!(*error, Error::Timeout(_)));
         let stats = core.stats();
         assert_eq!(stats.correlated_datagrams, 0);
@@ -1640,8 +1662,8 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(10)).await;
 
         let mut validations = 0;
-        let error = core
-            .wait_for_response_with(&registration, target, |packet| {
+        let error = registration
+            .wait_for_response_with(target, |packet| {
                 let (data, source) = packet.into_parts();
                 validations += 1;
                 Ok(Candidate::Accept((data, source.peer_addr())))
@@ -1719,7 +1741,7 @@ mod tests {
         }
 
         assert!(core.deliver(request_id, community_packet(request_id, b"public"), target,));
-        let (accepted, _) = core.wait_for_response(&registration, target).await.unwrap();
+        let (accepted, _) = registration.wait_for_response(target).await.unwrap();
         assert_eq!(
             super::super::extract_community_identity(&accepted)
                 .unwrap()
@@ -1792,12 +1814,11 @@ mod tests {
         assert_eq!(core.stats().expired_registrations, 0);
 
         assert!(core.deliver(request_id, clean.clone(), target));
-        let (accepted, source) = core.wait_for_response(&registration, target).await.unwrap();
+        let (accepted, source) = registration.wait_for_response(target).await.unwrap();
         assert_eq!(accepted, clean);
         assert_eq!(source, target);
         assert_eq!(core.stats().correlated_datagrams, 1);
         assert_eq!(core.stats().expired_registrations, 0);
-        drop(registration);
         assert_eq!(core.pending_counts(), (0, 0));
     }
 
@@ -1825,7 +1846,7 @@ mod tests {
         let envelope = CorrelationEnvelope::parse(&bytes).unwrap();
         assert!(core.deliver_parsed(70, envelope, bytes.clone(), packet.info()));
         assert!(!core.deliver_parsed(70, envelope, bytes, packet.info()));
-        let (_, selected) = core.wait_for_response(&registration, target).await.unwrap();
+        let (_, selected) = registration.wait_for_response(target).await.unwrap();
         assert_eq!(selected, actual);
         let output = std::fs::read_to_string(log.path()).unwrap();
         let warnings: Vec<_> = output

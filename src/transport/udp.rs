@@ -1150,7 +1150,7 @@ impl RequestTransport for UdpHandle {
         }
         .send_registered(registration, std::pin::pin!(self.send_datagram(&data)))
         .await?;
-        self.recv_registered_with(&registration, validate).await
+        self.recv_registered_with(registration, validate).await
     }
 
     fn peer_addr(&self) -> SocketAddr {
@@ -1224,7 +1224,7 @@ impl UdpHandle {
     #[cfg(test)]
     async fn recv_registered(
         &self,
-        registration: &super::udp_core::UdpRegistration,
+        registration: super::udp_core::UdpRegistration,
     ) -> Result<(Bytes, SocketAddr)> {
         self.recv_registered_with(registration, |packet| {
             let (data, source) = packet.into_parts();
@@ -1235,7 +1235,7 @@ impl UdpHandle {
 
     async fn recv_registered_with<T, F>(
         &self,
-        registration: &super::udp_core::UdpRegistration,
+        registration: super::udp_core::UdpRegistration,
         mut validate: F,
     ) -> Result<T>
     where
@@ -1244,10 +1244,8 @@ impl UdpHandle {
         let (request_id, message_id) = registration.diagnostic_ids();
         tracing::trace!(target: "async_snmp::transport", { snmp.target = %self.target, snmp.request_id = request_id, snmp.message_id = message_id }, "UDP recv waiting");
 
-        let result = self
-            .inner
-            .core
-            .wait_for_response_with(registration, self.target, |packet| {
+        let result = registration
+            .wait_for_response_with(self.target, |packet| {
                 let info = packet.info();
                 let source = info.peer_addr();
                 if self.inner.config.warn_on_source_mismatch && !info.peer_matches(self.target) {
@@ -1390,7 +1388,7 @@ mod tests {
                 .unwrap()
         };
         drop(attempt(101));
-        let error = handle.recv_registered(&attempt(102)).await.unwrap_err();
+        let error = handle.recv_registered(attempt(102)).await.unwrap_err();
         assert!(matches!(*error, Error::Timeout(_)));
         let output = std::fs::read_to_string(log.path()).unwrap();
         for event in ["UDP recv waiting", "transport timeout", "UDP recv failed"] {
@@ -2601,13 +2599,11 @@ mod tests {
                     .core
                     .deliver(wire_id, packet.clone(), mismatched)
             );
-            let (data, source) = tokio::time::timeout(
-                Duration::from_secs(1),
-                handle.recv_registered(&registration),
-            )
-            .await
-            .unwrap()
-            .unwrap();
+            let (data, source) =
+                tokio::time::timeout(Duration::from_secs(1), handle.recv_registered(registration))
+                    .await
+                    .unwrap()
+                    .unwrap();
             assert_eq!(data, packet);
             assert_eq!(source, mismatched);
         }
@@ -2648,13 +2644,11 @@ mod tests {
 
         // Acceptance must not depend on warn_on_source_mismatch: the flag
         // only controls whether a warning is logged, never rejection.
-        let (data, source) = tokio::time::timeout(
-            Duration::from_secs(1),
-            handle.recv_registered(&registration),
-        )
-        .await
-        .expect("recv timed out")
-        .expect("mismatched-source response must be accepted regardless of warn flag");
+        let (data, source) =
+            tokio::time::timeout(Duration::from_secs(1), handle.recv_registered(registration))
+                .await
+                .expect("recv timed out")
+                .expect("mismatched-source response must be accepted regardless of warn flag");
 
         assert_eq!(data, packet);
         assert_eq!(source, mismatched);
@@ -2687,13 +2681,10 @@ mod tests {
 
         let packet = response_packet(7);
         assert!(transport.inner.core.deliver(7, packet.clone(), target));
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            handle.recv_registered(&registration),
-        )
-        .await
-        .expect("recv timed out")
-        .expect("first response must be delivered");
+        tokio::time::timeout(Duration::from_secs(1), handle.recv_registered(registration))
+            .await
+            .expect("recv timed out")
+            .expect("first response must be delivered");
 
         // Slot consumed by recv: a duplicate is unmatched.
         assert!(!transport.inner.core.deliver(7, packet, target));
@@ -2754,13 +2745,11 @@ mod tests {
         // The slot must survive rejection so the genuine response still lands.
         assert!(transport.inner.core.deliver(21, packet.clone(), target));
 
-        let (data, source) = tokio::time::timeout(
-            Duration::from_secs(1),
-            handle.recv_registered(&registration),
-        )
-        .await
-        .expect("recv timed out")
-        .expect("matching-source response must be delivered after a rejected one");
+        let (data, source) =
+            tokio::time::timeout(Duration::from_secs(1), handle.recv_registered(registration))
+                .await
+                .expect("recv timed out")
+                .expect("matching-source response must be delivered after a rejected one");
 
         assert_eq!(data, packet);
         assert_eq!(source, target);
@@ -2777,13 +2766,11 @@ mod tests {
         let packet = response_packet(22);
         assert!(transport.inner.core.deliver(22, packet.clone(), target));
 
-        let (data, source) = tokio::time::timeout(
-            Duration::from_secs(1),
-            handle.recv_registered(&registration),
-        )
-        .await
-        .expect("recv timed out")
-        .expect("matching-source response must be accepted by a strict handle");
+        let (data, source) =
+            tokio::time::timeout(Duration::from_secs(1), handle.recv_registered(registration))
+                .await
+                .expect("recv timed out")
+                .expect("matching-source response must be accepted by a strict handle");
 
         assert_eq!(data, packet);
         assert_eq!(source, target);
@@ -2800,13 +2787,11 @@ mod tests {
         let packet = response_packet(99);
         assert!(transport.inner.core.deliver(99, packet.clone(), target));
 
-        let (data, source) = tokio::time::timeout(
-            Duration::from_secs(1),
-            handle.recv_registered(&registration),
-        )
-        .await
-        .expect("recv timed out")
-        .expect("matching-source response must be accepted");
+        let (data, source) =
+            tokio::time::timeout(Duration::from_secs(1), handle.recv_registered(registration))
+                .await
+                .expect("recv timed out")
+                .expect("matching-source response must be accepted");
 
         assert_eq!(data, packet);
         assert_eq!(source, target);

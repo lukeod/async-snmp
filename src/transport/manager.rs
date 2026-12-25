@@ -341,10 +341,7 @@ impl<I: MessageIo> RequestTransport for MessagePeer<I> {
             self.io()?.send(self.target, data).await
         })
         .await?;
-        self.inner
-            .core
-            .wait_for_response_with(&slot, self.target, validate)
-            .await
+        slot.wait_for_response_with(self.target, validate).await
     }
 }
 

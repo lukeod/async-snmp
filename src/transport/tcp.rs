@@ -1111,8 +1111,8 @@ impl RequestTransport for TcpTransport {
             self.write_before(data, deadline).await?;
             // The core offers queued complete responses before closure, permitting a
             // final response followed immediately by EOF or a read failure to complete.
-            let result = core
-                .wait_for_response_with(&registration, state.target, validate)
+            let result = registration
+                .wait_for_response_with(state.target, validate)
                 .await;
             result.map_err(|error| {
                 if matches!(*error, Error::Closed { .. }) {
