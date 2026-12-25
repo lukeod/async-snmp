@@ -963,6 +963,31 @@ mod tests {
     }
 
     #[test]
+    fn decode_first_arc_beyond_inline_storage() {
+        // The first 15 single-byte groups produce 16 arcs.
+        let mut data = vec![1; 15];
+        data.extend([0x80, 1]);
+        let err = Oid::decode_ber(&data, false).unwrap_err();
+        assert!(
+            matches!(*err, Error::Decode(e) if e.offset == 15 && e.kind == DecodeErrorKind::LeadingZeroOidGroup)
+        );
+        let (oid, padding) = Oid::decode_ber(&data, true).unwrap();
+        assert_eq!(padding, 1);
+        let mut expected = [1; 17];
+        expected[0] = 0;
+        assert_eq!(oid.arcs(), expected);
+
+        data.truncate(15);
+        data.push(0x81);
+        for allow_padding in [false, true] {
+            let err = Oid::decode_ber(&data, allow_padding).unwrap_err();
+            assert!(
+                matches!(*err, Error::Decode(e) if e.offset == 16 && e.kind == DecodeErrorKind::TruncatedData)
+            );
+        }
+    }
+
+    #[test]
     fn test_ber_encoding() {
         // 1.3.6.1 encodes as: (1*40+3)=43, 6, 1 = [0x2B, 0x06, 0x01]
         let oid = Oid::parse("1.3.6.1").unwrap();
