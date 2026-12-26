@@ -26,8 +26,6 @@ use async_snmp::DesSaltState;
 use async_snmp::PersistedDesSaltState;
 use async_snmp::{Auth, AuthProtocol, Client, PrivProtocol, Retry, UdpEndpoint, Value, oid};
 #[cfg(all(feature = "crypto-rustcrypto", unix))]
-use fs2::FileExt;
-#[cfg(all(feature = "crypto-rustcrypto", unix))]
 use tempfile::NamedTempFile;
 use testcontainers::{
     ContainerAsync, GenericImage,
@@ -286,7 +284,7 @@ fn open_des_fixture_state_at(
         .create(true)
         .truncate(false)
         .open(lock_path)?;
-    FileExt::lock_exclusive(&lock)?;
+    lock.lock()?;
 
     let result = match read_des_fixture_record(path)? {
         Some(previous) => DesSaltState::restart(previous, |attempted| {
@@ -294,7 +292,7 @@ fn open_des_fixture_state_at(
         }),
         None => DesSaltState::install(|attempted| install_des_fixture_record(path, attempted)),
     };
-    FileExt::unlock(&lock)?;
+    lock.unlock()?;
     result.map_err(Into::into)
 }
 

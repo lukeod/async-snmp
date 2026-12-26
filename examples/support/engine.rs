@@ -18,7 +18,7 @@ pub fn load(path: &Path) -> Result<LocalEngine, Box<dyn std::error::Error>> {
         .read(true)
         .write(true)
         .open(lock_path)?;
-    fs2::FileExt::try_lock_exclusive(&lock)?;
+    lock.try_lock().map_err(io::Error::from)?;
     let previous = match std::fs::read(path) {
         Ok(bytes) if bytes.len() >= 4 => {
             let (id, boots) = bytes.split_at(bytes.len() - 4);
