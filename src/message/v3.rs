@@ -419,8 +419,9 @@ fn decode_scoped_pdu_with_anomalies(
 
 /// Decode one captured or decrypted scoped-PDU TLV and validate its suffix.
 ///
-/// Ordinary DES and 3DES alignment padding is always accepted. Additional
-/// padding from AES-CFB and DES-CBC senders is a receive compatibility option.
+/// Ordinary DES and 3DES alignment padding is always accepted. The receive
+/// compatibility option also permits one extra block on aligned DES and 3DES
+/// scoped PDUs and bounded AES-CFB padding.
 pub(crate) fn decode_scoped_pdu(
     data: Bytes,
     base_offset: usize,
@@ -472,8 +473,9 @@ fn accepts_nonstandard_padding(
     use crate::v3::PrivProtocol;
 
     match protocol {
-        PrivProtocol::Des => padding_length == 8 && plaintext_length.is_multiple_of(8),
-        PrivProtocol::Des3 => false,
+        PrivProtocol::Des | PrivProtocol::Des3 => {
+            padding_length == 8 && plaintext_length.is_multiple_of(8)
+        }
         PrivProtocol::Aes128
         | PrivProtocol::Aes192Blumenthal
         | PrivProtocol::Aes192Reeder
@@ -1442,7 +1444,7 @@ mod tests {
     }
 
     #[test]
-    fn only_des_accepts_an_extra_block_after_an_aligned_scoped_pdu() {
+    fn des_family_accepts_one_extra_block_only_after_an_aligned_scoped_pdu() {
         use crate::v3::PrivProtocol;
 
         let source = "127.0.0.1:161".parse().unwrap();
@@ -1453,41 +1455,38 @@ mod tests {
         );
         let encoded = scoped.encode_to_bytes().unwrap();
         assert_eq!(encoded.len(), 24);
-        let des = Some(PrivProtocol::Des);
         let block = [0x81, 0x42, 0xff, 0, 1, 2, 3, 4];
         let padded = Bytes::from([encoded.as_ref(), &block].concat());
-        let decoded = decode_scoped_pdu(padded, 0, source, des, DecodeConfig::DEFAULT).unwrap();
-        assert_eq!(decoded.value, scoped);
-        assert_eq!(
-            decoded.anomalies,
-            [crate::DecodeAnomaly::ScopedPduNonstandardPadding {
-                protocol: PrivProtocol::Des,
-                padding_length: 8,
-            }]
-        );
-
         let unaligned = valid_scoped_bytes();
         assert!(!unaligned.len().is_multiple_of(8));
-        for (protocol, config, pdu, suffix) in [
-            (des, DecodeConfig::STRICT, &encoded, block.as_slice()),
-            (des, DecodeConfig::DEFAULT, &encoded, &[0; 16]),
-            (des, DecodeConfig::DEFAULT, &unaligned, &block),
-            (
-                Some(PrivProtocol::Des3),
-                DecodeConfig::DEFAULT,
-                &encoded,
-                &block,
-            ),
-            (None, DecodeConfig::DEFAULT, &encoded, &block),
-        ] {
+
+        let assert_rejected = |privacy, config, pdu: &Bytes, suffix: &[u8]| {
             let bytes = Bytes::from([pdu.as_ref(), suffix].concat());
-            let error = decode_scoped_pdu(bytes, 0, source, protocol, config).unwrap_err();
+            let error = decode_scoped_pdu(bytes, 0, source, privacy, config).unwrap_err();
             assert!(
                 matches!(*error, Error::Decode(error)
                 if error.kind == DecodeErrorKind::TrailingData { remaining: suffix.len() }
                     && error.offset == pdu.len()),
-                "{protocol:?}, {config:?}, suffix {suffix:?}"
+                "{privacy:?}, {config:?}, suffix {suffix:?}"
             );
+        };
+        assert_rejected(None, DecodeConfig::DEFAULT, &encoded, &block);
+        for protocol in [PrivProtocol::Des, PrivProtocol::Des3] {
+            let privacy = Some(protocol);
+            let decoded =
+                decode_scoped_pdu(padded.clone(), 0, source, privacy, DecodeConfig::DEFAULT)
+                    .unwrap();
+            assert_eq!(decoded.value, scoped);
+            assert_eq!(
+                decoded.anomalies,
+                [crate::DecodeAnomaly::ScopedPduNonstandardPadding {
+                    protocol,
+                    padding_length: 8,
+                }]
+            );
+            assert_rejected(privacy, DecodeConfig::STRICT, &encoded, &block);
+            assert_rejected(privacy, DecodeConfig::DEFAULT, &encoded, &[0; 16]);
+            assert_rejected(privacy, DecodeConfig::DEFAULT, &unaligned, &block);
         }
     }
 

@@ -176,7 +176,7 @@ pub struct DecodeConfig {
     pub trailing_bytes: bool,
     /// After a fully consumed AES-CFB scoped PDU, accept 1–7 padding octets
     /// to reach the next 8-octet boundary or 1–15 to reach the next 16-octet boundary.
-    /// For DES-CBC, accept eight padding octets after an 8-octet-aligned scoped PDU.
+    /// For DES and 3DES, accept eight padding octets after an 8-octet-aligned scoped PDU.
     /// Padding octets may have any value.
     /// Ordinary DES and 3DES alignment padding is accepted in both profiles.
     /// Default: enabled.

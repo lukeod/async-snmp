@@ -823,10 +823,13 @@ async fn aes_padded_reply_uses_the_client_decode_policy() {
 
 #[cfg(feature = "crypto-rustcrypto")]
 #[tokio::test(start_paused = true)]
-async fn des_padded_reply_uses_the_client_decode_policy() {
-    // GoSNMP v1.47.0 adds a full zero block to this 56-octet scoped Response.
-    for padding in [&[0; 8], &[0x81, 0x42, 0xff, 0, 1, 2, 3, 4]] {
-        padded_reply_uses_the_client_decode_policy(PrivProtocol::Des, b"pad", padding).await;
+async fn des_family_padded_reply_uses_the_client_decode_policy() {
+    // PySNMP adds a full zero block to this 56-octet scoped Response for
+    // both protocols. GoSNMP v1.47.0 does the same for DES.
+    for protocol in [PrivProtocol::Des, PrivProtocol::Des3] {
+        for padding in [&[0; 8], &[0x81, 0x42, 0xff, 0, 1, 2, 3, 4]] {
+            padded_reply_uses_the_client_decode_policy(protocol, b"pad", padding).await;
+        }
     }
 }
 
@@ -863,7 +866,7 @@ async fn padded_reply_uses_the_client_decode_policy(
             false,
         );
         let mut config = client_config(user.clone().into(), Retry::none(), false);
-        if protocol == PrivProtocol::Des {
+        if protocol.is_des_family() {
             config.des_salt_state = Some(
                 async_snmp::DesSaltState::install(|_| Ok::<(), std::convert::Infallible>(()))
                     .unwrap(),

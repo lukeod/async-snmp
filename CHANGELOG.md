@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Default SNMPv3 decoding now accepts one extra eight-octet block after
+  an aligned 3DES scoped PDU, as it already does for DES. This prevents
+  timeouts on responses padded this way by PySNMP. Strict decoding
+  still rejects the extra block.
 - UDP polling endpoints no longer enable `SO_REUSEADDR`. On Linux, independent
   clients could receive the same ephemeral port and time out when replies
   reached the wrong socket. Caller-supplied sockets retain their options.
