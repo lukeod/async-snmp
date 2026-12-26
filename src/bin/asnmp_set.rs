@@ -37,7 +37,12 @@ struct Args {
 
     /// OID TYPE VALUE triplets (e.g., sysContact.0 s "admin@example.com").
     /// Up to 10 triplets can be sent together.
-    #[arg(required = true, value_name = "OID TYPE VALUE", num_args = 3..)]
+    #[arg(
+        required = true,
+        value_name = "OID TYPE VALUE",
+        num_args = 3..,
+        allow_negative_numbers = true
+    )]
     varbinds: Vec<String>,
 }
 
@@ -135,6 +140,41 @@ mod tests {
         parse_varbinds(args, |value| {
             value.parse::<Oid>().map_err(|e| e.to_string())
         })
+    }
+
+    #[test]
+    fn cli_accepts_negative_integers_and_trailing_options() {
+        let args = Args::try_parse_from([
+            "asnmp-set",
+            "localhost",
+            "1.3.6.1",
+            "i",
+            "-1",
+            "1.3.6.2",
+            "i",
+            "-2147483648",
+            "--hex",
+        ])
+        .unwrap();
+        let bindings = parse(&args.varbinds).unwrap();
+        assert_eq!(bindings[0].value, Value::Integer(-1));
+        assert_eq!(bindings[1].value, Value::Integer(i32::MIN));
+
+        let args =
+            Args::try_parse_from(["asnmp-set", "localhost", "1.3.6.1", "i", "--", "-1"]).unwrap();
+        assert_eq!(parse(&args.varbinds).unwrap()[0].value, Value::Integer(-1));
+    }
+
+    #[test]
+    fn cli_preserves_numeric_bounds_and_rejects_unknown_options() {
+        for (kind, value) in [("i", "-2147483649"), ("u", "-1")] {
+            let args =
+                Args::try_parse_from(["asnmp-set", "localhost", "1.3.6.1", kind, value]).unwrap();
+            assert!(parse(&args.varbinds).is_err());
+        }
+        let error =
+            Args::try_parse_from(["asnmp-set", "localhost", "1.3.6.1", "i", "--typo"]).unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
     }
 
     #[test]
