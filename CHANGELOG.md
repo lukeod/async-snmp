@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.2] - 2026-12-27
+
+### Fixed
+
+- SNMPv1 and v2c clients keep listening for replies during UDP retry
+  backoff. A valid reply during that delay can prevent an unnecessary
+  retransmission, including a repeated SET. Use `Retry::none()` to disable
+  timeout retries.
+- SNMPv3 clients honor smaller `msgMaxSize` values in accepted Responses
+  from the target. Authenticated replies can lower the shared limit for
+  that transport and target. Unauthenticated replies affect only the
+  client and its clones. Use `rediscover_engine()` to learn a larger limit.
+- `asnmp-set` accepts negative INTEGER values such as `OID i -1` without
+  requiring `--` before the value.
+
 ## [0.20.1] - 2026-12-26
 
 ### Fixed
@@ -1471,7 +1486,8 @@ To upgrade from v0.18, see the [v0.19 migration guide].
 - Zero-copy BER encoding/decoding
 - CLI utilities: `asnmp-get`, `asnmp-walk`, `asnmp-set`
 
-[Unreleased]: https://github.com/lukeod/async-snmp/compare/v0.20.1...HEAD
+[Unreleased]: https://github.com/lukeod/async-snmp/compare/v0.20.2...HEAD
+[0.20.2]: https://github.com/lukeod/async-snmp/compare/v0.20.1...v0.20.2
 [0.20.1]: https://github.com/lukeod/async-snmp/compare/v0.20.0...v0.20.1
 [0.20.0]: https://github.com/lukeod/async-snmp/compare/v0.19.1...v0.20.0
 [0.19.1]: https://github.com/lukeod/async-snmp/compare/v0.19.0...v0.19.1
