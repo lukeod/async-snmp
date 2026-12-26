@@ -945,24 +945,29 @@ impl<T: crate::ManagerPeer> Client<T> {
         self.enforce_outbound_size(data.len(), None)?;
         let start = Instant::now();
         let exchange_deadline = self.start_exchange_deadline()?;
-        let max_attempts = if self.inner.transport.is_reliable() {
+        let max_retries = if self.inner.transport.is_reliable() {
             0
         } else {
             self.inner.config.retry.retries()
         };
         let mut retries = 0;
         let mut rejections = Rejections::default();
+        let version = self.inner.config.version();
+        let community_version = self.inner.config.community_version()?;
+        let community = self.inner.config.community()?;
 
-        for attempt in 0..=max_attempts {
-            // Register (or re-register) with fresh deadline before sending
-            let version = self.inner.config.version();
-            let community_version = match version {
-                Version::V1 => CommunityVersion::V1,
-                Version::V2c => CommunityVersion::V2c,
-                Version::V3 => unreachable!("community request path cannot use SNMPv3"),
-            };
-            let community = self.inner.config.community()?;
+        for attempt in 0..=max_retries {
             let attempt_deadline = self.transmission_deadline(exchange_deadline)?;
+            // Only the receive wait may extend into backoff. Admission and
+            // writing must finish by this transmission's original deadline.
+            let (delay, response_deadline) = if attempt < max_retries {
+                let delay = self.inner.config.retry.compute_delay(attempt);
+                let deadline =
+                    self.retry_retention_deadline(attempt_deadline, delay, exchange_deadline)?;
+                (delay, deadline)
+            } else {
+                (Duration::ZERO, attempt_deadline)
+            };
             let registration = crate::transport::RequestRegistration::community(
                 request_id,
                 attempt_deadline,
@@ -971,7 +976,8 @@ impl<T: crate::ManagerPeer> Client<T> {
                 self.inner.config.community_response_policy,
             )
             .for_operation(kind)
-            .with_decode_config(self.inner.config.decode_config);
+            .with_decode_config(self.inner.config.decode_config)
+            .with_response_deadline(response_deadline);
             if tokio::time::Instant::now() >= attempt_deadline {
                 break;
             }
@@ -981,60 +987,60 @@ impl<T: crate::ManagerPeer> Client<T> {
                 tracing::debug!(target: "async_snmp::client", "retrying request");
             }
 
-            // The transport registers before writing and preserves one deadline
-            // through response rejection. TCP framing belongs to its session
-            // driver and survives cancellation of this exchange.
             tracing::trace!(target: "async_snmp::client", { snmp.bytes = data.len() }, "sending request");
-            let result = {
-                let validate_candidate = |packet: crate::ReceivedPacket| {
-                    let context = CandidateContext::new(packet.info(), Some(request_id));
-                    let result =
-                        self.validate_community_candidate(packet, request_id, version, &community);
-                    rejections.evaluate(context, result)
-                };
-                let exchange = self.inner.transport.request_with(
-                    data.clone(),
-                    registration,
-                    validate_candidate,
-                );
-                // Keep the exchange in this frame so the deadline wrapper only stores a pointer.
-                attempts::observe_until(
-                    self.inner.config.attempt_tracker.as_ref(),
-                    attempt > 0,
-                    attempt_deadline,
-                    std::pin::pin!(exchange),
-                )
-                .await
-                .unwrap_or_else(|| {
-                    Err(Error::Timeout(crate::Timeout::new(
-                        self.peer_addr(),
-                        start.elapsed(),
-                        retries,
-                    ))
-                    .boxed())
-                })
-            };
-            match result {
-                Ok(response) => {
-                    Span::current().record("snmp.elapsed_ms", start.elapsed().as_millis() as u64);
-                    return Ok(response);
+            let exchange =
+                self.inner
+                    .transport
+                    .request_with(data.clone(), registration, |packet| {
+                        let context = CandidateContext::new(packet.info(), Some(request_id));
+                        let result = self
+                            .validate_community_candidate(packet, request_id, version, &community);
+                        rejections.evaluate(context, result)
+                    });
+            tokio::pin!(exchange);
+            let observed = attempts::observe_until(
+                self.inner.config.attempt_tracker.as_ref(),
+                attempt > 0,
+                attempt_deadline,
+                &mut exchange,
+            )
+            .await;
+
+            // A send timeout has already ended the exchange. A pending
+            // receive still owns the request ID and can satisfy the request
+            // before we drop it and register the same ID for the next send.
+            let backoff = async {
+                if !delay.is_zero() {
+                    tracing::debug!(target: "async_snmp::client", { delay_ms = delay.as_millis() as u64 }, "backing off");
                 }
-                Err(e) if matches!(*e, Error::Timeout(_)) => {
-                    // Apply backoff delay before next retry (if not last attempt)
-                    if attempt < max_attempts {
-                        let delay = self.inner.config.retry.compute_delay(attempt);
-                        if !delay.is_zero() {
-                            tracing::debug!(target: "async_snmp::client", { delay_ms = delay.as_millis() as u64 }, "backing off");
-                        }
-                        if !self.wait_for_retry(delay, exchange_deadline).await? {
-                            break;
+                self.wait_for_retry(delay, exchange_deadline).await
+            };
+            tokio::pin!(backoff);
+            let result = match observed {
+                Some(result) => result,
+                None if attempt == max_retries => break,
+                None => {
+                    tokio::select! {
+                        biased;
+                        result = &mut exchange => result,
+                        retry = &mut backoff => {
+                            if !retry? {
+                                break;
+                            }
+                            continue;
                         }
                     }
-                    // fall thru to next loop iteration
                 }
-                Err(e) => {
+            };
+            match result {
+                Err(e) if matches!(*e, Error::Timeout(_)) => {
+                    if attempt == max_retries || !backoff.await? {
+                        break;
+                    }
+                }
+                result => {
                     Span::current().record("snmp.elapsed_ms", start.elapsed().as_millis() as u64);
-                    return Err(e);
+                    return result;
                 }
             }
         }

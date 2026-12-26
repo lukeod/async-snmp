@@ -27,7 +27,7 @@ pub struct AttemptTotals {
     pub completed: u64,
     /// Attempts cancelled before a response, failure, or timeout.
     pub cancelled: u64,
-    /// Total elapsed time of completed and cancelled attempts.
+    /// Total elapsed time of completed and cancelled attempts, excluding retry backoff.
     pub elapsed: Duration,
 }
 

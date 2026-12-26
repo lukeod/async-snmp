@@ -51,6 +51,11 @@ pub(crate) async fn wait_for_retry(
 /// policy: one authenticated time-window correction remains available with
 /// [`Retry::none`] and on reliable transports.
 ///
+/// While waiting to retry a sent datagram, the client keeps listening
+/// for a valid reply. A reply accepted during backoff completes the
+/// exchange without another send. A retransmission can still repeat a
+/// SET if its reply was lost. Use [`Retry::none`] to disable timeout retries.
+///
 /// Each SNMPv3 timeout transmission uses a fresh outer msgID while retaining
 /// the PDU request-id. A reply to any outstanding transmission may correlate.
 /// A Response that passes security checks at the requested level but has

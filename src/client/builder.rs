@@ -161,8 +161,9 @@ impl ClientBuilder {
 
     /// Set the request timeout (default: 5 seconds).
     ///
-    /// This is the time to wait for a response before retrying or failing.
-    /// The total time for a request may be `timeout * (retries + 1)`.
+    /// Each attempt includes admission, writing and waiting for a reply.
+    /// During retry backoff the client can still accept a reply to a sent
+    /// datagram. Use [`Self::exchange_timeout`] to bound the total wait.
     ///
     /// # Example
     ///
@@ -576,6 +577,8 @@ impl TargetClientBuilder {
     }
 
     /// Set the confirmed-request timeout.
+    ///
+    /// See [`ClientBuilder::request_timeout`].
     #[must_use]
     pub fn request_timeout(mut self, timeout: Duration) -> Self {
         self.client = self.client.request_timeout(timeout);

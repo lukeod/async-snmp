@@ -168,7 +168,7 @@ pub(crate) struct RequestRegistration {
     request_id: i32,
     /// Admission and sending must finish before this attempt expires.
     send_deadline: tokio::time::Instant,
-    /// A sent SNMPv3 request can keep receiving candidates during retry backoff.
+    /// A sent datagram can keep receiving candidates during retry backoff.
     pub(crate) response_deadline: tokio::time::Instant,
     /// The operation requires endpoint equality even on a permissive peer.
     require_target_source: bool,

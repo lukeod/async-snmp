@@ -609,8 +609,9 @@ impl UdpEndpointBuilder {
     }
 
     /// Bound concurrently registered exchanges (default 1024). Admission waits
-    /// within the request's absolute deadline. Retries retain one permit until
-    /// their correlation window ends, including between transmission attempts.
+    /// within the request's absolute deadline. Waiting for a reply during
+    /// backoff holds one permit. Community requests reacquire a permit for
+    /// each retry. SNMPv3 retains it until the correlation window ends.
     #[must_use]
     pub fn max_inflight_requests(mut self, limit: usize) -> Self {
         self.config.max_inflight_requests = limit;

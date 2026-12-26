@@ -436,6 +436,155 @@ async fn set_waiting_to_write_obeys_its_request_deadline() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn expired_community_send_cannot_write_during_retry_backoff() {
+    let local = "127.0.0.1:11161".parse().unwrap();
+    let mut endpoint = TestEndpoint::new(local);
+    let tracker = async_snmp::AttemptTracker::default();
+    let client = ClientBuilder::new(Auth::v2c("public"))
+        .track_attempts(tracker.clone())
+        .request_timeout(Duration::from_secs(1))
+        .retry(Retry::fixed(1, Duration::from_secs(4)).unwrap())
+        .with_peer(endpoint.manager.peer(local).unwrap())
+        .unwrap();
+    let oid = oid!(1, 3, 6);
+    client.send_trap(&oid, 0, vec![]).await.unwrap();
+    let set = client.set(&oid, async_snmp::Value::Integer(1));
+    tokio::pin!(set);
+    assert!(futures::poll!(set.as_mut()).is_pending());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(futures::poll!(set.as_mut()).is_pending());
+    endpoint.requests.try_recv().expect("queued Trap");
+    assert!(futures::poll!(set.as_mut()).is_pending());
+    assert!(endpoint.requests.try_recv().is_err(), "expired SET sent");
+    tokio::time::advance(Duration::from_secs(4)).await;
+    assert!(futures::poll!(set.as_mut()).is_pending());
+    endpoint.requests.try_recv().expect("SET retry sent");
+    assert_eq!(
+        set.await.unwrap_err().kind(),
+        async_snmp::ErrorKind::Timeout
+    );
+    assert_two_timed_out_attempts(&tracker);
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_inform_reply_wins_over_a_ready_retry_after_backoff() {
+    use async_snmp::message::{CommunityMessage, Message};
+    use async_snmp::{DecodeConfig, ResponsePdu, Version};
+
+    let local = "127.0.0.1:11161".parse().unwrap();
+    let target = "127.0.0.1:162".parse().unwrap();
+    let mut endpoint = TestEndpoint::new(local);
+    let reader = endpoint.driver.run();
+    tokio::pin!(reader);
+    let client = ClientBuilder::new(Auth::v2c("public"))
+        .request_timeout(Duration::from_secs(1))
+        .retry(Retry::fixed(1, Duration::from_secs(4)).unwrap())
+        .with_peer(endpoint.manager.peer(target).unwrap())
+        .unwrap();
+    let oid = oid!(1, 3, 6, 1, 4, 1, 32473, 1);
+    let inform = client.send_inform(&oid, 1, vec![]);
+    tokio::pin!(inform);
+    assert!(futures::poll!(inform.as_mut()).is_pending());
+    let (_, sent) = endpoint.requests.try_recv().unwrap();
+    let request = Message::decode(sent, DecodeConfig::STRICT)
+        .unwrap()
+        .value
+        .into_pdu()
+        .unwrap();
+    let reply = |community: &'static str| {
+        let pdu = ResponsePdu::success(
+            Version::V2c,
+            request.request_id(),
+            request.varbinds().to_vec(),
+        )
+        .unwrap();
+        CommunityMessage::v2c(community, pdu)
+            .unwrap()
+            .encode()
+            .unwrap()
+    };
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(futures::poll!(inform.as_mut()).is_pending());
+    for (community, source) in [("wrong", target), ("public", local)] {
+        endpoint
+            .replies
+            .try_send((reply(community), source))
+            .unwrap();
+        assert!(futures::poll!(reader.as_mut()).is_pending());
+        assert!(futures::poll!(inform.as_mut()).is_pending());
+    }
+
+    // Queue a valid reply during backoff and wake the caller only once
+    // the retry timer is ready as well.
+    endpoint
+        .replies
+        .try_send((reply("public"), target))
+        .unwrap();
+    assert!(futures::poll!(reader.as_mut()).is_pending());
+    tokio::time::advance(Duration::from_secs(4)).await;
+    let ack = inform.await.unwrap();
+    assert_eq!(ack.received_messages[0].info.peer_addr(), target);
+    assert!(endpoint.requests.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_a_community_request_during_backoff_releases_admission() {
+    let local = "127.0.0.1:11161".parse().unwrap();
+    let mut endpoint = TestEndpoint::new(local);
+    let client = ClientBuilder::new(Auth::v2c("public"))
+        .request_timeout(Duration::from_secs(1))
+        .with_peer(endpoint.manager.peer(local).unwrap())
+        .unwrap();
+    let oid = oid!(1, 3, 6);
+    let mut first = Box::pin(client.get(&oid));
+    assert!(futures::poll!(first.as_mut()).is_pending());
+    endpoint.requests.try_recv().unwrap();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(futures::poll!(first.as_mut()).is_pending());
+    let second = client.get(&oid);
+    tokio::pin!(second);
+    assert!(futures::poll!(second.as_mut()).is_pending());
+    assert!(endpoint.requests.try_recv().is_err());
+    drop(first);
+    assert!(futures::poll!(second.as_mut()).is_pending());
+    endpoint.requests.try_recv().expect("second GET admitted");
+}
+
+#[tokio::test(start_paused = true)]
+async fn community_backoff_respects_the_exchange_deadline_and_retry_count() {
+    let local = "127.0.0.1:11161".parse().unwrap();
+    for (budget, elapsed, retries) in [(Some(3), 3, 0), (None, 6, 1)] {
+        let mut endpoint = TestEndpoint::new(local);
+        let tracker = async_snmp::AttemptTracker::default();
+        let client = ClientBuilder::new(Auth::v2c("public"))
+            .track_attempts(tracker.clone())
+            .request_timeout(Duration::from_secs(1))
+            .exchange_timeout(budget.map(Duration::from_secs))
+            .retry(Retry::fixed(1, Duration::from_secs(4)).unwrap())
+            .with_peer(endpoint.manager.peer(local).unwrap())
+            .unwrap();
+        let start = tokio::time::Instant::now();
+        let oid = oid!(1, 3, 6);
+        let request = client.get(&oid);
+        tokio::pin!(request);
+        assert!(futures::poll!(request.as_mut()).is_pending());
+        let first = endpoint.requests.try_recv().unwrap();
+        let error = request.await.unwrap_err();
+        assert!(matches!(*error, async_snmp::Error::Timeout(t) if t.retries() == retries));
+        assert_eq!(start.elapsed(), Duration::from_secs(elapsed));
+        assert_eq!(
+            tracker.snapshot().timeout_retries.started,
+            u64::from(retries)
+        );
+        if retries == 1 {
+            assert_eq!(endpoint.requests.try_recv().unwrap(), first);
+            assert_two_timed_out_attempts(&tracker);
+        }
+        assert!(endpoint.requests.try_recv().is_err());
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn manager_close_wakes_request_between_transmissions() {
     let local = "127.0.0.1:11161".parse().unwrap();
     let mut endpoint = TestEndpoint::new(local);

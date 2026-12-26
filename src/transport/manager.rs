@@ -95,8 +95,9 @@ impl<I> Clone for MessagePeer<I> {
 impl<I: MessageIo> MessageManager<I> {
     /// Prepare an unconnected message endpoint. Each receive supplies the actual peer.
     ///
-    /// An SNMPv3 exchange uses one of the `max_inflight` slots across timeout
-    /// retries and backoff. A protocol correction starts a new exchange.
+    /// Waiting for a reply during backoff occupies one `max_inflight` slot.
+    /// Community requests reacquire a slot for each retry. SNMPv3 retains
+    /// the slot across timeout retries. A protocol correction starts a new exchange.
     pub fn datagrams(
         io: I,
         local: SocketAddr,
