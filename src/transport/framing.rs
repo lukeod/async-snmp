@@ -315,6 +315,7 @@ fn decode(peer: SocketAddr, offset: usize, kind: DecodeErrorKind) -> Box<Error> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
     use tokio::io::AsyncWriteExt;
 
     #[tokio::test]
@@ -362,8 +363,12 @@ mod tests {
                 assert_eq!(budget.available_permits(), 0);
                 assert!(input.is_empty());
             } else {
-                assert!(matches!(*result.unwrap_err(), Error::Decode(error)
-                    if error.kind == DecodeErrorKind::MessageTooLarge { size: total, maximum }));
+                assert_matches!(
+                    *result.unwrap_err(),
+                    Error::Decode(error)
+                        if error.kind == DecodeErrorKind::MessageTooLarge { size: total, maximum },
+                    "frame size {total} exceeds maximum {maximum}"
+                );
                 assert_eq!(budget.available_permits(), maximum);
                 assert_eq!(input, &[5, 0]);
             }
@@ -386,10 +391,10 @@ mod tests {
         .next(&mut input, "127.0.0.1:161".parse().unwrap())
         .await
         .unwrap_err();
-        assert!(matches!(
+        assert_matches!(
             *error,
             Error::Decode(error) if error.kind == DecodeErrorKind::IntegerOverflow
-        ));
+        );
         assert_eq!(budget.available_permits(), 1024);
     }
 
@@ -414,10 +419,10 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(task.is_finished());
         let error = task.await.unwrap().unwrap_err();
-        assert!(matches!(
+        assert_matches!(
             *error,
             Error::Network { source, .. } if source.kind() == std::io::ErrorKind::TimedOut
-        ));
+        );
     }
 
     #[tokio::test(start_paused = true)]

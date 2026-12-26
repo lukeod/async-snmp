@@ -248,6 +248,7 @@ pub(crate) fn decode_length_with_origin(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn test_short_form() {
@@ -324,9 +325,7 @@ mod tests {
         assert_eq!(&buf[..len], &[0xff, 0xff, 0xff, 0xff, 0x84]);
 
         let error = encode_length(u32::MAX as usize + 1).unwrap_err();
-        assert!(
-            matches!(*error, Error::InvalidMessage(ref message) if message.contains("u32::MAX"))
-        );
+        assert_matches!(*error, Error::InvalidMessage(message) if message.contains("u32::MAX"));
     }
 
     #[test]
@@ -441,8 +440,14 @@ mod tests {
         ] {
             assert_eq!(parse_ber_length(field), None);
             let error = decode_length(field, 11, Some(peer)).unwrap_err();
-            assert!(matches!(*error, Error::Decode(error)
-                if error.offset == expected_offset && error.kind == expected_kind && error.peer == Some(peer)));
+            assert_matches!(
+                *error,
+                Error::Decode(error)
+                    if error.offset == expected_offset
+                        && error.kind == expected_kind
+                        && error.peer == Some(peer),
+                "expected {expected_kind} at offset {expected_offset} from {peer}"
+            );
         }
     }
 

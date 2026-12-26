@@ -1846,6 +1846,7 @@ mod tests {
     use crate::pdu::{Pdu, PduType};
     use crate::varbind::VarBind;
     use bytes::Bytes;
+    use std::assert_matches;
     use std::collections::VecDeque;
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3070,15 +3071,19 @@ mod tests {
             for response in [get, get_next, set] {
                 assert_eq!(response.varbinds.len(), response_count);
                 if response_count == 0 {
-                    assert!(matches!(
-                        response.anomalies[0],
-                        ResponseShapeAnomaly::Truncated { .. }
-                    ));
+                    assert_matches!(
+                        response.anomalies.as_slice(),
+                        [ResponseShapeAnomaly::Truncated { .. }, ..],
+                        "{:?} with an empty response",
+                        response.operation
+                    );
                 } else {
-                    assert!(matches!(
-                        response.anomalies[0],
-                        ResponseShapeAnomaly::Excess { .. }
-                    ));
+                    assert_matches!(
+                        response.anomalies.as_slice(),
+                        [ResponseShapeAnomaly::Excess { .. }, ..],
+                        "{:?} with {response_count} bindings",
+                        response.operation
+                    );
                 }
             }
         }
@@ -3094,10 +3099,10 @@ mod tests {
         match *error {
             Error::ResponseShape { response, .. } => {
                 assert_eq!(response.varbinds.len(), 2);
-                assert!(matches!(
-                    response.anomalies[0],
-                    ResponseShapeAnomaly::Excess { .. }
-                ));
+                assert_matches!(
+                    response.anomalies.as_slice(),
+                    [ResponseShapeAnomaly::Excess { .. }, ..]
+                );
             }
             other => panic!("expected ResponseShape, got {other:?}"),
         }
@@ -3208,24 +3213,24 @@ mod tests {
 
         let get = client.get(&a).await.unwrap();
         assert_eq!(get.varbinds, responses[0]);
-        assert!(matches!(
+        assert_matches!(
             get.anomalies.as_slice(),
             [ResponseShapeAnomaly::OidMismatch { .. }]
-        ));
+        );
 
         let get_many = client.get_many(&[a.clone(), b.clone()]).await.unwrap();
         assert_eq!(get_many.varbinds, responses[1]);
-        assert!(matches!(
+        assert_matches!(
             get_many.anomalies.as_slice(),
             [ResponseShapeAnomaly::Reordered { .. }]
-        ));
+        );
 
         let get_next = client.get_next(&a).await.unwrap();
         assert_eq!(get_next.varbinds, responses[2]);
-        assert!(matches!(
+        assert_matches!(
             get_next.anomalies.as_slice(),
             [ResponseShapeAnomaly::GetNextNotSuccessor { .. }]
-        ));
+        );
 
         let get_next_many = client.get_next_many(&[a.clone(), b.clone()]).await.unwrap();
         assert_eq!(get_next_many.varbinds, responses[3]);
@@ -3233,10 +3238,10 @@ mod tests {
 
         let set = client.set(&a, Value::Integer(1)).await.unwrap();
         assert_eq!(set.varbinds, responses[4]);
-        assert!(matches!(
+        assert_matches!(
             set.anomalies.as_slice(),
             [ResponseShapeAnomaly::SetValueMismatch { .. }]
-        ));
+        );
 
         let set_many = client
             .set_many(&[
@@ -3246,10 +3251,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(set_many.varbinds, responses[5]);
-        assert!(matches!(
+        assert_matches!(
             set_many.anomalies.as_slice(),
             [ResponseShapeAnomaly::SetValueMismatch { .. }]
-        ));
+        );
     }
 
     #[tokio::test]
@@ -3296,10 +3301,10 @@ mod tests {
             assert_eq!(response.varbinds, expected);
             assert!(!response.anomalies.is_empty());
         }
-        assert!(matches!(
+        assert_matches!(
             errors[3].anomalies.as_slice(),
             [ResponseShapeAnomaly::GetNextEndOfMibNameMismatch { .. }]
-        ));
+        );
     }
 
     #[tokio::test]
@@ -3322,10 +3327,10 @@ mod tests {
 
         let response = client.get_many(&oids).await.unwrap();
         assert_eq!(response.varbinds.len(), 1);
-        assert!(matches!(
+        assert_matches!(
             response.anomalies.as_slice(),
             [ResponseShapeAnomaly::Truncated { .. }]
-        ));
+        );
     }
 
     #[tokio::test]
@@ -3339,10 +3344,10 @@ mod tests {
 
         let response = client.get_many(&oids).await.unwrap();
         assert_eq!(response.varbinds.len(), 5);
-        assert!(matches!(
+        assert_matches!(
             response.anomalies.as_slice(),
             [ResponseShapeAnomaly::Excess { .. }]
-        ));
+        );
     }
 
     #[tokio::test]
@@ -3371,10 +3376,10 @@ mod tests {
 
         let response = client.get_next_many(&oids).await.unwrap();
         assert_eq!(response.varbinds.len(), 1);
-        assert!(matches!(
+        assert_matches!(
             response.anomalies.as_slice(),
             [ResponseShapeAnomaly::Truncated { .. }]
-        ));
+        );
     }
 
     #[tokio::test]
@@ -3388,10 +3393,10 @@ mod tests {
 
         let response = client.get_next_many(&oids).await.unwrap();
         assert_eq!(response.varbinds.len(), 5);
-        assert!(matches!(
+        assert_matches!(
             response.anomalies.as_slice(),
             [ResponseShapeAnomaly::Excess { .. }]
-        ));
+        );
     }
 
     #[tokio::test]
@@ -3454,10 +3459,10 @@ mod tests {
 
         let response = client.set_many(&varbinds).await.unwrap();
         assert_eq!(response.varbinds.len(), 5);
-        assert!(matches!(
+        assert_matches!(
             response.anomalies.as_slice(),
             [ResponseShapeAnomaly::Excess { .. }]
-        ));
+        );
     }
 
     #[tokio::test]
@@ -3873,16 +3878,20 @@ mod tests {
 
         let response = client.get_many(&oids).await.unwrap();
         assert_eq!(response.varbinds.len(), 2);
-        assert!(matches!(
+        assert_matches!(
             response.anomalies.as_slice(),
             [
                 ResponseShapeAnomaly::Truncated { request_range, response_range, .. },
-                ResponseShapeAnomaly::Truncated { request_range: second_request, response_range: second_response, .. }
+                ResponseShapeAnomaly::Truncated {
+                    request_range: second_request,
+                    response_range: second_response,
+                    ..
+                }
             ] if request_range == &(0..10)
                 && response_range == &(0..1)
                 && second_request == &(10..12)
                 && second_response == &(1..2)
-        ));
+        );
     }
 
     #[tokio::test]
@@ -3903,16 +3912,20 @@ mod tests {
 
         let response = client.get_many(&oids).await.unwrap();
         assert_eq!(response.varbinds.len(), 24);
-        assert!(matches!(
+        assert_matches!(
             response.anomalies.as_slice(),
             [
                 ResponseShapeAnomaly::Excess { request_range, response_range, .. },
-                ResponseShapeAnomaly::Excess { request_range: second_request, response_range: second_response, .. }
+                ResponseShapeAnomaly::Excess {
+                    request_range: second_request,
+                    response_range: second_response,
+                    ..
+                }
             ] if request_range == &(0..10)
                 && response_range == &(0..12)
                 && second_request == &(10..12)
                 && second_response == &(12..24)
-        ));
+        );
     }
 
     // -------------------------------------------------------------------------

@@ -577,6 +577,7 @@ impl<'a> Decoder<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn test_decode_integer() {
@@ -623,11 +624,11 @@ mod tests {
 
         let mut tagged = Decoder::with_target(Bytes::from_static(&[0x06, 0x01, 0x80]), peer);
         let error = tagged.read_oid().unwrap_err();
-        assert!(matches!(&*error, Error::Decode(error) if error.peer == Some(peer)));
+        assert_matches!(*error, Error::Decode(error) if error.peer == Some(peer));
 
         let mut value = Decoder::with_target(Bytes::from_static(&[0x80]), peer);
         let error = value.read_oid_value(1).unwrap_err();
-        assert!(matches!(&*error, Error::Decode(error) if error.peer == Some(peer)));
+        assert_matches!(*error, Error::Decode(error) if error.peer == Some(peer));
     }
 
     #[test]
@@ -699,13 +700,13 @@ mod tests {
             let mut strict =
                 Decoder::from_slice(&contents).with_decode_config(DecodeConfig::STRICT);
             let error = strict.read_integer_value(contents.len()).unwrap_err();
-            assert!(matches!(
+            assert_matches!(
                 *error,
                 Error::Decode(DecodeError {
                     kind: DecodeErrorKind::RedundantIntegerSignOctets,
                     ..
                 })
-            ));
+            );
         }
         assert_eq!(
             anomalies.into_inner(),
@@ -727,13 +728,14 @@ mod tests {
             let mut compatible = Decoder::from_slice(&encoded).with_anomaly_sink(&anomalies);
             assert_eq!(compatible.read_unsigned32(tag).unwrap(), 65_535);
             let mut strict = Decoder::from_slice(&encoded).with_decode_config(DecodeConfig::STRICT);
-            assert!(matches!(
+            assert_matches!(
                 *strict.read_unsigned32(tag).unwrap_err(),
                 Error::Decode(DecodeError {
                     kind: DecodeErrorKind::MissingUnsignedSignOctet,
                     ..
-                })
-            ));
+                }),
+                "tag {tag:#04x}"
+            );
             let mut maximum = Decoder::from_slice(&[tag, 5, 0, 0xff, 0xff, 0xff, 0xff])
                 .with_decode_config(DecodeConfig::STRICT);
             assert_eq!(maximum.read_unsigned32(tag).unwrap(), u32::MAX);
@@ -808,13 +810,13 @@ mod tests {
 
             let encoded = [0x02, 9, 1, 2, 3, 4, 5, 6, 7, 8, 9];
             let mut too_wide = Decoder::from_slice(&encoded).with_decode_config(config);
-            assert!(matches!(
+            assert_matches!(
                 *too_wide.read_integer().unwrap_err(),
                 Error::Decode(DecodeError {
                     kind: DecodeErrorKind::IntegerTooLong { length: 9 },
                     ..
                 })
-            ));
+            );
 
             let mut lower_bound = Decoder::from_slice(&[0x02, 1, 0]).with_decode_config(config);
             let mut upper_bound =
@@ -874,7 +876,7 @@ mod tests {
         }
 
         let mut compatible = Decoder::from_slice(&[0xff; 8]);
-        assert!(matches!(
+        assert_matches!(
             *compatible.read_unsigned32_value(8).unwrap_err(),
             Error::Decode(DecodeError {
                 kind: DecodeErrorKind::UnsignedIntegerOutOfRange {
@@ -883,7 +885,7 @@ mod tests {
                 },
                 ..
             })
-        ));
+        );
         let output = std::fs::read_to_string(log.path()).unwrap();
         assert!(output.contains("missing_unsigned_sign_octet"));
         for &(_, value) in values {
@@ -914,13 +916,13 @@ mod tests {
 
         let mut strict =
             Decoder::from_slice(&[0x46, 0x00]).with_decode_config(DecodeConfig::STRICT);
-        assert!(matches!(
+        assert_matches!(
             *strict.read_integer64(0x46).unwrap_err(),
             Error::Decode(DecodeError {
                 kind: DecodeErrorKind::ZeroLengthInteger,
                 ..
             })
-        ));
+        );
     }
 
     #[test]
@@ -975,13 +977,7 @@ mod tests {
         // When length exceeds remaining data, return a structured decode error.
         let mut dec = Decoder::from_slice(&[0x01, 0x02, 0x03]);
         // Try to read more bytes than available
-        let result = dec.read_bytes(100);
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(
-            matches!(*err, crate::error::Error::Decode(_)),
-            "expected Decode error, got {err:?}"
-        );
+        assert_matches!(*dec.read_bytes(100).unwrap_err(), Error::Decode(_));
     }
 
     #[test]
@@ -989,13 +985,7 @@ mod tests {
         // TLV with length claiming more bytes than available
         // Tag 0x04 (OCTET STRING), Length 0x82 0x01 0x00 (256 bytes), but only 3 content bytes
         let mut dec = Decoder::from_slice(&[0x04, 0x82, 0x01, 0x00, 0xAA, 0xBB, 0xCC]);
-        let result = dec.skip_tlv();
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(
-            matches!(*err, crate::error::Error::Decode(_)),
-            "expected Decode error, got {err:?}"
-        );
+        assert_matches!(*dec.skip_tlv().unwrap_err(), Error::Decode(_));
     }
 
     #[test]
@@ -1003,17 +993,14 @@ mod tests {
         // A tag byte with all 5 lower bits set (0x1F) signals a multi-byte tag in BER.
         // Valid SNMP uses single-byte tags only, so this must be rejected.
         let mut dec = Decoder::from_slice(&[0x1F, 0x02, 0x00]);
-        let result = dec.read_tag();
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(matches!(
-            err.as_ref(),
+        assert_matches!(
+            *dec.read_tag().unwrap_err(),
             Error::Decode(DecodeError {
                 offset: 0,
                 kind: DecodeErrorKind::UnsupportedMultiOctetTag { first_octet: 0x1f },
                 ..
             })
-        ));
+        );
 
         // 0x3F: constructed form with tag bits all set - also multi-byte
         let mut dec = Decoder::from_slice(&[0x3F, 0x02, 0x00]);

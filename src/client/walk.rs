@@ -831,6 +831,7 @@ mod tests {
     use super::*;
     use crate::client::ResponseShapePolicy;
     use crate::oid;
+    use std::assert_matches;
 
     fn target_addr() -> std::net::SocketAddr {
         "127.0.0.1:161".parse().unwrap()
@@ -1674,14 +1675,16 @@ mod tests {
                         response.varbinds,
                         [VarBind::new(walk_base(), Value::EndOfMibView)]
                     );
-                    assert!(matches!(
+                    assert_matches!(
                         response.anomalies.as_slice(),
                         [ResponseShapeAnomaly::UnexpectedException {
                             request_index: 0,
                             response_index: 0,
                             value: Value::EndOfMibView,
-                        }]
-                    ));
+                        }],
+                        "{version:?} {:?} with {policy:?} policy",
+                        response.operation
+                    );
                 };
                 check(client.get(&walk_base()).await);
                 let next = client.get_next_many(&[walk_base()]).await;
@@ -2015,13 +2018,13 @@ mod tests {
                 response.metadata.received_messages[0].error_status,
                 Some(ErrorStatus::NoSuchName)
             );
-            assert!(matches!(
+            assert_matches!(
                 response.anomalies.as_slice(),
                 [ResponseShapeAnomaly::UnexpectedException {
                     value: Value::EndOfMibView,
                     ..
                 }]
-            ));
+            );
             assert!(
                 client
                     .walk(walk_base())
@@ -2075,10 +2078,10 @@ mod tests {
                 },
             };
             assert_eq!(response.varbinds, vec![walk_binding(1)]);
-            assert!(matches!(
+            assert_matches!(
                 response.anomalies.as_slice(),
                 [ResponseShapeAnomaly::GetNextNotSuccessor { .. }]
-            ));
+            );
         }
     }
 
@@ -3129,23 +3132,25 @@ mod tests {
                     panic!("expected a GETNEXT shape error, got {error:?}");
                 };
                 if empty_oid {
-                    assert!(matches!(
+                    assert_matches!(
                         response.anomalies.as_slice(),
                         [ResponseShapeAnomaly::GetNextEndOfMibNameMismatch {
                             cursor,
                             actual,
                             ..
-                        }] if *cursor == walk_binding(1).oid && actual.is_empty()
-                    ));
+                        }] if *cursor == walk_binding(1).oid && actual.is_empty(),
+                        "empty OID with limit {limit}"
+                    );
                 } else {
-                    assert!(matches!(
+                    assert_matches!(
                         response.anomalies.as_slice(),
                         [ResponseShapeAnomaly::Truncated {
                             expected: 1,
                             actual: 0,
                             ..
-                        }]
-                    ));
+                        }],
+                        "empty reply with limit {limit}"
+                    );
                 }
                 assert!(walk.next().await.is_none());
                 assert_eq!(

@@ -324,6 +324,7 @@ mod tests {
     use crate::value::Value;
     use crate::varbind::VarBind;
     use bytes::Bytes;
+    use std::assert_matches;
     use std::collections::VecDeque;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -636,7 +637,7 @@ mod tests {
             .get_many_chunks(&oids)
             .err()
             .expect("invalid OID must reject stream construction");
-        assert!(matches!(*error, Error::InvalidOid(_)));
+        assert_matches!(*error, Error::InvalidOid(_));
         assert_eq!(transport.allocations.load(Ordering::Relaxed), 0);
         assert_eq!(transport.sends.load(Ordering::Relaxed), 0);
     }
@@ -654,7 +655,7 @@ mod tests {
         assert_eq!(error.completed_request_count, 2);
         assert_eq!(error.completed_response_count, 2);
         assert_eq!(error.failed_request_range, 2..4);
-        assert!(matches!(*error.source, Error::Closed { .. }));
+        assert_matches!(*error.source, Error::Closed { .. });
         assert!(stream.next().await.is_none());
         assert!(stream.next().await.is_none());
     }
@@ -675,7 +676,7 @@ mod tests {
         assert_eq!(error.completed_request_count, 2);
         assert_eq!(error.completed_response_count, 2);
         assert_eq!(error.failed_request_range, 2..4);
-        assert!(matches!(*error.source, Error::Closed { .. }));
+        assert_matches!(*error.source, Error::Closed { .. });
         assert_eq!(
             transport
                 .records()
@@ -812,10 +813,7 @@ mod tests {
 
         let error = stream.next().await.unwrap().unwrap_err();
         assert_eq!(error.source.kind(), crate::ErrorKind::Closed);
-        assert!(matches!(
-            error.source.exchange_source(),
-            Error::Closed { .. }
-        ));
+        assert_matches!(error.source.exchange_source(), Error::Closed { .. });
         assert_eq!(
             trailing_lengths(error.source.response_metadata().unwrap()),
             [1]
@@ -830,13 +828,13 @@ mod tests {
         let mut stream = client.get_many_chunks(&test_oids(2)).unwrap();
 
         let error = stream.next().await.unwrap().unwrap_err();
-        assert!(matches!(
+        assert_matches!(
             error.source.as_ref(),
             Error::Snmp {
                 status: ErrorStatus::TooBig,
                 ..
             }
-        ));
+        );
         assert_eq!(
             trailing_lengths(error.source.response_metadata().unwrap()),
             [1, 2]
@@ -924,13 +922,13 @@ mod tests {
 
         let error = stream.next().await.unwrap().unwrap_err();
         assert_eq!(error.failed_request_range, 0..1);
-        assert!(matches!(
+        assert_matches!(
             *error.source,
             Error::Snmp {
                 status: ErrorStatus::TooBig,
                 ..
             }
-        ));
+        );
         assert_eq!(transport.sends.load(Ordering::Relaxed), 1);
         assert!(stream.next().await.is_none());
     }
@@ -944,17 +942,19 @@ mod tests {
                 .encode()
                 .unwrap()
                 .len();
-        let transport = ScriptTransport::new([]).with_send_capacity(encoded_size - 1);
+        let send_capacity = encoded_size - 1;
+        let transport = ScriptTransport::new([]).with_send_capacity(send_capacity);
         let client = client(transport.clone(), 1, ResponseShapePolicy::Compatible);
         let mut stream = client.get_many_chunks(&oids).unwrap();
 
         let error = stream.next().await.unwrap().unwrap_err();
         assert_eq!(error.failed_request_range, 0..1);
-        assert!(matches!(
+        assert_matches!(
             *error.source,
             Error::OutboundMessageTooLarge { size, limit }
-                if size == encoded_size && limit == encoded_size - 1
-        ));
+                if size == encoded_size && limit == send_capacity,
+            "expected {encoded_size} bytes with a limit of {send_capacity}"
+        );
         assert_eq!(transport.sends.load(Ordering::Relaxed), 0);
         assert!(stream.next().await.is_none());
     }
@@ -973,7 +973,7 @@ mod tests {
         let first = stream.next().await.unwrap().unwrap();
         assert_eq!(first.request_range, 0..2);
         assert_eq!(first.response_range, 0..1);
-        assert!(matches!(
+        assert_matches!(
             first.response.anomalies.as_slice(),
             [ResponseShapeAnomaly::Truncated {
                 request_range,
@@ -981,12 +981,12 @@ mod tests {
                 expected: 2,
                 actual: 1,
             }] if request_range == &(0..2) && response_range == &(0..1)
-        ));
+        );
 
         let second = stream.next().await.unwrap().unwrap();
         assert_eq!(second.request_range, 2..4);
         assert_eq!(second.response_range, 1..2);
-        assert!(matches!(
+        assert_matches!(
             second.response.anomalies.as_slice(),
             [ResponseShapeAnomaly::Truncated {
                 request_range,
@@ -994,7 +994,7 @@ mod tests {
                 expected: 2,
                 actual: 1,
             }] if request_range == &(2..4) && response_range == &(1..2)
-        ));
+        );
     }
 
     #[tokio::test]
@@ -1017,14 +1017,14 @@ mod tests {
             panic!("strict anomaly must retain its response");
         };
         assert_eq!(response.varbinds.len(), 2);
-        assert!(matches!(
+        assert_matches!(
             response.anomalies.as_slice(),
             [ResponseShapeAnomaly::OidMismatch {
                 request_index: 2,
                 response_index: 2,
                 ..
             }]
-        ));
+        );
         assert!(stream.next().await.is_none());
     }
 
@@ -1055,7 +1055,7 @@ mod tests {
         assert_eq!(response.varbinds.len(), 1);
         assert_eq!(response.varbinds[0].oid, oids[1]);
         assert_eq!(response.metadata.received_messages.len(), 2);
-        assert!(matches!(
+        assert_matches!(
             response.anomalies.as_slice(),
             [ResponseShapeAnomaly::Truncated {
                 request_range,
@@ -1063,7 +1063,7 @@ mod tests {
                 expected: 1,
                 actual: 0,
             }] if request_range == &(0..1) && response_range == &(0..0)
-        ));
+        );
     }
 
     #[tokio::test]
@@ -1131,7 +1131,7 @@ mod tests {
         let failing_transport = ScriptTransport::new([Action::Echo, Action::Fail]);
         let failing_client = client(failing_transport, 2, ResponseShapePolicy::Compatible);
         let error = failing_client.get_many(&oids).await.unwrap_err();
-        assert!(matches!(error.exchange_source(), Error::Closed { .. }));
+        assert_matches!(error.exchange_source(), Error::Closed { .. });
     }
 
     #[tokio::test]
@@ -1149,14 +1149,14 @@ mod tests {
             panic!("strict aggregate must return the shape source error");
         };
         assert_eq!(response.varbinds.len(), 4);
-        assert!(matches!(
+        assert_matches!(
             response.anomalies.as_slice(),
             [ResponseShapeAnomaly::OidMismatch {
                 request_index: 2,
                 response_index: 2,
                 ..
             }]
-        ));
+        );
     }
 
     #[tokio::test]

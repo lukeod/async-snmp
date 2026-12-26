@@ -308,6 +308,7 @@ fn encode_integer64_stack(value: u64) -> ([u8; 9], usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     /// Helper to extract the valid bytes from stack-based integer encoding
     fn encode_integer(value: i32) -> Vec<u8> {
@@ -500,10 +501,11 @@ mod tests {
 
         for oid in invalid {
             let mut buf = EncodeBuf::new();
-            assert!(matches!(
-                &*buf.push_oid(&oid).unwrap_err(),
-                crate::Error::InvalidOid(_)
-            ));
+            assert_matches!(
+                *buf.push_oid(&oid).unwrap_err(),
+                crate::Error::InvalidOid(_),
+                "OID {oid}"
+            );
             assert!(buf.is_empty());
         }
     }

@@ -532,6 +532,7 @@ fn unique_permutation(request: &RequestShape<'_>, varbinds: &[VarBind]) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     fn oid(last: u32) -> Oid {
         Oid::from_slice(&[1, 3, 6, 1, last])
@@ -688,7 +689,7 @@ mod tests {
             7,
         );
         assert_eq!(response.varbinds, vec![VarBind::null(oid(9))]);
-        assert!(matches!(
+        assert_matches!(
             response.anomalies.as_slice(),
             [ResponseShapeAnomaly::Truncated {
                 request_range,
@@ -696,7 +697,7 @@ mod tests {
                 expected: 2,
                 actual: 1,
             }] if request_range == &(4..6) && response_range == &(7..8)
-        ));
+        );
     }
 
     #[test]
@@ -708,10 +709,10 @@ mod tests {
             0,
             0,
         );
-        assert!(matches!(
-            reordered.anomalies[0],
-            ResponseShapeAnomaly::Reordered { .. }
-        ));
+        assert_matches!(
+            reordered.anomalies.as_slice(),
+            [ResponseShapeAnomaly::Reordered { .. }, ..]
+        );
 
         let ambiguous = classify(
             Version::V2c,
@@ -723,10 +724,10 @@ mod tests {
             0,
             0,
         );
-        assert!(matches!(
-            ambiguous.anomalies[0],
-            ResponseShapeAnomaly::OidMismatch { .. }
-        ));
+        assert_matches!(
+            ambiguous.anomalies.as_slice(),
+            [ResponseShapeAnomaly::OidMismatch { .. }, ..]
+        );
     }
 
     #[test]
@@ -766,7 +767,7 @@ mod tests {
                 7,
             );
             if version == Version::V1 {
-                assert!(matches!(
+                assert_matches!(
                     response.anomalies.as_slice(),
                     [
                         ResponseShapeAnomaly::UnexpectedException {
@@ -780,7 +781,7 @@ mod tests {
                             ..
                         }
                     ]
-                ));
+                );
             } else {
                 assert!(response.anomalies.is_empty());
             }
@@ -803,23 +804,15 @@ mod tests {
             0,
             0,
         );
-        assert_eq!(response.anomalies.len(), 4);
-        assert!(matches!(
-            response.anomalies[0],
-            ResponseShapeAnomaly::GetNextNotSuccessor { .. }
-        ));
-        assert!(matches!(
-            response.anomalies[1],
-            ResponseShapeAnomaly::GetNextEndOfMibNameMismatch { .. }
-        ));
-        assert!(matches!(
-            response.anomalies[2],
-            ResponseShapeAnomaly::UnexpectedException { .. }
-        ));
-        assert!(matches!(
-            &response.anomalies[3],
-            ResponseShapeAnomaly::GetNextEndOfMibNameMismatch { actual, .. } if actual.is_empty()
-        ));
+        assert_matches!(
+            response.anomalies.as_slice(),
+            [
+                ResponseShapeAnomaly::GetNextNotSuccessor { .. },
+                ResponseShapeAnomaly::GetNextEndOfMibNameMismatch { .. },
+                ResponseShapeAnomaly::UnexpectedException { .. },
+                ResponseShapeAnomaly::GetNextEndOfMibNameMismatch { actual, .. },
+            ] if actual.is_empty()
+        );
     }
 
     #[test]
@@ -832,10 +825,10 @@ mod tests {
             0,
             0,
         );
-        assert!(matches!(
-            response.anomalies[0],
-            ResponseShapeAnomaly::SetValueMismatch { .. }
-        ));
+        assert_matches!(
+            response.anomalies.as_slice(),
+            [ResponseShapeAnomaly::SetValueMismatch { .. }, ..]
+        );
 
         let requested = [(oid(1), Value::Integer(1)), (oid(2), Value::Integer(2))];
         let reordered = classify(
@@ -850,9 +843,9 @@ mod tests {
         );
         // Reordering is observable, but the classifier does not infer a
         // request-to-response mapping for value comparison.
-        assert!(matches!(
+        assert_matches!(
             reordered.anomalies.as_slice(),
             [ResponseShapeAnomaly::Reordered { .. }]
-        ));
+        );
     }
 }
