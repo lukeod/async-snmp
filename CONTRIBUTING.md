@@ -7,7 +7,7 @@ behavior they can rely on and the responsibilities they retain.
 ## Set up your development environment
 
 1. Fork and clone the repository.
-2. Install Rust 1.88 or later with [rustup](https://rustup.rs/).
+2. Install Rust 1.96 or later with [rustup](https://rustup.rs/).
 3. Install the toolchains and components used by continuous integration:
 
    ```bash

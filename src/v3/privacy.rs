@@ -361,12 +361,10 @@ impl DesSaltState {
     /// The reservation is burned even if later message encoding or encryption
     /// fails. It cannot be constructed or reused with a different epoch.
     pub fn reserve(&self) -> PrivacyResult<DesSaltReservation> {
-        // Atomic::try_update requires Rust 1.95; the MSRV is 1.88.
-        #[allow(deprecated)]
         let salt = self
             .inner
             .last_salt
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
                 current.checked_add(1)
             })
             .map(|previous| previous + 1)

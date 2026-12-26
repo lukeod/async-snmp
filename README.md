@@ -3,7 +3,7 @@
 [![CI](https://github.com/lukeod/async-snmp/actions/workflows/ci.yml/badge.svg)](https://github.com/lukeod/async-snmp/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/async-snmp.svg)](https://crates.io/crates/async-snmp)
 [![Documentation](https://docs.rs/async-snmp/badge.svg)](https://docs.rs/async-snmp)
-[![MSRV](https://img.shields.io/badge/MSRV-1.88-blue.svg)](https://blog.rust-lang.org/)
+[![MSRV](https://img.shields.io/badge/MSRV-1.96-blue.svg)](https://blog.rust-lang.org/)
 [![License](https://img.shields.io/crates/l/async-snmp.svg)](#license)
 
 An asynchronous SNMP library for Rust that uses Tokio.
@@ -473,7 +473,7 @@ cargo doc --all-features --open
 
 ## Minimum supported Rust version
 
-Rust 1.88 or later is required.
+Rust 1.96 or later is required.
 
 ## License
 
