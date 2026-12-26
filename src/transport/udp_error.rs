@@ -61,67 +61,57 @@ pub(crate) fn classify_udp_recv_error(error: &std::io::Error) -> UdpRecvErrorCla
     UdpRecvErrorClass::Fatal
 }
 
-#[cfg(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "tvos",
-    target_os = "watchos",
-    target_os = "visionos",
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "netbsd",
-    target_os = "openbsd",
-))]
-fn transient_recv_errno(code: i32) -> bool {
-    matches!(
-        code,
-        libc::EAGAIN
-            | libc::EINTR
-            | libc::ENOBUFS
-            | libc::ENOMEM
-            | libc::ECONNREFUSED
-            | libc::ECONNRESET
-            | libc::ENETDOWN
-            | libc::ENETUNREACH
-            | libc::EHOSTUNREACH
-    )
-}
+cfg_select! {
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd",
+    ) => {
+        fn transient_recv_errno(code: i32) -> bool {
+            matches!(
+                code,
+                libc::EAGAIN
+                    | libc::EINTR
+                    | libc::ENOBUFS
+                    | libc::ENOMEM
+                    | libc::ECONNREFUSED
+                    | libc::ECONNRESET
+                    | libc::ENETDOWN
+                    | libc::ENETUNREACH
+                    | libc::EHOSTUNREACH
+            )
+        }
+    }
+    windows => {
+        fn transient_recv_errno(code: i32) -> bool {
+            use windows_sys::Win32::Networking::WinSock;
 
-#[cfg(windows)]
-fn transient_recv_errno(code: i32) -> bool {
-    use windows_sys::Win32::Networking::WinSock;
-
-    matches!(
-        code,
-        WinSock::WSAEINTR
-            | WinSock::WSAEWOULDBLOCK
-            | WinSock::WSAENOBUFS
-            | WinSock::WSAECONNREFUSED
-            | WinSock::WSAECONNRESET
-            | WinSock::WSAENETDOWN
-            | WinSock::WSAENETUNREACH
-            | WinSock::WSAEHOSTUNREACH
-    )
-}
-
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "tvos",
-    target_os = "watchos",
-    target_os = "visionos",
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    windows,
-)))]
-const fn transient_recv_errno(_code: i32) -> bool {
-    false
+            matches!(
+                code,
+                WinSock::WSAEINTR
+                    | WinSock::WSAEWOULDBLOCK
+                    | WinSock::WSAENOBUFS
+                    | WinSock::WSAECONNREFUSED
+                    | WinSock::WSAECONNRESET
+                    | WinSock::WSAENETDOWN
+                    | WinSock::WSAENETUNREACH
+                    | WinSock::WSAEHOSTUNREACH
+            )
+        }
+    }
+    _ => {
+        const fn transient_recv_errno(_code: i32) -> bool {
+            false
+        }
+    }
 }
 
 #[cfg(test)]

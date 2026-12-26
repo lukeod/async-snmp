@@ -219,12 +219,11 @@ impl CryptoBackend {
     /// Return the default compiled backend, if this build has one.
     #[must_use]
     pub const fn default_backend() -> Option<Self> {
-        #[cfg(feature = "crypto-rustcrypto")]
-        return Some(Self::RustCrypto);
-        #[cfg(all(not(feature = "crypto-rustcrypto"), feature = "crypto-fips"))]
-        return Some(Self::AwsLcFips);
-        #[cfg(not(any(feature = "crypto-rustcrypto", feature = "crypto-fips")))]
-        return None;
+        cfg_select! {
+            feature = "crypto-rustcrypto" => Some(Self::RustCrypto),
+            feature = "crypto-fips" => Some(Self::AwsLcFips),
+            _ => None,
+        }
     }
 
     /// Return whether this backend implementation is compiled in.

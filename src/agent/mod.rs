@@ -250,24 +250,6 @@ const MAX_GETNEXT_SKIP_ITERATIONS: usize = 1000;
 /// Maximum number of independent handler GETNEXT probes in flight at once.
 const MAX_CONCURRENT_GETNEXT_PROBES: usize = 16;
 
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "tvos",
-    target_os = "watchos",
-    target_os = "visionos",
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    windows,
-)))]
-fn transient_recv_errno(_code: i32) -> bool {
-    false
-}
-
 struct ActiveRequestGuard {
     inner: Arc<AgentInner>,
     task_id: u64,
