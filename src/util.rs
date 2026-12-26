@@ -133,7 +133,6 @@ pub(crate) async fn bind_udp_socket(
     addr: SocketAddr,
     recv_buffer_size: Option<usize>,
     send_buffer_size: Option<usize>,
-    reuse_address: bool,
 ) -> io::Result<UdpSocket> {
     let domain = if addr.is_ipv6() {
         Domain::IPV6
@@ -147,14 +146,6 @@ pub(crate) async fn bind_udp_socket(
         socket.set_only_v6(false)?;
     }
 
-    // SO_REUSEADDR allows another process to bind the same port and steal traffic.
-    // Only enable for client sockets (ephemeral ports) where it helps with quick
-    // restarts. Agent and notification listener sockets should not set this to
-    // prevent port hijacking.
-    if reuse_address {
-        socket.set_reuse_address(true)?;
-    }
-
     // Set buffer sizes if requested (kernel may cap at rmem_max/wmem_max)
     if let Some(size) = recv_buffer_size {
         let _ = socket.set_recv_buffer_size(size);
@@ -166,9 +157,21 @@ pub(crate) async fn bind_udp_socket(
     // Set non-blocking before converting to tokio socket
     socket.set_nonblocking(true)?;
 
+    // Leave SO_REUSEADDR off. Linux can otherwise assign the same ephemeral
+    // port to two live sockets and deliver replies to the wrong endpoint.
     socket.bind(&addr.into())?;
 
     UdpSocket::from_std(socket.into())
+}
+
+#[cfg(test)]
+pub(crate) fn reusable_udp_socket() -> UdpSocket {
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+    socket.set_reuse_address(true).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let addr = SocketAddr::from(([127, 0, 0, 1], 0));
+    socket.bind(&addr.into()).unwrap();
+    UdpSocket::from_std(socket.into()).unwrap()
 }
 
 #[cfg(test)]
@@ -207,7 +210,7 @@ mod tests {
     #[tokio::test]
     async fn test_bind_udp_socket_ipv4() {
         let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let socket = bind_udp_socket(addr, None, None, true).await.unwrap();
+        let socket = bind_udp_socket(addr, None, None).await.unwrap();
         let local = socket.local_addr().unwrap();
         assert!(local.is_ipv4());
         assert_ne!(local.port(), 0);
@@ -216,7 +219,7 @@ mod tests {
     #[tokio::test]
     async fn test_bind_udp_socket_ipv6() {
         let addr: SocketAddr = "[::1]:0".parse().unwrap();
-        let socket = bind_udp_socket(addr, None, None, true).await.unwrap();
+        let socket = bind_udp_socket(addr, None, None).await.unwrap();
         let local = socket.local_addr().unwrap();
         assert!(local.is_ipv6());
         assert_ne!(local.port(), 0);
@@ -225,7 +228,7 @@ mod tests {
     #[tokio::test]
     async fn test_bind_udp_socket_with_buffer_size() {
         let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let socket = bind_udp_socket(addr, Some(1024 * 1024), None, true)
+        let socket = bind_udp_socket(addr, Some(1024 * 1024), None)
             .await
             .unwrap();
         let local = socket.local_addr().unwrap();

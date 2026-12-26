@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- UDP polling endpoints no longer enable `SO_REUSEADDR`. On Linux, independent
+  clients could receive the same ephemeral port and time out when replies
+  reached the wrong socket. Caller-supplied sockets retain their options.
 - SNMPv1 and v2c clients keep listening for replies during UDP retry
   backoff. A valid reply during that delay can prevent an unnecessary
   retransmission, including a repeated SET. Use `Retry::none()` to disable

@@ -2317,10 +2317,7 @@ mod tests {
 
         // Reserve the address with reuse enabled so a second reuse-enabled bind
         // would succeed on Linux as well as Windows.
-        let occupied =
-            crate::util::bind_udp_socket("127.0.0.1:0".parse().unwrap(), None, None, true)
-                .await
-                .unwrap();
+        let occupied = crate::util::reusable_udp_socket();
         let occupied_addr = occupied.local_addr().unwrap();
         let built_error = NotificationReceiver::builder()
             .listener(crate::ListenerSource::udp(occupied_addr.to_string()))

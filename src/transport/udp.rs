@@ -570,12 +570,6 @@ impl RunningUdpEndpoint {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum UdpUse {
-    Polling,
-    Listening,
-}
-
 /// Builder for [`UdpEndpoint`].
 pub struct UdpEndpointBuilder {
     observation: super::observation::Observation,
@@ -618,7 +612,8 @@ impl UdpEndpointBuilder {
         self
     }
 
-    /// Set the local bind address.
+    /// Set the local bind address. The endpoint binds without address reuse.
+    /// To share a source port across clients, use one [`UdpEndpoint`].
     #[must_use]
     pub fn bind(mut self, addr: impl AsRef<str>) -> Self {
         self.bind_addr = Some(addr.as_ref().to_string());
@@ -806,10 +801,6 @@ impl UdpEndpointBuilder {
     /// can be packaged without an entered runtime. Binding a new socket requires
     /// an entered Tokio runtime and preserves that runtime's I/O registration.
     pub async fn prepare(self) -> Result<PreparedUdpEndpoint> {
-        self.prepare_socket(UdpUse::Polling).await
-    }
-
-    pub(super) async fn prepare_socket(self, usage: UdpUse) -> Result<PreparedUdpEndpoint> {
         let (receive_limits, bind_addr) = self.validate_config()?;
         let (socket, adopted_socket) = match self.socket {
             Some(socket) => {
@@ -823,17 +814,13 @@ impl UdpEndpointBuilder {
             }
             None => {
                 let bind_addr = bind_addr.expect("validated UDP bind address");
-                let socket = bind_udp_socket(
-                    bind_addr,
-                    self.recv_buffer_size,
-                    self.send_buffer_size,
-                    matches!(usage, UdpUse::Polling),
-                )
-                .await
-                .map_err(|source| Error::Network {
-                    target: bind_addr,
-                    source,
-                })?;
+                let socket =
+                    bind_udp_socket(bind_addr, self.recv_buffer_size, self.send_buffer_size)
+                        .await
+                        .map_err(|source| Error::Network {
+                            target: bind_addr,
+                            source,
+                        })?;
                 (socket, false)
             }
         };
@@ -1282,6 +1269,32 @@ mod tests {
     use crate::{Auth, Client, Retry, oid};
 
     #[tokio::test]
+    async fn polling_endpoints_reject_duplicate_binds() {
+        for bind in ["127.0.0.1:0", "0.0.0.0:0", "[::1]:0", "[::]:0"] {
+            let first = UdpEndpoint::spawn(bind).await.unwrap();
+            let addr = first.local_addr();
+            // Request the same port explicitly to make the collision deterministic.
+            let error = UdpEndpoint::spawn(addr.to_string())
+                .await
+                .err()
+                .expect("a second polling endpoint bound the same address");
+            assert!(
+                matches!(
+                    *error,
+                    Error::Network { target, ref source }
+                        if target == addr && source.kind() == std::io::ErrorKind::AddrInUse
+                ),
+                "{error:?}"
+            );
+            // Check the ephemeral bind itself in case fixed ports use different options.
+            first.inner.responder.test_socket(|socket| {
+                assert!(!socket2::SockRef::from(socket).reuse_address().unwrap());
+            });
+            first.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn notification_route_selection_preserves_the_wildcard_bind_address() {
         let service = UdpEndpoint::builder()
             .bind("0.0.0.0:0")
@@ -1701,7 +1714,7 @@ mod tests {
 
     #[tokio::test]
     async fn supplied_socket_preserves_options_and_rejects_conflicting_configuration() {
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket = crate::util::reusable_udp_socket();
         socket.set_ttl(37).unwrap();
         socket.set_broadcast(true).unwrap();
         let bound = socket.local_addr().unwrap();
@@ -1712,6 +1725,7 @@ mod tests {
             .into_parts();
         assert_eq!(endpoint.local_addr(), bound);
         endpoint.inner.responder.test_socket(|socket| {
+            assert!(socket2::SockRef::from(socket).reuse_address().unwrap());
             assert_eq!(socket.ttl().unwrap(), 37);
             assert!(socket.broadcast().unwrap());
         });

@@ -91,7 +91,7 @@ mod tests {
                 .send_capacity(2048)
                 .recv_buffer_size(1)
                 .send_buffer_size(1)
-                .prepare_socket(super::super::udp::UdpUse::Listening)
+                .prepare()
                 .await
                 .unwrap()
                 .into_parts();
@@ -105,31 +105,26 @@ mod tests {
 
     #[tokio::test]
     async fn adoption_preserves_queues_smaller_than_the_declared_capacities() {
-        for usage in [
-            super::super::udp::UdpUse::Polling,
-            super::super::udp::UdpUse::Listening,
-        ] {
-            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let options = SockRef::from(&socket);
-            options.set_recv_buffer_size(1024).unwrap();
-            options.set_send_buffer_size(1024).unwrap();
-            let receive_queue = options.recv_buffer_size().unwrap();
-            let send_queue = options.send_buffer_size().unwrap();
-            assert!(receive_queue < 8192 && send_queue < 4096);
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let options = SockRef::from(&socket);
+        options.set_recv_buffer_size(1024).unwrap();
+        options.set_send_buffer_size(1024).unwrap();
+        let receive_queue = options.recv_buffer_size().unwrap();
+        let send_queue = options.send_buffer_size().unwrap();
+        assert!(receive_queue < 8192 && send_queue < 4096);
 
-            let (endpoint, _runner) = crate::UdpEndpointBuilder::from_socket(socket, 8192, 4096)
-                .prepare_socket(usage)
-                .await
-                .unwrap()
-                .into_parts();
-            let peer = endpoint.handle(endpoint.local_addr()).unwrap();
-            assert_eq!(peer.receive_limits().advertised().as_usize(), 8192);
-            assert_eq!(peer.send_capacity(), 4096);
-            endpoint.test_responder().test_socket(|socket| {
-                let options = SockRef::from(socket);
-                assert_eq!(options.recv_buffer_size().unwrap(), receive_queue);
-                assert_eq!(options.send_buffer_size().unwrap(), send_queue);
-            });
-        }
+        let (endpoint, _runner) = crate::UdpEndpointBuilder::from_socket(socket, 8192, 4096)
+            .prepare()
+            .await
+            .unwrap()
+            .into_parts();
+        let peer = endpoint.handle(endpoint.local_addr()).unwrap();
+        assert_eq!(peer.receive_limits().advertised().as_usize(), 8192);
+        assert_eq!(peer.send_capacity(), 4096);
+        endpoint.test_responder().test_socket(|socket| {
+            let options = SockRef::from(socket);
+            assert_eq!(options.recv_buffer_size().unwrap(), receive_queue);
+            assert_eq!(options.send_buffer_size().unwrap(), send_queue);
+        });
     }
 }

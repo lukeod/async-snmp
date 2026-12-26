@@ -114,11 +114,7 @@ impl ListenerSource {
     pub(crate) async fn prepare(self, tcp: TcpServiceSettings) -> Result<PreparedListener> {
         match self {
             Self::Udp(builder) => {
-                let (endpoint, runner) = builder
-                    .endpoint
-                    .prepare_socket(super::udp::UdpUse::Listening)
-                    .await?
-                    .into_parts();
+                let (endpoint, runner) = builder.endpoint.prepare().await?.into_parts();
                 let bound = BoundListener {
                     endpoint_id: endpoint.endpoint_id(),
                     transport: TransportKind::Udp,
