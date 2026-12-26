@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an AES-CFB scoped PDU to reach the next 8-octet boundary. This covers
   HP JetDirect replies that timed out in 0.20.0 (#48). The existing
   16-octet alignment rule and strict decoding are unchanged.
+- The CLI now honors `--hex` for OCTET STRING values even when a MIB or
+  custom formatter is active. Human output and the JSON `formatted` field
+  show hex bytes while OID names remain symbolic.
 
 ## [0.20.0] - 2026-12-23
 
