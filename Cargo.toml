@@ -19,7 +19,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 bytes = "1.11.0"
 futures-core = "0.3.31"
 futures-util = { version = "0.3.31", default-features = false, features = ["std"], optional = true }
-smallvec = "1.15.1"
+smallvec = { version = "1.15.1", features = ["union"] }
 socket2 = "0.6"
 thiserror = "2.0.17"
 tokio = { version = "1.48.0", features = ["net", "time", "sync", "rt", "macros", "io-util"] }
