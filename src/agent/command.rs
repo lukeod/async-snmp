@@ -708,10 +708,10 @@ pub(super) fn validate_read_registrations(
     }
     objects.sort_unstable();
     objects.dedup();
-    for pair in objects.windows(2) {
-        if pair[1].starts_with(&pair[0]) {
+    for [first, second] in objects.array_windows() {
+        if second.starts_with(first) {
             return Err(Error::Config(
-                format!("nested scalar objects {} and {}", pair[0], pair[1]).into(),
+                format!("nested scalar objects {first} and {second}").into(),
             )
             .boxed());
         }
