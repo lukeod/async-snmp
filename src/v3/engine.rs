@@ -875,10 +875,9 @@ impl EngineCache {
     }
 
     fn record_recovery(&self) {
-        let _ = self
-            .recoveries
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                Some(current.saturating_add(1))
+        self.recoveries
+            .update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.saturating_add(1)
             });
     }
 

@@ -50,13 +50,10 @@ where
     }
 
     pub(crate) fn retain(&mut self, keep: impl Fn(&K) -> bool) {
-        self.entries.retain(|key, entry| {
-            if keep(key) {
-                return true;
-            }
-            self.order.remove(&(entry.updated_at, key.clone()));
-            false
-        });
+        for (_, key) in self.order.extract_if(.., |(_, key)| !keep(key)) {
+            let removed = self.entries.remove(&key);
+            debug_assert!(removed.is_some());
+        }
     }
 
     pub(crate) fn remove(&mut self, key: &K) -> Option<V> {
