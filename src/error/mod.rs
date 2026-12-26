@@ -294,8 +294,7 @@ impl std::fmt::Display for DecodeErrorKind {
 }
 
 /// A decoding failure with an explicit offset coordinate system.
-#[derive(Clone, PartialEq, Eq, thiserror::Error)]
-#[error("decode error at {origin} offset {offset}: {kind}{peer_suffix}", peer_suffix = peer.map(|value| format!(" from {value}")).unwrap_or_default())]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DecodeError {
     /// Coordinate system in which `offset` is measured.
     pub origin: DecodeErrorOrigin,
@@ -311,6 +310,7 @@ impl DecodeError {
     fn fmt_detail(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} offset {}: {}", self.origin, self.offset, self.kind)
     }
+
     /// Construct a standalone decode error without peer context.
     #[must_use]
     pub const fn new(offset: usize, kind: DecodeErrorKind) -> Self {
@@ -342,6 +342,19 @@ impl DecodeError {
     pub const fn with_peer(mut self, peer: SocketAddr) -> Self {
         self.peer = Some(peer);
         self
+    }
+}
+
+impl std::error::Error for DecodeError {}
+
+impl std::fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("decode error at ")?;
+        self.fmt_detail(f)?;
+        if let Some(peer) = self.peer {
+            write!(f, " from {peer}")?;
+        }
+        Ok(())
     }
 }
 

@@ -55,13 +55,14 @@ pub mod hints;
 #[must_use]
 pub fn format_timeticks(centiseconds: u32) -> String {
     let mut out = String::with_capacity(16);
-    write_timeticks(&mut out, centiseconds);
+    let _ = write_timeticks(&mut out, centiseconds);
     out
 }
 
-pub(crate) fn write_timeticks(out: &mut String, centiseconds: u32) {
-    use std::fmt::Write;
-
+pub(crate) fn write_timeticks(
+    out: &mut impl std::fmt::Write,
+    centiseconds: u32,
+) -> std::fmt::Result {
     let total_seconds = centiseconds / 100;
     let cs = centiseconds % 100;
 
@@ -71,9 +72,9 @@ pub(crate) fn write_timeticks(out: &mut String, centiseconds: u32) {
     let seconds = total_seconds % 60;
 
     if days > 0 {
-        let _ = write!(out, "{days}d ");
+        write!(out, "{days}d ")?;
     }
-    let _ = write!(out, "{hours:02}:{minutes:02}:{seconds:02}.{cs:02}");
+    write!(out, "{hours:02}:{minutes:02}:{seconds:02}.{cs:02}")
 }
 
 /// Format bytes as space-separated uppercase hex (e.g., "0A 1B 2C").

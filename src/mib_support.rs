@@ -144,8 +144,12 @@ fn format_object_value(mib: &Mib, object: &mib_rs::Object<'_>, value: &Value) ->
         Value::ObjectIdentifier(oid) => format_oid(mib, oid),
 
         Value::TimeTicks(v) => {
-            let formatted = crate::format::format_timeticks(*v);
-            format!("({}) {}", v, formatted)
+            use std::fmt::Write;
+
+            // Up to 10 digits in parentheses, a space and the 16-byte duration.
+            let mut out = String::with_capacity(29);
+            let _ = write!(out, "({v}) {value}");
+            out
         }
 
         Value::Counter32(v) => format!("{}", v),

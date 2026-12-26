@@ -228,7 +228,7 @@ impl<'a> CliValue<'a> {
             }
             Value::TimeTicks(ticks) => {
                 let _ = write!(out, "({ticks}) ");
-                write_timeticks(out, *ticks);
+                let _ = write_timeticks(out, *ticks);
             }
             Value::Null => {}
             Value::NoSuchObject => out.push_str("No Such Object available"),

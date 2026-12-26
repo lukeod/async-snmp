@@ -1345,9 +1345,7 @@ impl std::fmt::Display for Value {
             Value::Counter32(v) => write!(f, "{v}"),
             Value::Gauge32(v) => write!(f, "{v}"),
             Value::UInteger32(v) => write!(f, "{v}"),
-            Value::TimeTicks(v) => {
-                write!(f, "{}", crate::format::format_timeticks(*v))
-            }
+            Value::TimeTicks(v) => crate::format::write_timeticks(f, *v),
             Value::Opaque(data) => write!(f, "Opaque(0x{})", hex::encode(data)),
             // NSAP addresses are binary; always render hex (matches net-snmp).
             Value::Nsap(data) => write!(f, "0x{}", hex::encode(data)),
