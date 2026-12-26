@@ -479,7 +479,9 @@ fn accepts_nonstandard_padding(
         | PrivProtocol::Aes192Reeder
         | PrivProtocol::Aes256Blumenthal
         | PrivProtocol::Aes256Reeder => {
-            (1..16).contains(&padding_length) && plaintext_length.is_multiple_of(16)
+            // HP JetDirect rounds AES-CFB plaintext to 8 octets (#48).
+            ((1..8).contains(&padding_length) && plaintext_length.is_multiple_of(8))
+                || ((1..16).contains(&padding_length) && plaintext_length.is_multiple_of(16))
         }
     }
 }
@@ -1490,7 +1492,7 @@ mod tests {
     }
 
     #[test]
-    fn aes_scoped_pdu_accepts_padding_only_to_the_next_block() {
+    fn aes_scoped_pdu_accepts_padding_only_to_the_next_8_or_16_octet_boundary() {
         use crate::v3::PrivProtocol;
 
         let source = "127.0.0.1:161".parse().unwrap();
@@ -1510,7 +1512,10 @@ mod tests {
                 Pdu::get_request(1, &[]),
             );
             let encoded = scoped.encode_to_bytes().unwrap();
-            let required_padding = encoded.len().next_multiple_of(16) - encoded.len();
+            let aligned_lengths = [
+                encoded.len().next_multiple_of(8),
+                encoded.len().next_multiple_of(16),
+            ];
             for padding_length in 0..=16 {
                 let mut padded = encoded.to_vec();
                 padded.resize(encoded.len() + padding_length, 0xab);
@@ -1522,7 +1527,7 @@ mod tests {
                         let decoded = decoded.unwrap();
                         assert_eq!(decoded.value, scoped);
                         assert!(decoded.anomalies.is_empty());
-                    } else if padding_length == required_padding {
+                    } else if aligned_lengths.contains(&padded.len()) {
                         let decoded = decoded.unwrap();
                         assert_eq!(decoded.value, scoped);
                         assert_eq!(

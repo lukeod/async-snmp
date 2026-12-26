@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Default SNMPv3 decoding now accepts 1–7 padding octets of any value after
+  an AES-CFB scoped PDU to reach the next 8-octet boundary. This covers
+  HP JetDirect replies that timed out in 0.20.0 (#48). The existing
+  16-octet alignment rule and strict decoding are unchanged.
+
 ## [0.20.0] - 2026-12-23
 
 To upgrade from 0.19.1, see the [0.20 migration guide].

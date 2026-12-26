@@ -808,9 +808,15 @@ async fn rejected_candidate_then_valid_set_error_is_accepted_without_resend() {
 
 #[tokio::test(start_paused = true)]
 async fn aes_padded_reply_uses_the_client_decode_policy() {
-    // HP JetDirect pads a 61-octet Response to 64 with zeros.
+    // The original JetDirect example (61 + 3) fits both alignments.
     for padding in [&[0; 3], &[3; 3], &[0x81, 0x42, 0xff]] {
         padded_reply_uses_the_client_decode_policy(PrivProtocol::Aes128, b"response", padding)
+            .await;
+    }
+
+    // JetDirect also pads 193 octets to 200 (#48). The 16-octet rule gives 208.
+    for padding in [&[0; 7][..], &[0xab; 7], &[0xab; 15]] {
+        padded_reply_uses_the_client_decode_policy(PrivProtocol::Aes128, &[b'x'; 135], padding)
             .await;
     }
 }
