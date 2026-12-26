@@ -26,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from the target. Authenticated replies can lower the shared limit for
   that transport and target. Unauthenticated replies affect only the
   client and its clones. Use `rediscover_engine()` to learn a larger limit.
+  Replies to earlier requests cannot lower the replacement cache entry.
+  If a smaller limit prevents retrying a timed-out SET, the client returns
+  the timeout because the original write may have taken effect.
 - `asnmp-set` accepts negative INTEGER values such as `OID i -1` without
   requiring `--` before the value.
 

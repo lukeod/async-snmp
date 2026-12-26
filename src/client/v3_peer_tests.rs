@@ -1765,6 +1765,159 @@ async fn v3_response_capacity_from_too_big_is_shared_only_for_authenticated_targ
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn v3_late_ordinary_discovery_preserves_an_authenticated_capacity_decrease() {
+    let level = SecurityLevel::AuthNoPriv;
+    let mut engine = engine_for(level);
+    engine.msg_max_size = 1472;
+    let delayed = engine.clone();
+    let mut small = engine.clone();
+    small.msg_max_size = 484;
+    let transport = ScriptedTransport::new(
+        engine.clone(),
+        vec![
+            ScriptStep::delayed_reply(Duration::from_millis(50), move |request| {
+                V3ReplyBuilder::report_to(request, &delayed, report_oids::unknown_engine_ids(), 1)
+                    .build()
+            }),
+            discovery_step(engine),
+            response_step(small, "smaller"),
+        ],
+        100,
+        false,
+    );
+    let log = transport.log();
+    let target = (TransportKind::Udp, transport.peer_addr());
+    let cache = Arc::new(EngineCache::new());
+    // Different decode policies start independent discovery exchanges.
+    let mut config = client_config(Auth::Usm(user_for(level)), Retry::none(), false);
+    let reader =
+        Client::with_engine_cache(transport.clone(), config.clone(), cache.clone()).unwrap();
+    config.decode_config = DecodeConfig::STRICT;
+    let writer = Client::with_engine_cache(transport, config, cache.clone()).unwrap();
+
+    let oid = oid!(1, 3, 6, 1, 2, 1, 1, 1, 0);
+    let set = writer.set(&oid, Value::OctetString(Bytes::from(vec![1; 600])));
+    tokio::pin!(set);
+    assert!(futures::poll!(set.as_mut()).is_pending());
+    assert_eq!(log.len(), 1);
+    reader.get(&oid).await.unwrap();
+    assert_eq!(cache.get(target).unwrap().msg_max_size(), 484);
+
+    let error = set.await.unwrap_err();
+    assert!(matches!(
+        error.exchange_source(),
+        Error::OutboundMessageTooLarge { limit: 484, .. }
+    ));
+    assert_eq!(cache.get(target).unwrap().msg_max_size(), 484);
+    assert_eq!(log.len(), 3, "oversized SET reached the peer");
+}
+
+#[tokio::test(start_paused = true)]
+async fn v3_late_response_preserves_explicit_rediscovery_by_an_independent_client() {
+    let level = SecurityLevel::AuthNoPriv;
+    let mut engine = engine_for(level);
+    engine.msg_max_size = 1472;
+    let delayed = engine.clone();
+    let echo = engine.clone();
+    let transport = ScriptedTransport::new(
+        engine.clone(),
+        vec![
+            discovery_step(engine.clone()),
+            ScriptStep::delayed_reply(Duration::from_millis(50), move |request| {
+                V3ReplyBuilder::response_to(request, &delayed)
+                    .msg_max_size(484)
+                    .build()
+            }),
+            discovery_step(engine.clone()),
+            ScriptStep::reply(move |request| V3ReplyBuilder::response_to(request, &echo).build()),
+            ScriptStep::reply(move |request| {
+                V3ReplyBuilder::response_to(request, &engine)
+                    .msg_max_size(900)
+                    .build()
+            }),
+        ],
+        100,
+        false,
+    );
+    let target = (TransportKind::Udp, transport.peer_addr());
+    let cache = Arc::new(EngineCache::new());
+    let config = client_config(Auth::Usm(user_for(level)), Retry::none(), false);
+    let reader =
+        Client::with_engine_cache(transport.clone(), config.clone(), cache.clone()).unwrap();
+    let writer = Client::with_engine_cache(transport, config, cache.clone()).unwrap();
+    let oid = oid!(1, 3, 6, 1, 2, 1, 1, 1, 0);
+    let get = reader.get(&oid);
+    tokio::pin!(get);
+    assert!(futures::poll!(get.as_mut()).is_pending());
+    writer.rediscover_engine().await.unwrap();
+    get.await.unwrap();
+
+    assert_eq!(cache.get(target).unwrap().msg_max_size(), 1472);
+    writer
+        .set(&oid, Value::OctetString(Bytes::from(vec![1; 600])))
+        .await
+        .unwrap();
+    // A new request by the original client can lower the replacement mapping.
+    reader.get(&oid).await.unwrap();
+    assert_eq!(cache.get(target).unwrap().msg_max_size(), 900);
+}
+
+#[tokio::test(start_paused = true)]
+async fn v3_set_preserves_timeout_when_a_smaller_limit_prevents_retry() {
+    let level = SecurityLevel::AuthNoPriv;
+    let mut engine = engine_for(level);
+    engine.msg_max_size = 1472;
+    let mut small = engine.clone();
+    small.msg_max_size = 484;
+    let transport = ScriptedTransport::new(
+        engine.clone(),
+        vec![
+            discovery_step(engine),
+            ScriptStep::silence(),
+            response_step(small, "smaller"),
+        ],
+        100,
+        false,
+    );
+    let log = transport.log();
+    let retry = Retry::fixed(1, Duration::from_secs(1)).unwrap();
+    let client = Client::new(
+        transport,
+        client_config(Auth::Usm(user_for(level)), retry, false),
+    )
+    .unwrap();
+    let oid = oid!(1, 3, 6, 1, 2, 1, 1, 1, 0);
+    let value = Value::OctetString(Bytes::from(vec![1; 600]));
+    let set = client.set(&oid, value.clone());
+    tokio::pin!(set);
+    assert!(futures::poll!(set.as_mut()).is_pending());
+    assert_eq!(log.len(), 2);
+    assert!(log.snapshot()[1].encoded_len > 484);
+    client.get(&oid).await.unwrap();
+    let error = set.await.unwrap_err();
+    let Error::Timeout(timeout) = error.exchange_source() else {
+        panic!("expected timeout after a transmitted SET, got {error}");
+    };
+    assert_eq!(timeout.retries(), 0);
+    assert_eq!(
+        error.response_metadata().unwrap().received_messages.len(),
+        1
+    );
+
+    // The same size failure on an initial attempt is a local error.
+    let error = client.set(&oid, value).await.unwrap_err();
+    assert!(matches!(
+        *error,
+        Error::OutboundMessageTooLarge { limit: 484, .. }
+    ));
+    assert_eq!(
+        log.len(),
+        3,
+        "only discovery, original SET and GET should reach the peer"
+    );
+}
+
 #[tokio::test]
 async fn v3_response_capacity_ignores_off_target_and_uncorrelated_replies() {
     let level = SecurityLevel::AuthNoPriv;

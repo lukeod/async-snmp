@@ -528,6 +528,64 @@ async fn queued_inform_reply_wins_over_a_ready_retry_after_backoff() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn late_timeout_poll_keeps_the_community_retry_on_schedule() {
+    use async_snmp::message::{CommunityMessage, Message};
+    use async_snmp::{DecodeConfig, ResponsePdu, Version};
+
+    let local = "127.0.0.1:11161".parse().unwrap();
+    let target = "127.0.0.1:161".parse().unwrap();
+    for queue_reply in [false, true] {
+        let mut endpoint = TestEndpoint::new(local);
+        let reader = endpoint.driver.run();
+        tokio::pin!(reader);
+        let client = ClientBuilder::new(Auth::v2c("public"))
+            .request_timeout(Duration::from_millis(10))
+            .retry(Retry::fixed(1, Duration::from_millis(100)).unwrap())
+            .with_peer(endpoint.manager.peer(target).unwrap())
+            .unwrap();
+        let oid = oid!(1, 3, 6, 1, 4, 1, 32473, 1, 0);
+        let set = client.set(&oid, async_snmp::Value::Integer(23));
+        tokio::pin!(set);
+        assert!(futures::poll!(set.as_mut()).is_pending());
+        let first = endpoint.requests.try_recv().unwrap();
+
+        // Observe the 10 ms timeout at 30 ms. The retry is still due at 110 ms.
+        tokio::time::advance(Duration::from_millis(30)).await;
+        assert!(futures::poll!(set.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_millis(79)).await;
+        assert!(futures::poll!(set.as_mut()).is_pending());
+        assert!(endpoint.requests.try_recv().is_err());
+        if queue_reply {
+            let request = Message::decode(first.1.clone(), DecodeConfig::STRICT)
+                .unwrap()
+                .value
+                .into_pdu()
+                .unwrap();
+            let pdu = ResponsePdu::success(
+                Version::V2c,
+                request.request_id(),
+                request.varbinds().to_vec(),
+            )
+            .unwrap();
+            let reply = CommunityMessage::v2c("public", pdu)
+                .unwrap()
+                .encode()
+                .unwrap();
+            endpoint.replies.try_send((reply, target)).unwrap();
+            assert!(futures::poll!(reader.as_mut()).is_pending());
+        }
+        tokio::time::advance(Duration::from_millis(1)).await;
+        if queue_reply {
+            set.await.unwrap();
+            assert!(endpoint.requests.try_recv().is_err(), "repeated SET");
+        } else {
+            assert!(futures::poll!(set.as_mut()).is_pending());
+            assert_eq!(endpoint.requests.try_recv().unwrap(), first);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn cancelling_a_community_request_during_backoff_releases_admission() {
     let local = "127.0.0.1:11161".parse().unwrap();
     let mut endpoint = TestEndpoint::new(local);

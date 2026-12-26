@@ -395,6 +395,9 @@ impl AuthenticatedEngineTime {
 #[derive(Debug, Clone)]
 pub struct EngineState {
     discovered: DiscoveredEngine,
+    // Snapshot of the shared target mapping used to encode requests. Independent
+    // clients can replace this mapping without replacing this client's keys.
+    pub(crate) cache_generation: u64,
     // Applies to the identity and capacity, never to the shared authenticated clock.
     pub(crate) off_target_discovery: bool,
     authenticated_time: Option<AuthenticatedEngineTime>,
@@ -418,6 +421,7 @@ impl EngineState {
     pub(crate) fn from_discovery(discovered: DiscoveredEngine) -> Self {
         Self {
             discovered,
+            cache_generation: 0,
             off_target_discovery: false,
             authenticated_time: None,
         }
@@ -446,6 +450,7 @@ impl EngineState {
     ) -> Self {
         Self {
             discovered,
+            cache_generation: 0,
             off_target_discovery: false,
             authenticated_time: Some(AuthenticatedEngineTime::new_at(
                 engine_boots,
@@ -651,14 +656,23 @@ const DEFAULT_ENGINE_CACHE_TTL: Duration = Duration::from_secs(300);
 #[derive(Debug)]
 struct CachedTarget {
     discovered: DiscoveredEngine,
+    generation: u64,
     off_target_discovery: bool,
     refreshed_at: Instant,
 }
 
 #[derive(Debug, Default)]
 struct EngineCacheInner {
+    last_generation: u64,
     targets: HashMap<(TransportKind, SocketAddr), CachedTarget>,
     authenticated_times: HashMap<Bytes, AuthenticatedEngineTime>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StoreKind {
+    Discovery,
+    CallerSupplied,
+    Rediscovery,
 }
 
 #[derive(Debug)]
@@ -672,7 +686,8 @@ enum StoreOutcome {
 pub(crate) enum TimelinessStage {
     Usm,
     /// Only on-target, correlated Responses can supply a new capacity.
-    AcceptedResponse(Option<MessageSize>),
+    /// Pair the advertised limit with the cache generation at transmission.
+    AcceptedResponse(Option<(MessageSize, u64)>),
 }
 
 #[derive(Debug)]
@@ -698,7 +713,10 @@ pub(crate) enum TimelinessPublicationOutcome {
 /// An accepted authenticated Response from the target can lower the cached
 /// receive limit. An unauthenticated Response can lower the limit only for
 /// the receiving client and its clones. A larger advertisement in a Response
-/// leaves the limit unchanged. Explicit rediscovery can install a larger limit.
+/// leaves the limit unchanged. Overlapping ordinary discoveries that both
+/// receive on-target Reports keep the smaller limit. Explicit rediscovery
+/// can install a larger limit. Responses to earlier transmissions cannot
+/// lower the new mapping, even when another client performed rediscovery.
 ///
 /// Independently constructed clients that share a cache coalesce ordinary
 /// discovery for the same transport, resolved [`SocketAddr`], response source policy,
@@ -961,6 +979,7 @@ impl EngineCache {
                 && mapping.discovered.engine_id() == state.engine_id()
             {
                 state.merge_capacity(&mapping.discovered, mapping.off_target_discovery);
+                state.cache_generation = mapping.generation;
             }
             if let Some(time) = inner.authenticated_times.get(state.engine_id()) {
                 state.merge_time(time);
@@ -979,7 +998,7 @@ impl EngineCache {
     ) -> Result<()> {
         let expected_engine_id = engine.engine_id().clone();
         let state = EngineState::from_discovery(engine);
-        let outcome = self.store_at(target, state, Instant::now(), false);
+        let outcome = self.store_at(target, state, Instant::now(), StoreKind::CallerSupplied);
         match outcome {
             StoreOutcome::Stored(stored) if stored.engine_id() == &expected_engine_id => Ok(()),
             StoreOutcome::IdentityConflict(_) | StoreOutcome::Stored(_) => Err(Error::Config(
@@ -1003,7 +1022,7 @@ impl EngineCache {
         state: EngineState,
         now: Instant,
     ) -> EngineState {
-        match self.store_at(target, state, now, false) {
+        match self.store_at(target, state, now, StoreKind::Discovery) {
             StoreOutcome::Stored(state) | StoreOutcome::IdentityConflict(state) => state,
         }
     }
@@ -1029,7 +1048,7 @@ impl EngineCache {
         validate_authenticated_time(engine_boots, engine_time)?;
         let expected_engine_id = engine.engine_id().clone();
         let state = EngineState::authenticated(engine, engine_boots, engine_time);
-        let outcome = self.store_at(target, state, Instant::now(), false);
+        let outcome = self.store_at(target, state, Instant::now(), StoreKind::CallerSupplied);
         match outcome {
             StoreOutcome::Stored(stored) if stored.engine_id() == &expected_engine_id => Ok(()),
             StoreOutcome::IdentityConflict(_) | StoreOutcome::Stored(_) => Err(Error::Config(
@@ -1052,7 +1071,7 @@ impl EngineCache {
         target: (TransportKind, SocketAddr),
         state: EngineState,
     ) -> EngineState {
-        match self.store_at(target, state, Instant::now(), true) {
+        match self.store_at(target, state, Instant::now(), StoreKind::Rediscovery) {
             StoreOutcome::Stored(state) => state,
             StoreOutcome::IdentityConflict(_) => {
                 unreachable!("explicit replacement cannot report an identity conflict")
@@ -1063,15 +1082,18 @@ impl EngineCache {
     fn store_at(
         &self,
         target: (TransportKind, SocketAddr),
-        state: EngineState,
+        mut state: EngineState,
         now: Instant,
-        replace_identity: bool,
+        kind: StoreKind,
     ) -> StoreOutcome {
         let target = Self::canonical_target(target);
         self.with_inner(|inner| {
             self.expire_target_if_needed(inner, &target, now);
 
-            if !replace_identity && let Some(existing) = inner.targets.get(&target) {
+            let existing = inner.targets.get(&target);
+            if kind != StoreKind::Rediscovery
+                && let Some(existing) = existing
+            {
                 let current = || {
                     compose_cached_state(inner, &target)
                         .expect("existing target must compose into cached state")
@@ -1084,6 +1106,19 @@ impl EngineCache {
                 if state.off_target_discovery && !existing.off_target_discovery {
                     return StoreOutcome::Stored(current());
                 }
+            }
+
+            // Ordinary discovery flights with different admission policies can
+            // overlap. Keep any lower limit learned while awaiting a Report.
+            // An on-target discovery can still supersede an off-target one.
+            if kind == StoreKind::Discovery
+                && let Some(existing) = existing
+            {
+                state.merge_capacity(&existing.discovered, existing.off_target_discovery);
+                state.cache_generation = existing.generation;
+            } else {
+                inner.last_generation = inner.last_generation.wrapping_add(1);
+                state.cache_generation = inner.last_generation;
             }
 
             if let Some(authenticated) = &state.authenticated_time {
@@ -1133,6 +1168,7 @@ impl EngineCache {
             target,
             CachedTarget {
                 discovered: state.discovered,
+                generation: state.cache_generation,
                 off_target_discovery: state.off_target_discovery,
                 refreshed_at: now,
             },
@@ -1272,7 +1308,9 @@ impl EngineCache {
                     .get_mut(target)
                     .expect("accepted target mapping must be present");
                 mapping.refreshed_at = now;
-                if let Some(capacity) = capacity {
+                if let Some((capacity, generation)) = capacity
+                    && generation == mapping.generation
+                {
                     mapping.discovered.msg_max_size = mapping.discovered.msg_max_size.min(capacity);
                 }
 
@@ -1402,6 +1440,7 @@ fn compose_cached_state(
     let cached = inner.targets.get(target)?;
     Some(EngineState {
         discovered: cached.discovered.clone(),
+        cache_generation: cached.generation,
         off_target_discovery: cached.off_target_discovery,
         authenticated_time: inner
             .authenticated_times
@@ -2405,8 +2444,8 @@ mod tests {
         let other = (TransportKind::Udp, "192.0.2.2:161".parse().unwrap());
         let now = Instant::now();
         let engine_id = Bytes::from_static(b"engine1");
-        let local_state = EngineState::new(engine_id.clone(), 1, 1000);
-        cache.insert_state_at(addr, local_state.clone(), now);
+        let local_state =
+            cache.insert_state_at(addr, EngineState::new(engine_id.clone(), 1, 1000), now);
         cache.insert_state_at(
             other,
             EngineState::new(Bytes::from_static(b"engine2"), 1, 50),
@@ -2420,7 +2459,10 @@ mod tests {
             &engine_id,
             1,
             1100,
-            TimelinessStage::AcceptedResponse(Some(MessageSize::new(484).unwrap())),
+            TimelinessStage::AcceptedResponse(Some((
+                MessageSize::new(484).unwrap(),
+                local_state.cache_generation,
+            ))),
             now + Duration::from_secs(2),
         );
 
@@ -2438,6 +2480,48 @@ mod tests {
             1100
         );
         assert_eq!(restored.msg_max_size(), 484);
+    }
+
+    #[test]
+    fn restored_mapping_accepts_capacity_from_fresh_requests_by_an_older_client() {
+        let cache = EngineCache::new();
+        let target = (TransportKind::Udp, "192.0.2.1:161".parse().unwrap());
+        let id = Bytes::from_static(b"engine1");
+        let mut original = cache.insert_state(target, EngineState::new(id.clone(), 1, 1000));
+        let earlier = original.cache_generation;
+        let replacement = cache.replace_target(target, EngineState::new(id.clone(), 1, 1000));
+        cache.remove(target).unwrap();
+
+        let publish = |state: &EngineState, time, size, generation| {
+            cache.check_and_update_timeliness(
+                &target,
+                state,
+                &id,
+                1,
+                time,
+                TimelinessStage::AcceptedResponse(Some((
+                    MessageSize::new(size).unwrap(),
+                    generation,
+                ))),
+            )
+        };
+        assert!(matches!(
+            publish(&replacement, 1010, 1472, replacement.cache_generation),
+            TimelinessPublicationOutcome::RestoredMapping(_)
+        ));
+
+        // An older transmission can advance the clock without shrinking the
+        // restored mapping, even if this client already refreshed for a retry.
+        cache.refresh_live_state(target, &mut original);
+        publish(&original, 1020, 484, earlier);
+        let state = cache.get(target).unwrap();
+        assert_eq!(state.msg_max_size(), 1472);
+        assert_eq!(
+            state.authenticated_time().unwrap().latest_received_time(),
+            1020
+        );
+        publish(&original, 1030, 900, original.cache_generation);
+        assert_eq!(cache.get(target).unwrap().msg_max_size(), 900);
     }
 
     #[test]

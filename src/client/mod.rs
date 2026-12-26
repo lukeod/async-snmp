@@ -1010,10 +1010,25 @@ impl<T: crate::ManagerPeer> Client<T> {
             // receive still owns the request ID and can satisfy the request
             // before we drop it and register the same ID for the next send.
             let backoff = async {
-                if !delay.is_zero() {
-                    tracing::debug!(target: "async_snmp::client", { delay_ms = delay.as_millis() as u64 }, "backing off");
+                if delay.is_zero() {
+                    return self.wait_for_retry(delay, exchange_deadline).await;
                 }
-                self.wait_for_retry(delay, exchange_deadline).await
+                // Anchor backoff to the same deadline as response retention.
+                // A delayed poll must not restart the delay after the timeout.
+                // An early transport timeout starts its delay immediately.
+                let start = attempt_deadline.min(tokio::time::Instant::now());
+                let retry_at = start
+                    .checked_add(delay)
+                    .unwrap_or(response_deadline)
+                    .min(response_deadline);
+                tracing::debug!(target: "async_snmp::client", { delay_ms = delay.as_millis() as u64 }, "backing off");
+                tokio::select! {
+                    biased;
+                    error = self.inner.transport.closed() => Err(error),
+                    () = tokio::time::sleep_until(retry_at) => {
+                        Ok(exchange_deadline.is_none_or(|deadline| tokio::time::Instant::now() < deadline))
+                    }
+                }
             };
             tokio::pin!(backoff);
             let result = match observed {
@@ -1307,6 +1322,9 @@ impl<T: crate::ManagerPeer> Client<T> {
     /// retry timeouts up to three times by default. Configure [`Retry::none()`]
     /// to disable timeout retries when repeated writes are unsafe. A timeout
     /// or cancellation after sending leaves the outcome unknown.
+    /// If a smaller SNMPv3 message limit prevents a timeout retry, the
+    /// client returns the timeout. A SET that exceeds the limit on its
+    /// first transmission returns [`Error::OutboundMessageTooLarge`].
     ///
     /// Under [RFC 3416 §4.2.5](https://www.rfc-editor.org/rfc/rfc3416#section-4.2.5),
     /// the agent validates the whole list before assigning values. If it cannot

@@ -59,6 +59,7 @@ struct EncodedV3Request {
     request_id: i32,
     authoritative_engine_id: Bytes,
     generation: Arc<()>,
+    cache_generation: u64,
     scope: ScopedContext,
 }
 
@@ -155,7 +156,9 @@ struct V3RequestWindow {
     // Rediscovering the same authority keeps earlier msgIDs eligible for
     // delivery. Only requests sent in the new generation can lower its limit.
     generation: Arc<()>,
-    generation_ids: smallvec::SmallVec<[i32; 4]>,
+    // Independent clients can replace the shared mapping between retries.
+    // Remember which cache generation each eligible msgID was sent under.
+    attempts: smallvec::SmallVec<[(i32, u64); 4]>,
     transport_window: Arc<CorrelationWindow>,
 }
 
@@ -165,6 +168,7 @@ impl V3RequestWindow {
         authoritative_engine_id: &Bytes,
         generation: &Arc<()>,
         msg_id: i32,
+        cache_generation: u64,
         deadline: Option<tokio::time::Instant>,
     ) -> &'a mut Self {
         if window
@@ -176,14 +180,14 @@ impl V3RequestWindow {
         let window = window.get_or_insert_with(|| Self {
             authoritative_engine_id: authoritative_engine_id.clone(),
             generation: Arc::clone(generation),
-            generation_ids: smallvec::SmallVec::new(),
+            attempts: smallvec::SmallVec::new(),
             transport_window: CorrelationWindow::new(deadline),
         });
         if !Arc::ptr_eq(&window.generation, generation) {
             window.generation = Arc::clone(generation);
-            window.generation_ids.clear();
+            window.attempts.clear();
         }
-        window.generation_ids.push(msg_id);
+        window.attempts.push((msg_id, cache_generation));
         window
     }
 }
@@ -201,7 +205,7 @@ struct ValidatedV3Response {
     scoped_pdu: ScopedPdu,
     report: Option<ReportStatus>,
     authenticated_generation: Option<Arc<()>>,
-    peer_capacity: Option<MessageSize>,
+    peer_capacity: Option<(MessageSize, u64)>,
     decode_anomalies: Vec<crate::DecodeAnomaly>,
 }
 
@@ -253,7 +257,7 @@ fn check_and_update_engine_timeliness(
         return EngineTimelinessOutcome::Stale;
     }
 
-    if let TimelinessStage::AcceptedResponse(Some(capacity)) = stage {
+    if let TimelinessStage::AcceptedResponse(Some((capacity, _))) = stage {
         state.limit_capacity(capacity);
     }
     EngineTimelinessOutcome::Timely
@@ -1008,6 +1012,7 @@ impl<T: crate::ManagerPeer> Client<T> {
         Ok(EncodedV3Request {
             authoritative_engine_id: engine.state.engine_id().clone(),
             generation: Arc::clone(&engine.generation),
+            cache_generation: engine.state.cache_generation,
             data: Bytes::from(data),
             request_id,
             scope,
@@ -1391,11 +1396,17 @@ impl<T: crate::ManagerPeer> Client<T> {
                 None
             };
 
-            let peer_capacity = (report.is_none()
+            let peer_capacity = if report.is_none()
                 && info.peer_matches(self.peer_addr())
                 && Arc::ptr_eq(&window.generation, &validated_generation)
-                && window.generation_ids.contains(&raw.global_data.msg_id))
-            .then_some(raw.global_data.msg_max_size);
+            {
+                window.attempts.iter().find_map(|&(id, generation)| {
+                    (id == raw.global_data.msg_id)
+                        .then_some((raw.global_data.msg_max_size, generation))
+                })
+            } else {
+                None
+            };
             Ok(ValidatedV3Response {
                 peer_capacity,
                 info,
@@ -1482,9 +1493,22 @@ impl<T: crate::ManagerPeer> Client<T> {
             let msg_id = self.next_request_id();
             let engine_time_override = packet_local_engine_time.take();
             let outgoing = prepared.take().unwrap_or(OutboundPdu::Structured(&pdu));
-            let request = self
-                .build_v3_message(outgoing, msg_id, engine_time_override.as_ref(), scope)
-                .map_err(|error| error.with_prior_response_metadata(&exchange_metadata))?;
+            let encoded =
+                self.build_v3_message(outgoing, msg_id, engine_time_override.as_ref(), scope);
+            let request = match encoded {
+                Ok(request) => request,
+                Err(error) => {
+                    // A concurrent Response can lower the limit during backoff.
+                    // The earlier SET may have taken effect, so preserve its timeout.
+                    if retransmission_delay.is_some()
+                        && pdu.pdu_type() == PduType::SetRequest
+                        && matches!(*error, Error::OutboundMessageTooLarge { .. })
+                    {
+                        break;
+                    }
+                    return Err(error.with_prior_response_metadata(&exchange_metadata));
+                }
+            };
 
             let attempt_deadline = self
                 .transmission_deadline(exchange_deadline)
@@ -1505,6 +1529,7 @@ impl<T: crate::ManagerPeer> Client<T> {
                 &request.authoritative_engine_id,
                 &request.generation,
                 msg_id,
+                request.cache_generation,
                 if can_timeout_retry {
                     exchange_deadline
                 } else {
@@ -1718,7 +1743,7 @@ impl<T: crate::ManagerPeer> Client<T> {
                         }
                         if let Some(ref mut engine) = *engine
                             && Arc::ptr_eq(&engine.generation, &request.generation)
-                            && let Some(capacity) = validated.peer_capacity
+                            && let Some((capacity, _)) = validated.peer_capacity
                         {
                             engine.state.limit_capacity(capacity);
                         }
@@ -2011,8 +2036,14 @@ mod tests {
                 let mut packet = crate::ReceivedPacket::new(wire.clone(), info);
                 packet.prepared = Some(Box::new(prepared));
                 let mut window = None;
-                let window =
-                    V3RequestWindow::select(&mut window, &engine_id, &request.generation, 9, None);
+                let window = V3RequestWindow::select(
+                    &mut window,
+                    &engine_id,
+                    &request.generation,
+                    9,
+                    request.cache_generation,
+                    None,
+                );
                 window.transport_window.record_scripted(9);
                 client
                     .validate_v3_candidate(
@@ -2515,8 +2546,8 @@ mod tests {
             SocketAddr::from((Ipv4Addr::LOCALHOST, 161)),
         );
         let engine_id = Bytes::from_static(b"engine");
-        let mut state = EngineState::new(engine_id.clone(), 1, 1000);
-        cache.insert_state(target, state.clone());
+        let mut state = cache.insert_state(target, EngineState::new(engine_id.clone(), 1, 1000));
+        let generation = state.cache_generation;
 
         assert_eq!(
             check_and_update_engine_timeliness(
@@ -2551,7 +2582,10 @@ mod tests {
                 &engine_id,
                 1,
                 1100,
-                TimelinessStage::AcceptedResponse(Some(MessageSize::new(484).unwrap())),
+                TimelinessStage::AcceptedResponse(Some((
+                    MessageSize::new(484).unwrap(),
+                    generation,
+                ))),
             ),
             EngineTimelinessOutcome::Stale
         ));
@@ -2729,26 +2763,26 @@ mod tests {
         let mut window = None;
 
         let generation = Arc::new(());
-        let initial = V3RequestWindow::select(&mut window, &first_engine, &generation, 10, None);
+        let initial = V3RequestWindow::select(&mut window, &first_engine, &generation, 10, 1, None);
         initial.transport_window.record_scripted(10);
         let initial_transport = Arc::clone(&initial.transport_window);
 
         let same_authority =
-            V3RequestWindow::select(&mut window, &first_engine, &generation, 11, None);
+            V3RequestWindow::select(&mut window, &first_engine, &generation, 11, 2, None);
         assert!(same_authority.transport_window.contains(10));
         assert!(Arc::ptr_eq(
             &same_authority.transport_window,
             &initial_transport
         ));
 
-        assert_eq!(same_authority.generation_ids.as_slice(), &[10, 11]);
+        assert_eq!(same_authority.attempts.as_slice(), &[(10, 1), (11, 2)]);
         let rediscovered =
-            V3RequestWindow::select(&mut window, &first_engine, &Arc::new(()), 12, None);
+            V3RequestWindow::select(&mut window, &first_engine, &Arc::new(()), 12, 3, None);
         assert!(rediscovered.transport_window.contains(10));
-        assert_eq!(rediscovered.generation_ids.as_slice(), &[12]);
+        assert_eq!(rediscovered.attempts.as_slice(), &[(12, 3)]);
 
         let new_authority =
-            V3RequestWindow::select(&mut window, &second_engine, &Arc::new(()), 13, None);
+            V3RequestWindow::select(&mut window, &second_engine, &Arc::new(()), 13, 4, None);
         assert!(!new_authority.transport_window.contains(10));
         assert!(!Arc::ptr_eq(
             &new_authority.transport_window,
