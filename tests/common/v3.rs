@@ -63,6 +63,7 @@ impl TestV3Engine {
 #[derive(Clone, Debug)]
 pub struct CapturedV3Request {
     pub source: SocketAddr,
+    pub encoded_len: usize,
     pub global_data: MsgGlobalData,
     pub usm: UsmSecurityParams,
     pub wire_data: V3MessageData,
@@ -157,6 +158,7 @@ impl CapturedV3Request {
 
         Ok(Self {
             source,
+            encoded_len: raw.len(),
             global_data,
             usm,
             wire_data,

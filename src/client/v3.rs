@@ -17,7 +17,7 @@ use crate::v3::{
     DiscoveredEngine, EngineCache, EngineState, ReportStatus, TimelinessPublicationOutcome,
     TimelinessStage, UsmSecurityParams, auth::verify_message, classify_report,
 };
-use crate::{ScopedContext, TransportKind, Version};
+use crate::{MessageSize, ScopedContext, TransportKind, Version};
 use bytes::Bytes;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -58,6 +58,7 @@ struct EncodedV3Request {
     data: Bytes,
     request_id: i32,
     authoritative_engine_id: Bytes,
+    generation: Arc<()>,
     scope: ScopedContext,
 }
 
@@ -151,6 +152,10 @@ impl EncodedV3Request {
 
 struct V3RequestWindow {
     authoritative_engine_id: Bytes,
+    // Rediscovering the same authority keeps earlier msgIDs eligible for
+    // delivery. Only requests sent in the new generation can lower its limit.
+    generation: Arc<()>,
+    generation_ids: smallvec::SmallVec<[i32; 4]>,
     transport_window: Arc<CorrelationWindow>,
 }
 
@@ -158,6 +163,8 @@ impl V3RequestWindow {
     fn select<'a>(
         window: &'a mut Option<Self>,
         authoritative_engine_id: &Bytes,
+        generation: &Arc<()>,
+        msg_id: i32,
         deadline: Option<tokio::time::Instant>,
     ) -> &'a mut Self {
         if window
@@ -166,10 +173,18 @@ impl V3RequestWindow {
         {
             *window = None;
         }
-        window.get_or_insert_with(|| Self {
+        let window = window.get_or_insert_with(|| Self {
             authoritative_engine_id: authoritative_engine_id.clone(),
+            generation: Arc::clone(generation),
+            generation_ids: smallvec::SmallVec::new(),
             transport_window: CorrelationWindow::new(deadline),
-        })
+        });
+        if !Arc::ptr_eq(&window.generation, generation) {
+            window.generation = Arc::clone(generation);
+            window.generation_ids.clear();
+        }
+        window.generation_ids.push(msg_id);
+        window
     }
 }
 
@@ -186,6 +201,7 @@ struct ValidatedV3Response {
     scoped_pdu: ScopedPdu,
     report: Option<ReportStatus>,
     authenticated_generation: Option<Arc<()>>,
+    peer_capacity: Option<MessageSize>,
     decode_anomalies: Vec<crate::DecodeAnomaly>,
 }
 
@@ -215,32 +231,32 @@ fn check_and_update_engine_timeliness(
     }
 
     if let Some(cache) = cache {
-        return match cache
+        match cache
             .check_and_update_timeliness(&target, state, engine_id, msg_boots, msg_time, stage)
         {
             TimelinessPublicationOutcome::Published(cached)
             | TimelinessPublicationOutcome::RestoredMapping(cached) => {
                 state.merge_from(&cached);
-                EngineTimelinessOutcome::Timely
             }
             TimelinessPublicationOutcome::Stale(cached) => {
                 state.merge_from(&cached);
-                EngineTimelinessOutcome::Stale
+                return EngineTimelinessOutcome::Stale;
             }
             TimelinessPublicationOutcome::IdentityConflict { clock } => {
                 if let Some(clock) = clock {
                     state.merge_from(&clock);
                 }
-                EngineTimelinessOutcome::IdentityConflict
+                return EngineTimelinessOutcome::IdentityConflict;
             }
-        };
+        }
+    } else if !state.check_and_update_timeliness(msg_boots, msg_time) {
+        return EngineTimelinessOutcome::Stale;
     }
 
-    if state.check_and_update_timeliness(msg_boots, msg_time) {
-        EngineTimelinessOutcome::Timely
-    } else {
-        EngineTimelinessOutcome::Stale
+    if let TimelinessStage::AcceptedResponse(Some(capacity)) = stage {
+        state.limit_capacity(capacity);
     }
+    EngineTimelinessOutcome::Timely
 }
 
 // V3-specific Client implementation
@@ -991,6 +1007,7 @@ impl<T: crate::ManagerPeer> Client<T> {
 
         Ok(EncodedV3Request {
             authoritative_engine_id: engine.state.engine_id().clone(),
+            generation: Arc::clone(&engine.generation),
             data: Bytes::from(data),
             request_id,
             scope,
@@ -1222,7 +1239,7 @@ impl<T: crate::ManagerPeer> Client<T> {
     fn validate_v3_candidate(
         &self,
         packet: crate::ReceivedPacket,
-        window: &CorrelationWindow,
+        window: &V3RequestWindow,
         request: &EncodedV3Request,
         expected_level: SecurityLevel,
         allow_unauthenticated_time_correction: bool,
@@ -1244,7 +1261,7 @@ impl<T: crate::ManagerPeer> Client<T> {
         let queued_id = context
             .message_id
             .or_else(|| crate::transport::diagnostic_ids(&response_data).1);
-        if queued_id.is_some_and(|id| window.is_retired(id)) {
+        if queued_id.is_some_and(|id| window.transport_window.is_retired(id)) {
             return Ok(Candidate::Reject);
         }
         let inspect = || {
@@ -1345,7 +1362,7 @@ impl<T: crate::ManagerPeer> Client<T> {
             let scoped_pdu = scoped_outcome.value;
 
             let reject = |reason| ValidationFailure::Reject(RejectionStage::Correlation, reason);
-            if !window.contains(raw.global_data.msg_id) {
+            if !window.transport_window.contains(raw.global_data.msg_id) {
                 return Err(reject(RejectionReason::UnexpectedMessageId));
             }
 
@@ -1363,7 +1380,7 @@ impl<T: crate::ManagerPeer> Client<T> {
             } else {
                 request
                     .correlate_response(
-                        window,
+                        &window.transport_window,
                         raw.global_data.msg_id,
                         &usm,
                         &scoped_pdu,
@@ -1374,7 +1391,13 @@ impl<T: crate::ManagerPeer> Client<T> {
                 None
             };
 
+            let peer_capacity = (report.is_none()
+                && info.peer_matches(self.peer_addr())
+                && Arc::ptr_eq(&window.generation, &validated_generation)
+                && window.generation_ids.contains(&raw.global_data.msg_id))
+            .then_some(raw.global_data.msg_max_size);
             Ok(ValidatedV3Response {
+                peer_capacity,
                 info,
                 usm,
                 received_level,
@@ -1480,6 +1503,8 @@ impl<T: crate::ManagerPeer> Client<T> {
             let window = V3RequestWindow::select(
                 &mut request_window,
                 &request.authoritative_engine_id,
+                &request.generation,
+                msg_id,
                 if can_timeout_retry {
                     exchange_deadline
                 } else {
@@ -1525,7 +1550,7 @@ impl<T: crate::ManagerPeer> Client<T> {
                     |packet| {
                         self.validate_v3_candidate(
                             packet,
-                            &window.transport_window,
+                            window,
                             &request,
                             security_level,
                             allow_unauthenticated_time_correction && !correction_used,
@@ -1591,7 +1616,7 @@ impl<T: crate::ManagerPeer> Client<T> {
                             .process_authenticated_time(
                                 &validated_generation,
                                 &response_usm,
-                                TimelinessStage::AcceptedResponse,
+                                TimelinessStage::AcceptedResponse(validated.peer_capacity),
                             )
                             .map_err(|error| {
                                 error.with_prior_response_metadata(&exchange_metadata)
@@ -1667,13 +1692,14 @@ impl<T: crate::ManagerPeer> Client<T> {
                         .boxed());
                     }
 
-                    // Candidate validation matched the immutable request fields.
-                    // Rediscovery may have changed the live authority since then.
-                    {
-                        let engine = self
+                    // Authenticated delivery checked the generation and applied
+                    // the capacity while publishing the clock. Keep unauthenticated
+                    // evidence local to this client and its clones.
+                    if !received_level.requires_auth() {
+                        let mut engine = self
                             .inner
                             .engine
-                            .read()
+                            .write()
                             .map_err(|_| Error::Config("engine lock poisoned".into()).boxed())
                             .map_err(|error| {
                                 error.with_prior_response_metadata(&exchange_metadata)
@@ -1689,6 +1715,12 @@ impl<T: crate::ManagerPeer> Client<T> {
                             }
                             .boxed()
                             .with_prior_response_metadata(&exchange_metadata));
+                        }
+                        if let Some(ref mut engine) = *engine
+                            && Arc::ptr_eq(&engine.generation, &request.generation)
+                            && let Some(capacity) = validated.peer_capacity
+                        {
+                            engine.state.limit_capacity(capacity);
                         }
                     }
 
@@ -1978,12 +2010,14 @@ mod tests {
                 });
                 let mut packet = crate::ReceivedPacket::new(wire.clone(), info);
                 packet.prepared = Some(Box::new(prepared));
-                let window = CorrelationWindow::new(None);
-                window.record_scripted(9);
+                let mut window = None;
+                let window =
+                    V3RequestWindow::select(&mut window, &engine_id, &request.generation, 9, None);
+                window.transport_window.record_scripted(9);
                 client
                     .validate_v3_candidate(
                         packet,
-                        &window,
+                        window,
                         &request,
                         SecurityLevel::AuthPriv,
                         false,
@@ -2517,10 +2551,15 @@ mod tests {
                 &engine_id,
                 1,
                 1100,
-                TimelinessStage::AcceptedResponse,
+                TimelinessStage::AcceptedResponse(Some(MessageSize::new(484).unwrap())),
             ),
             EngineTimelinessOutcome::Stale
         ));
+        assert_eq!(state.msg_max_size(), crate::UDP_RECEIVE_LIMITS.advertised());
+        assert_eq!(
+            cache.get(target).unwrap().msg_max_size(),
+            state.msg_max_size()
+        );
     }
 
     #[tokio::test]
@@ -2689,18 +2728,27 @@ mod tests {
         let second_engine = Bytes::from_static(b"receiver-engine-b");
         let mut window = None;
 
-        let initial = V3RequestWindow::select(&mut window, &first_engine, None);
+        let generation = Arc::new(());
+        let initial = V3RequestWindow::select(&mut window, &first_engine, &generation, 10, None);
         initial.transport_window.record_scripted(10);
         let initial_transport = Arc::clone(&initial.transport_window);
 
-        let same_authority = V3RequestWindow::select(&mut window, &first_engine, None);
+        let same_authority =
+            V3RequestWindow::select(&mut window, &first_engine, &generation, 11, None);
         assert!(same_authority.transport_window.contains(10));
         assert!(Arc::ptr_eq(
             &same_authority.transport_window,
             &initial_transport
         ));
 
-        let new_authority = V3RequestWindow::select(&mut window, &second_engine, None);
+        assert_eq!(same_authority.generation_ids.as_slice(), &[10, 11]);
+        let rediscovered =
+            V3RequestWindow::select(&mut window, &first_engine, &Arc::new(()), 12, None);
+        assert!(rediscovered.transport_window.contains(10));
+        assert_eq!(rediscovered.generation_ids.as_slice(), &[12]);
+
+        let new_authority =
+            V3RequestWindow::select(&mut window, &second_engine, &Arc::new(()), 13, None);
         assert!(!new_authority.transport_window.contains(10));
         assert!(!Arc::ptr_eq(
             &new_authority.transport_window,
@@ -4856,9 +4904,12 @@ mod response_validation_tests {
             V3MessageData::Plaintext(scoped) => scoped,
             V3MessageData::Encrypted(_) => panic!("expected authNoPriv request"),
         };
-        let (level, engine_time, pdu) = match response_number {
+        // The correction Report and the potentially stale Response both
+        // advertise less room than the concurrent, newer Response.
+        let (level, capacity, engine_time, pdu) = match response_number {
             0 => (
                 SecurityLevel::NoAuthNoPriv,
+                484,
                 1100,
                 Pdu::standard(
                     crate::pdu::StandardPduType::Report,
@@ -4873,11 +4924,13 @@ mod response_validation_tests {
             ),
             1 => (
                 SecurityLevel::AuthNoPriv,
+                900,
                 1100,
                 Pdu::response(scoped_request.pdu.request_id, 0, 0, vec![]),
             ),
             2 => (
                 SecurityLevel::AuthNoPriv,
+                1472,
                 1400,
                 Pdu::response(scoped_request.pdu.request_id, 0, 0, vec![]),
             ),
@@ -4885,7 +4938,7 @@ mod response_validation_tests {
         };
         let global = MsgGlobalData::new(
             request.global_data.msg_id,
-            crate::MessageSize::new(65507).unwrap(),
+            MessageSize::new(capacity).unwrap(),
             MsgFlags::new(level, false),
         )
         .unwrap();
@@ -5018,15 +5071,13 @@ mod response_validation_tests {
         let engine = client.inner.engine.read().unwrap();
         let trusted = engine.as_ref().unwrap().state.authenticated_time().unwrap();
         assert_eq!(trusted.latest_received_time(), 1400);
+        assert_eq!(engine.as_ref().unwrap().state.msg_max_size(), 1472);
+        let cached = cache.get(client.cache_target()).unwrap();
         assert_eq!(
-            cache
-                .get(client.cache_target())
-                .unwrap()
-                .authenticated_time()
-                .unwrap()
-                .latest_received_time(),
+            cached.authenticated_time().unwrap().latest_received_time(),
             1400
         );
+        assert_eq!(cached.msg_max_size(), 1472);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5063,6 +5114,7 @@ mod response_validation_tests {
 
         let cached = cache.get(client.cache_target()).expect("restored mapping");
         assert_eq!(cached.engine_id(), ENGINE_ID);
+        assert_eq!(cached.msg_max_size(), 900);
         assert_eq!(
             cached.authenticated_time().unwrap().latest_received_time(),
             1100

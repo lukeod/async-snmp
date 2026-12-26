@@ -1609,6 +1609,216 @@ async fn v3_discovery_advertises_active_transport_receive_limit() {
 }
 
 #[tokio::test]
+async fn v3_response_capacity_bounds_subsequent_reads_and_atomic_sets() {
+    let root = oid!(1, 3, 6, 1, 2, 1, 1, 1);
+    let oids: Vec<_> = (1..=40).map(|i| root.child(i)).collect();
+    for level in [
+        SecurityLevel::NoAuthNoPriv,
+        SecurityLevel::AuthNoPriv,
+        SecurityLevel::AuthPriv,
+    ] {
+        let mut engine = engine_for(level);
+        engine.msg_max_size = 1472;
+        let mut small = engine.clone();
+        small.msg_max_size = 484;
+        let mut steps = vec![
+            discovery_step(engine.clone()),
+            response_step(small, "smaller limit"),
+        ];
+        // Each reply advertises 1472 again. Only rediscovery lifts the limit.
+        for _ in 0..4 {
+            let engine = engine.clone();
+            steps.push(ScriptStep::reply(move |request| {
+                let pdu = &request.scoped_pdu.as_ref().unwrap().pdu;
+                let bindings = pdu
+                    .varbinds()
+                    .iter()
+                    .map(|vb| {
+                        let oid = if pdu.pdu_type() == crate::PduType::GetNextRequest {
+                            vb.oid.child(0)
+                        } else {
+                            vb.oid.clone()
+                        };
+                        VarBind::new(oid, Value::Integer(1))
+                    })
+                    .collect();
+                V3ReplyBuilder::response_to(request, &engine)
+                    .varbinds(bindings)
+                    .build()
+            }));
+        }
+        steps.push(discovery_step(engine.clone()));
+        let set_engine = engine.clone();
+        steps.push(ScriptStep::reply(move |request| {
+            V3ReplyBuilder::response_to(request, &set_engine).build()
+        }));
+        let peer = ScriptedV3Peer::udp(engine, steps).await;
+        let client = Client::builder(peer.addr(), Auth::Usm(user_for(level)))
+            .retry(Retry::none())
+            .request_timeout(Duration::from_secs(1))
+            .max_oids_per_request(64)
+            .connect()
+            .await
+            .unwrap();
+        client.get(&oids[0]).await.unwrap();
+        let reads = client.clone().get_many(&oids).await.unwrap();
+        assert!(reads.varbinds.iter().map(|vb| &vb.oid).eq(&oids));
+        let next = client.get_next_many(&oids).await.unwrap();
+        let successors: Vec<_> = oids.iter().map(|oid| oid.child(0)).collect();
+        assert!(next.varbinds.iter().map(|vb| &vb.oid).eq(&successors));
+
+        let log = peer.log();
+        for request in &log.snapshot()[2..] {
+            assert!(
+                request.encoded_len <= 484,
+                "{level:?}: {} bytes",
+                request.encoded_len
+            );
+            assert_eq!(
+                request.scoped_pdu.as_ref().unwrap().pdu.varbinds().len(),
+                20
+            );
+        }
+
+        let large = Value::OctetString(Bytes::from(vec![1; 600]));
+        let error = client.set(&oids[0], large.clone()).await.unwrap_err();
+        assert!(matches!(
+            *error,
+            Error::OutboundMessageTooLarge { limit: 484, .. }
+        ));
+        assert_eq!(log.len(), 6, "oversized SET reached the peer");
+        client.rediscover_engine().await.unwrap();
+        client.set(&oids[0], large).await.unwrap();
+        peer.finish().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn v3_response_capacity_from_too_big_is_shared_only_for_authenticated_targets() {
+    let oid = oid!(1, 3, 6, 1, 2, 1, 1, 1, 0);
+    for level in [SecurityLevel::NoAuthNoPriv, SecurityLevel::AuthNoPriv] {
+        let mut engine = engine_for(level);
+        engine.msg_max_size = 1472;
+        let transport = ScriptedTransport::new(
+            engine.clone(),
+            vec![
+                discovery_step(engine.clone()),
+                ScriptStep::reply(move |request| {
+                    V3ReplyBuilder::response_to(request, &engine)
+                        .msg_max_size(484)
+                        .error_status(ErrorStatus::TooBig.as_i32())
+                        .varbinds(vec![])
+                        .build()
+                }),
+            ],
+            100,
+            false,
+        );
+        let cache = Arc::new(EngineCache::new());
+        let target = transport.peer_addr();
+        let aliases = [
+            (TransportKind::Tcp, target),
+            (TransportKind::Udp, "127.0.0.1:162".parse().unwrap()),
+        ];
+        for alias in aliases {
+            cache
+                .insert_discovered(
+                    alias,
+                    DiscoveredEngine::new(ENGINE_ID, crate::MessageSize::new(1472).unwrap())
+                        .unwrap(),
+                )
+                .unwrap();
+        }
+        let client = Client::with_engine_cache(
+            transport,
+            client_config(Auth::Usm(user_for(level)), Retry::none(), false),
+            cache.clone(),
+        )
+        .unwrap();
+        let error = client.get(&oid).await.unwrap_err();
+        assert!(matches!(
+            *error,
+            Error::Snmp {
+                status: ErrorStatus::TooBig,
+                ..
+            }
+        ));
+        let error = client
+            .set(&oid, Value::OctetString(Bytes::from(vec![0; 600])))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            *error,
+            Error::OutboundMessageTooLarge { limit: 484, .. }
+        ));
+        let target_state = cache.get((TransportKind::Udp, target)).unwrap();
+        assert_eq!(
+            target_state.msg_max_size(),
+            if level.requires_auth() { 484 } else { 1472 }
+        );
+        for alias in aliases {
+            assert_eq!(cache.get(alias).unwrap().msg_max_size(), 1472);
+        }
+    }
+}
+
+#[tokio::test]
+async fn v3_response_capacity_ignores_off_target_and_uncorrelated_replies() {
+    let level = SecurityLevel::AuthNoPriv;
+    let mut engine = engine_for(level);
+    engine.msg_max_size = 1472;
+    let mut small = engine.clone();
+    small.msg_max_size = 484;
+    let alternate = small.clone();
+    let peer = ScriptedV3Peer::udp(
+        engine.clone(),
+        vec![
+            discovery_step(engine.clone()),
+            ScriptStep::reply_from_other_source(move |request| {
+                V3ReplyBuilder::response_to(request, &alternate).build()
+            }),
+            ScriptStep::reply(move |request| {
+                V3ReplyBuilder::response_to(request, &small)
+                    .context_name("wrong")
+                    .build()
+            }),
+            ScriptStep::reply(move |request| V3ReplyBuilder::response_to(request, &engine).build()),
+        ],
+    )
+    .await;
+    let cache = Arc::new(EngineCache::new());
+    let client = Client::builder(peer.addr(), Auth::Usm(user_for(level)))
+        .engine_cache(cache.clone())
+        .retry(Retry::none())
+        .request_timeout(LOOPBACK_TIMEOUT)
+        .connect()
+        .await
+        .unwrap();
+    let oid = oid!(1, 3, 6, 1, 2, 1, 1, 1, 0);
+    client.get(&oid).await.unwrap();
+    let error = client.get(&oid).await.unwrap_err();
+    let Error::Timeout(timeout) = error.exchange_source() else {
+        panic!("expected rejected context, got {error}");
+    };
+    assert_eq!(
+        timeout.rejections().unwrap().representative().reason(),
+        &RejectionReason::ContextNameMismatch
+    );
+    assert_eq!(
+        cache
+            .get((TransportKind::Udp, peer.addr()))
+            .unwrap()
+            .msg_max_size(),
+        1472
+    );
+    client
+        .set(&oid, Value::OctetString(Bytes::from(vec![0; 600])))
+        .await
+        .unwrap();
+    peer.finish().await.unwrap();
+}
+
+#[tokio::test]
 async fn short_authority_supports_authenticated_commands_proxy_contexts_and_informs() {
     let level = SecurityLevel::AuthPriv;
     let id = Bytes::from_static(&[0, 0x80, 0, 1]);
@@ -5657,52 +5867,71 @@ async fn v3_custom_transport_accepts_late_discovery_response_to_prior_attempt() 
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn v3_custom_transport_accepts_late_response_to_prior_attempt() {
+    for rediscover in [false, true] {
+        assert_late_response_capacity(rediscover).await;
+    }
+}
+
+async fn assert_late_response_capacity(rediscover: bool) {
     let level = SecurityLevel::AuthNoPriv;
-    let engine = engine_for(level);
+    let mut engine = engine_for(level);
+    engine.msg_max_size = 1472;
     let response_engine = engine.clone();
     let first_attempt = Arc::new(Mutex::new(None::<i32>));
     let capture = first_attempt.clone();
-    let transport = ScriptedTransport::new(
-        engine.clone(),
-        vec![
-            discovery_step(engine),
-            ScriptStep::silence_with(move |request| {
-                *capture.lock().unwrap() = Some(request.global_data.msg_id());
-            }),
-            ScriptStep::reply(move |request| {
-                let prior = first_attempt.lock().unwrap().take().unwrap();
-                V3ReplyBuilder::response_to(request, &response_engine)
-                    .msg_id(prior)
-                    .build()
-            }),
-        ],
-        100,
-        false,
-    );
+    let mut steps = vec![
+        discovery_step(engine.clone()),
+        ScriptStep::silence_with(move |request| {
+            *capture.lock().unwrap() = Some(request.global_data.msg_id());
+        }),
+    ];
+    if rediscover {
+        steps.push(discovery_step(engine.clone()));
+    }
+    steps.push(ScriptStep::reply(move |request| {
+        let prior = first_attempt.lock().unwrap().take().unwrap();
+        V3ReplyBuilder::response_to(request, &response_engine)
+            .msg_id(prior)
+            .msg_max_size(484)
+            .build()
+    }));
+    let transport = ScriptedTransport::new(engine, steps, 100, false);
     let log = transport.log();
-    let client = Client::new(
+    let cache = Arc::new(EngineCache::new());
+    let client = Client::with_engine_cache(
         transport,
         client_config(
             Auth::Usm(user_for(level)),
-            Retry::fixed(1, Duration::ZERO).unwrap(),
+            Retry::fixed(1, Duration::from_secs(1)).unwrap(),
             false,
         ),
+        cache.clone(),
     )
     .expect("valid client config");
 
-    client.get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)).await.unwrap();
+    let oid = oid!(1, 3, 6, 1, 2, 1, 1, 1, 0);
+    let get = client.get(&oid);
+    tokio::pin!(get);
+    assert!(futures::poll!(get.as_mut()).is_pending());
+    assert_eq!(log.len(), 2);
+    if rediscover {
+        client.rediscover_engine().await.unwrap();
+    }
+    get.await.unwrap();
 
+    // The old msgID still matches the command, but its capacity belongs
+    // to the engine generation that sent it.
+    let state = cache.get((TransportKind::Udp, client.peer_addr())).unwrap();
+    assert_eq!(state.msg_max_size(), if rediscover { 1472 } else { 484 });
     let requests = log.snapshot();
-    assert_eq!(requests.len(), 3);
-    assert_ne!(
-        requests[1].global_data.msg_id(),
-        requests[2].global_data.msg_id()
-    );
+    assert_eq!(requests.len(), if rediscover { 4 } else { 3 });
+    let retry = requests.last().unwrap();
+    assert_ne!(requests[1].global_data.msg_id(), retry.global_data.msg_id());
     assert_eq!(
         requests[1].scoped_pdu.as_ref().unwrap().pdu.request_id(),
-        requests[2].scoped_pdu.as_ref().unwrap().pdu.request_id()
+        retry.scoped_pdu.as_ref().unwrap().pdu.request_id()
     );
 }
 

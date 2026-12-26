@@ -250,8 +250,10 @@ pub mod report_oids {
     }
 }
 
-/// A validated identity and advertised receive capacity learned through
-/// unauthenticated engine discovery.
+/// A validated engine identity and its advertised receive capacity.
+///
+/// Discovery supplies the initial capacity. An accepted Response can
+/// subsequently lower it for this transport and target.
 ///
 /// This type deliberately contains no boots/time fields: discovery cannot
 /// establish authenticated timeliness state. Constructing it validates the
@@ -534,10 +536,14 @@ impl EngineState {
         }
     }
 
+    pub(crate) fn limit_capacity(&mut self, capacity: MessageSize) {
+        self.discovered.msg_max_size = self.discovered.msg_max_size.min(capacity);
+    }
+
     fn merge_capacity(&mut self, other: &DiscoveredEngine, off_target: bool) {
         // An off-target Report cannot constrain an on-target discovery.
         if self.off_target_discovery || !off_target {
-            self.discovered.msg_max_size = self.discovered.msg_max_size.min(other.msg_max_size);
+            self.limit_capacity(other.msg_max_size);
         }
     }
 
@@ -665,7 +671,8 @@ enum StoreOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TimelinessStage {
     Usm,
-    AcceptedResponse,
+    /// Only on-target, correlated Responses can supply a new capacity.
+    AcceptedResponse(Option<MessageSize>),
 }
 
 #[derive(Debug)]
@@ -687,6 +694,11 @@ pub(crate) enum TimelinessPublicationOutcome {
 /// through multiple targets converge on one high-water value. Whole-state
 /// inserts merge monotonically and cannot replace a newer trusted tuple with a
 /// stale clone.
+///
+/// An accepted authenticated Response from the target can lower the cached
+/// receive limit. An unauthenticated Response can lower the limit only for
+/// the receiving client and its clones. A larger advertisement in a Response
+/// leaves the limit unchanged. Explicit rediscovery can install a larger limit.
 ///
 /// Independently constructed clients that share a cache coalesce ordinary
 /// discovery for the same transport, resolved [`SocketAddr`], response source policy,
@@ -1232,7 +1244,7 @@ impl EngineCache {
             let mapping = inner.targets.get(target);
             let identity_conflict =
                 mapping.is_some_and(|cached| cached.discovered.engine_id().as_ref() != engine_id);
-            if identity_conflict && stage == TimelinessStage::AcceptedResponse {
+            if identity_conflict && matches!(stage, TimelinessStage::AcceptedResponse(_)) {
                 return TimelinessPublicationOutcome::IdentityConflict { clock: None };
             }
             let mapping_missing = mapping.is_none() || identity_conflict;
@@ -1251,15 +1263,17 @@ impl EngineCache {
             }
 
             let timely = state.in_remote_time_window_at(msg_boots, msg_time, now);
-            if timely && stage == TimelinessStage::AcceptedResponse {
+            if timely && let TimelinessStage::AcceptedResponse(capacity) = stage {
                 if mapping_missing {
                     self.store_target(inner, *target, state, now);
-                } else {
-                    inner
-                        .targets
-                        .get_mut(target)
-                        .expect("current target mapping must remain present")
-                        .refreshed_at = now;
+                }
+                let mapping = inner
+                    .targets
+                    .get_mut(target)
+                    .expect("accepted target mapping must be present");
+                mapping.refreshed_at = now;
+                if let Some(capacity) = capacity {
+                    mapping.discovered.msg_max_size = mapping.discovered.msg_max_size.min(capacity);
                 }
 
                 let state = compose_cached_state(inner, target)
@@ -1964,7 +1978,7 @@ mod tests {
             remote.engine_id(),
             1,
             201,
-            TimelinessStage::AcceptedResponse,
+            TimelinessStage::AcceptedResponse(None),
         );
         let restored = cache.get(target).unwrap();
         assert!(restored.off_target_discovery);
@@ -2369,7 +2383,7 @@ mod tests {
             &engine_id,
             1,
             1100,
-            TimelinessStage::AcceptedResponse,
+            TimelinessStage::AcceptedResponse(None),
             now + Duration::from_secs(6),
         );
 
@@ -2406,7 +2420,7 @@ mod tests {
             &engine_id,
             1,
             1100,
-            TimelinessStage::AcceptedResponse,
+            TimelinessStage::AcceptedResponse(Some(MessageSize::new(484).unwrap())),
             now + Duration::from_secs(2),
         );
 
@@ -2415,15 +2429,15 @@ mod tests {
             TimelinessPublicationOutcome::RestoredMapping(_)
         ));
         assert!(cache.get_at(&other, now + Duration::from_secs(2)).is_none());
+        let restored = cache.get_at(&addr, now + Duration::from_secs(2)).unwrap();
         assert_eq!(
-            cache
-                .get_at(&addr, now + Duration::from_secs(2))
-                .unwrap()
+            restored
                 .authenticated_time()
                 .unwrap()
                 .latest_received_time(),
             1100
         );
+        assert_eq!(restored.msg_max_size(), 484);
     }
 
     #[test]
@@ -2442,7 +2456,7 @@ mod tests {
             &engine_id,
             1,
             1050,
-            TimelinessStage::AcceptedResponse,
+            TimelinessStage::AcceptedResponse(None),
         );
         assert!(matches!(
             outcome,
@@ -2479,7 +2493,7 @@ mod tests {
                 &engine_id,
                 1,
                 1100,
-                TimelinessStage::AcceptedResponse,
+                TimelinessStage::AcceptedResponse(None),
             );
             assert!(matches!(
                 outcome,
@@ -2543,7 +2557,7 @@ mod tests {
                     &publishing_id,
                     1,
                     1100,
-                    TimelinessStage::AcceptedResponse,
+                    TimelinessStage::AcceptedResponse(None),
                 )
             });
 
@@ -2596,7 +2610,7 @@ mod tests {
             &engine_id,
             1,
             900,
-            TimelinessStage::AcceptedResponse,
+            TimelinessStage::AcceptedResponse(None),
             now + Duration::from_secs(4),
         );
         assert!(matches!(
@@ -2692,7 +2706,7 @@ mod tests {
             &engine_id,
             4,
             5000,
-            TimelinessStage::AcceptedResponse,
+            TimelinessStage::AcceptedResponse(None),
             now + Duration::from_secs(1),
         );
 
@@ -2719,7 +2733,7 @@ mod tests {
             &engine_id,
             4,
             5000,
-            TimelinessStage::AcceptedResponse,
+            TimelinessStage::AcceptedResponse(None),
             now + Duration::from_secs(4),
         );
         assert!(matches!(outcome, TimelinessPublicationOutcome::Stale(_)));
@@ -2742,7 +2756,7 @@ mod tests {
             &engine_id,
             4,
             5000,
-            TimelinessStage::AcceptedResponse,
+            TimelinessStage::AcceptedResponse(None),
             now + Duration::from_secs(6),
         );
         assert!(matches!(outcome, TimelinessPublicationOutcome::Stale(_)));
