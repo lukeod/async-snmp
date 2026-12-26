@@ -61,7 +61,7 @@ windows-sys = { version = "0.101", features = ["Win32_Networking_WinSock"] }
 [dev-dependencies]
 # Examples use Tokio's default multi-threaded #[tokio::main] flavor.
 tokio = { version = "1.48.0", features = ["test-util", "rt-multi-thread"] }
-testcontainers = "0.28"
+testcontainers = "0.29"
 proptest = "1.9"
 dirs = "7.0"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
