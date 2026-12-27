@@ -99,6 +99,43 @@ Include the following information in a bug report:
 - Minimal reproduction case.
 - Expected and actual behavior.
 
+## Publish a release
+
+For maintainers of `lukeod/async-snmp`. Pushing a version tag starts
+[the release workflow](.github/workflows/release.yml).
+
+1. Update the package version, both lockfiles and the dated entry in
+   `CHANGELOG.md`. Commit on `main` and push the branch first.
+2. Wait for the `CI` workflow on that push to succeed. In a clean checkout
+   of the release commit, run the checks below with an authenticated GitHub
+   CLI and `jq`. Review the printed notes before tagging.
+
+   ```bash
+   git fetch origin main
+   tag="v$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "async-snmp") | .version')"
+   bash .github/check-release.sh "$tag"
+   cargo publish --dry-run --locked
+   ```
+
+3. Once both checks pass, tag the checked commit and push only that tag.
+
+   ```bash
+   git tag "$tag" HEAD
+   git push origin "refs/tags/$tag"
+   ```
+
+4. Check the Release run, the version on [crates.io](https://crates.io/crates/async-snmp)
+   and the [GitHub release](https://github.com/lukeod/async-snmp/releases).
+   Verify the downloaded crate's `.cargo_vcs_info.json` identifies the tagged
+   commit and the GitHub release is immutable.
+
+The crates.io trusted publisher must match the repository, workflow filename
+`release.yml` and GitHub environment `release`. Only the publishing job can
+request an OIDC token. If a job fails, fix the cause and rerun failed jobs
+for the same tag. If crates.io already accepted the version, verify it and
+finish only the GitHub release. For code changes, publish a new version.
+Never move or reuse a version tag.
+
 ## License
 
 Contributions use the project's dual MIT or Apache-2.0 license.

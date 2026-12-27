@@ -7,3 +7,10 @@ implementation drift. Cite the decision ID and explain what changed. Report
 cases outside its scope separately. Update the register when a decision changes.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for development and testing guidance.
+
+## Releases
+
+Follow [the release procedure](CONTRIBUTING.md#publish-a-release) when asked
+to publish. Run the release check against the exact commit on `origin/main`
+before creating a tag. Pushing a version tag starts publication. Never move,
+delete or reuse a version tag. Verify both crates.io and the GitHub release.
