@@ -719,6 +719,17 @@ impl Value {
         }
     }
 
+    /// Match a net-snmp Opaque extension and require an exact payload length.
+    fn opaque_payload(&self, expected_type: u8) -> Option<&[u8]> {
+        let Self::Opaque(data) = self else {
+            return None;
+        };
+        let [0x9f, tag, len, payload @ ..] = data.as_ref() else {
+            return None;
+        };
+        (*tag == expected_type && usize::from(*len) == payload.len()).then_some(payload)
+    }
+
     /// Extract IEEE 754 float from Opaque value (net-snmp extension).
     ///
     /// Decodes the two-layer ASN.1 structure used by net-snmp to encode floats
@@ -745,19 +756,7 @@ impl Value {
     /// assert_eq!(Value::Integer(42).as_opaque_float(), None);
     /// ```
     pub fn as_opaque_float(&self) -> Option<f32> {
-        match self {
-            Value::Opaque(data)
-                if data.len() == 7
-                && data[0] == 0x9f       // ASN_OPAQUE_TAG1 (extension)
-                && data[1] == 0x78       // ASN_OPAQUE_FLOAT
-                && data[2] == 0x04 =>
-            {
-                // length = 4
-                let bytes: [u8; 4] = data[3..7].try_into().ok()?;
-                Some(f32::from_be_bytes(bytes))
-            }
-            _ => None,
-        }
+        Some(f32::from_be_bytes(*self.opaque_payload(0x78)?.as_array()?))
     }
 
     /// Extract IEEE 754 double from Opaque value (net-snmp extension).
@@ -782,19 +781,7 @@ impl Value {
     /// assert!((pi - std::f64::consts::PI).abs() < 1e-10);
     /// ```
     pub fn as_opaque_double(&self) -> Option<f64> {
-        match self {
-            Value::Opaque(data)
-                if data.len() == 11
-                && data[0] == 0x9f       // ASN_OPAQUE_TAG1 (extension)
-                && data[1] == 0x79       // ASN_OPAQUE_DOUBLE
-                && data[2] == 0x08 =>
-            {
-                // length = 8
-                let bytes: [u8; 8] = data[3..11].try_into().ok()?;
-                Some(f64::from_be_bytes(bytes))
-            }
-            _ => None,
-        }
+        Some(f64::from_be_bytes(*self.opaque_payload(0x79)?.as_array()?))
     }
 
     /// Extract Counter64 from Opaque value (net-snmp extension for `SNMPv1`).
@@ -845,28 +832,16 @@ impl Value {
     /// assert_eq!(value.as_opaque_i64(), Some(-1i64));
     /// ```
     pub fn as_opaque_i64(&self) -> Option<i64> {
-        match self {
-            Value::Opaque(data)
-                if data.len() >= 4
-                && data[0] == 0x9f       // ASN_OPAQUE_TAG1 (extension)
-                && data[1] == 0x7a =>
-            {
-                // ASN_OPAQUE_I64
-                let len = data[2] as usize;
-                if data.len() != 3 + len || len == 0 || len > 8 {
-                    return None;
-                }
-                let bytes = &data[3..3 + len];
-                // Sign-extend from the actual length
-                let is_negative = bytes[0] & 0x80 != 0;
-                let mut value: i64 = if is_negative { -1 } else { 0 };
-                for &byte in bytes {
-                    value = (value << 8) | i64::from(byte);
-                }
-                Some(value)
-            }
-            _ => None,
+        let bytes = self.opaque_payload(0x7a)?;
+        if !(1..=8).contains(&bytes.len()) {
+            return None;
         }
+        // Sign-extend from the actual length.
+        let mut value: i64 = if bytes[0] & 0x80 != 0 { -1 } else { 0 };
+        for &byte in bytes {
+            value = (value << 8) | i64::from(byte);
+        }
+        Some(value)
     }
 
     /// Extract unsigned 64-bit integer from Opaque value (net-snmp extension).
@@ -895,29 +870,17 @@ impl Value {
 
     /// Helper for extracting unsigned 64-bit values from Opaque (Counter64, U64).
     fn as_opaque_unsigned(&self, expected_type: u8) -> Option<u64> {
-        match self {
-            Value::Opaque(data)
-                if data.len() >= 4
-                && data[0] == 0x9f           // ASN_OPAQUE_TAG1 (extension)
-                && data[1] == expected_type =>
-            {
-                let len = data[2] as usize;
-                if data.len() != 3 + len {
-                    return None;
-                }
-                let bytes = match len {
-                    1..=8 => &data[3..],
-                    9 if data[3] == 0 => &data[4..],
-                    _ => return None,
-                };
-                let mut value: u64 = 0;
-                for &byte in bytes {
-                    value = (value << 8) | u64::from(byte);
-                }
-                Some(value)
-            }
-            _ => None,
+        let payload = self.opaque_payload(expected_type)?;
+        let bytes = match payload.len() {
+            1..=8 => payload,
+            9 if payload[0] == 0 => &payload[1..],
+            _ => return None,
+        };
+        let mut value: u64 = 0;
+        for &byte in bytes {
+            value = (value << 8) | u64::from(byte);
         }
+        Some(value)
     }
 
     /// Extract RFC 2579 `TruthValue` as bool.
