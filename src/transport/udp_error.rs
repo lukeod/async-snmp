@@ -89,6 +89,14 @@ cfg_select! {
                     | libc::EHOSTUNREACH
             )
         }
+
+        #[test]
+        fn enobufs_is_transient() {
+            assert_eq!(
+                classify_udp_recv_error(&std::io::Error::from_raw_os_error(libc::ENOBUFS)),
+                UdpRecvErrorClass::Transient
+            );
+        }
     }
     windows => {
         fn transient_recv_errno(code: i32) -> bool {
@@ -129,6 +137,14 @@ mod tests {
             UdpRecvErrorClass::Transient
         );
         assert_eq!(
+            classify_udp_recv_error(&std::io::Error::from(std::io::ErrorKind::NetworkDown)),
+            UdpRecvErrorClass::Transient
+        );
+        assert_eq!(
+            classify_udp_recv_error(&std::io::Error::from(std::io::ErrorKind::InvalidInput)),
+            UdpRecvErrorClass::Fatal
+        );
+        assert_eq!(
             classify_udp_recv_error(&std::io::Error::other("unclassified socket failure")),
             UdpRecvErrorClass::Fatal
         );
@@ -139,32 +155,12 @@ mod tests {
         let mut backoff = UdpRecvErrorBackoff::default();
         assert_eq!(backoff.advance(), BACKOFF_MIN);
         assert_eq!(backoff.advance(), BACKOFF_MIN * 2);
-        for _ in 0..16 {
+        for _ in 2..16 {
             backoff.advance();
         }
-        assert_eq!(backoff.current(), BACKOFF_MAX);
+        assert_eq!(backoff.current(), Duration::from_millis(100));
+        assert_eq!(backoff.advance(), BACKOFF_MAX);
         backoff.reset();
         assert_eq!(backoff.current(), Duration::ZERO);
-    }
-
-    #[cfg(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "watchos",
-        target_os = "visionos",
-        target_os = "freebsd",
-        target_os = "dragonfly",
-        target_os = "netbsd",
-        target_os = "openbsd",
-    ))]
-    #[test]
-    fn enobufs_is_transient() {
-        assert_eq!(
-            classify_udp_recv_error(&std::io::Error::from_raw_os_error(libc::ENOBUFS)),
-            UdpRecvErrorClass::Transient
-        );
     }
 }

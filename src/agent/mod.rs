@@ -210,10 +210,6 @@ use crate::oid::Oid;
 use crate::pdu::{Pdu, PduBody, PduType, ResponsePdu};
 use crate::transport::framing::BufferBudget;
 use crate::transport::listener::PreparedListener;
-#[cfg(test)]
-use crate::transport::udp_error::UdpRecvErrorBackoff;
-#[cfg(test)]
-use crate::transport::udp_error::{UdpRecvErrorClass, classify_udp_recv_error};
 use crate::util::{EmptyCommunityPolicy, ValidatedAuthoritativeEngine, community_matches};
 use crate::v3::SaltCounter;
 use crate::v3::{AuthoritativeEngine, DesSaltState, LocalEngineHealth, PrivProtocol, UsmUserEntry};
@@ -3005,54 +3001,6 @@ mod tests {
         cloned.control().request_shutdown();
         run.await.unwrap().unwrap();
         assert_eq!(agent.control().status(), AgentStatus::Stopped);
-    }
-
-    #[test]
-    fn receive_error_classification_and_backoff_are_bounded() {
-        assert_eq!(
-            classify_udp_recv_error(&std::io::Error::from(std::io::ErrorKind::InvalidData)),
-            UdpRecvErrorClass::DatagramLocal
-        );
-        assert_eq!(
-            classify_udp_recv_error(&std::io::Error::from(std::io::ErrorKind::ConnectionRefused)),
-            UdpRecvErrorClass::Transient
-        );
-        assert_eq!(
-            classify_udp_recv_error(&std::io::Error::from(std::io::ErrorKind::NetworkDown)),
-            UdpRecvErrorClass::Transient
-        );
-        assert_eq!(
-            classify_udp_recv_error(&std::io::Error::from(std::io::ErrorKind::InvalidInput)),
-            UdpRecvErrorClass::Fatal
-        );
-        assert_eq!(
-            classify_udp_recv_error(&std::io::Error::other("unclassified socket failure")),
-            UdpRecvErrorClass::Fatal
-        );
-
-        let mut backoff = UdpRecvErrorBackoff::default();
-        for _ in 0..16 {
-            backoff.advance();
-        }
-        assert_eq!(backoff.current(), Duration::from_millis(100));
-    }
-
-    #[cfg(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "watchos",
-        target_os = "visionos",
-        target_os = "freebsd",
-    ))]
-    #[test]
-    fn receive_error_classification_treats_enobufs_as_transient() {
-        assert_eq!(
-            classify_udp_recv_error(&std::io::Error::from_raw_os_error(libc::ENOBUFS)),
-            UdpRecvErrorClass::Transient
-        );
     }
 
     #[tokio::test]
