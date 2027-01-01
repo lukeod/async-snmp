@@ -1226,11 +1226,8 @@ impl<T: crate::ManagerPeer> Client<T> {
         });
         decoded.map_err(|error| match error.as_ref() {
             Error::Decode(error)
-                if matches!(
-                    error.kind,
-                    DecodeErrorKind::UnknownVersion(version)
-                        if Version::from_i32(version).is_some()
-                ) =>
+                if let DecodeErrorKind::UnknownVersion(version) = error.kind
+                    && Version::from_i32(version).is_some() =>
             {
                 ValidationFailure::Reject(
                     RejectionStage::Envelope,
