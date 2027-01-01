@@ -693,45 +693,23 @@ pub struct VacmConfig {
 
 impl fmt::Debug for VacmConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mappings = fmt::from_fn(|f| {
+            let mut list = f.debug_list();
+            for ((model, _), group) in &self.security_to_group {
+                list.entry(&fmt::from_fn(|f| {
+                    f.debug_struct("SecurityMapping")
+                        .field("security_model", model)
+                        .field("security_name", &"[REDACTED]")
+                        .field("group_name", group)
+                        .finish()
+                }));
+            }
+            list.finish()
+        });
         f.debug_struct("VacmConfig")
-            .field(
-                "security_to_group",
-                &RedactedSecurityMappings(&self.security_to_group),
-            )
+            .field("security_to_group", &mappings)
             .field("access_entries", &self.access_entries)
             .field("views", &self.views)
-            .finish()
-    }
-}
-
-struct RedactedSecurityMappings<'a>(&'a HashMap<(VacmSecurityModel, Bytes), Bytes>);
-
-impl fmt::Debug for RedactedSecurityMappings<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut list = f.debug_list();
-        for ((security_model, _security_name), group_name) in self.0 {
-            list.entry(&RedactedSecurityMapping {
-                security_model,
-                security_name: "[REDACTED]",
-                group_name,
-            });
-        }
-        list.finish()
-    }
-}
-
-struct RedactedSecurityMapping<'a> {
-    security_model: &'a VacmSecurityModel,
-    security_name: &'static str,
-    group_name: &'a Bytes,
-}
-
-impl fmt::Debug for RedactedSecurityMapping<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SecurityMapping")
-            .field("security_model", self.security_model)
-            .field("security_name", &self.security_name)
-            .field("group_name", self.group_name)
             .finish()
     }
 }
