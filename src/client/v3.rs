@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use tracing::{Span, instrument};
 
 use super::rejection::{CandidateContext, Rejections, ValidationFailure, ValidationResult};
-use super::{Client, ClientEngine, DecodedResponse, ResponseMetadata};
+use super::{AttemptOutcome, Client, ClientEngine, DecodedResponse, ResponseMetadata};
 use super::{
     DiscoveredState, DiscoveryCoordinator, DiscoveryFlight, DiscoveryKey, DiscoveryOutcome,
 };
@@ -676,7 +676,6 @@ impl<T: crate::ManagerPeer> Client<T> {
         tracing::debug!(target: "async_snmp::client", "performing engine discovery");
         let start = tokio::time::Instant::now();
         let exchange_deadline = Some(deadline);
-        let retention_deadline = self.inner.config.exchange_timeout.map(|_| deadline);
 
         let max_attempts = if self.inner.transport.is_reliable() {
             0
@@ -684,10 +683,9 @@ impl<T: crate::ManagerPeer> Client<T> {
             self.inner.config.retry.retries()
         };
 
-        let mut discovery_opt: Option<DiscoveryResponse> = None;
         let correlation_window = CorrelationWindow::new(Some(deadline));
 
-        'discovery: for attempt in 0..=max_attempts {
+        for attempt in 0..=max_attempts {
             let msg_id = self.next_request_id();
             let discovery_msg = V3Message::discovery_request(
                 msg_id,
@@ -696,20 +694,15 @@ impl<T: crate::ManagerPeer> Client<T> {
             let discovery_data = discovery_msg.encode()?;
             self.enforce_outbound_size(discovery_data.len(), None)?;
 
-            let attempt_deadline = self.transmission_deadline(exchange_deadline)?;
-            let retry_delay =
-                (attempt < max_attempts).then(|| self.inner.config.retry.compute_delay(attempt));
-            let registration_deadline = match retry_delay {
-                Some(delay) => self
-                    .retry_retention_deadline(attempt_deadline, delay, retention_deadline)?
-                    .min(deadline),
-                None => attempt_deadline,
-            };
+            let schedule = self.attempt_schedule(
+                exchange_deadline,
+                (attempt < max_attempts).then_some(attempt),
+            )?;
             let registration = self
-                .v3_registration(msg_id, attempt_deadline, None)
-                .with_response_deadline(registration_deadline)
+                .v3_registration(msg_id, schedule.attempt_deadline, None)
+                .with_response_deadline(schedule.response_deadline)
                 .with_correlation_window(Arc::clone(&correlation_window));
-            if tokio::time::Instant::now() >= attempt_deadline {
+            if tokio::time::Instant::now() >= schedule.attempt_deadline {
                 break;
             }
             retries_performed.store(attempt, Ordering::Relaxed);
@@ -742,63 +735,22 @@ impl<T: crate::ManagerPeer> Client<T> {
                             });
                         rejections.evaluate(context, result)
                     });
-            tokio::pin!(discovery_exchange);
-            let exchange_result = super::attempts::observe_until(
-                self.inner.config.attempt_tracker.as_ref(),
-                attempt > 0,
-                attempt_deadline,
-                &mut discovery_exchange,
-            )
-            .await;
-            let exchange_result = match exchange_result {
-                Some(result) => result,
-                None => {
-                    let Some(delay) = retry_delay else {
-                        break 'discovery;
-                    };
-                    if !delay.is_zero() {
-                        tracing::debug!(target: "async_snmp::client", { delay_ms = delay.as_millis() as u64 }, "backing off");
-                    }
-                    tokio::select! {
-                        biased;
-                        result = &mut discovery_exchange => result,
-                        retry = super::retry::wait_for_retry(delay, exchange_deadline) => {
-                            if !retry {
-                                break 'discovery;
-                            }
-                            continue 'discovery;
-                        }
-                    }
-                }
-            };
-            match exchange_result {
-                Ok(discovery) => {
-                    discovery_opt = Some(discovery);
-                    break 'discovery;
-                }
-                Err(e) if matches!(*e, Error::Timeout(_)) => {
-                    let Some(delay) = retry_delay else {
-                        break 'discovery;
-                    };
-                    if !delay.is_zero() {
-                        tracing::debug!(target: "async_snmp::client", { delay_ms = delay.as_millis() as u64 }, "backing off");
-                    }
-                    if !self.wait_for_retry(delay, exchange_deadline).await? {
-                        break 'discovery;
-                    }
-                }
-                Err(e) => return Err(e),
+            match self
+                .run_attempt(discovery_exchange, attempt > 0, schedule)
+                .await?
+            {
+                AttemptOutcome::Response(discovery) => return Ok(discovery),
+                AttemptOutcome::Retry(_) => continue,
+                AttemptOutcome::TimedOut => break,
             }
         }
 
-        discovery_opt.ok_or_else(|| {
-            Error::Timeout(crate::Timeout::new(
-                self.peer_addr(),
-                start.elapsed(),
-                retries_performed.load(Ordering::Relaxed),
-            ))
-            .boxed()
-        })
+        Err(Error::Timeout(crate::Timeout::new(
+            self.peer_addr(),
+            start.elapsed(),
+            retries_performed.load(Ordering::Relaxed),
+        ))
+        .boxed())
     }
 
     fn validate_discovery_response(
@@ -1507,19 +1459,14 @@ impl<T: crate::ManagerPeer> Client<T> {
                 }
             };
 
-            let attempt_deadline = self
-                .transmission_deadline(exchange_deadline)
-                .map_err(|error| error.with_prior_response_metadata(&exchange_metadata))?;
             let can_timeout_retry =
                 engine_time_override.is_none() && attempt_retries < max_timeout_retries;
-            let retry_delay =
-                can_timeout_retry.then(|| self.inner.config.retry.compute_delay(attempt_retries));
-            let registration_deadline = match retry_delay {
-                Some(delay) => self
-                    .retry_retention_deadline(attempt_deadline, delay, exchange_deadline)
-                    .map_err(|error| error.with_prior_response_metadata(&exchange_metadata))?,
-                None => attempt_deadline,
-            };
+            let schedule = self
+                .attempt_schedule(
+                    exchange_deadline,
+                    can_timeout_retry.then_some(attempt_retries),
+                )
+                .map_err(|error| error.with_prior_response_metadata(&exchange_metadata))?;
             let starts_correction = correction_used && request_window.is_none();
             let window = V3RequestWindow::select(
                 &mut request_window,
@@ -1530,19 +1477,19 @@ impl<T: crate::ManagerPeer> Client<T> {
                 if can_timeout_retry {
                     exchange_deadline
                 } else {
-                    Some(attempt_deadline)
+                    Some(schedule.attempt_deadline)
                 },
             );
             let registration = self
                 .v3_registration(
                     msg_id,
-                    attempt_deadline,
+                    schedule.attempt_deadline,
                     Some(&request.authoritative_engine_id),
                 )
                 .for_operation(pdu.pdu_type())
-                .with_response_deadline(registration_deadline)
+                .with_response_deadline(schedule.response_deadline)
                 .with_correlation_window(Arc::clone(&window.transport_window));
-            if tokio::time::Instant::now() >= attempt_deadline {
+            if tokio::time::Instant::now() >= schedule.attempt_deadline {
                 break;
             }
             timeout_retries = attempt_retries;
@@ -1565,11 +1512,10 @@ impl<T: crate::ManagerPeer> Client<T> {
 
             // Register, write and validate under one absolute exchange deadline;
             // reliable transports keep framing independent of this future.
-            let exchange_result = {
-                let request_exchange = self.inner.transport.request_with(
-                    request.data.clone(),
-                    registration,
-                    |packet| {
+            let request_exchange =
+                self.inner
+                    .transport
+                    .request_with(request.data.clone(), registration, |packet| {
                         self.validate_v3_candidate(
                             packet,
                             window,
@@ -1578,38 +1524,9 @@ impl<T: crate::ManagerPeer> Client<T> {
                             allow_unauthenticated_time_correction && !correction_used,
                             &mut rejections,
                         )
-                    },
-                );
-                tokio::pin!(request_exchange);
-                let exchange_result = super::attempts::observe_until(
-                    self.inner.config.attempt_tracker.as_ref(),
-                    is_retry,
-                    attempt_deadline,
-                    &mut request_exchange,
-                )
-                .await;
-                match exchange_result {
-                    Some(result) => result,
-                    None => {
-                        let Some(delay) = retry_delay else {
-                            break;
-                        };
-                        tokio::select! {
-                            biased;
-                            result = &mut request_exchange => result,
-                            retry = super::retry::wait_for_retry(delay, exchange_deadline) => {
-                                if !retry {
-                                    break;
-                                }
-                                retransmission_delay = Some(delay);
-                                continue;
-                            }
-                        }
-                    }
-                }
-            };
-            match exchange_result {
-                Ok(validated) => {
+                    });
+            match self.run_attempt(request_exchange, is_retry, schedule).await {
+                Ok(AttemptOutcome::Response(validated)) => {
                     let response_usm = validated.usm;
                     let received_level = validated.received_level;
                     let scoped_pdu = validated.scoped_pdu;
@@ -1754,10 +1671,8 @@ impl<T: crate::ManagerPeer> Client<T> {
                     }
                     .finish(self.peer_addr(), &pdu);
                 }
-                Err(e) if matches!(*e, Error::Timeout(_)) => {
-                    let Some(delay) = retry_delay else {
-                        break;
-                    };
+                Ok(AttemptOutcome::TimedOut) => break,
+                Ok(AttemptOutcome::Retry(delay)) => {
                     // Retain the PDU request-id across timeout retransmissions,
                     // matching deployed net-snmp and SNMP4J behavior. RFC 3414
                     // Section 11.1 literally requires distinct request-ids in all
@@ -1765,13 +1680,6 @@ impl<T: crate::ManagerPeer> Client<T> {
                     // interoperability deviation. A fresh msgID still distinguishes
                     // each transmission. Earlier msgIDs in this window remain eligible
                     // unless retired.
-                    if !self
-                        .wait_for_retry(delay, exchange_deadline)
-                        .await
-                        .map_err(|error| error.with_prior_response_metadata(&exchange_metadata))?
-                    {
-                        break;
-                    }
                     retransmission_delay = Some(delay);
                 }
                 Err(e) => {

@@ -21,6 +21,7 @@ pub use response_shape::{
     BulkResponse, FixedCardinalityOperation, FixedCardinalityResponse, ReceivedResponse,
     ResponseMetadata, ResponseShapeAnomaly, ResponseShapePolicy,
 };
+use retry::AttemptOutcome;
 pub use retry::{MAX_RETRIES, Retry, RetryBuilder, RetryConfigError};
 pub(crate) use target::ConstructionDeadline;
 pub use target::{IntoTarget, Target, TargetParseError};
@@ -823,48 +824,6 @@ impl<T: crate::ManagerPeer> Client<T> {
             .transpose()
     }
 
-    fn transmission_deadline(
-        &self,
-        exchange_deadline: Option<tokio::time::Instant>,
-    ) -> Result<tokio::time::Instant> {
-        let attempt = tokio::time::Instant::now()
-            .checked_add(self.inner.config.request_timeout)
-            .ok_or_else(|| {
-                Error::Config("request timeout exceeds the representable deadline".into()).boxed()
-            })?;
-        Ok(exchange_deadline.map_or(attempt, |deadline| deadline.min(attempt)))
-    }
-
-    async fn wait_for_retry(
-        &self,
-        delay: Duration,
-        deadline: Option<tokio::time::Instant>,
-    ) -> Result<bool> {
-        tokio::select! {
-            biased;
-            error = self.inner.transport.closed() => Err(error),
-            retry = retry::wait_for_retry(delay, deadline) => Ok(retry),
-        }
-    }
-
-    fn retry_retention_deadline(
-        &self,
-        attempt_deadline: tokio::time::Instant,
-        retry_delay: Duration,
-        exchange_deadline: Option<tokio::time::Instant>,
-    ) -> Result<tokio::time::Instant> {
-        if let Some(deadline) = exchange_deadline {
-            return Ok(deadline);
-        }
-        attempt_deadline
-            .checked_add(retry_delay)
-            .and_then(|deadline| deadline.checked_add(self.inner.config.request_timeout))
-            .ok_or_else(|| {
-                Error::Config("request retry schedule exceeds the representable deadline".into())
-                    .boxed()
-            })
-    }
-
     fn validate_community_candidate(
         &self,
         packet: crate::ReceivedPacket,
@@ -957,28 +916,21 @@ impl<T: crate::ManagerPeer> Client<T> {
         let community = self.inner.config.community()?;
 
         for attempt in 0..=max_retries {
-            let attempt_deadline = self.transmission_deadline(exchange_deadline)?;
-            // Only the receive wait may extend into backoff. Admission and
-            // writing must finish by this transmission's original deadline.
-            let (delay, response_deadline) = if attempt < max_retries {
-                let delay = self.inner.config.retry.compute_delay(attempt);
-                let deadline =
-                    self.retry_retention_deadline(attempt_deadline, delay, exchange_deadline)?;
-                (delay, deadline)
-            } else {
-                (Duration::ZERO, attempt_deadline)
-            };
+            let schedule = self.attempt_schedule(
+                exchange_deadline,
+                (attempt < max_retries).then_some(attempt),
+            )?;
             let registration = crate::transport::RequestRegistration::community(
                 request_id,
-                attempt_deadline,
+                schedule.attempt_deadline,
                 community_version,
                 community.clone(),
                 self.inner.config.community_response_policy,
             )
             .for_operation(kind)
             .with_decode_config(self.inner.config.decode_config)
-            .with_response_deadline(response_deadline);
-            if tokio::time::Instant::now() >= attempt_deadline {
+            .with_response_deadline(schedule.response_deadline);
+            if tokio::time::Instant::now() >= schedule.attempt_deadline {
                 break;
             }
             retries = attempt;
@@ -997,67 +949,14 @@ impl<T: crate::ManagerPeer> Client<T> {
                             .validate_community_candidate(packet, request_id, version, &community);
                         rejections.evaluate(context, result)
                     });
-            tokio::pin!(exchange);
-            let observed = attempts::observe_until(
-                self.inner.config.attempt_tracker.as_ref(),
-                attempt > 0,
-                attempt_deadline,
-                &mut exchange,
-            )
-            .await;
-
-            // A send timeout has already ended the exchange. A pending
-            // receive still owns the request ID and can satisfy the request
-            // before we drop it and register the same ID for the next send.
-            let backoff = async {
-                if delay.is_zero() {
-                    return self.wait_for_retry(delay, exchange_deadline).await;
-                }
-                // Anchor backoff to the same deadline as response retention.
-                // A delayed poll must not restart the delay after the timeout.
-                // An early transport timeout starts its delay immediately.
-                let start = attempt_deadline.min(tokio::time::Instant::now());
-                let retry_at = start
-                    .checked_add(delay)
-                    .unwrap_or(response_deadline)
-                    .min(response_deadline);
-                tracing::debug!(target: "async_snmp::client", { delay_ms = delay.as_millis() as u64 }, "backing off");
-                tokio::select! {
-                    biased;
-                    error = self.inner.transport.closed() => Err(error),
-                    () = tokio::time::sleep_until(retry_at) => {
-                        Ok(exchange_deadline.is_none_or(|deadline| tokio::time::Instant::now() < deadline))
-                    }
-                }
+            let result = match self.run_attempt(exchange, attempt > 0, schedule).await {
+                Ok(AttemptOutcome::Retry(_)) => continue,
+                Ok(AttemptOutcome::TimedOut) => break,
+                Ok(AttemptOutcome::Response(response)) => Ok(response),
+                Err(error) => Err(error),
             };
-            tokio::pin!(backoff);
-            let result = match observed {
-                Some(result) => result,
-                None if attempt == max_retries => break,
-                None => {
-                    tokio::select! {
-                        biased;
-                        result = &mut exchange => result,
-                        retry = &mut backoff => {
-                            if !retry? {
-                                break;
-                            }
-                            continue;
-                        }
-                    }
-                }
-            };
-            match result {
-                Err(e) if matches!(*e, Error::Timeout(_)) => {
-                    if attempt == max_retries || !backoff.await? {
-                        break;
-                    }
-                }
-                result => {
-                    Span::current().record("snmp.elapsed_ms", start.elapsed().as_millis() as u64);
-                    return result;
-                }
-            }
+            Span::current().record("snmp.elapsed_ms", start.elapsed().as_millis() as u64);
+            return result;
         }
 
         // All retries exhausted. Every failing attempt was a timeout (other

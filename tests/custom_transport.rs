@@ -585,6 +585,139 @@ async fn late_timeout_poll_keeps_the_community_retry_on_schedule() {
     }
 }
 
+fn cached_v3_builder(target: SocketAddr) -> ClientBuilder {
+    let cache = async_snmp::EngineCache::new();
+    cache
+        .insert_discovered(
+            (async_snmp::TransportKind::Udp, target),
+            async_snmp::DiscoveredEngine::new(
+                Bytes::from_static(b"engine"),
+                async_snmp::MessageSize::new(1472).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    ClientBuilder::new(async_snmp::UsmConfig::new("monitor"))
+        .engine_cache(std::sync::Arc::new(cache))
+}
+
+#[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
+#[tokio::test(start_paused = true)]
+async fn late_timeout_poll_keeps_v3_retries_on_schedule() {
+    let local = "127.0.0.1:11161".parse().unwrap();
+    let target = "127.0.0.1:161".parse().unwrap();
+    let engine = TestV3Engine::new(Bytes::from_static(b"engine"));
+    let oid = oid!(1, 3, 6, 1, 4, 1, 32473, 1, 0);
+    for (discovery, budget) in [
+        (true, None),
+        (false, None),
+        (false, Some(120)),
+        (false, Some(200)),
+    ] {
+        for queue_reply in [false, true] {
+            let mut endpoint = TestEndpoint::new(local);
+            let reader = endpoint.driver.run();
+            tokio::pin!(reader);
+            let builder = if discovery {
+                ClientBuilder::new(async_snmp::UsmConfig::new("monitor"))
+            } else {
+                cached_v3_builder(target)
+            };
+            let client = builder
+                .request_timeout(Duration::from_millis(10))
+                .exchange_timeout(budget.map(Duration::from_millis))
+                .retry(Retry::fixed(1, Duration::from_millis(100)).unwrap())
+                .with_peer(endpoint.manager.peer(target).unwrap())
+                .unwrap();
+            let request = async {
+                if discovery {
+                    client.rediscover_engine().await.unwrap();
+                } else {
+                    client.get(&oid).await.unwrap();
+                }
+            };
+            tokio::pin!(request);
+            assert!(futures::poll!(request.as_mut()).is_pending());
+            let (_, sent) = endpoint.requests.try_recv().unwrap();
+            let first = CapturedV3Request::decode(sent, local, &engine).unwrap();
+            assert_eq!(first.usm.engine_id().is_empty(), discovery);
+
+            // The attempt expired at 10 ms, but the caller only wakes at 30 ms.
+            tokio::time::advance(Duration::from_millis(30)).await;
+            assert!(futures::poll!(request.as_mut()).is_pending());
+            tokio::time::advance(Duration::from_millis(79)).await;
+            assert!(futures::poll!(request.as_mut()).is_pending());
+            assert!(endpoint.requests.try_recv().is_err());
+            if queue_reply {
+                let reply = if discovery {
+                    V3ReplyBuilder::report_to(
+                        &first,
+                        &engine,
+                        async_snmp::v3::report_oids::unknown_engine_ids(),
+                        1,
+                    )
+                } else {
+                    V3ReplyBuilder::response_to(&first, &engine)
+                        .varbinds(vec![VarBind::new(oid.clone(), Value::Integer(23))])
+                };
+                endpoint
+                    .replies
+                    .try_send((reply.build().unwrap(), target))
+                    .unwrap();
+                assert!(futures::poll!(reader.as_mut()).is_pending());
+            }
+
+            tokio::time::advance(Duration::from_millis(1)).await;
+            assert_eq!(futures::poll!(request.as_mut()).is_ready(), queue_reply);
+            if !queue_reply {
+                let (_, sent) = endpoint.requests.try_recv().expect("retry due at 110 ms");
+                let retry = CapturedV3Request::decode(sent, local, &engine).unwrap();
+                assert_ne!(first.global_data.msg_id(), retry.global_data.msg_id());
+                assert_eq!(
+                    first.scoped_pdu.unwrap().pdu.request_id(),
+                    retry.scoped_pdu.unwrap().pdu.request_id()
+                );
+            }
+            assert!(endpoint.requests.try_recv().is_err());
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_v3_receive_does_not_restart_backoff() {
+    let target = "127.0.0.1:161".parse().unwrap();
+    for budget in [None, Some(120)] {
+        let mut endpoint = TestEndpoint::new("127.0.0.1:11161".parse().unwrap());
+        let client = cached_v3_builder(target)
+            .request_timeout(Duration::from_millis(10))
+            .exchange_timeout(budget.map(Duration::from_millis))
+            .retry(Retry::fixed(1, Duration::from_millis(100)).unwrap())
+            .with_peer(endpoint.manager.peer(target).unwrap())
+            .unwrap();
+        let oid = oid!(1, 3, 6);
+        let get = client.get(&oid);
+        tokio::pin!(get);
+        assert!(futures::poll!(get.as_mut()).is_pending());
+        endpoint.requests.try_recv().expect("initial GET");
+        tokio::time::advance(Duration::from_millis(30)).await;
+        assert!(futures::poll!(get.as_mut()).is_pending());
+        assert!(endpoint.requests.try_recv().is_err());
+
+        // Both the 110 ms retry and the 120 ms receive deadline are ready.
+        tokio::time::advance(Duration::from_millis(90)).await;
+        if budget.is_some() {
+            let std::task::Poll::Ready(Err(error)) = futures::poll!(get.as_mut()) else {
+                panic!("GET must time out at the exchange deadline");
+            };
+            assert!(matches!(*error, async_snmp::Error::Timeout(t) if t.retries() == 0));
+        } else {
+            assert!(futures::poll!(get.as_mut()).is_pending());
+            endpoint.requests.try_recv().expect("overdue GET retry");
+        }
+        assert!(endpoint.requests.try_recv().is_err());
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn cancelling_a_community_request_during_backoff_releases_admission() {
     let local = "127.0.0.1:11161".parse().unwrap();
@@ -645,30 +778,39 @@ async fn community_backoff_respects_the_exchange_deadline_and_retry_count() {
 #[tokio::test(start_paused = true)]
 async fn manager_close_wakes_request_between_transmissions() {
     let local = "127.0.0.1:11161".parse().unwrap();
-    let mut endpoint = TestEndpoint::new(local);
-    let reader = tokio::spawn(endpoint.driver.run());
-    let client = ClientBuilder::new(Auth::v2c("public"))
-        .request_timeout(Duration::from_secs(1))
-        .retry(Retry::fixed(1, Duration::from_secs(60)).unwrap())
-        .with_peer(endpoint.manager.peer(local).unwrap())
-        .unwrap();
-    let oid = oid!(1, 3, 6);
-    let request = client.get(&oid);
-    tokio::pin!(request);
-    assert!(futures::poll!(request.as_mut()).is_pending());
-    endpoint.requests.try_recv().unwrap();
-    tokio::time::advance(Duration::from_secs(1)).await;
-    assert!(futures::poll!(request.as_mut()).is_pending());
+    for block_write in [false, true] {
+        let mut endpoint = TestEndpoint::new(local);
+        let reader = tokio::spawn(endpoint.driver.run());
+        let client = ClientBuilder::new(Auth::v2c("public"))
+            .request_timeout(Duration::from_secs(1))
+            .retry(Retry::fixed(1, Duration::from_secs(60)).unwrap())
+            .with_peer(endpoint.manager.peer(local).unwrap())
+            .unwrap();
+        let oid = oid!(1, 3, 6);
+        if block_write {
+            // Fill the outgoing channel so the send times out before receiving.
+            client.send_trap(&oid, 0, vec![]).await.unwrap();
+        }
+        let request = client.get(&oid);
+        tokio::pin!(request);
+        assert!(futures::poll!(request.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(futures::poll!(request.as_mut()).is_pending());
 
-    endpoint.manager.close();
-    reader.await.unwrap().unwrap();
-    let closed_at = tokio::time::Instant::now();
-    assert_eq!(
-        request.await.unwrap_err().kind(),
-        async_snmp::ErrorKind::Closed
-    );
-    assert_eq!(closed_at.elapsed(), Duration::ZERO);
-    assert!(endpoint.requests.try_recv().is_err());
+        endpoint
+            .requests
+            .try_recv()
+            .expect("initial GET or blocking Trap");
+        endpoint.manager.close();
+        reader.await.unwrap().unwrap();
+        let closed_at = tokio::time::Instant::now();
+        assert_eq!(
+            request.await.unwrap_err().kind(),
+            async_snmp::ErrorKind::Closed
+        );
+        assert_eq!(closed_at.elapsed(), Duration::ZERO);
+        assert!(endpoint.requests.try_recv().is_err());
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -757,20 +899,8 @@ async fn v3_command_write_expires_before_backoff() {
     // Leave the outgoing channel full so the first V3 send must wait.
     other.send_trap(&oid, 0, vec![]).await.unwrap();
 
-    let cache = async_snmp::EngineCache::new();
-    cache
-        .insert_discovered(
-            (async_snmp::TransportKind::Udp, target),
-            async_snmp::DiscoveredEngine::new(
-                Bytes::from_static(b"engine"),
-                async_snmp::MessageSize::new(1472).unwrap(),
-            )
-            .unwrap(),
-        )
-        .unwrap();
     let tracker = async_snmp::AttemptTracker::default();
-    let client = ClientBuilder::new(async_snmp::UsmConfig::new("monitor"))
-        .engine_cache(std::sync::Arc::new(cache))
+    let client = cached_v3_builder(target)
         .request_timeout(Duration::from_secs(1))
         .retry(Retry::fixed(1, Duration::from_secs(4)).unwrap())
         .track_attempts(tracker.clone())

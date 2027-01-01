@@ -2,9 +2,12 @@
 //!
 //! Provides fixed-delay and exponential-backoff retry strategies.
 
+use super::Client;
+use crate::error::Error;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+use tokio::time::Instant;
 
 /// Maximum number of timeout retransmissions for one exchange.
 ///
@@ -13,33 +16,130 @@ use std::time::Duration;
 /// concurrent exchanges, a UDP endpoint retains at most `17 * C` IDs.
 pub const MAX_RETRIES: u32 = 16;
 
-/// Wait for backoff and report whether the exchange still has time to retry.
-/// Zero-delay loops yield to other tasks on the current Tokio worker.
-pub(crate) async fn wait_for_retry(
-    delay: Duration,
-    deadline: Option<tokio::time::Instant>,
-) -> bool {
-    if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
-        return false;
-    }
-    if delay.is_zero() {
-        tokio::task::yield_now().await;
-        return deadline.is_none_or(|deadline| tokio::time::Instant::now() < deadline);
+pub(super) enum AttemptOutcome<R> {
+    Response(R),
+    Retry(Duration),
+    TimedOut,
+}
+
+pub(super) struct AttemptSchedule {
+    pub(super) attempt_deadline: Instant,
+    pub(super) response_deadline: Instant,
+    exchange_deadline: Option<Instant>,
+    retry_delay: Option<Duration>,
+}
+
+impl<T: crate::ManagerPeer> Client<T> {
+    /// Sample jitter once for both response retention and the retry timer.
+    pub(super) fn attempt_schedule(
+        &self,
+        exchange_deadline: Option<Instant>,
+        retry_index: Option<u32>,
+    ) -> crate::Result<AttemptSchedule> {
+        let config = &self.inner.config;
+        let attempt = Instant::now()
+            .checked_add(config.request_timeout)
+            .ok_or_else(|| {
+                Error::Config("request timeout exceeds the representable deadline".into()).boxed()
+            })?;
+        let attempt_deadline = exchange_deadline.map_or(attempt, |deadline| deadline.min(attempt));
+        let retry_delay = retry_index.map(|index| config.retry.compute_delay(index));
+
+        // Only a sent request can keep receiving during backoff. With no
+        // explicit exchange limit, retain it through the next attempt, capped
+        // by the computed discovery budget when applicable.
+        let response_deadline = match (retry_delay, config.exchange_timeout, exchange_deadline) {
+            (None, _, _) => attempt_deadline,
+            (Some(_), Some(_), Some(deadline)) => deadline,
+            (Some(delay), _, _) => {
+                let retention = attempt_deadline
+                    .checked_add(delay)
+                    .and_then(|deadline| deadline.checked_add(config.request_timeout))
+                    .ok_or_else(|| {
+                        Error::Config(
+                            "request retry schedule exceeds the representable deadline".into(),
+                        )
+                        .boxed()
+                    })?;
+                exchange_deadline.map_or(retention, |deadline| deadline.min(retention))
+            }
+        };
+        Ok(AttemptSchedule {
+            attempt_deadline,
+            response_deadline,
+            exchange_deadline,
+            retry_delay,
+        })
     }
 
-    if let Some(deadline) = deadline {
-        let wake = tokio::time::Instant::now()
-            .checked_add(delay)
-            .unwrap_or(deadline);
-        if deadline <= wake {
-            tokio::time::sleep_until(deadline).await;
+    pub(super) async fn run_attempt<R>(
+        &self,
+        exchange: impl Future<Output = crate::Result<R>>,
+        is_retry: bool,
+        schedule: AttemptSchedule,
+    ) -> crate::Result<AttemptOutcome<R>> {
+        tokio::pin!(exchange);
+        let observed = super::attempts::observe_until(
+            self.inner.config.attempt_tracker.as_ref(),
+            is_retry,
+            schedule.attempt_deadline,
+            &mut exchange,
+        )
+        .await;
+
+        let backoff = async {
+            match schedule.retry_delay {
+                Some(delay) if schedule.wait_for_retry(delay).await => AttemptOutcome::Retry(delay),
+                _ => AttemptOutcome::TimedOut,
+            }
+        };
+        tokio::pin!(backoff);
+        let result = match observed {
+            Some(result) => result,
+            None if schedule.retry_delay.is_none() => return Ok(AttemptOutcome::TimedOut),
+            // A live receive checks its queue before reporting closure. A
+            // separate shutdown waiter could discard the reader's last reply.
+            None => tokio::select! {
+                biased;
+                result = &mut exchange => result,
+                outcome = &mut backoff => return Ok(outcome),
+            },
+        };
+        match result {
+            // Once the transport has timed out, watch for shutdown ourselves
+            // while resuming the same timer.
+            Err(error) if matches!(*error, Error::Timeout(_)) => tokio::select! {
+                biased;
+                error = self.inner.transport.closed(), if schedule.retry_delay.is_some() => Err(error),
+                outcome = &mut backoff => Ok(outcome),
+            },
+            result => result.map(AttemptOutcome::Response),
+        }
+    }
+}
+
+impl AttemptSchedule {
+    async fn wait_for_retry(&self, delay: Duration) -> bool {
+        let now = Instant::now();
+        let deadline = self.exchange_deadline;
+        if deadline.is_some_and(|deadline| now >= deadline) {
             return false;
         }
-        tokio::time::sleep_until(wake).await;
-        tokio::time::Instant::now() < deadline
-    } else {
-        tokio::time::sleep(delay).await;
-        true
+        if delay.is_zero() {
+            tokio::task::yield_now().await;
+        } else {
+            // An early transport timeout starts backoff immediately. A late
+            // poll counts time already spent past the attempt deadline.
+            let retry_at = self
+                .attempt_deadline
+                .min(now)
+                .checked_add(delay)
+                .unwrap_or(self.response_deadline)
+                .min(self.response_deadline);
+            tracing::debug!(target: "async_snmp::client", { delay_ms = delay.as_millis() as u64 }, "backing off");
+            tokio::time::sleep_until(retry_at).await;
+        }
+        deadline.is_none_or(|deadline| Instant::now() < deadline)
     }
 }
 
@@ -413,6 +513,32 @@ fn jitter_factor_from_seed(jitter: f64, seed: u64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_receive_can_deliver_a_final_reply_after_shutdown_during_backoff() {
+        let (endpoint, _runner) = crate::UdpEndpoint::builder()
+            .bind("127.0.0.1:0")
+            .prepare()
+            .await
+            .unwrap()
+            .into_parts();
+        let client = crate::ClientBuilder::new(crate::UsmConfig::new("monitor"))
+            .request_timeout(Duration::from_millis(10))
+            .retry(Retry::fixed(1, Duration::from_millis(100)).unwrap())
+            .with_peer(endpoint.handle("127.0.0.1:161".parse().unwrap()).unwrap())
+            .unwrap();
+        let schedule = client.attempt_schedule(None, Some(0)).unwrap();
+        let exchange = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            // Model a reader queuing its final reply and closing just after
+            // the receive checked the queue. It sees the reply on its next poll.
+            endpoint.control().request_shutdown();
+            tokio::task::yield_now().await;
+            Ok(23)
+        };
+        let outcome = client.run_attempt(exchange, false, schedule).await.unwrap();
+        assert!(matches!(outcome, AttemptOutcome::Response(23)));
+    }
 
     #[test]
     fn test_retry_none() {
