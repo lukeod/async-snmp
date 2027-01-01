@@ -147,7 +147,7 @@ socket operation. Instrument caller-owned I/O for those totals. Engine and
 MIB counters have independent protocol requirements.
 
 Revisit if complete-message observations cannot diagnose a reported transport
-failure. See [observation semantics](README.md#transport-observation) and
+failure. See [`ObservationStats`](src/transport/observation.rs) and
 [`incomplete_and_oversized_tcp_frames_contribute_no_messages_or_bytes`](tests/transport_observation.rs).
 
 ## Agent behavior
@@ -224,7 +224,7 @@ can replace the scan. Successor ordering, subtree ownership, access checks
 and handling of encountered failures still apply.
 
 Revisit when a backend demonstrates the cost or a simpler traversal is
-available. See [handler expectations](README.md#serve-getnext-and-getbulk)
+available. See [`MibHandler`](src/handler/traits.rs)
 and [`get_next_finds_a_successor_beyond_many_empty_subtrees`](src/agent/mod.rs).
 
 ## Formatting
