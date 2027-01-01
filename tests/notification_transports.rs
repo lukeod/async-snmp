@@ -5,6 +5,7 @@ use async_snmp::{
     NotificationReceiver, NotificationRequest, Retry, SinkStatus, TcpTransport, TransportKind,
     UdpEndpoint, Value, VarBind, Version, oid,
 };
+use std::assert_matches;
 use std::collections::HashSet;
 use std::net::IpAddr;
 use std::time::Duration;
@@ -435,29 +436,29 @@ async fn community_notification_requests_use_originating_context_for_vacm() {
     let default_request = NotificationRequest::new(cold(), 7, vec![]);
     for sender in [&v1, &v2c] {
         let denied = sender.send_trap(default_request.clone()).await;
-        assert!(matches!(
+        assert_matches!(
             denied.status,
             SinkStatus::Skipped(SinkSkipReason::NotInNotifyView)
-        ));
+        );
     }
     let denied = v2c.send_inform(default_request.clone()).await;
-    assert!(matches!(
+    assert_matches!(
         denied.status,
         SinkStatus::Skipped(SinkSkipReason::NotInNotifyView)
-    ));
+    );
 
     let request = default_request.with_context_name(CONTEXT);
     for sender in [&v1, &v2c] {
         let trap = sender.send_trap(request.clone()).await;
-        assert!(matches!(trap.status, SinkStatus::Succeeded));
+        assert_matches!(trap.status, SinkStatus::Succeeded);
     }
     let unsupported = v1.send_inform(request.clone()).await;
-    assert!(matches!(
+    assert_matches!(
         unsupported.status,
         SinkStatus::Skipped(SinkSkipReason::InformUnsupportedForV1)
-    ));
+    );
     let inform = v2c.send_inform(request).await;
-    assert!(matches!(inform.status, SinkStatus::Succeeded));
+    assert_matches!(inform.status, SinkStatus::Succeeded);
 
     let mut counts = [0; 3];
     for _ in 0..3 {

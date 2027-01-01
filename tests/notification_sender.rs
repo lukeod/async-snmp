@@ -19,6 +19,7 @@ use async_snmp::{
     SecurityLevel, TrapV1Notification, Value, Version, oid,
 };
 use bytes::Bytes;
+use std::assert_matches;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -1045,8 +1046,8 @@ async fn agent_inform_senders_share_source_endpoint() {
         first_sender.send_inform(request.clone()),
         second_sender.send_inform(request),
     );
-    assert!(matches!(first_outcome.status, SinkStatus::Succeeded));
-    assert!(matches!(second_outcome.status, SinkStatus::Succeeded));
+    assert_matches!(first_outcome.status, SinkStatus::Succeeded);
+    assert_matches!(second_outcome.status, SinkStatus::Succeeded);
     let first_source = first.await.unwrap().receive_info.peer_addr();
     let second_source = second.await.unwrap().receive_info.peer_addr();
     assert_eq!(first_source, second_source);
@@ -1161,10 +1162,10 @@ async fn v1_sender_rejects_a_multicast_bind_before_writing() {
             vec![],
         ))
         .await;
-    assert!(matches!(
+    assert_matches!(
         outcome.status,
         SinkStatus::Failed(error) if error.kind() == async_snmp::ErrorKind::Config
-    ));
+    );
     assert_eq!(
         receiver.try_recv_from(&mut [0; 512]).unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock

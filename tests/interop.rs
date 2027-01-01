@@ -6,6 +6,7 @@
 //!
 //! Run with: cargo test --test interop --all-features -- --ignored
 
+use std::assert_matches;
 #[cfg(all(feature = "crypto-rustcrypto", unix))]
 use std::fs::{self, File, OpenOptions};
 #[cfg(feature = "crypto-rustcrypto")]
@@ -346,11 +347,7 @@ async fn v2c_get_returns_value() {
 
     // sysDescr should be a non-empty string
     assert!(result.anomalies.is_empty());
-    let result = &result.varbinds[0];
-    assert!(matches!(result.value, Value::OctetString(_)));
-    if let Value::OctetString(s) = &result.value {
-        assert!(!s.is_empty());
-    }
+    assert_matches!(&result.varbinds[0].value, Value::OctetString(s) if !s.is_empty());
 }
 
 #[tokio::test]
