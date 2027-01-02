@@ -48,38 +48,101 @@ pub(crate) fn community_matches(
     valid
 }
 
-/// Authoritative state validated before opening managed listeners.
+/// Managed agents defer the persisted clock read until the listeners bind.
+/// Receivers check the clock while validating their configuration.
+#[derive(Clone, Copy)]
+pub(crate) enum ListenerRole {
+    #[cfg(feature = "agent")]
+    Agent,
+    Receiver,
+}
+
+/// Authoritative state and local privacy requirements checked before binding.
 pub(crate) struct ValidatedAuthoritativeEngine {
+    local_engine: Option<crate::LocalEngine>,
     authoritative_engine: Option<AuthoritativeEngine>,
+    des_salt_state: Option<DesSaltState>,
     engine_boots: Option<u32>,
+    uses_aes: bool,
 }
 
 impl ValidatedAuthoritativeEngine {
     pub(crate) fn new(
-        authoritative_engine: Option<AuthoritativeEngine>,
+        role: ListenerRole,
+        local_engine: Option<crate::LocalEngine>,
+        mut authoritative_engine: Option<AuthoritativeEngine>,
+        mut des_salt_state: Option<DesSaltState>,
+        security_context: &crate::UsmSecurityContext,
         requires_engine: bool,
-        missing_engine_context: &str,
-        defer_engine_time: bool,
     ) -> Result<Self> {
-        let engine_boots = match &authoritative_engine {
-            Some(engine) if !defer_engine_time => Some(engine.current_boots_time()?.0),
-            None if requires_engine => {
-                return Err(Error::Config(missing_engine_context.into()).boxed());
+        if let Some(engine) = &local_engine {
+            if authoritative_engine.is_some() || des_salt_state.is_some() {
+                return Err(Error::Config(
+                    "local_engine conflicts with authoritative_engine or des_salt_state".into(),
+                )
+                .boxed());
+            }
+            authoritative_engine = engine.authoritative_engine().cloned();
+            des_salt_state = engine.des_salt_state();
+        }
+
+        let (name, purpose) = match role {
+            #[cfg(feature = "agent")]
+            ListenerRole::Agent => ("agent", "agent roles"),
+            ListenerRole::Receiver => ("receiver", "notification receiving"),
+        };
+        let local_id = authoritative_engine
+            .as_ref()
+            .map_or(&[][..], |engine| engine.engine_id());
+        let mut uses_des = false;
+        let mut uses_aes = false;
+        for user in security_context.snapshot().local_values(local_id) {
+            match user.priv_protocol() {
+                Some(protocol) if protocol.is_des_family() => uses_des = true,
+                Some(_) => uses_aes = true,
+                None => {}
+            }
+        }
+        if uses_des {
+            let state = des_salt_state.as_ref().ok_or_else(|| {
+                Error::Config(
+                    format!("durable DES sender state is required for DES/3DES {purpose}").into(),
+                )
+                .boxed()
+            })?;
+            if let Some(engine) = &authoritative_engine
+                && engine.engine_boots() != state.engine_boots()
+            {
+                return Err(Error::Config(
+                    format!("DES sender boots must match the {name} authoritative engine boots")
+                        .into(),
+                )
+                .boxed());
+            }
+        }
+        let engine_boots = match (&authoritative_engine, role) {
+            (Some(engine), ListenerRole::Receiver) => Some(engine.current_boots_time()?.0),
+            (None, _) if requires_engine => {
+                return Err(Error::Config(
+                    format!("authoritative engine state is required for SNMPv3 {purpose}").into(),
+                )
+                .boxed());
             }
             _ => None,
         };
         Ok(Self {
+            local_engine,
             authoritative_engine,
+            des_salt_state,
             engine_boots,
+            uses_aes,
         })
     }
 
     pub(crate) fn prepare(
         self,
-        local_engine: Option<crate::LocalEngine>,
-        des_salt_state: Option<DesSaltState>,
         generate_engine_id: impl FnOnce() -> Result<Bytes>,
-        create_salt_counter: Option<impl FnOnce() -> Result<SaltCounter>>,
+        create_salt_counter: impl FnOnce() -> Result<SaltCounter>,
     ) -> Result<crate::LocalEngine> {
         // A deferred clock check also applies to a shared authoritative engine.
         let boots = match (&self.authoritative_engine, self.engine_boots) {
@@ -87,7 +150,7 @@ impl ValidatedAuthoritativeEngine {
             (_, Some(boots)) => boots,
             (None, None) => 1,
         };
-        let engine = match local_engine {
+        let engine = match self.local_engine {
             Some(engine) => engine,
             None => {
                 let id = match &self.authoritative_engine {
@@ -99,12 +162,12 @@ impl ValidatedAuthoritativeEngine {
                     id,
                     boots,
                     None,
-                    des_salt_state,
+                    self.des_salt_state,
                 )
             }
         };
-        if let Some(create) = create_salt_counter {
-            engine.ensure_salt_counter(create)?;
+        if self.uses_aes {
+            engine.ensure_salt_counter(create_salt_counter)?;
         }
         Ok(engine)
     }

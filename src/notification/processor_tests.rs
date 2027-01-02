@@ -6,7 +6,7 @@ use crate::{
     ReceivedPacket, Value, oid,
 };
 #[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
-use crate::{UsmSecurityContext, UsmUser, UsmUserEntry};
+use crate::{PrivProtocol, UsmSecurityContext, UsmUser, UsmUserEntry};
 #[cfg(feature = "crypto-rustcrypto")]
 use std::convert::Infallible;
 

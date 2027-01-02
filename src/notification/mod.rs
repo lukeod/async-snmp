@@ -390,8 +390,8 @@ use crate::oid::Oid;
 use crate::pdu::TrapV1Pdu;
 #[cfg(test)]
 use crate::udp_responder::UdpResponder;
-use crate::util::ValidatedAuthoritativeEngine;
-use crate::v3::{AuthoritativeEngine, DesSaltState, PrivProtocol, SaltCounter};
+use crate::util::{ListenerRole, ValidatedAuthoritativeEngine};
+use crate::v3::{AuthoritativeEngine, DesSaltState, SaltCounter};
 use crate::varbind::VarBind;
 use crate::version::Version;
 
@@ -1316,50 +1316,13 @@ impl NotificationReceiverBuilder {
         };
         let role = self.role.validate(security_context_required)?;
 
-        if let Some(engine) = &self.local_engine {
-            if self.authoritative_engine.is_some() || self.des_salt_state.is_some() {
-                return Err(Error::Config(
-                    "local_engine conflicts with authoritative_engine or des_salt_state".into(),
-                )
-                .boxed());
-            }
-            self.authoritative_engine = engine.authoritative_engine().cloned();
-            self.des_salt_state = engine.des_salt_state();
-        }
-
-        let local_id = self
-            .authoritative_engine
-            .as_ref()
-            .map_or(&[][..], |engine| engine.engine_id());
-        let users = security_context.snapshot();
-        let uses_des = users.local_values(local_id).any(|user| {
-            user.priv_protocol()
-                .is_some_and(PrivProtocol::is_des_family)
-        });
-        let uses_aes = users.local_values(local_id).any(|user| {
-            user.priv_protocol()
-                .is_some_and(|protocol| !protocol.is_des_family())
-        });
-        if uses_des && self.des_salt_state.is_none() {
-            return Err(Error::Config(
-                "durable DES sender state is required for DES/3DES notification receiving".into(),
-            )
-            .boxed());
-        }
-        if uses_des
-            && let (Some(engine), Some(state)) = (&self.authoritative_engine, &self.des_salt_state)
-            && engine.engine_boots() != state.engine_boots()
-        {
-            return Err(Error::Config(
-                "DES sender boots must match the receiver authoritative engine boots".into(),
-            )
-            .boxed());
-        }
         let validated_engine = ValidatedAuthoritativeEngine::new(
-            self.authoritative_engine.take(),
+            ListenerRole::Receiver,
+            self.local_engine,
+            self.authoritative_engine,
+            self.des_salt_state,
+            &security_context,
             security_context_required,
-            "authoritative engine state is required for SNMPv3 notification receiving",
-            false,
         )?;
 
         if self.listeners.len() > 32
@@ -1394,12 +1357,7 @@ impl NotificationReceiverBuilder {
             self.max_connections,
         )?);
 
-        let local_engine = validated_engine.prepare(
-            self.local_engine,
-            self.des_salt_state,
-            generate_engine_id,
-            uses_aes.then_some(SaltCounter::new),
-        )?;
+        let local_engine = validated_engine.prepare(generate_engine_id, SaltCounter::new)?;
         let security_context = security_context.attach(&local_engine, false, true)?;
         let capacity_registration =
             crate::transport::listener::PreparedListener::register_receive_capacities(

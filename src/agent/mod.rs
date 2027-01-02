@@ -210,9 +210,11 @@ use crate::oid::Oid;
 use crate::pdu::{Pdu, PduBody, PduType, ResponsePdu};
 use crate::transport::framing::BufferBudget;
 use crate::transport::listener::PreparedListener;
-use crate::util::{EmptyCommunityPolicy, ValidatedAuthoritativeEngine, community_matches};
+use crate::util::{
+    EmptyCommunityPolicy, ListenerRole, ValidatedAuthoritativeEngine, community_matches,
+};
 use crate::v3::SaltCounter;
-use crate::v3::{AuthoritativeEngine, DesSaltState, LocalEngineHealth, PrivProtocol, UsmUserEntry};
+use crate::v3::{AuthoritativeEngine, DesSaltState, LocalEngineHealth, UsmUserEntry};
 use crate::value::Value;
 use crate::varbind::VarBind;
 use crate::version::Version;
@@ -681,7 +683,6 @@ struct ValidatedAgentBuilder {
     communities: Vec<crate::Community>,
     engine: ValidatedAuthoritativeEngine,
     security_context: crate::UsmSecurityContext,
-    local_engine: Option<crate::LocalEngine>,
     command_contexts: HashSet<Bytes>,
     handlers: Vec<RegisteredHandler>,
     scalar_objects: Box<[Oid]>,
@@ -696,8 +697,6 @@ struct ValidatedAgentBuilder {
     shutdown_policy: AgentShutdownPolicy,
     construction_timeout: Duration,
     disabled_builtins: HashSet<BuiltinMib>,
-    requires_privacy: bool,
-    des_salt_state: Option<DesSaltState>,
 }
 
 impl AgentBuilder {
@@ -1311,12 +1310,9 @@ impl AgentBuilder {
                 ingress.drops.clone(),
             )?);
 
-            let local_engine = config.engine.prepare(
-                config.local_engine,
-                config.des_salt_state,
-                generate_engine_id,
-                config.requires_privacy.then_some(create_salt_counter),
-            )?;
+            let local_engine = config
+                .engine
+                .prepare(generate_engine_id, create_salt_counter)?;
             let capacity_registration =
                 PreparedListener::register_receive_capacities(&mut listeners, &local_engine);
             let inner = command::prepare_application(command::ApplicationConfig {
@@ -1480,55 +1476,18 @@ impl AgentBuilder {
                 Error::Config("max_concurrent_requests must be greater than 0".into()).boxed(),
             );
         }
-        if let Some(engine) = &self.local_engine {
-            if self.authoritative_engine.is_some() || self.des_salt_state.is_some() {
-                return Err(Error::Config(
-                    "local_engine conflicts with authoritative_engine or des_salt_state".into(),
-                )
-                .boxed());
-            }
-            self.authoritative_engine = engine.authoritative_engine().cloned();
-            self.des_salt_state = engine.des_salt_state();
-        }
-
-        let local_id = self
-            .authoritative_engine
-            .as_ref()
-            .map_or(&[][..], |engine| engine.engine_id());
         let security_context = match self.security_context {
             Some(context) => context,
             None => crate::UsmSecurityContext::new(self.usm_users)?,
         };
         security_context.validate_for_command()?;
-        let users = security_context.snapshot();
-        let uses_des = users.local_values(local_id).any(|user| {
-            user.priv_protocol()
-                .is_some_and(PrivProtocol::is_des_family)
-        });
-        let uses_aes = users.local_values(local_id).any(|user| {
-            user.priv_protocol()
-                .is_some_and(|protocol| !protocol.is_des_family())
-        });
-        if uses_des && self.des_salt_state.is_none() {
-            return Err(Error::Config(
-                "durable DES sender state is required for DES/3DES agent roles".into(),
-            )
-            .boxed());
-        }
-        if uses_des
-            && let (Some(engine), Some(state)) = (&self.authoritative_engine, &self.des_salt_state)
-            && engine.engine_boots() != state.engine_boots()
-        {
-            return Err(Error::Config(
-                "DES sender boots must match the agent authoritative engine boots".into(),
-            )
-            .boxed());
-        }
         let engine = ValidatedAuthoritativeEngine::new(
+            ListenerRole::Agent,
+            self.local_engine,
             self.authoritative_engine,
+            self.des_salt_state,
+            &security_context,
             security_context_required,
-            "authoritative engine state is required for SNMPv3 agent roles",
-            true,
         )?;
 
         for source in &self.listeners {
@@ -1546,7 +1505,6 @@ impl AgentBuilder {
             communities: self.communities,
             engine,
             security_context,
-            local_engine: self.local_engine,
             handlers: self.handlers,
             scalar_objects,
             set_handler: self.set_handler,
@@ -1561,8 +1519,6 @@ impl AgentBuilder {
             shutdown_policy: self.shutdown_policy,
             construction_timeout: self.construction_timeout,
             disabled_builtins: self.disabled_builtins,
-            requires_privacy: uses_aes,
-            des_salt_state: self.des_salt_state,
         })
     }
 }
