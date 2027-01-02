@@ -2582,7 +2582,7 @@ impl AgentProcessor {
             .inner
             .handlers
             .iter()
-            .filter(|handler| handler.can_follow(oid));
+            .filter(|handler: &&RegisteredHandler| handler.can_follow(oid));
         let Some(first) = eligible.next() else {
             return Ok(None);
         };
@@ -2590,48 +2590,24 @@ impl AgentProcessor {
             return first.successor(ctx, oid).await;
         };
 
-        let handlers: Vec<_> = [first, second].into_iter().chain(eligible).collect();
-        let mut best_result: Option<VarBind> = None;
-        let mut completed = std::iter::repeat_with(|| None)
-            .take(handlers.len())
-            .collect::<Vec<_>>();
-        let mut next_to_start = 0;
-        let mut next_to_process = 0;
+        // Process completions immediately so a slow probe cannot keep later
+        // results alive. As allowed by MibHandler, the first error observed wins.
+        let mut handlers = [first, second].into_iter().chain(eligible);
         let mut probes = FuturesUnordered::new();
-        let probe = |index: usize| {
-            let handler = handlers[index];
-            async move { (index, handler.successor(ctx, oid).await) }
-        };
-
-        while next_to_start < handlers.len() && probes.len() < MAX_CONCURRENT_GETNEXT_PROBES {
-            probes.push(probe(next_to_start));
-            next_to_start += 1;
+        for handler in handlers.by_ref().take(MAX_CONCURRENT_GETNEXT_PROBES) {
+            probes.push(handler.successor(ctx, oid));
         }
-
-        while let Some((index, result)) = probes.next().await {
-            completed[index] = Some(result);
-
-            while let Some(result) = completed[next_to_process].take() {
-                if let Some(next) = result? {
-                    match &best_result {
-                        None => best_result = Some(next),
-                        Some(current) if next.oid < current.oid => best_result = Some(next),
-                        _ => {}
-                    }
-                }
-                next_to_process += 1;
-                if next_to_process == handlers.len() {
-                    break;
-                }
+        let mut best_result: Option<VarBind> = None;
+        while let Some(result) = probes.next().await {
+            if let Some(next) = result?
+                && best_result.as_ref().is_none_or(|best| next.oid < best.oid)
+            {
+                best_result = Some(next);
             }
-
-            while next_to_start < handlers.len() && probes.len() < MAX_CONCURRENT_GETNEXT_PROBES {
-                probes.push(probe(next_to_start));
-                next_to_start += 1;
+            if let Some(handler) = handlers.next() {
+                probes.push(handler.successor(ctx, oid));
             }
         }
-
-        debug_assert_eq!(next_to_process, handlers.len());
         Ok(best_result)
     }
 }
@@ -4217,6 +4193,75 @@ mod tests {
                 std::future::pending().await
             })
         }
+    }
+
+    #[tokio::test]
+    async fn get_next_keeps_only_the_best_payload_while_a_probe_is_pending() {
+        struct Payload(Arc<AtomicUsize>);
+
+        impl AsRef<[u8]> for Payload {
+            fn as_ref(&self) -> &[u8] {
+                b"payload"
+            }
+        }
+
+        impl Drop for Payload {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        struct Reader(Arc<AtomicUsize>);
+
+        impl MibHandler for Reader {
+            fn get<'a>(
+                &'a self,
+                _ctx: &'a RequestContext,
+                _oid: &'a Oid,
+            ) -> BoxFuture<'a, HandlerResult<GetResult>> {
+                unreachable!()
+            }
+
+            fn get_next<'a>(
+                &'a self,
+                _ctx: &'a RequestContext,
+                prefix: &'a Oid,
+                _after: &'a Oid,
+                _before: Option<&'a Oid>,
+            ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
+                Box::pin(async move {
+                    let bytes = Bytes::from_owner(Payload(self.0.clone()));
+                    Ok(GetNextResult::Value(VarBind::new(
+                        prefix.child(0),
+                        Value::OctetString(bytes),
+                    )))
+                })
+            }
+        }
+
+        let root = oid!(1, 3, 6, 1, 4, 1, 300);
+        let drops = Arc::new(AtomicUsize::new(0));
+        let reader = Arc::new(Reader(drops.clone()));
+        let pending = Arc::new(PendingReader(tokio::sync::Semaphore::new(1)));
+        let mut builder = Agent::builder()
+            .listener(crate::ListenerSource::udp("127.0.0.1:0"))
+            .community(b"public")
+            .allow_all_access()
+            .without_builtin_handlers()
+            .read_handler(root.child(0), pending);
+        for index in 1..64 {
+            builder = builder.read_handler(root.child(index), reader.clone());
+        }
+        let (agent, _runner, _) = builder.prepare().await.unwrap().into_parts();
+        let processor = agent.processor();
+        let ctx = crate::test_support::request_context(PduType::GetNextRequest);
+        {
+            let search = processor.get_next_oid(&ctx, &root);
+            tokio::pin!(search);
+            assert!(futures::poll!(search).is_pending());
+            assert_eq!(drops.load(Ordering::Relaxed), 62);
+        }
+        assert_eq!(drops.load(Ordering::Relaxed), 63);
     }
 
     #[tokio::test]
