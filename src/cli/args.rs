@@ -8,9 +8,7 @@ use std::time::Duration;
 use crate::Version;
 use crate::client::{Auth, Retry, RetryConfigError};
 use crate::format::hex;
-#[cfg(any(feature = "crypto-rustcrypto", feature = "crypto-fips"))]
-use crate::v3::CryptoBackend;
-use crate::v3::{AuthProtocol, PrivProtocol};
+use crate::v3::{AuthProtocol, CryptoBackend, PrivProtocol, UsmConfig};
 
 /// SNMP version for CLI argument parsing.
 #[derive(Debug, Clone, Copy, Default, ValueEnum)]
@@ -192,6 +190,25 @@ pub enum CryptoBackendArg {
     AwsLcFips,
 }
 
+impl CryptoBackendArg {
+    fn resolve(self) -> Result<CryptoBackend, String> {
+        let (backend, error) = match self {
+            Self::RustCrypto => (
+                CryptoBackend::RustCrypto,
+                "RustCrypto backend selected but the crypto-rustcrypto feature is not enabled",
+            ),
+            Self::AwsLcFips => (
+                CryptoBackend::AwsLcFips,
+                "FIPS backend selected but the crypto-fips feature is not enabled",
+            ),
+        };
+        backend
+            .is_compiled()
+            .then_some(backend)
+            .ok_or_else(|| error.to_owned())
+    }
+}
+
 /// SNMPv3 security arguments.
 #[derive(Debug, Default, Parser)]
 pub struct V3Args {
@@ -232,6 +249,18 @@ pub struct V3Args {
     /// Cryptographic backend for authentication and privacy.
     #[arg(long = "crypto-backend")]
     pub crypto_backend: Option<CryptoBackendArg>,
+}
+
+struct ParsedUsm<'a> {
+    username: &'a str,
+    backend: Option<CryptoBackend>,
+    credentials: Credentials<'a>,
+}
+
+enum Credentials<'a> {
+    NoAuth,
+    Auth(AuthProtocol, &'a str),
+    AuthPriv(AuthProtocol, &'a str, PrivProtocol, &'a str),
 }
 
 impl V3Args {
@@ -281,154 +310,96 @@ impl V3Args {
     /// If a username is provided, builds a USM auth configuration.
     /// Otherwise, builds a community auth based on the version and community from common args.
     pub fn auth(&self, common: &CommonArgs) -> Result<Auth, String> {
-        self.validate()?;
-        if let Some(ref username) = self.username {
-            if self.auth_protocol.is_none() && self.auth_password.is_some() {
-                return Err("authentication protocol required when using auth password".into());
-            }
-            if self.priv_protocol.is_none() && self.priv_password.is_some() {
-                return Err("privacy protocol required when using priv password".into());
-            }
-
-            let config = self.select_crypto_backend(crate::v3::UsmConfig::new(username.clone()))?;
-            let config = match (
-                self.auth_protocol,
-                self.auth_password.as_deref(),
-                self.priv_protocol,
-                self.priv_password.as_deref(),
-            ) {
-                (None, _, None, _) => config,
-                (Some(auth_protocol), Some(auth_password), None, _) => config
-                    .auth(auth_protocol, auth_password)
-                    .map_err(|error| format!("invalid USM credentials: {error}"))?,
-                (
-                    Some(auth_protocol),
-                    Some(auth_password),
-                    Some(priv_protocol),
-                    Some(priv_password),
-                ) => config
-                    .auth_priv(auth_protocol, auth_password, priv_protocol, priv_password)
-                    .map_err(|error| format!("invalid USM credentials: {error}"))?,
-                (None, _, Some(_), _) => {
-                    return Err("authentication protocol required when using privacy".into());
-                }
-                (Some(_), None, _, _) => return Err("auth password required".into()),
-                (Some(_), Some(_), Some(_), None) => {
-                    return Err("priv password required".into());
-                }
+        let Some(usm) = self.parse_usm()? else {
+            return match common.snmp_version {
+                SnmpVersion::V1 => Ok(Auth::v1(common.community.clone())),
+                SnmpVersion::V2c => Ok(Auth::v2c(common.community.clone())),
+                SnmpVersion::V3 => Err("username (-u) required when using SNMPv3 (-v 3)".into()),
             };
-            Ok(config.into())
-        } else {
-            if matches!(common.snmp_version, SnmpVersion::V3) {
-                return Err("username (-u) required when using SNMPv3 (-v 3)".into());
-            }
-            let community = common.community.clone();
-            Ok(match common.snmp_version {
-                SnmpVersion::V1 => Auth::v1(community),
-                SnmpVersion::V2c => Auth::v2c(community),
-                SnmpVersion::V3 => unreachable!("V3 without a username was rejected"),
-            })
-        }
-    }
+        };
 
-    fn select_crypto_backend(
-        &self,
-        config: crate::v3::UsmConfig,
-    ) -> Result<crate::v3::UsmConfig, String> {
-        match self.crypto_backend {
-            None => Ok(config),
-            Some(CryptoBackendArg::RustCrypto) => {
-                #[cfg(feature = "crypto-rustcrypto")]
-                {
-                    config
-                        .with_crypto_backend(CryptoBackend::RustCrypto)
-                        .map_err(|error| error.to_string())
-                }
-                #[cfg(not(feature = "crypto-rustcrypto"))]
-                {
-                    let _ = config;
-                    Err("RustCrypto backend selected but the crypto-rustcrypto feature is not enabled".into())
-                }
-            }
-            Some(CryptoBackendArg::AwsLcFips) => {
-                #[cfg(feature = "crypto-fips")]
-                {
-                    config
-                        .with_crypto_backend(CryptoBackend::AwsLcFips)
-                        .map_err(|error| error.to_string())
-                }
-                #[cfg(not(feature = "crypto-fips"))]
-                {
-                    let _ = config;
-                    Err("FIPS backend selected but the crypto-fips feature is not enabled".into())
-                }
+        let mut config = UsmConfig::new(usm.username.to_owned());
+        if let Some(backend) = usm.backend {
+            config = config
+                .with_crypto_backend(backend)
+                .map_err(|error| error.to_string())?;
+        }
+        match usm.credentials {
+            Credentials::NoAuth => Ok(config),
+            Credentials::Auth(protocol, password) => config.auth(protocol, password),
+            Credentials::AuthPriv(auth, auth_password, privacy, priv_password) => {
+                config.auth_priv(auth, auth_password, privacy, priv_password)
             }
         }
+        .map(Auth::from)
+        .map_err(|error| format!("invalid USM credentials: {error}"))
     }
 
-    /// Validate V3 arguments and return an error message if invalid.
+    /// Check the argument combination and availability of an explicit backend.
+    /// [`Self::auth`] also checks the credentials against the selected backend.
     pub fn validate(&self) -> Result<(), String> {
-        if self.allow_short_engine_id && self.username.is_none() {
-            return Err("username (-u) required when using --allow-short-engine-id".into());
-        }
-        if self.username.is_none()
-            && (self.context_engine_id.is_some() || self.context_name.is_some())
-        {
-            return Err("username (-u) required when using SNMPv3 context options".into());
-        }
-        if self.username.is_none()
-            && (self.auth_protocol.is_some()
+        self.parse_usm().map(|_| ())
+    }
+
+    fn parse_usm(&self) -> Result<Option<ParsedUsm<'_>>, String> {
+        let Some(username) = self.username.as_deref() else {
+            if self.allow_short_engine_id {
+                return Err("username (-u) required when using --allow-short-engine-id".into());
+            }
+            if self.context_engine_id.is_some() || self.context_name.is_some() {
+                return Err("username (-u) required when using SNMPv3 context options".into());
+            }
+            if self.auth_protocol.is_some()
                 || self.auth_password.is_some()
                 || self.priv_protocol.is_some()
                 || self.priv_password.is_some()
-                || self.crypto_backend.is_some())
-        {
-            return Err("username (-u) required when using SNMPv3 security options".into());
-        }
+                || self.crypto_backend.is_some()
+            {
+                return Err("username (-u) required when using SNMPv3 security options".into());
+            }
+            return Ok(None);
+        };
 
-        if let Some(ref _username) = self.username {
-            if self.auth_protocol.is_none() && self.auth_password.is_some() {
+        let credentials = match (
+            self.auth_protocol,
+            self.auth_password.as_deref(),
+            self.priv_protocol,
+            self.priv_password.as_deref(),
+        ) {
+            (None, Some(_), _, _) => {
                 return Err(
                     "authentication protocol (-a) required when using auth password".into(),
                 );
             }
-
-            if self.priv_protocol.is_none() && self.priv_password.is_some() {
+            (_, _, None, Some(_)) => {
                 return Err("privacy protocol (-x) required when using priv password".into());
             }
-
-            // If auth-protocol is specified, auth-password is required
-            if self.auth_protocol.is_some() && self.auth_password.is_none() {
+            (Some(_), None, _, _) => {
                 return Err(
                     "authentication password (-A) required when using auth protocol".into(),
                 );
             }
-
-            // If priv-protocol is specified, priv-password is required
-            if self.priv_protocol.is_some() && self.priv_password.is_none() {
+            (_, _, Some(_), None) => {
                 return Err("privacy password (-X) required when using priv protocol".into());
             }
-
-            // Privacy requires authentication
-            if self.priv_protocol.is_some() && self.auth_protocol.is_none() {
+            (None, None, Some(_), Some(_)) => {
                 return Err("authentication protocol (-a) required when using privacy".into());
             }
-        }
-
-        if matches!(self.crypto_backend, Some(CryptoBackendArg::RustCrypto))
-            && !cfg!(feature = "crypto-rustcrypto")
-        {
-            return Err(
-                "RustCrypto backend selected but the crypto-rustcrypto feature is not enabled"
-                    .into(),
-            );
-        }
-        if matches!(self.crypto_backend, Some(CryptoBackendArg::AwsLcFips))
-            && !cfg!(feature = "crypto-fips")
-        {
-            return Err("FIPS backend selected but the crypto-fips feature is not enabled".into());
-        }
-        Ok(())
+            (None, None, None, None) => Credentials::NoAuth,
+            (Some(auth), Some(password), None, None) => Credentials::Auth(auth, password),
+            (Some(auth), Some(auth_password), Some(privacy), Some(priv_password)) => {
+                Credentials::AuthPriv(auth, auth_password, privacy, priv_password)
+            }
+        };
+        let backend = self
+            .crypto_backend
+            .map(CryptoBackendArg::resolve)
+            .transpose()?;
+        Ok(Some(ParsedUsm {
+            username,
+            backend,
+            credentials,
+        }))
     }
 }
 
@@ -915,6 +886,13 @@ mod tests {
 
     #[test]
     fn test_v3_args_validation() {
+        fn assert_invalid(args: V3Args) {
+            assert_eq!(
+                args.validate().unwrap_err(),
+                args.auth(&common_args()).unwrap_err()
+            );
+        }
+
         // No username - valid (not v3)
         let args = V3Args::default();
         assert!(args.validate().is_ok());
@@ -932,8 +910,7 @@ mod tests {
             auth_password: Some("pass".to_string()),
             ..Default::default()
         };
-        assert!(args.validate().is_err());
-        assert!(args.auth(&common_args()).is_err());
+        assert_invalid(args);
 
         // Auth protocol without password - invalid
         let args = V3Args {
@@ -941,8 +918,7 @@ mod tests {
             auth_protocol: Some(AuthProtocol::Sha256),
             ..Default::default()
         };
-        assert!(args.validate().is_err());
-        assert!(args.auth(&common_args()).is_err());
+        assert_invalid(args);
 
         // Privacy password without protocol - invalid
         let args = V3Args {
@@ -952,8 +928,7 @@ mod tests {
             priv_password: Some("privpass".to_string()),
             ..Default::default()
         };
-        assert!(args.validate().is_err());
-        assert!(args.auth(&common_args()).is_err());
+        assert_invalid(args);
 
         // Privacy protocol without password - invalid
         let args = V3Args {
@@ -963,8 +938,7 @@ mod tests {
             priv_protocol: Some(PrivProtocol::Aes128),
             ..Default::default()
         };
-        assert!(args.validate().is_err());
-        assert!(args.auth(&common_args()).is_err());
+        assert_invalid(args);
 
         // Privacy without auth - invalid
         let args = V3Args {
@@ -973,8 +947,7 @@ mod tests {
             priv_password: Some("pass".to_string()),
             ..Default::default()
         };
-        assert!(args.validate().is_err());
-        assert!(args.auth(&common_args()).is_err());
+        assert_invalid(args);
 
         // SHA-1 with AES-256 Blumenthal - valid (selected key extension applies)
         let args = V3Args {
