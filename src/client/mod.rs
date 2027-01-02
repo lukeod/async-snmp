@@ -98,9 +98,7 @@ use bytes::Bytes;
 use response_shape::{RequestShape, classify};
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::RwLock;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{Span, instrument};
@@ -382,7 +380,7 @@ struct ClientInner<T: crate::ManagerPeer> {
     /// Cancellation-safe ordinary-discovery flights, shared through the cache.
     discovery_coordinator: Arc<DiscoveryCoordinator>,
     /// Keys derived against the local authoritative engine ID for V3 traps.
-    local_derived_keys: RwLock<Option<DerivedKeys>>,
+    local_derived_keys: OnceLock<DerivedKeys>,
     #[cfg(test)]
     authenticated_response_validated_hook: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
@@ -706,7 +704,7 @@ impl<T: crate::ManagerPeer> Client<T> {
                 engine_cache,
                 discovery_lock: AsyncMutex::new(()),
                 discovery_coordinator,
-                local_derived_keys: RwLock::new(None),
+                local_derived_keys: OnceLock::new(),
                 #[cfg(test)]
                 authenticated_response_validated_hook: RwLock::new(None),
             }),
@@ -1334,9 +1332,7 @@ impl<T: crate::ManagerPeer> Client<T> {
         )?;
 
         if self.is_v3() {
-            self.ensure_local_keys_derived()?;
-            let msg_id = self.next_request_id();
-            let data = self.build_v3_trap_message(pdu.as_raw(), msg_id)?;
+            let data = self.build_v3_trap_message(pdu.as_raw())?;
             self.enforce_outbound_size(data.len(), None)?;
             tracing::debug!(target: "async_snmp::client", { snmp.pdu_type = "TrapV2", snmp.varbind_count = pdu.as_raw().varbinds().len(), snmp.bytes = data.len() }, "sending V3 trap");
             self.inner

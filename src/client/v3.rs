@@ -1678,39 +1678,21 @@ impl<T: crate::ManagerPeer> Client<T> {
             .with_prior_response_metadata(&exchange_metadata))
     }
 
-    /// Ensure keys are derived against the local engine ID for V3 trap sending.
-    pub(super) fn ensure_local_keys_derived(&self) -> Result<()> {
-        // Fast path: already derived.
-        {
-            let keys =
-                self.inner.local_derived_keys.read().map_err(|_| {
-                    Error::Config("local_derived_keys lock poisoned".into()).boxed()
-                })?;
-            if keys.is_some() {
-                return Ok(());
-            }
+    fn local_trap_keys(
+        &self,
+        security: &crate::UsmConfig,
+        local_engine: &crate::LocalEngine,
+    ) -> Result<&crate::v3::DerivedKeys> {
+        let cache = &self.inner.local_derived_keys;
+        if let Some(keys) = cache.get() {
+            return Ok(keys);
         }
-
-        let local_engine = self.local_engine_for_trap()?;
-
-        let security = self
-            .inner
-            .config
-            .usm_config()
-            .ok_or_else(|| Error::Config("V3 security not configured".into()).boxed())?;
-
+        // Concurrent misses may derive in parallel. Publish only the first
+        // success and leave failures retryable.
         let keys = security
             .derive_keys_inner(local_engine.engine_id())
             .map_err(|e| Error::Config(e.to_string().into()).boxed())?;
-
-        let mut derived = self
-            .inner
-            .local_derived_keys
-            .write()
-            .map_err(|_| Error::Config("local_derived_keys lock poisoned".into()).boxed())?;
-        *derived = Some(keys);
-
-        Ok(())
+        Ok(cache.get_or_init(|| keys))
     }
 
     fn local_engine_for_trap(&self) -> Result<&crate::LocalEngine> {
@@ -1732,7 +1714,7 @@ impl<T: crate::ManagerPeer> Client<T> {
     /// RFC 3414 Section 1.5.1 defines the trap sender as authoritative.
     /// The message uses the persisted local engine state and clears
     /// `reportableFlag` as specified by RFC 3412 Section 6.4.
-    pub(super) fn build_v3_trap_message(&self, pdu: &Pdu, msg_id: i32) -> Result<Vec<u8>> {
+    pub(super) fn build_v3_trap_message(&self, pdu: &Pdu) -> Result<Vec<u8>> {
         let security = self
             .inner
             .config
@@ -1741,12 +1723,8 @@ impl<T: crate::ManagerPeer> Client<T> {
 
         let local_engine = self.local_engine_for_trap()?;
 
-        let derived = self
-            .inner
-            .local_derived_keys
-            .read()
-            .map_err(|_| Error::Config("local_derived_keys lock poisoned".into()).boxed())?;
-
+        let derived = self.local_trap_keys(security, local_engine)?;
+        let msg_id = self.next_request_id();
         let (engine_boots, engine_time) = local_engine.current_boots_time()?;
         let des_salt_state = security
             .priv_protocol()
@@ -1764,7 +1742,7 @@ impl<T: crate::ManagerPeer> Client<T> {
                 local_engine,
                 self.inner.config.notification_context_name.clone(),
             ),
-            derived.as_ref(),
+            Some(derived),
             self.inner.salt_counter.as_deref(),
             des_salt_state.as_ref(),
             Some(engine_boots),
@@ -2193,8 +2171,7 @@ mod tests {
             })
         ));
 
-        client.ensure_local_keys_derived().unwrap();
-        let trap_error = client.build_v3_trap_message(&pdu, 12).unwrap_err();
+        let trap_error = client.build_v3_trap_message(&pdu).unwrap_err();
         assert!(matches!(
             *trap_error,
             Error::Privacy(crate::v3::PrivacyError::DesEngineBootsMismatch {
@@ -2286,7 +2263,6 @@ mod tests {
         let remote = EngineState::new(Bytes::from_static(b"remote-des"), 77, 123);
         let remote_keys = security.derive_keys(remote.engine_id()).unwrap();
         *client.inner.engine.write().unwrap() = Some(ClientEngine::new(remote, remote_keys));
-        client.ensure_local_keys_derived().unwrap();
         let request = Pdu::get_request(7, &[]);
         let notification = crate::NotificationPdu::trap_v2(
             crate::Version::V3,
@@ -2310,9 +2286,7 @@ mod tests {
         let first = decode(encoded.data);
         assert_eq!(first.engine_boots, 77);
         assert_eq!(&first.priv_params[..4], &1u32.to_be_bytes());
-        client
-            .build_v3_trap_message(notification.as_raw(), 10)
-            .unwrap();
+        client.build_v3_trap_message(notification.as_raw()).unwrap();
 
         local.set_des_salt_state(None).unwrap();
         assert!(
@@ -2320,11 +2294,7 @@ mod tests {
                 .build_v3_message(&request, 11, None, RequestScope::Command)
                 .is_err()
         );
-        assert!(
-            client
-                .build_v3_trap_message(notification.as_raw(), 12)
-                .is_err()
-        );
+        assert!(client.build_v3_trap_message(notification.as_raw()).is_err());
         local.set_des_salt_state(Some(first_state.clone())).unwrap();
         client
             .build_v3_message(&request, 13, None, RequestScope::Command)
@@ -2354,9 +2324,7 @@ mod tests {
         let request_usm = decode(encoded.data);
         assert_eq!(request_usm.engine_boots, 77);
         assert_eq!(&request_usm.priv_params[..4], &2u32.to_be_bytes());
-        let trap = client
-            .build_v3_trap_message(notification.as_raw(), 16)
-            .unwrap();
+        let trap = client.build_v3_trap_message(notification.as_raw()).unwrap();
         let trap_usm = decode(Bytes::from(trap));
         assert_eq!(trap_usm.engine_boots, 2);
         assert_eq!(&trap_usm.priv_params[..4], &2u32.to_be_bytes());
