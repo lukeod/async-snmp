@@ -3,7 +3,7 @@
 //! Uses a reverse buffer approach: writes from end backwards to avoid
 //! needing to pre-calculate lengths.
 
-use super::length::encode_length;
+use super::length::{encode_length, unsigned64_content_len};
 use super::tag;
 use crate::error::Result;
 use bytes::Bytes;
@@ -136,21 +136,21 @@ impl EncodeBuf {
 
     /// Encode a 64-bit integer (for Counter64).
     pub fn push_integer64(&mut self, value: u64) {
-        let (arr, len) = encode_integer64_stack(value);
-        // Valid bytes are at the end of the array
-        self.push_bytes(&arr[9 - len..]);
-        self.push_length(len)
-            .expect("u64 BER content length is representable");
-        self.push_tag(tag::application::COUNTER64);
+        self.push_unsigned(tag::application::COUNTER64, value);
     }
 
     /// Encode an unsigned 32-bit integer with a specific tag.
     pub fn push_unsigned32(&mut self, tag: u8, value: u32) {
-        let (arr, len) = encode_unsigned32_stack(value);
-        // Valid bytes are at the end of the array
-        self.push_bytes(&arr[5 - len..]);
+        self.push_unsigned(tag, u64::from(value));
+    }
+
+    fn push_unsigned(&mut self, tag: u8, value: u64) {
+        let len = unsigned64_content_len(value);
+        let mut bytes = [0; 9];
+        bytes[1..].copy_from_slice(&value.to_be_bytes());
+        self.push_bytes(&bytes[bytes.len() - len..]);
         self.push_length(len)
-            .expect("u32 BER content length is representable");
+            .expect("u64 BER content length is representable");
         self.push_tag(tag);
     }
 
@@ -245,66 +245,6 @@ pub(super) fn encode_integer_stack(value: i32) -> ([u8; 4], usize) {
     (bytes, 4 - start)
 }
 
-/// Encode an unsigned 32-bit integer.
-///
-/// Returns a stack-allocated array and the number of valid bytes.
-/// The valid bytes are at the END of the array (for reverse-buffer compatibility).
-#[inline]
-fn encode_unsigned32_stack(value: u32) -> ([u8; 5], usize) {
-    if value == 0 {
-        return ([0, 0, 0, 0, 0], 1);
-    }
-
-    let bytes = value.to_be_bytes();
-    let mut start = 0;
-
-    // Skip leading zeros, but add a 0x00 prefix if MSB is set (to avoid sign extension)
-    while start < 3 && bytes[start] == 0 {
-        start += 1;
-    }
-
-    if bytes[start] & 0x80 != 0 {
-        // Need to add a leading 0x00 to indicate positive
-        let mut result = [0u8; 5];
-        result[1..].copy_from_slice(&bytes);
-        (result, 5 - start)
-    } else {
-        let mut result = [0u8; 5];
-        result[1..].copy_from_slice(&bytes);
-        (result, 4 - start)
-    }
-}
-
-/// Encode an unsigned 64-bit integer.
-///
-/// Returns a stack-allocated array and the number of valid bytes.
-/// The valid bytes are at the END of the array (for reverse-buffer compatibility).
-#[inline]
-fn encode_integer64_stack(value: u64) -> ([u8; 9], usize) {
-    if value == 0 {
-        return ([0; 9], 1);
-    }
-
-    let bytes = value.to_be_bytes();
-    let mut start = 0;
-
-    // Skip leading zeros, but add a 0x00 prefix if MSB is set
-    while start < 7 && bytes[start] == 0 {
-        start += 1;
-    }
-
-    if bytes[start] & 0x80 != 0 {
-        // Need to add a leading 0x00 to indicate positive
-        let mut result = [0u8; 9];
-        result[1..].copy_from_slice(&bytes);
-        (result, 9 - start)
-    } else {
-        let mut result = [0u8; 9];
-        result[1..].copy_from_slice(&bytes);
-        (result, 8 - start)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,12 +254,6 @@ mod tests {
     fn encode_integer(value: i32) -> Vec<u8> {
         let (arr, len) = encode_integer_stack(value);
         arr[4 - len..].to_vec()
-    }
-
-    /// Helper to extract the valid bytes from stack-based unsigned32 encoding
-    fn encode_unsigned32(value: u32) -> Vec<u8> {
-        let (arr, len) = encode_unsigned32_stack(value);
-        arr[5 - len..].to_vec()
     }
 
     #[test]
@@ -394,12 +328,50 @@ mod tests {
     }
 
     #[test]
-    fn test_encode_unsigned32() {
-        assert_eq!(encode_unsigned32(0), vec![0]);
-        assert_eq!(encode_unsigned32(127), vec![127]);
-        assert_eq!(encode_unsigned32(128), vec![0, 128]);
-        assert_eq!(encode_unsigned32(255), vec![0, 255]);
-        assert_eq!(encode_unsigned32(256), vec![1, 0]);
+    fn unsigned_encodings_include_only_required_sign_padding() {
+        let cases: &[(u64, &[u8])] = &[
+            (0, &[0]),
+            (127, &[127]),
+            (128, &[0, 128]),
+            (255, &[0, 255]),
+            (256, &[1, 0]),
+            (0x7fff, &[0x7f, 0xff]),
+            (0x8000, &[0, 0x80, 0]),
+            (0x7fff_ffff, &[0x7f, 0xff, 0xff, 0xff]),
+            (0x8000_0000, &[0, 0x80, 0, 0, 0]),
+            (u32::MAX.into(), &[0, 0xff, 0xff, 0xff, 0xff]),
+            (1 << 32, &[1, 0, 0, 0, 0]),
+            (
+                i64::MAX as u64,
+                &[0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+            ),
+            (1 << 63, &[0, 0x80, 0, 0, 0, 0, 0, 0, 0]),
+            (
+                u64::MAX,
+                &[0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+            ),
+        ];
+        for &(value, content) in cases {
+            let mut buf = EncodeBuf::new();
+            buf.push_integer64(value);
+            let bytes = buf.finish();
+            assert_eq!(
+                &bytes[..2],
+                &[tag::application::COUNTER64, content.len() as u8]
+            );
+            assert_eq!(&bytes[2..], content);
+
+            if let Ok(value) = u32::try_from(value) {
+                let mut buf = EncodeBuf::new();
+                buf.push_unsigned32(tag::application::COUNTER32, value);
+                let bytes = buf.finish();
+                assert_eq!(
+                    &bytes[..2],
+                    &[tag::application::COUNTER32, content.len() as u8]
+                );
+                assert_eq!(&bytes[2..], content);
+            }
+        }
     }
 
     #[test]

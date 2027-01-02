@@ -65,55 +65,13 @@ pub(crate) fn integer_content_len(value: i32) -> usize {
 /// Returns the number of content bytes needed to encode an unsigned u32 in BER.
 #[inline]
 pub(crate) const fn unsigned32_content_len(value: u32) -> usize {
-    if value == 0 {
-        return 1;
-    }
-
-    let bytes = value.to_be_bytes();
-
-    // Skip leading zeros, but add a 0x00 prefix if MSB is set
-    if bytes[0] != 0 {
-        if bytes[0] & 0x80 != 0 { 5 } else { 4 }
-    } else if bytes[1] != 0 {
-        if bytes[1] & 0x80 != 0 { 4 } else { 3 }
-    } else if bytes[2] != 0 {
-        if bytes[2] & 0x80 != 0 { 3 } else { 2 }
-    } else if bytes[3] & 0x80 != 0 {
-        2
-    } else {
-        1
-    }
+    unsigned64_content_len(value as u64)
 }
 
-/// Returns the number of content bytes needed to encode an unsigned u64 in BER.
+/// Reserve one sign bit in addition to the significant bits, even for zero.
 #[inline]
 pub(crate) const fn unsigned64_content_len(value: u64) -> usize {
-    if value == 0 {
-        return 1;
-    }
-
-    let bytes = value.to_be_bytes();
-
-    // Find first non-zero byte and check if padding needed
-    if bytes[0] != 0 {
-        if bytes[0] & 0x80 != 0 { 9 } else { 8 }
-    } else if bytes[1] != 0 {
-        if bytes[1] & 0x80 != 0 { 8 } else { 7 }
-    } else if bytes[2] != 0 {
-        if bytes[2] & 0x80 != 0 { 7 } else { 6 }
-    } else if bytes[3] != 0 {
-        if bytes[3] & 0x80 != 0 { 6 } else { 5 }
-    } else if bytes[4] != 0 {
-        if bytes[4] & 0x80 != 0 { 5 } else { 4 }
-    } else if bytes[5] != 0 {
-        if bytes[5] & 0x80 != 0 { 4 } else { 3 }
-    } else if bytes[6] != 0 {
-        if bytes[6] & 0x80 != 0 { 3 } else { 2 }
-    } else if bytes[7] & 0x80 != 0 {
-        2
-    } else {
-        1
-    }
+    ((u64::BITS - value.leading_zeros()) / 8 + 1) as usize
 }
 
 /// Encode a length value into the buffer (returns bytes in reverse order for prepending).
