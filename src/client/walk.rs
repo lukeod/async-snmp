@@ -15,8 +15,6 @@ use crate::compatibility::ExceptionKind;
 use crate::error::{BulkResponseShapeAnomaly, Error, Result, WalkAbortReason};
 use crate::oid::Oid;
 use crate::pdu::Pdu;
-#[cfg(test)]
-use crate::transport::RequestTransport;
 use crate::value::Value;
 use crate::varbind::VarBind;
 use crate::version::Version;
@@ -829,140 +827,37 @@ impl<T: crate::ManagerPeer + 'static> Stream for WalkMetadataStream<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::ResponseShapePolicy;
+    use crate::client::test_transport::CommunityTransport;
+    use crate::client::{ClientConfig, ResponseShapePolicy};
+    use crate::error::ErrorStatus;
+    use crate::message::CommunityMessage;
     use crate::oid;
+    use crate::pdu::{Pdu, PduType};
+    use bytes::Bytes;
     use std::assert_matches;
+    use std::sync::{Arc, Mutex};
 
     fn target_addr() -> std::net::SocketAddr {
         "127.0.0.1:161".parse().unwrap()
     }
 
-    // -------------------------------------------------------------------------
-    // Mock transport that returns tooBig for GETBULK when max-repetitions
-    // exceeds a threshold, otherwise returns a terminating response. Used to
-    // exercise BulkWalk degradation (RFC 3416 4.2.3): on tooBig the walk halves
-    // max-repetitions and retries the same position instead of aborting.
-    // -------------------------------------------------------------------------
-
-    use crate::client::ClientConfig;
-    use crate::error::ErrorStatus;
-    use crate::message::CommunityMessage;
-    use crate::pdu::{Pdu, PduType};
-    use bytes::Bytes;
-    use std::collections::VecDeque;
-    use std::net::SocketAddr;
-    use std::sync::{Arc, Mutex};
-
-    #[derive(Clone)]
-    struct BulkTooBigTransport {
-        /// Highest max-repetitions the agent will accept; larger requests return tooBig.
-        max_repetitions: u32,
-        /// Records (request_id, max_repetitions) seen by `send`, drained by `recv`.
-        pending: Arc<Mutex<VecDeque<(i32, u32)>>>,
-        /// Total number of tooBig responses emitted.
-        too_big_count: Arc<Mutex<usize>>,
-    }
-
-    impl BulkTooBigTransport {
-        fn new(max_repetitions: u32) -> Self {
-            Self {
-                max_repetitions,
-                pending: Arc::new(Mutex::new(VecDeque::new())),
-                too_big_count: Arc::new(Mutex::new(0)),
+    fn bulk_too_big_transport(max_repetitions: u32) -> (CommunityTransport, Arc<Mutex<usize>>) {
+        let count = Arc::new(Mutex::new(0));
+        let too_big_count = count.clone();
+        let transport = CommunityTransport::v2c(move |request| {
+            let (_, repetitions) = request.get_bulk_fields().expect("GETBULK request");
+            if repetitions > max_repetitions {
+                *too_big_count.lock().unwrap() += 1;
+                return Pdu::response(request.request_id, ErrorStatus::TooBig.as_i32(), 0, vec![]);
             }
-        }
-    }
-
-    impl BulkTooBigTransport {
-        fn recv(
-            &self,
-            _registration: crate::transport::RequestRegistration,
-        ) -> impl std::future::Future<Output = Result<(Bytes, SocketAddr)>> + Send {
-            let (request_id, max_rep) = self.pending.lock().unwrap().pop_front().unwrap_or((1, 0));
-            let threshold = self.max_repetitions;
-            let too_big_count = self.too_big_count.clone();
-            let peer: SocketAddr = "127.0.0.1:161".parse().unwrap();
-
-            async move {
-                let pdu = if max_rep > threshold {
-                    *too_big_count.lock().unwrap() += 1;
-                    Pdu::response(request_id, ErrorStatus::TooBig.as_i32(), 0, vec![])
-                } else {
-                    // One in-subtree value, then EndOfMibView to terminate the walk.
-                    let successor = oid!(1, 3, 6, 1, 2, 1, 2, 1, 0);
-                    let varbinds = vec![
-                        VarBind::new(successor.clone(), Value::Integer(1)),
-                        VarBind::new(successor, Value::EndOfMibView),
-                    ];
-                    Pdu::response(request_id, 0, 0, varbinds)
-                };
-
-                let msg = CommunityMessage::v2c(Bytes::from_static(b"public"), pdu).unwrap();
-                Ok((msg.encode().unwrap(), peer))
-            }
-        }
-    }
-
-    impl RequestTransport for BulkTooBigTransport {
-        fn send(&self, data: bytes::Bytes) -> impl std::future::Future<Output = Result<()>> + Send {
-            let request_id = crate::transport::extract_request_id(&data).unwrap_or(1);
-            let msg = CommunityMessage::decode(
-                Bytes::copy_from_slice(&data),
-                crate::DecodeConfig::default(),
-            )
-            .unwrap()
-            .value;
-            let pdu = msg.pdu().standard().unwrap();
-            let (_, max_rep) = pdu
-                .get_bulk_fields()
-                .expect("walk request must contain typed GETBULK fields");
-            self.pending
-                .lock()
-                .unwrap()
-                .push_back((request_id, max_rep));
-            async { Ok(()) }
-        }
-
-        fn request_with<T, F>(
-            &self,
-            data: bytes::Bytes,
-            registration: crate::transport::RequestRegistration,
-            validate: F,
-        ) -> impl std::future::Future<Output = Result<T>> + Send
-        where
-            T: Send,
-            F: FnMut(crate::ReceivedPacket) -> Result<crate::transport::Candidate<T>> + Send,
-        {
-            crate::transport::request_with_scripted(
-                self,
-                data,
-                registration,
-                move |registration| {
-                    futures_util::stream::once(async move { self.recv(registration).await })
-                },
-                validate,
-            )
-        }
-
-        fn peer_addr(&self) -> SocketAddr {
-            "127.0.0.1:161".parse().unwrap()
-        }
-
-        fn local_addr(&self) -> SocketAddr {
-            "127.0.0.1:0".parse().unwrap()
-        }
-
-        fn is_reliable(&self) -> bool {
-            true
-        }
-
-        fn receive_limits(&self) -> crate::ReceiveLimits {
-            crate::UDP_RECEIVE_LIMITS
-        }
-
-        fn send_capacity(&self) -> usize {
-            usize::MAX
-        }
+            let successor = oid!(1, 3, 6, 1, 2, 1, 2, 1, 0);
+            let bindings = vec![
+                VarBind::new(successor.clone(), Value::Integer(1)),
+                VarBind::new(successor, Value::EndOfMibView),
+            ];
+            Pdu::response(request.request_id, 0, 0, bindings)
+        });
+        (transport, count)
     }
 
     #[tokio::test]
@@ -970,8 +865,7 @@ mod tests {
         // Agent accepts at most max-repetitions=4. Starting at 25, the walk must
         // halve (25 -> 12 -> 6 -> 3) and retry the same position until it fits,
         // rather than surfacing the tooBig error.
-        let transport = BulkTooBigTransport::new(4);
-        let too_big_count = transport.too_big_count.clone();
+        let (transport, too_big_count) = bulk_too_big_transport(4);
         let config = ClientConfig {
             auth: crate::Auth::v2c("public"),
             retry: crate::client::retry::Retry::none(),
@@ -997,7 +891,7 @@ mod tests {
     async fn bulk_walk_too_big_at_min_repetitions_is_unrecoverable() {
         // Agent returns tooBig even at max-repetitions=1: degradation bottoms out
         // and the error is surfaced.
-        let transport = BulkTooBigTransport::new(0);
+        let (transport, _) = bulk_too_big_transport(0);
         let config = ClientConfig {
             auth: crate::Auth::v2c("public"),
             retry: crate::client::retry::Retry::none(),
@@ -1032,110 +926,26 @@ mod tests {
 
     type RequestLog = Arc<Mutex<Vec<PduType>>>;
 
-    #[derive(Clone)]
-    struct EmptyWalkTransport {
-        pending: Arc<Mutex<VecDeque<(i32, Oid)>>>,
-        requests: RequestLog,
-    }
-
-    impl EmptyWalkTransport {
-        fn new() -> (Self, RequestLog) {
-            let requests = Arc::new(Mutex::new(Vec::new()));
-            (
-                Self {
-                    pending: Arc::new(Mutex::new(VecDeque::new())),
-                    requests: requests.clone(),
-                },
-                requests,
+    fn empty_walk_transport() -> (CommunityTransport, RequestLog) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let log = requests.clone();
+        let transport = CommunityTransport::v2c(move |request| {
+            log.lock().unwrap().push(request.pdu_type());
+            let cursor = request.varbinds[0].oid.clone();
+            Pdu::response(
+                request.request_id,
+                0,
+                0,
+                vec![VarBind::new(cursor, Value::EndOfMibView)],
             )
-        }
-    }
-
-    impl EmptyWalkTransport {
-        fn recv(
-            &self,
-            _registration: crate::transport::RequestRegistration,
-        ) -> impl std::future::Future<Output = Result<(Bytes, SocketAddr)>> + Send {
-            let (request_id, cursor) = self.pending.lock().unwrap().pop_front().unwrap();
-            let peer: SocketAddr = "127.0.0.1:161".parse().unwrap();
-
-            async move {
-                let pdu = Pdu::response(
-                    request_id,
-                    0,
-                    0,
-                    vec![VarBind::new(cursor, Value::EndOfMibView)],
-                );
-                let msg = CommunityMessage::v2c(Bytes::from_static(b"public"), pdu).unwrap();
-                Ok((msg.encode().unwrap(), peer))
-            }
-        }
-    }
-
-    impl RequestTransport for EmptyWalkTransport {
-        fn send(&self, data: bytes::Bytes) -> impl std::future::Future<Output = Result<()>> + Send {
-            let request_id = crate::transport::extract_request_id(&data).unwrap_or(1);
-            let msg = CommunityMessage::decode(
-                Bytes::copy_from_slice(&data),
-                crate::DecodeConfig::default(),
-            )
-            .unwrap()
-            .value;
-            let pdu = msg.pdu().standard().unwrap();
-            self.pending
-                .lock()
-                .unwrap()
-                .push_back((request_id, pdu.varbinds[0].oid.clone()));
-            self.requests.lock().unwrap().push(pdu.pdu_type());
-            async { Ok(()) }
-        }
-
-        fn request_with<T, F>(
-            &self,
-            data: bytes::Bytes,
-            registration: crate::transport::RequestRegistration,
-            validate: F,
-        ) -> impl std::future::Future<Output = Result<T>> + Send
-        where
-            T: Send,
-            F: FnMut(crate::ReceivedPacket) -> Result<crate::transport::Candidate<T>> + Send,
-        {
-            crate::transport::request_with_scripted(
-                self,
-                data,
-                registration,
-                move |registration| {
-                    futures_util::stream::once(async move { self.recv(registration).await })
-                },
-                validate,
-            )
-        }
-
-        fn peer_addr(&self) -> SocketAddr {
-            "127.0.0.1:161".parse().unwrap()
-        }
-
-        fn local_addr(&self) -> SocketAddr {
-            "127.0.0.1:0".parse().unwrap()
-        }
-
-        fn is_reliable(&self) -> bool {
-            true
-        }
-
-        fn receive_limits(&self) -> crate::ReceiveLimits {
-            crate::UDP_RECEIVE_LIMITS
-        }
-
-        fn send_capacity(&self) -> usize {
-            usize::MAX
-        }
+        });
+        (transport, requests)
     }
 
     fn empty_walk_client(
         max_walk_results: Option<usize>,
-    ) -> (Client<EmptyWalkTransport>, RequestLog) {
-        let (transport, requests) = EmptyWalkTransport::new();
+    ) -> (Client<CommunityTransport>, RequestLog) {
+        let (transport, requests) = empty_walk_transport();
         let config = ClientConfig {
             auth: crate::Auth::v2c("public"),
             retry: crate::client::retry::Retry::none(),
@@ -1175,7 +985,7 @@ mod tests {
 
     #[test]
     fn v1_getbulk_override_is_rejected_before_transport_io() {
-        let (transport, requests) = EmptyWalkTransport::new();
+        let (transport, requests) = empty_walk_transport();
         let client = Client::new(
             transport,
             ClientConfig {
@@ -1335,168 +1145,91 @@ mod tests {
 
     type DetailedRequestLog = Arc<Mutex<Vec<(PduType, Option<u32>)>>>;
 
-    #[derive(Clone)]
-    struct ScriptedWalkTransport {
+    fn scripted_walk_transport(
         version: Version,
-        replies: Arc<Mutex<VecDeque<WalkReply>>>,
-        pending: Arc<Mutex<VecDeque<i32>>>,
-        requests: DetailedRequestLog,
+        replies: Vec<WalkReply>,
+    ) -> (CommunityTransport, DetailedRequestLog) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let log = requests.clone();
+        let replies = Mutex::new(VecDeque::from(replies));
+        let transport = CommunityTransport::new(move |request| {
+            let repetitions = request.get_bulk_fields().map(|(_, max)| max);
+            log.lock().unwrap().push((request.pdu_type(), repetitions));
+            let reply = replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("missing walk reply");
+            reply.encode(version, request.request_id)
+        });
+        (transport, requests)
     }
 
-    impl ScriptedWalkTransport {
-        fn new(version: Version, replies: Vec<WalkReply>) -> (Self, DetailedRequestLog) {
-            let requests = Arc::new(Mutex::new(Vec::new()));
-            (
-                Self {
-                    version,
-                    replies: Arc::new(Mutex::new(replies.into())),
-                    pending: Arc::new(Mutex::new(VecDeque::new())),
-                    requests: requests.clone(),
-                },
-                requests,
-            )
-        }
-    }
-
-    impl ScriptedWalkTransport {
-        fn recv(
-            &self,
-            _registration: crate::transport::RequestRegistration,
-        ) -> impl std::future::Future<Output = Result<(Bytes, SocketAddr)>> + Send {
-            let request_id = self.pending.lock().unwrap().pop_front().unwrap();
-            let reply = self.replies.lock().unwrap().pop_front().unwrap();
-            let version = self.version;
-            let peer = target_addr();
-
-            async move {
-                let encode_response = |varbinds, suffix_len| {
-                    let pdu = Pdu::response(request_id, 0, 0, varbinds);
-                    let message = match version {
-                        Version::V1 => CommunityMessage::v1(Bytes::from_static(b"public"), pdu),
-                        Version::V2c => CommunityMessage::v2c(Bytes::from_static(b"public"), pdu),
-                        Version::V3 => unreachable!("scripted walk uses community versions"),
-                    }
-                    .unwrap();
-                    let mut encoded = message.encode().unwrap().to_vec();
-                    encoded.extend(std::iter::repeat_n(0xa5, suffix_len));
-                    Ok((Bytes::from(encoded), peer))
+    impl WalkReply {
+        fn encode(self, version: Version, request_id: i32) -> Result<Bytes> {
+            let encode = |pdu, suffix_len| {
+                let message = match version {
+                    Version::V1 => CommunityMessage::v1("public", pdu),
+                    Version::V2c => CommunityMessage::v2c("public", pdu),
+                    Version::V3 => unreachable!("scripted walk uses community versions"),
+                }?;
+                let mut encoded = message.encode()?.to_vec();
+                encoded.extend(std::iter::repeat_n(0xa5, suffix_len));
+                Ok(Bytes::from(encoded))
+            };
+            let encode_status = |status: ErrorStatus, suffix_len| {
+                let (index, bindings) = if status == ErrorStatus::TooBig {
+                    (0, vec![])
+                } else {
+                    (1, vec![VarBind::null(walk_base())])
                 };
-                let encode_status = |status: ErrorStatus, suffix_len| {
-                    let (error_index, varbinds) = if status == ErrorStatus::TooBig {
-                        (0, vec![])
-                    } else {
-                        (1, vec![VarBind::null(walk_base())])
-                    };
-                    let pdu = Pdu::response(request_id, status.as_i32(), error_index, varbinds);
-                    let message = match version {
-                        Version::V1 => CommunityMessage::v1(Bytes::from_static(b"public"), pdu),
-                        Version::V2c => CommunityMessage::v2c(Bytes::from_static(b"public"), pdu),
-                        Version::V3 => unreachable!("scripted walk uses community versions"),
-                    }
-                    .unwrap();
-                    let mut encoded = message.encode().unwrap().to_vec();
-                    encoded.extend(std::iter::repeat_n(0xa5, suffix_len));
-                    Ok((Bytes::from(encoded), peer))
-                };
-                match reply {
-                    WalkReply::Response(varbinds) => encode_response(varbinds, 0),
-                    WalkReply::ResponseWithSuffix(varbinds, suffix_len) => {
-                        encode_response(varbinds, suffix_len)
-                    }
-                    WalkReply::RawResponseVarbinds(status, error_index, varbinds) => {
-                        let mut buf = crate::ber::EncodeBuf::new();
-                        buf.push_sequence(|buf| {
-                            buf.push_constructed(PduType::Response.tag(), |buf| {
-                                buf.push_sequence(|buf| {
-                                    buf.push_bytes(&varbinds);
-                                    Ok(())
-                                })?;
-                                buf.push_integer(error_index);
-                                buf.push_integer(status.as_i32());
-                                buf.push_integer(request_id);
+                encode(
+                    Pdu::response(request_id, status.as_i32(), index, bindings),
+                    suffix_len,
+                )
+            };
+            match self {
+                WalkReply::Response(bindings) => {
+                    encode(Pdu::response(request_id, 0, 0, bindings), 0)
+                }
+                WalkReply::ResponseWithSuffix(bindings, suffix_len) => {
+                    encode(Pdu::response(request_id, 0, 0, bindings), suffix_len)
+                }
+                WalkReply::RawResponseVarbinds(status, error_index, varbinds) => {
+                    let mut buf = crate::ber::EncodeBuf::new();
+                    buf.push_sequence(|buf| {
+                        buf.push_constructed(PduType::Response.tag(), |buf| {
+                            buf.push_sequence(|buf| {
+                                buf.push_bytes(&varbinds);
                                 Ok(())
                             })?;
-                            buf.push_octet_string(b"public")?;
-                            buf.push_integer(version.as_i32());
+                            buf.push_integer(error_index);
+                            buf.push_integer(status.as_i32());
+                            buf.push_integer(request_id);
                             Ok(())
                         })?;
-                        Ok((buf.finish(), peer))
-                    }
-                    WalkReply::Status(status) => encode_status(status, 0),
-                    WalkReply::StatusWithSuffix(status, suffix_len) => {
-                        encode_status(status, suffix_len)
-                    }
-                    WalkReply::Timeout => Err(Error::Timeout(crate::Timeout::new(
-                        peer,
-                        std::time::Duration::from_secs(3),
-                        2,
-                    ))
-                    .boxed()),
-                    WalkReply::Closed => Err(Error::Closed { target: peer }.boxed()),
-                    WalkReply::Error(error) => Err(error),
+                        buf.push_octet_string(b"public")?;
+                        buf.push_integer(version.as_i32());
+                        Ok(())
+                    })?;
+                    Ok(buf.finish())
                 }
+                WalkReply::Status(status) => encode_status(status, 0),
+                WalkReply::StatusWithSuffix(status, suffix_len) => {
+                    encode_status(status, suffix_len)
+                }
+                WalkReply::Timeout => Err(Error::Timeout(crate::Timeout::new(
+                    target_addr(),
+                    std::time::Duration::from_secs(3),
+                    2,
+                ))
+                .boxed()),
+                WalkReply::Closed => Err(Error::Closed {
+                    target: target_addr(),
+                }
+                .boxed()),
+                WalkReply::Error(error) => Err(error),
             }
-        }
-    }
-
-    impl RequestTransport for ScriptedWalkTransport {
-        fn send(&self, data: bytes::Bytes) -> impl std::future::Future<Output = Result<()>> + Send {
-            let message = CommunityMessage::decode(
-                Bytes::copy_from_slice(&data),
-                crate::DecodeConfig::default(),
-            )
-            .unwrap()
-            .value;
-            let pdu = message.pdu().standard().unwrap();
-            let request = (
-                pdu.pdu_type(),
-                pdu.get_bulk_fields()
-                    .map(|(_, max_repetitions)| max_repetitions),
-            );
-            self.pending.lock().unwrap().push_back(pdu.request_id);
-            self.requests.lock().unwrap().push(request);
-            async { Ok(()) }
-        }
-
-        fn request_with<T, F>(
-            &self,
-            data: bytes::Bytes,
-            registration: crate::transport::RequestRegistration,
-            validate: F,
-        ) -> impl std::future::Future<Output = Result<T>> + Send
-        where
-            T: Send,
-            F: FnMut(crate::ReceivedPacket) -> Result<crate::transport::Candidate<T>> + Send,
-        {
-            crate::transport::request_with_scripted(
-                self,
-                data,
-                registration,
-                move |registration| {
-                    futures_util::stream::once(async move { self.recv(registration).await })
-                },
-                validate,
-            )
-        }
-
-        fn peer_addr(&self) -> SocketAddr {
-            target_addr()
-        }
-
-        fn local_addr(&self) -> SocketAddr {
-            "127.0.0.1:0".parse().unwrap()
-        }
-
-        fn is_reliable(&self) -> bool {
-            true
-        }
-
-        fn receive_limits(&self) -> crate::ReceiveLimits {
-            crate::UDP_RECEIVE_LIMITS
-        }
-
-        fn send_capacity(&self) -> usize {
-            usize::MAX
         }
     }
 
@@ -1504,8 +1237,8 @@ mod tests {
         version: Version,
         max_walk_results: usize,
         replies: Vec<WalkReply>,
-    ) -> (Client<ScriptedWalkTransport>, DetailedRequestLog) {
-        let (transport, requests) = ScriptedWalkTransport::new(version, replies);
+    ) -> (Client<CommunityTransport>, DetailedRequestLog) {
+        let (transport, requests) = scripted_walk_transport(version, replies);
         let auth = match version {
             Version::V1 => crate::Auth::v1("public"),
             Version::V2c => crate::Auth::v2c("public"),
@@ -1542,7 +1275,7 @@ mod tests {
                     _ => WalkReply::Response(vec![VarBind::new(walk_base(), Value::EndOfMibView)]),
                 };
                 let (transport, requests) =
-                    ScriptedWalkTransport::new(version, vec![reply(), reply()]);
+                    scripted_walk_transport(version, vec![reply(), reply()]);
                 let walk_options = WalkOptions {
                     method,
                     max_repetitions: configured,
@@ -1652,7 +1385,7 @@ mod tests {
                 (Version::V2c, crate::Auth::v2c("public")),
             ] {
                 let (transport, _) =
-                    ScriptedWalkTransport::new(version, vec![reply(), reply(), reply()]);
+                    scripted_walk_transport(version, vec![reply(), reply(), reply()]);
                 let client = Client::new(
                     transport,
                     ClientConfig {
@@ -1726,8 +1459,8 @@ mod tests {
         version: Version,
         policy: ResponseShapePolicy,
         replies: Vec<WalkReply>,
-    ) -> Client<ScriptedWalkTransport> {
-        let (transport, _) = ScriptedWalkTransport::new(version, replies);
+    ) -> Client<CommunityTransport> {
+        let (transport, _) = scripted_walk_transport(version, replies);
         Client::new(
             transport,
             ClientConfig {
@@ -1901,7 +1634,7 @@ mod tests {
                         replies.push(raw_walk_reply(ErrorStatus::NoError, -3, &[walk_binding(1)]));
                     }
                     replies.push(raw_walk_reply(ErrorStatus::NoSuchName, index, bindings));
-                    let (transport, _) = ScriptedWalkTransport::new(Version::V1, replies);
+                    let (transport, _) = scripted_walk_transport(Version::V1, replies);
                     Client::new(
                         transport,
                         ClientConfig {
@@ -1983,7 +1716,7 @@ mod tests {
     async fn v1_walk_rejects_exceptions_even_with_no_such_name() {
         let reply = || end_of_mib_reply(ErrorStatus::NoSuchName);
         for policy in [ResponseShapePolicy::Compatible, ResponseShapePolicy::Strict] {
-            let (transport, _) = ScriptedWalkTransport::new(
+            let (transport, _) = scripted_walk_transport(
                 Version::V1,
                 vec![reply(), reply(), WalkReply::Status(ErrorStatus::NoSuchName)],
             );
@@ -2040,7 +1773,7 @@ mod tests {
     #[tokio::test]
     async fn getnext_relaxed_ordering_applies_to_walks_in_both_shape_modes() {
         for policy in [ResponseShapePolicy::Compatible, ResponseShapePolicy::Strict] {
-            let (transport, _) = ScriptedWalkTransport::new(
+            let (transport, _) = scripted_walk_transport(
                 Version::V2c,
                 vec![
                     WalkReply::Response(vec![walk_binding(2)]),
@@ -3016,7 +2749,7 @@ mod tests {
                 (Value::NoSuchInstance, ExceptionKind::NoSuchInstance),
             ] {
                 let bindings = vec![walk_binding(1), VarBind::new(walk_base().child(2), value)];
-                let (transport, _) = ScriptedWalkTransport::new(
+                let (transport, _) = scripted_walk_transport(
                     Version::V2c,
                     vec![
                         WalkReply::Response(bindings.clone()),

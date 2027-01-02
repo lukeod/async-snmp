@@ -9,6 +9,8 @@ mod rejection;
 mod response_shape;
 mod retry;
 mod target;
+#[cfg(test)]
+mod test_transport;
 mod v3;
 #[cfg(test)]
 mod v3_peer_tests;
@@ -1721,6 +1723,7 @@ impl<T: crate::ManagerPeer> Client<T> {
 
 #[cfg(test)]
 mod tests {
+    use super::test_transport::CommunityTransport;
     use super::*;
     use crate::message::CommunityMessage;
     use crate::oid;
@@ -1790,112 +1793,13 @@ mod tests {
         }
     }
 
-    // -------------------------------------------------------------------------
-    // Mock transport that returns a response with a configurable number of
-    // varbinds, regardless of how many were requested.
-    // -------------------------------------------------------------------------
-
-    #[derive(Clone)]
-    struct TruncatingTransport {
-        /// Number of varbinds to include in each response.
-        response_varbind_count: usize,
-        /// Captured (`request_id`) values from sent requests, stored for building
-        /// responses.
-        pending: Arc<Mutex<VecDeque<i32>>>,
-    }
-
-    impl TruncatingTransport {
-        fn new(response_varbind_count: usize) -> Self {
-            Self {
-                response_varbind_count,
-                pending: Arc::new(Mutex::new(VecDeque::new())),
-            }
-        }
-    }
-
-    impl TruncatingTransport {
-        fn recv(
-            &self,
-            _registration: crate::transport::RequestRegistration,
-        ) -> impl std::future::Future<Output = Result<(Bytes, SocketAddr)>> + Send {
-            let request_id = {
-                let mut q = self.pending.lock().unwrap();
-                q.pop_front().unwrap_or(1)
-            };
-            let n = self.response_varbind_count;
-            let peer: SocketAddr = "127.0.0.1:161".parse().unwrap();
-
-            async move {
-                // Build a response PDU with n varbinds (NULL values).
-                let varbinds: Vec<VarBind> = (0..n)
-                    .map(|i| {
-                        VarBind::new(
-                            Oid::from_slice(&[1, 3, 6, 1, i as u32]),
-                            crate::value::Value::Null,
-                        )
-                    })
-                    .collect();
-
-                let pdu = Pdu::response(request_id, 0, 0, varbinds);
-
-                let msg = CommunityMessage::v2c(Bytes::from_static(b"public"), pdu).unwrap();
-                let encoded = msg.encode().unwrap();
-                Ok((encoded, peer))
-            }
-        }
-    }
-
-    impl RequestTransport for TruncatingTransport {
-        fn send(&self, data: bytes::Bytes) -> impl std::future::Future<Output = Result<()>> + Send {
-            // Decode the sent request to extract the request_id.
-            let request_id = crate::transport::extract_request_id(&data).unwrap_or(1);
-            {
-                let mut q = self.pending.lock().unwrap();
-                q.push_back(request_id);
-            }
-            async { Ok(()) }
-        }
-
-        fn request_with<T, F>(
-            &self,
-            data: bytes::Bytes,
-            registration: crate::transport::RequestRegistration,
-            validate: F,
-        ) -> impl std::future::Future<Output = Result<T>> + Send
-        where
-            T: Send,
-            F: FnMut(crate::ReceivedPacket) -> Result<crate::transport::Candidate<T>> + Send,
-        {
-            crate::transport::request_with_scripted(
-                self,
-                data,
-                registration,
-                move |registration| {
-                    futures_util::stream::once(async move { self.recv(registration).await })
-                },
-                validate,
-            )
-        }
-
-        fn peer_addr(&self) -> SocketAddr {
-            "127.0.0.1:161".parse().unwrap()
-        }
-
-        fn local_addr(&self) -> SocketAddr {
-            "127.0.0.1:0".parse().unwrap()
-        }
-
-        fn is_reliable(&self) -> bool {
-            true
-        }
-
-        fn receive_limits(&self) -> crate::ReceiveLimits {
-            crate::UDP_RECEIVE_LIMITS
-        }
-
-        fn send_capacity(&self) -> usize {
-            usize::MAX
-        }
+    fn fixed_count_transport(count: usize) -> CommunityTransport {
+        CommunityTransport::v2c(move |request| {
+            let bindings = (0..count)
+                .map(|i| VarBind::null(Oid::from_slice(&[1, 3, 6, 1, i as u32])))
+                .collect();
+            Pdu::response(request.request_id, 0, 0, bindings)
+        })
     }
 
     #[derive(Clone)]
@@ -2096,9 +2000,9 @@ mod tests {
         assert!(matches!(result, Err(error) if matches!(*error, Error::Config(_))));
     }
 
-    fn metadata_client(auth: Auth) -> Client<TruncatingTransport> {
+    fn metadata_client(auth: Auth) -> Client<CommunityTransport> {
         Client::new(
-            TruncatingTransport::new(0),
+            fixed_count_transport(0),
             ClientConfig {
                 auth,
                 retry: Retry::none(),
@@ -2166,7 +2070,7 @@ mod tests {
             )
             .unwrap();
         let without_state = Client::new(
-            TruncatingTransport::new(0),
+            fixed_count_transport(0),
             ClientConfig {
                 auth: auth.clone().into(),
                 ..ClientConfig::default()
@@ -2178,7 +2082,7 @@ mod tests {
             crate::DesSaltState::install(|_| Ok::<(), std::convert::Infallible>(())).unwrap();
         let build = || {
             Client::new(
-                TruncatingTransport::new(0),
+                fixed_count_transport(0),
                 ClientConfig {
                     auth: auth.clone().into(),
                     des_salt_state: Some(state.clone()),
@@ -2253,15 +2157,15 @@ mod tests {
         );
     }
 
-    fn make_client(response_varbind_count: usize) -> Client<TruncatingTransport> {
+    fn make_client(response_varbind_count: usize) -> Client<CommunityTransport> {
         make_client_with_policy(response_varbind_count, ResponseShapePolicy::Compatible)
     }
 
     fn make_client_with_policy(
         response_varbind_count: usize,
         response_shape_policy: ResponseShapePolicy,
-    ) -> Client<TruncatingTransport> {
-        let transport = TruncatingTransport::new(response_varbind_count);
+    ) -> Client<CommunityTransport> {
+        let transport = fixed_count_transport(response_varbind_count);
         let config = ClientConfig {
             auth: crate::Auth::v2c("public"),
             max_oids_per_request: 10,
@@ -2272,97 +2176,20 @@ mod tests {
         Client::new(transport, config).expect("valid client config")
     }
 
-    /// Returns exact scripted response bindings, preserving their order and values.
-    #[derive(Clone)]
-    struct ScriptedResponseTransport {
-        responses: Arc<Mutex<VecDeque<Vec<VarBind>>>>,
-        pending: Arc<Mutex<VecDeque<i32>>>,
-    }
-
-    impl ScriptedResponseTransport {
-        fn new(responses: Vec<Vec<VarBind>>) -> Self {
-            Self {
-                responses: Arc::new(Mutex::new(responses.into())),
-                pending: Arc::new(Mutex::new(VecDeque::new())),
-            }
-        }
-    }
-
-    impl ScriptedResponseTransport {
-        fn recv(
-            &self,
-            _registration: crate::transport::RequestRegistration,
-        ) -> impl std::future::Future<Output = Result<(Bytes, SocketAddr)>> + Send {
-            let request_id = self.pending.lock().unwrap().pop_front().unwrap_or(1);
-            let varbinds = self
-                .responses
-                .lock()
-                .unwrap()
-                .pop_front()
-                .expect("missing scripted response");
-            async move {
-                let pdu = Pdu::response(request_id, 0, 0, varbinds);
-                let message = CommunityMessage::v2c(Bytes::from_static(b"public"), pdu).unwrap();
-                Ok((message.encode().unwrap(), "127.0.0.1:161".parse().unwrap()))
-            }
-        }
-    }
-
-    impl RequestTransport for ScriptedResponseTransport {
-        fn send(&self, data: bytes::Bytes) -> impl std::future::Future<Output = Result<()>> + Send {
-            let request_id = crate::transport::extract_request_id(&data).unwrap_or(1);
-            self.pending.lock().unwrap().push_back(request_id);
-            async { Ok(()) }
-        }
-
-        fn request_with<T, F>(
-            &self,
-            data: bytes::Bytes,
-            registration: crate::transport::RequestRegistration,
-            validate: F,
-        ) -> impl std::future::Future<Output = Result<T>> + Send
-        where
-            T: Send,
-            F: FnMut(crate::ReceivedPacket) -> Result<crate::transport::Candidate<T>> + Send,
-        {
-            crate::transport::request_with_scripted(
-                self,
-                data,
-                registration,
-                move |registration| {
-                    futures_util::stream::once(async move { self.recv(registration).await })
-                },
-                validate,
-            )
-        }
-
-        fn peer_addr(&self) -> SocketAddr {
-            "127.0.0.1:161".parse().unwrap()
-        }
-
-        fn local_addr(&self) -> SocketAddr {
-            "127.0.0.1:0".parse().unwrap()
-        }
-
-        fn is_reliable(&self) -> bool {
-            true
-        }
-
-        fn receive_limits(&self) -> crate::ReceiveLimits {
-            crate::UDP_RECEIVE_LIMITS
-        }
-
-        fn send_capacity(&self) -> usize {
-            usize::MAX
-        }
-    }
-
     fn scripted_client(
         responses: Vec<Vec<VarBind>>,
         response_shape_policy: ResponseShapePolicy,
-    ) -> Client<ScriptedResponseTransport> {
+    ) -> Client<CommunityTransport> {
+        let responses = Mutex::new(VecDeque::from(responses));
         Client::new(
-            ScriptedResponseTransport::new(responses),
+            CommunityTransport::v2c(move |request| {
+                let bindings = responses
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("missing scripted response");
+                Pdu::response(request.request_id, 0, 0, bindings)
+            }),
             ClientConfig {
                 auth: crate::Auth::v2c("public"),
                 retry: crate::client::retry::Retry::none(),
@@ -3371,125 +3198,28 @@ mod tests {
         assert_eq!(result.unwrap().varbinds.len(), 3);
     }
 
-    // -------------------------------------------------------------------------
-    // Mock transport that returns tooBig when request exceeds a varbind threshold.
-    // -------------------------------------------------------------------------
-
-    #[derive(Clone)]
-    struct TooBigTransport {
-        /// Max varbinds per request before returning tooBig.
-        max_varbinds: usize,
-        pending: Arc<Mutex<VecDeque<(i32, usize)>>>,
-    }
-
-    impl TooBigTransport {
-        fn new(max_varbinds: usize) -> Self {
-            Self {
-                max_varbinds,
-                pending: Arc::new(Mutex::new(VecDeque::new())),
+    fn too_big_transport(max_varbinds: usize) -> CommunityTransport {
+        CommunityTransport::v2c(move |request| {
+            let count = request.varbinds.len();
+            if count > max_varbinds {
+                return Pdu::response(request.request_id, ErrorStatus::TooBig.as_i32(), 0, vec![]);
             }
-        }
-    }
-
-    impl TooBigTransport {
-        fn recv(
-            &self,
-            _registration: crate::transport::RequestRegistration,
-        ) -> impl std::future::Future<Output = Result<(Bytes, SocketAddr)>> + Send {
-            let (request_id, varbind_count) = {
-                let mut q = self.pending.lock().unwrap();
-                q.pop_front().unwrap_or((1, 0))
-            };
-            let max = self.max_varbinds;
-            let peer: SocketAddr = "127.0.0.1:161".parse().unwrap();
-
-            async move {
-                let pdu = if varbind_count > max {
-                    // Return tooBig with empty varbinds (per RFC 3416)
-                    Pdu::response(request_id, ErrorStatus::TooBig.as_i32(), 0, vec![])
-                } else {
-                    // Echo back one varbind per requested OID
-                    let varbinds: Vec<VarBind> = (0..varbind_count)
-                        .map(|i| {
-                            VarBind::new(
-                                Oid::from_slice(&[1, 3, 6, 1, i as u32]),
-                                crate::value::Value::Integer(i as i32),
-                            )
-                        })
-                        .collect();
-                    Pdu::response(request_id, 0, 0, varbinds)
-                };
-
-                let msg = CommunityMessage::v2c(Bytes::from_static(b"public"), pdu).unwrap();
-                Ok((msg.encode().unwrap(), peer))
-            }
-        }
-    }
-
-    impl RequestTransport for TooBigTransport {
-        fn send(&self, data: bytes::Bytes) -> impl std::future::Future<Output = Result<()>> + Send {
-            let request_id = crate::transport::extract_request_id(&data).unwrap_or(1);
-            // Decode the message to count varbinds
-            let msg = CommunityMessage::decode(
-                Bytes::copy_from_slice(&data),
-                crate::DecodeConfig::default(),
-            )
-            .unwrap()
-            .value;
-            let varbind_count = msg.pdu().standard().unwrap().varbinds.len();
-            {
-                let mut q = self.pending.lock().unwrap();
-                q.push_back((request_id, varbind_count));
-            }
-            async { Ok(()) }
-        }
-
-        fn request_with<T, F>(
-            &self,
-            data: bytes::Bytes,
-            registration: crate::transport::RequestRegistration,
-            validate: F,
-        ) -> impl std::future::Future<Output = Result<T>> + Send
-        where
-            T: Send,
-            F: FnMut(crate::ReceivedPacket) -> Result<crate::transport::Candidate<T>> + Send,
-        {
-            crate::transport::request_with_scripted(
-                self,
-                data,
-                registration,
-                move |registration| {
-                    futures_util::stream::once(async move { self.recv(registration).await })
-                },
-                validate,
-            )
-        }
-
-        fn peer_addr(&self) -> SocketAddr {
-            "127.0.0.1:161".parse().unwrap()
-        }
-
-        fn local_addr(&self) -> SocketAddr {
-            "127.0.0.1:0".parse().unwrap()
-        }
-
-        fn is_reliable(&self) -> bool {
-            true
-        }
-
-        fn receive_limits(&self) -> crate::ReceiveLimits {
-            crate::UDP_RECEIVE_LIMITS
-        }
-
-        fn send_capacity(&self) -> usize {
-            usize::MAX
-        }
+            let bindings = (0..count)
+                .map(|i| {
+                    VarBind::new(
+                        Oid::from_slice(&[1, 3, 6, 1, i as u32]),
+                        Value::Integer(i as i32),
+                    )
+                })
+                .collect();
+            Pdu::response(request.request_id, 0, 0, bindings)
+        })
     }
 
     #[tokio::test]
     async fn inform_preserves_empty_varbind_too_big_response() {
         let client = Client::new(
-            TooBigTransport::new(0),
+            too_big_transport(0),
             ClientConfig {
                 auth: crate::Auth::v2c("public"),
                 retry: Retry::none(),
@@ -3512,98 +3242,25 @@ mod tests {
         ));
     }
 
-    #[derive(Clone)]
-    struct InformMetadataTransport {
-        pending: Arc<Mutex<VecDeque<Pdu>>>,
-        malformed_echo: bool,
-    }
-
-    impl InformMetadataTransport {
-        fn recv(
-            &self,
-            _registration: crate::transport::RequestRegistration,
-        ) -> impl std::future::Future<Output = Result<(Bytes, SocketAddr)>> + Send {
-            let request = self.pending.lock().unwrap().pop_front().unwrap();
-            let malformed_echo = self.malformed_echo;
-            async move {
-                let mut varbinds = request.varbinds;
-                if malformed_echo {
-                    varbinds.pop();
-                }
-                let response = Pdu::response(request.request_id, 0, 0, varbinds);
-                let message =
-                    CommunityMessage::v2c(Bytes::from_static(b"public"), response).unwrap();
-                let mut encoded = message.encode().unwrap().to_vec();
-                encoded.extend_from_slice(&[0xaa, 0xbb]);
-                Ok((Bytes::from(encoded), "127.0.0.1:161".parse().unwrap()))
+    fn inform_metadata_transport(malformed_echo: bool) -> CommunityTransport {
+        CommunityTransport::new(move |request| {
+            let mut bindings = request.varbinds;
+            if malformed_echo {
+                bindings.pop();
             }
-        }
-    }
-
-    impl RequestTransport for InformMetadataTransport {
-        fn send(&self, data: bytes::Bytes) -> impl std::future::Future<Output = Result<()>> + Send {
-            let message = CommunityMessage::decode(
-                Bytes::copy_from_slice(&data),
-                crate::DecodeConfig::default(),
-            )
-            .unwrap()
-            .value;
-            self.pending
-                .lock()
-                .unwrap()
-                .push_back(message.pdu().standard().unwrap().clone());
-            async { Ok(()) }
-        }
-
-        fn request_with<T, F>(
-            &self,
-            data: bytes::Bytes,
-            registration: crate::transport::RequestRegistration,
-            validate: F,
-        ) -> impl std::future::Future<Output = Result<T>> + Send
-        where
-            T: Send,
-            F: FnMut(crate::ReceivedPacket) -> Result<crate::transport::Candidate<T>> + Send,
-        {
-            crate::transport::request_with_scripted(
-                self,
-                data,
-                registration,
-                move |registration| {
-                    futures_util::stream::once(async move { self.recv(registration).await })
-                },
-                validate,
-            )
-        }
-
-        fn peer_addr(&self) -> SocketAddr {
-            "127.0.0.1:161".parse().unwrap()
-        }
-
-        fn local_addr(&self) -> SocketAddr {
-            "127.0.0.1:0".parse().unwrap()
-        }
-
-        fn is_reliable(&self) -> bool {
-            true
-        }
-
-        fn receive_limits(&self) -> crate::ReceiveLimits {
-            crate::UDP_RECEIVE_LIMITS
-        }
-
-        fn send_capacity(&self) -> usize {
-            usize::MAX
-        }
+            let response = Pdu::response(request.request_id, 0, 0, bindings);
+            let mut encoded = CommunityMessage::v2c("public", response)?
+                .encode()?
+                .to_vec();
+            encoded.extend_from_slice(&[0xaa, 0xbb]);
+            Ok(Bytes::from(encoded))
+        })
     }
 
     #[tokio::test]
     async fn inform_metadata_api_retains_acknowledgement_anomalies() {
         let client = Client::new(
-            InformMetadataTransport {
-                pending: Arc::new(Mutex::new(VecDeque::new())),
-                malformed_echo: false,
-            },
+            inform_metadata_transport(false),
             ClientConfig {
                 auth: crate::Auth::v2c("public"),
                 retry: Retry::none(),
@@ -3636,10 +3293,7 @@ mod tests {
     #[tokio::test]
     async fn malformed_inform_acknowledgement_retains_decode_anomalies() {
         let client = Client::new(
-            InformMetadataTransport {
-                pending: Arc::new(Mutex::new(VecDeque::new())),
-                malformed_echo: true,
-            },
+            inform_metadata_transport(true),
             ClientConfig {
                 auth: crate::Auth::v2c("public"),
                 retry: Retry::none(),
@@ -3677,7 +3331,7 @@ mod tests {
         // With max_oids_per_request=10, the initial batch is all 8 OIDs.
         // That triggers tooBig, so it bisects to 4+4, each of which still
         // triggers tooBig, then bisects to 2+2+2+2 which all succeed.
-        let transport = TooBigTransport::new(3);
+        let transport = too_big_transport(3);
         let config = ClientConfig {
             auth: crate::Auth::v2c("public"),
             max_oids_per_request: 10,
@@ -3697,7 +3351,7 @@ mod tests {
     #[tokio::test]
     async fn get_many_single_oid_too_big_is_unrecoverable() {
         // Agent returns tooBig even for a single OID - can't bisect further.
-        let transport = TooBigTransport::new(0);
+        let transport = too_big_transport(0);
         let config = ClientConfig {
             auth: crate::Auth::v2c("public"),
             max_oids_per_request: 10,
@@ -3723,7 +3377,7 @@ mod tests {
     #[tokio::test]
     async fn get_next_many_bisects_on_too_big() {
         // Same as get_many test but for GETNEXT.
-        let transport = TooBigTransport::new(3);
+        let transport = too_big_transport(3);
         let config = ClientConfig {
             auth: crate::Auth::v2c("public"),
             max_oids_per_request: 10,
@@ -3745,7 +3399,7 @@ mod tests {
     async fn get_many_batched_preserves_truncated_response_offsets() {
         // max_oids_per_request = 10, request 12 OIDs, mock returns 1 per batch.
         // Request and response ranges remain globally meaningful after each under-count.
-        let transport = TruncatingTransport::new(1);
+        let transport = fixed_count_transport(1);
         let config = ClientConfig {
             auth: crate::Auth::v2c("public"),
             max_oids_per_request: 10,
@@ -3779,7 +3433,7 @@ mod tests {
     #[tokio::test]
     async fn get_many_batched_preserves_inflated_response_offsets() {
         // max_oids_per_request = 10, request 12 OIDs, mock returns 12 per batch.
-        let transport = TruncatingTransport::new(12);
+        let transport = fixed_count_transport(12);
         let config = ClientConfig {
             auth: crate::Auth::v2c("public"),
             max_oids_per_request: 10,
