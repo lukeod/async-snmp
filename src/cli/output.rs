@@ -63,12 +63,12 @@ pub struct RequestInfo<'a> {
 }
 
 /// Write verbose request header to stderr.
-pub fn write_verbose_request(info: &RequestInfo) {
+pub fn write_verbose_request(info: &RequestInfo, show_hints: bool) {
     let mut stderr = std::io::stderr().lock();
-    write_verbose_request_to(&mut stderr, info);
+    write_verbose_request_to(&mut stderr, info, show_hints);
 }
 
-fn write_verbose_request_to(mut output: impl Write, info: &RequestInfo) {
+fn write_verbose_request_to(mut output: impl Write, info: &RequestInfo, show_hints: bool) {
     let _ = writeln!(output, "--- Request ---");
     let _ = writeln!(output, "Target:    {}", info.target);
     let _ = writeln!(output, "Version:   {:?}", info.version);
@@ -107,12 +107,7 @@ fn write_verbose_request_to(mut output: impl Write, info: &RequestInfo) {
 
     let _ = writeln!(output, "OIDs:      {} total", info.oids.len());
     for oid in &info.oids {
-        let hint = hints::lookup(oid);
-        if let Some(h) = hint {
-            let _ = writeln!(output, "  {} ({})", oid, h);
-        } else {
-            let _ = writeln!(output, "  {}", oid);
-        }
+        write_verbose_oid(&mut output, oid, show_hints);
     }
     let _ = writeln!(output);
 }
@@ -271,19 +266,17 @@ impl<'a> CliValue<'a> {
     }
 }
 
+fn write_verbose_oid(w: &mut impl Write, oid: &Oid, show_hints: bool) {
+    if show_hints && let Some(hint) = hints::lookup(oid) {
+        let _ = writeln!(w, "  {oid} ({hint})");
+    } else {
+        let _ = writeln!(w, "  {oid}");
+    }
+}
+
 /// Write detailed varbind information for verbose output.
 fn write_verbose_varbind<W: Write>(w: &mut W, vb: &VarBind, show_hints: bool, force_hex: bool) {
-    // OID with optional hint
-    let hint = if show_hints {
-        hints::lookup(&vb.oid)
-    } else {
-        None
-    };
-    if let Some(h) = hint {
-        let _ = writeln!(w, "  {} ({})", vb.oid, h);
-    } else {
-        let _ = writeln!(w, "  {}", vb.oid);
-    }
+    write_verbose_oid(w, &vb.oid, show_hints);
 
     let value = CliValue::new(&vb.value, force_hex);
     let mut display = String::new();
@@ -294,7 +287,7 @@ fn write_verbose_varbind<W: Write>(w: &mut W, vb: &VarBind, show_hints: bool, fo
         Value::Null => display.push_str("(null)"),
         Value::ObjectIdentifier(oid) => {
             let _ = write!(display, "{oid}");
-            if let Some(hint) = hints::lookup(oid) {
+            if show_hints && let Some(hint) = hints::lookup(oid) {
                 let _ = write!(display, " ({hint})");
             }
         }
@@ -810,7 +803,7 @@ mod tests {
         };
         let mut output = Vec::new();
 
-        write_verbose_request_to(&mut output, &info);
+        write_verbose_request_to(&mut output, &info, true);
         let verbose = String::from_utf8(output).unwrap();
         assert!(verbose.contains(r#"Username:  b"operator\xff""#));
         assert!(!verbose.contains('\u{fffd}'));
@@ -829,7 +822,7 @@ mod tests {
         };
         let mut output = Vec::new();
 
-        write_verbose_request_to(&mut output, &info);
+        write_verbose_request_to(&mut output, &info, true);
         let verbose = String::from_utf8(output).unwrap();
         let debug = format!("{info:?}");
 

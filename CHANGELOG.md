@@ -10,12 +10,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Raised the minimum supported Rust version from 1.88 to 1.96.
+- `cli::output::write_verbose_request` takes a new `show_hints` argument.
+  Pass `true` to keep displaying OID hints.
 
 ### Fixed
 
 - SNMPv3 discovery and requests keep their retry schedule when the caller
   polls late after a timeout. A delayed poll could postpone a retry past
   the exchange deadline.
+- CLI tools now honor `--no-hints` for request OIDs and OID values in
+  verbose output.
 
 ## [0.20.2] - 2026-12-27
 

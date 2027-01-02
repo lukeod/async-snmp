@@ -57,14 +57,18 @@ impl Command<'_> {
         operation: OperationType,
         oids: impl Iterator<Item = &'a Oid>,
     ) {
-        if self.args.output.verbose {
-            write_verbose_request(&RequestInfo {
-                target: &self.args.common.target,
-                version: self.version,
-                security: build_security_info(auth),
-                operation,
-                oids: oids.cloned().collect(),
-            });
+        let output = &self.args.output;
+        if output.verbose {
+            write_verbose_request(
+                &RequestInfo {
+                    target: &self.args.common.target,
+                    version: self.version,
+                    security: build_security_info(auth),
+                    operation,
+                    oids: oids.cloned().collect(),
+                },
+                !output.no_hints,
+            );
         }
     }
 
