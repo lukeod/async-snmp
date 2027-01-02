@@ -310,64 +310,37 @@ impl Retry {
     /// Returns `Duration::ZERO` when no delay is configured.
     #[must_use]
     pub fn compute_delay(&self, attempt: u32) -> Duration {
-        match &self.backoff {
+        self.delay_with(attempt, jitter_factor)
+    }
+
+    fn maximum_delay(&self, attempt: u32) -> Duration {
+        self.delay_with(attempt, |jitter| 1.0 + jitter)
+    }
+
+    fn delay_with(&self, attempt: u32, factor: impl FnOnce(f64) -> f64) -> Duration {
+        match self.backoff {
             Backoff::None => Duration::ZERO,
-            Backoff::Fixed { delay } => *delay,
+            Backoff::Fixed { delay } => delay,
             Backoff::Exponential {
                 initial,
                 max,
                 jitter,
             } => {
-                // Exponential: initial * 2^attempt, capped at max
-                // Clamp attempt to prevent overflow (32 is more than enough)
-                let shift = attempt.min(31);
-                let multiplier = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
-                let base = initial.saturating_mul(multiplier);
-                let capped = base.min(*max);
-
-                // Apply jitter. A valid jitter can still push Duration::MAX
-                // beyond the representable range, so preserve the existing
-                // saturating backoff behavior at the conversion boundary.
-                let factor = jitter_factor(*jitter);
-                Duration::try_from_secs_f64(capped.as_secs_f64() * factor)
+                // Public callers can pass attempts beyond MAX_RETRIES.
+                let multiplier = 1_u32 << attempt.min(31);
+                let capped = initial.saturating_mul(multiplier).min(max);
+                // Jitter can push even a capped duration beyond Duration::MAX.
+                Duration::try_from_secs_f64(capped.as_secs_f64() * factor(jitter))
                     .unwrap_or(Duration::MAX)
-                    .min(*max)
+                    .min(max)
             }
         }
     }
 
-    pub(crate) fn maximum_delay(&self, attempt: u32) -> Duration {
-        match &self.backoff {
-            Backoff::None => Duration::ZERO,
-            Backoff::Fixed { delay } => *delay,
-            Backoff::Exponential {
-                initial,
-                max,
-                jitter,
-            } => {
-                let multiplier = 1u32.checked_shl(attempt.min(31)).unwrap_or(u32::MAX);
-                let capped = initial.saturating_mul(multiplier).min(*max);
-                Duration::try_from_secs_f64(capped.as_secs_f64() * (1.0 + jitter))
-                    .unwrap_or(Duration::MAX)
-                    .min(*max)
-            }
-        }
-    }
-
-    pub(crate) fn maximum_total_delay(&self, retries: u32) -> Option<Duration> {
-        match &self.backoff {
-            Backoff::None => Some(Duration::ZERO),
-            Backoff::Fixed { delay } => delay.checked_mul(retries),
-            Backoff::Exponential { .. } => {
-                let prefix = retries.min(32);
-                let mut total = Duration::ZERO;
-                for attempt in 0..prefix {
-                    total = total.checked_add(self.maximum_delay(attempt))?;
-                }
-                let remaining = retries - prefix;
-                total.checked_add(self.maximum_delay(31).checked_mul(remaining)?)
-            }
-        }
+    pub(super) fn maximum_total_delay(&self) -> Option<Duration> {
+        (0..self.retries).try_fold(Duration::ZERO, |total, attempt| {
+            total.checked_add(self.maximum_delay(attempt))
+        })
     }
 }
 
@@ -567,7 +540,7 @@ mod tests {
     fn maximum_total_delay_handles_maximum_retry_count_in_bounded_work() {
         let fixed = Retry::fixed(MAX_RETRIES, Duration::from_nanos(1)).unwrap();
         assert_eq!(
-            fixed.maximum_total_delay(MAX_RETRIES),
+            fixed.maximum_total_delay(),
             Some(Duration::from_nanos(u64::from(MAX_RETRIES)))
         );
 
@@ -577,7 +550,36 @@ mod tests {
             .jitter(1.0)
             .build()
             .unwrap();
-        assert!(exponential.maximum_total_delay(MAX_RETRIES).is_some());
+        // 2 + 4 + 8 + 16, then 32 ns per remaining retry.
+        assert_eq!(
+            exponential.maximum_total_delay(),
+            Some(Duration::from_nanos(414))
+        );
+    }
+
+    #[test]
+    fn maximum_total_delay_checks_overflow_without_sampling_jitter() {
+        let retry = Retry::exponential(2)
+            .initial_delay(Duration::MAX)
+            .max_delay(Duration::MAX)
+            .jitter(1.0)
+            .build()
+            .unwrap();
+        TEST_JITTER_COUNTER.sync_scope(std::cell::Cell::new(0), || {
+            assert_eq!(retry.maximum_total_delay(), None);
+            assert_eq!(TEST_JITTER_COUNTER.with(std::cell::Cell::get), 0);
+        });
+    }
+
+    #[test]
+    fn exponential_delay_clamps_public_attempts_at_31() {
+        let retry = Retry::exponential(1)
+            .initial_delay(Duration::from_secs(1))
+            .max_delay(Duration::MAX)
+            .jitter(0.0)
+            .build()
+            .unwrap();
+        assert_eq!(retry.compute_delay(u32::MAX), Duration::from_secs(1 << 31));
     }
 
     #[test]

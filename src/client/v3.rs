@@ -408,41 +408,19 @@ impl<T: crate::ManagerPeer> Client<T> {
     }
 
     fn discovery_timeout_budget(&self) -> Result<std::time::Duration> {
-        if let Some(timeout) = self.inner.config.exchange_timeout {
+        let config = &self.inner.config;
+        if let Some(timeout) = config.exchange_timeout {
             return Ok(timeout);
         }
-        let retries = self.discovery_max_attempts();
-        let mut timeout = self
-            .inner
-            .config
-            .request_timeout
-            .checked_mul(retries)
-            .and_then(|retry_timeouts| {
-                retry_timeouts.checked_add(self.inner.config.request_timeout)
-            })
-            .ok_or_else(|| Error::Config("engine discovery timeout overflow".into()).boxed())?;
-        if !self.inner.transport.is_reliable() {
-            timeout = timeout
-                .checked_add(
-                    self.inner
-                        .config
-                        .retry
-                        .maximum_total_delay(retries)
-                        .ok_or_else(|| {
-                            Error::Config("engine discovery timeout overflow".into()).boxed()
-                        })?,
-                )
-                .ok_or_else(|| Error::Config("engine discovery timeout overflow".into()).boxed())?;
-        }
-        Ok(timeout)
-    }
-
-    fn discovery_max_attempts(&self) -> u32 {
         if self.inner.transport.is_reliable() {
-            0
-        } else {
-            self.inner.config.retry.retries()
+            return Ok(config.request_timeout);
         }
+
+        config
+            .request_timeout
+            .checked_mul(1 + config.retry.retries())
+            .and_then(|attempts| attempts.checked_add(config.retry.maximum_total_delay()?))
+            .ok_or_else(|| Error::Config("engine discovery timeout overflow".into()).boxed())
     }
 
     /// Resolve the canonical ordinary-discovery state while the client-local
