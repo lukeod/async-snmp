@@ -1187,24 +1187,7 @@ impl<T: crate::ManagerPeer> Client<T> {
     /// repeat an applied write. See [`Self::set_many`] for retry guidance.
     #[instrument(skip(self, value), fields(snmp.target = %self.peer_addr(), snmp.oid = %oid))]
     pub async fn set(&self, oid: &Oid, value: Value) -> Result<FixedCardinalityResponse> {
-        let request_id = self.next_request_id();
-        let requested = [(oid.clone(), value)];
-        let pdu = RequestPdu::set(
-            self.inner.config.version(),
-            request_id,
-            vec![VarBind::new(requested[0].0.clone(), requested[0].1.clone())],
-        )?
-        .into_raw();
-        let response = self.send_request(pdu).await?;
-        let mut classified = classify(
-            self.version(),
-            RequestShape::Set(&requested),
-            response.pdu.varbinds,
-            0,
-            0,
-        );
-        classified.metadata = response.metadata;
-        self.apply_response_shape_policy(classified)
+        self.set_bindings(&[(oid.clone(), value)]).await
     }
 
     /// SET multiple OIDs together in one PDU per transmission.
@@ -1263,6 +1246,10 @@ impl<T: crate::ManagerPeer> Client<T> {
             .boxed());
         }
 
+        self.set_bindings(varbinds).await
+    }
+
+    async fn set_bindings(&self, varbinds: &[(Oid, Value)]) -> Result<FixedCardinalityResponse> {
         let request_id = self.next_request_id();
         let vbs: Vec<VarBind> = varbinds
             .iter()
