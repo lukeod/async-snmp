@@ -797,9 +797,12 @@ impl Pdu {
         self.standard_encoded_size_with_error_fields(status, index)
     }
 
-    /// Size of the largest possible echoed SET response PDU (RFC 3416 §4.2.5).
+    /// Validate the echoed bindings and size the largest possible SET
+    /// response PDU (RFC 3416 §4.2.5) before invoking a writer.
     #[cfg(feature = "agent")]
-    pub(crate) fn max_set_response_pdu_size(&self) -> Result<usize> {
+    pub(crate) fn max_set_response_pdu_size(&self, version: Version) -> Result<usize> {
+        validate_outbound_values(version, PduDirection::Response, &self.varbinds)?;
+
         // All defined statuses fit in one octet. A nonzero index identifies a
         // binding in this request (RFC 3416 §4.2.4), so its size depends on the
         // number of bindings.
@@ -2721,6 +2724,19 @@ mod tests {
         );
         assert_eq!(unknown.error_fields(), Some((99, 0)));
         assert!(ResponsePdu::try_from_raw(Version::V2c, unknown).is_err());
+    }
+
+    #[cfg(feature = "agent")]
+    #[test]
+    fn set_preflight_checks_the_echoed_values_for_the_response_version() {
+        let set = Pdu::set_request(1, vec![VarBind::new(oid!(1, 3, 6, 1), Value::Counter64(1))]);
+        assert!(set.max_set_response_pdu_size(Version::V1).is_err());
+        for version in [Version::V2c, Version::V3] {
+            assert_eq!(
+                set.max_set_response_pdu_size(version).unwrap(),
+                set.to_response(version).unwrap().standard_encoded_size()
+            );
+        }
     }
 
     #[test]

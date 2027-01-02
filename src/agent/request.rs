@@ -202,24 +202,17 @@ impl AgentProcessor {
         if pdu.pdu_type() == PduType::SetRequest {
             use crate::ber::{integer_content_len, tlv_encoded_len};
 
-            let preflight = (|| {
-                let success = pdu.to_response(version)?;
-                if tlv_encoded_len(
+            let size = pdu.max_set_response_pdu_size(version).map(|pdu_size| {
+                tlv_encoded_len(
                     tlv_encoded_len(integer_content_len(version.as_i32()))
                         + tlv_encoded_len(msg.community().as_bytes().len())
-                        + pdu.max_set_response_pdu_size()?,
-                ) > local_limit
-                {
-                    finalize_too_big(version, pdu, silent_drops, encode_if_fits)
-                } else {
-                    finalize_response(version, pdu, success, silent_drops, encode_if_fits)
-                }
-            })();
-            match preflight {
-                Ok(FinalizedResponse::Candidate(_)) => {}
-                finalized => {
-                    return Ok(CommandReply::finish(finalized, None, pdu.request_id, None));
-                }
+                        + pdu_size,
+                )
+            });
+            if !matches!(size, Ok(len) if len <= local_limit) {
+                let reply =
+                    size.and_then(|_| finalize_too_big(version, pdu, silent_drops, encode_if_fits));
+                return Ok(CommandReply::finish(reply, None, pdu.request_id, None));
             }
         }
 

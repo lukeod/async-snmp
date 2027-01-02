@@ -34,8 +34,7 @@ pub(super) struct V3Response<'a> {
 
 impl V3Response<'_> {
     pub(super) fn preflight_set(&self, request: &Pdu) -> Result<V3SetPreflight> {
-        // Check that the echoed bindings can be encoded before invoking handlers.
-        request.to_response(Version::V3)?;
+        let pdu_size = request.max_set_response_pdu_size(Version::V3)?;
         let Some(usm) = self.current_usm()? else {
             tracing::warn!(target: "async_snmp::agent", "engine boots at maximum, refusing authenticated response");
             return Ok(V3SetPreflight::Rejected(None));
@@ -47,7 +46,7 @@ impl V3Response<'_> {
         maximum_usm.engine_boots = MAX_ENGINE_TIME;
         maximum_usm.engine_time = MAX_ENGINE_TIME;
         let size = v3_response_encoded_size(
-            request.max_set_response_pdu_size()?,
+            pdu_size,
             self.incoming,
             self.receive_capacity,
             &maximum_usm,
