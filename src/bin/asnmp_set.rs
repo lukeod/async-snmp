@@ -46,51 +46,30 @@ struct Args {
     varbinds: Vec<String>,
 }
 
-/// Parsed SET varbind.
-#[derive(Debug)]
-struct SetVarbind {
-    oid: Oid,
-    value: Value,
-}
-
 fn parse_varbinds(
     args: &[String],
     resolve_oid: impl Fn(&str) -> Result<Oid, String>,
-) -> Result<Vec<SetVarbind>, String> {
-    if !args.len().is_multiple_of(3) {
+) -> Result<Vec<(Oid, Value)>, String> {
+    let (triplets, remainder) = args.as_chunks::<3>();
+    if !remainder.is_empty() {
         return Err("arguments must be OID TYPE VALUE triplets".into());
     }
 
-    let count = args.len() / 3;
+    let count = triplets.len();
     if count > DEFAULT_MAX_OIDS_PER_REQUEST {
         return Err(format!(
             "SET accepts at most {DEFAULT_MAX_OIDS_PER_REQUEST} varbinds (got {count})"
         ));
     }
 
-    let mut varbinds = Vec::new();
-
-    for chunk in args.chunks(3) {
-        let oid_str = &chunk[0];
-        let type_str = &chunk[1];
-        let value_str = &chunk[2];
-
-        let oid = resolve_oid(oid_str)?;
-
-        // Parse type specifier
-        let value_type: ValueType = type_str.parse().map_err(|_| {
-            format!(
-                "invalid type specifier '{}'; use i, u, s, x, o, a, t, c, or C",
-                type_str
-            )
+    let mut varbinds = Vec::with_capacity(count);
+    for [name, kind, value] in triplets {
+        let oid = resolve_oid(name)?;
+        let value_type: ValueType = kind.parse().map_err(|_| {
+            format!("invalid type specifier '{kind}'; use i, u, s, x, o, a, t, c, or C")
         })?;
-
-        // Parse value
-        let value = value_type.parse_value(value_str)?;
-
-        varbinds.push(SetVarbind { oid, value });
+        varbinds.push((oid, value_type.parse_value(value)?));
     }
-
     Ok(varbinds)
 }
 
@@ -108,18 +87,16 @@ async fn main() -> ExitCode {
 async fn run(args: Args) -> Result<ExitCode, String> {
     let (auth, command) = args.command.prepare().await?;
     let varbinds = parse_varbinds(&args.varbinds, |s| command.resolve_oid(s))?;
-    command.write_request(&auth, OperationType::Set, varbinds.iter().map(|vb| &vb.oid));
+    command.write_request(
+        &auth,
+        OperationType::Set,
+        varbinds.iter().map(|(oid, _)| oid),
+    );
 
     let start = Instant::now();
     let result = async {
         let client = command.client_builder(auth)?.connect().await?;
-        let pairs: Vec<_> = varbinds.into_iter().map(|vb| (vb.oid, vb.value)).collect();
-        if pairs.len() == 1 {
-            let (oid, value) = pairs.into_iter().next().unwrap();
-            client.set(&oid, value).await
-        } else {
-            client.set_many(&pairs).await
-        }
+        client.set_many(&varbinds).await
     }
     .await;
     let elapsed = start.elapsed();
@@ -136,7 +113,7 @@ async fn run(args: Args) -> Result<ExitCode, String> {
 mod tests {
     use super::*;
 
-    fn parse(args: &[String]) -> Result<Vec<SetVarbind>, String> {
+    fn parse(args: &[String]) -> Result<Vec<(Oid, Value)>, String> {
         parse_varbinds(args, |value| {
             value.parse::<Oid>().map_err(|e| e.to_string())
         })
@@ -157,12 +134,12 @@ mod tests {
         ])
         .unwrap();
         let bindings = parse(&args.varbinds).unwrap();
-        assert_eq!(bindings[0].value, Value::Integer(-1));
-        assert_eq!(bindings[1].value, Value::Integer(i32::MIN));
+        assert_eq!(bindings[0].1, Value::Integer(-1));
+        assert_eq!(bindings[1].1, Value::Integer(i32::MIN));
 
         let args =
             Args::try_parse_from(["asnmp-set", "localhost", "1.3.6.1", "i", "--", "-1"]).unwrap();
-        assert_eq!(parse(&args.varbinds).unwrap()[0].value, Value::Integer(-1));
+        assert_eq!(parse(&args.varbinds).unwrap()[0].1, Value::Integer(-1));
     }
 
     #[test]
@@ -194,7 +171,7 @@ mod tests {
             args.extend(["1.3.6.1".to_owned(), "i".to_owned(), "1".to_owned()]);
         }
 
-        let error = parse(&args).unwrap_err();
+        let error = parse_varbinds(&args, |_| panic!("unexpected OID resolution")).unwrap_err();
         assert!(error.contains("at most 10 varbinds"));
     }
 
@@ -207,7 +184,7 @@ mod tests {
             "1.3.6.2".to_owned(),
         ];
         assert!(
-            parse(&incomplete)
+            parse_varbinds(&incomplete, |_| panic!("unexpected OID resolution"))
                 .unwrap_err()
                 .contains("OID TYPE VALUE triplets")
         );
