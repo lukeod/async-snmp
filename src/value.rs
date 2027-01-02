@@ -3,6 +3,7 @@
 //! The `Value` enum represents all SNMP data types including exceptions.
 
 use crate::ber::{Decoder, EncodeBuf, tag};
+use crate::compatibility::{BoundedStringKind, DecodeAnomaly};
 use crate::error::internal::DecodeErrorKind;
 use crate::error::{Error, Result};
 use crate::format::hex;
@@ -1094,6 +1095,31 @@ impl Value {
         Ok(())
     }
 
+    fn read_bounded_string(
+        decoder: &mut Decoder,
+        len: usize,
+        kind: BoundedStringKind,
+    ) -> Result<Bytes> {
+        let available = decoder.remaining();
+        if len <= available || !decoder.decode_config().clamp_bounded_strings {
+            return decoder.read_bytes(len);
+        }
+
+        // VarBind decoding bounds the decoder to its enclosing SEQUENCE,
+        // so clamping cannot consume bytes from the next binding.
+        let value_type = match kind {
+            BoundedStringKind::OctetString => "octet_string",
+            BoundedStringKind::Opaque => "opaque",
+        };
+        tracing::warn!(target: "async_snmp::value", anomaly = "bounded_string_clamp", value_type, snmp.offset = decoder.offset(), declared_length = len, available_length = available, "clamped value length to enclosing varbind boundary");
+        decoder.record_anomaly(DecodeAnomaly::BoundedStringClamp {
+            kind,
+            declared_length: len,
+            canonical_length: available,
+        });
+        decoder.read_bytes(available)
+    }
+
     fn decode_exception(
         decoder: &mut Decoder,
         len: usize,
@@ -1109,13 +1135,11 @@ impl Value {
         }
         let _ = decoder.read_bytes(len)?;
         tracing::warn!(target: "async_snmp::value", anomaly = "malformed_exception_payload", exception_type, payload_length = len, "discarded non-empty exception payload");
-        decoder.record_anomaly(
-            crate::compatibility::DecodeAnomaly::MalformedExceptionPayload {
-                kind: exception_kind,
-                original_length: len,
-                canonical_length: 0,
-            },
-        );
+        decoder.record_anomaly(DecodeAnomaly::MalformedExceptionPayload {
+            kind: exception_kind,
+            original_length: len,
+            canonical_length: 0,
+        });
         Ok(value)
     }
 
@@ -1158,30 +1182,8 @@ impl Value {
                         DecodeErrorKind::VarBindOctetStringTooLong { length: len },
                     ));
                 }
-                let available = decoder.remaining();
-                let len = if len > available {
-                    // The decoder is bounded to the enclosing varbind SEQUENCE,
-                    // so compatible clamping cannot consume the next varbind.
-                    if !decoder.decode_config().clamp_bounded_strings {
-                        return Err(decoder.malformed(DecodeErrorKind::InsufficientData {
-                            needed: len,
-                            available,
-                        }));
-                    }
-                    tracing::warn!(target: "async_snmp::value", anomaly = "bounded_string_clamp", value_type = "octet_string", snmp.offset = decoder.offset(), declared_length = len, available_length = available, "clamped value length to enclosing varbind boundary");
-                    decoder.record_anomaly(
-                        crate::compatibility::DecodeAnomaly::BoundedStringClamp {
-                            kind: crate::compatibility::BoundedStringKind::OctetString,
-                            declared_length: len,
-                            canonical_length: available,
-                        },
-                    );
-                    available
-                } else {
-                    len
-                };
-                let data = decoder.read_bytes(len)?;
-                Ok(Value::OctetString(data))
+                Self::read_bounded_string(decoder, len, BoundedStringKind::OctetString)
+                    .map(Value::OctetString)
             }
             tag::universal::NULL => {
                 if len != 0 {
@@ -1217,28 +1219,8 @@ impl Value {
                 Ok(Value::TimeTicks(value))
             }
             tag::application::OPAQUE => {
-                let available = decoder.remaining();
-                let len = if len > available {
-                    if !decoder.decode_config().clamp_bounded_strings {
-                        return Err(decoder.malformed(DecodeErrorKind::InsufficientData {
-                            needed: len,
-                            available,
-                        }));
-                    }
-                    tracing::warn!(target: "async_snmp::value", anomaly = "bounded_string_clamp", value_type = "opaque", snmp.offset = decoder.offset(), declared_length = len, available_length = available, "clamped value length to enclosing varbind boundary");
-                    decoder.record_anomaly(
-                        crate::compatibility::DecodeAnomaly::BoundedStringClamp {
-                            kind: crate::compatibility::BoundedStringKind::Opaque,
-                            declared_length: len,
-                            canonical_length: available,
-                        },
-                    );
-                    available
-                } else {
-                    len
-                };
-                let data = decoder.read_bytes(len)?;
-                Ok(Value::Opaque(data))
+                Self::read_bounded_string(decoder, len, BoundedStringKind::Opaque)
+                    .map(Value::Opaque)
             }
             tag::application::NSAP => {
                 let data = decoder.read_bytes(len)?;
@@ -2114,19 +2096,40 @@ mod tests {
 
     #[test]
     fn compatibility_policy_controls_bounded_string_clamping() {
-        let malformed = Bytes::from_static(&[0x04, 0x03, b'a', b'b']);
-        let mut compatible = Decoder::new(malformed.clone());
-        assert_eq!(
-            Value::decode(&mut compatible).unwrap(),
-            Value::OctetString(Bytes::from_static(b"ab"))
-        );
+        let data = Bytes::from_static(b"ab");
+        for (tag, kind, expected) in [
+            (
+                tag::universal::OCTET_STRING,
+                BoundedStringKind::OctetString,
+                Value::OctetString(data.clone()),
+            ),
+            (
+                tag::application::OPAQUE,
+                BoundedStringKind::Opaque,
+                Value::Opaque(data),
+            ),
+        ] {
+            let malformed = [tag, 0x03, b'a', b'b'];
+            let anomalies = std::cell::RefCell::new(Vec::new());
+            let mut compatible = Decoder::from_slice(&malformed).with_anomaly_sink(&anomalies);
+            assert_eq!(Value::decode(&mut compatible).unwrap(), expected);
+            assert_eq!(
+                anomalies.into_inner(),
+                [DecodeAnomaly::BoundedStringClamp {
+                    kind,
+                    declared_length: 3,
+                    canonical_length: 2,
+                }]
+            );
 
-        let config = crate::DecodeConfig {
-            clamp_bounded_strings: false,
-            ..crate::DecodeConfig::DEFAULT
-        };
-        let mut strict = Decoder::new(malformed).with_decode_config(config);
-        assert!(Value::decode(&mut strict).is_err());
+            let config = crate::DecodeConfig {
+                clamp_bounded_strings: false,
+                ..crate::DecodeConfig::DEFAULT
+            };
+            let mut strict = Decoder::from_slice(&malformed).with_decode_config(config);
+            assert!(Value::decode(&mut strict).is_err());
+            assert_eq!(strict.remaining(), 2);
+        }
     }
 
     // ========================================================================
