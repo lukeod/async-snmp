@@ -2080,7 +2080,7 @@ mod tests {
                 match version {
                     Version::V2c => CommunityMessage::v2c("public", reply).unwrap().encode(),
                     Version::V3 => encode_v3_response(
-                        reply,
+                        ResponsePdu::try_from_raw(Version::V3, reply).unwrap(),
                         1,
                         crate::UDP_RECEIVE_LIMITS.advertised(),
                         SecurityLevel::NoAuthNoPriv,
@@ -2091,8 +2091,8 @@ mod tests {
                             username.clone(),
                         )
                         .unwrap(),
-                        engine_id.clone(),
-                        Bytes::new(),
+                        &engine_id,
+                        &[],
                         None,
                         None,
                         None,
@@ -2248,14 +2248,14 @@ mod tests {
         let sizing_state = DesSaltState::with_last_salt_for_test(boots, 0);
         let reply_size = |reply| {
             encode_v3_response(
-                reply,
+                ResponsePdu::try_from_raw(Version::V3, reply).unwrap(),
                 1,
                 crate::UDP_RECEIVE_LIMITS.advertised(),
                 SecurityLevel::AuthPriv,
                 UsmSecurityParams::new(engine_id.clone(), boots, MAX_ENGINE_TIME, username.clone())
                     .unwrap(),
-                engine_id.clone(),
-                Bytes::new(),
+                &engine_id,
+                &[],
                 Some(&keys),
                 None,
                 Some(DesResponseSalt::State(&sizing_state)),
@@ -2454,13 +2454,13 @@ mod tests {
         );
         let encode_reply = |reply, boots, time| {
             encode_v3_response(
-                reply,
+                ResponsePdu::try_from_raw(Version::V3, reply).unwrap(),
                 1,
                 crate::UDP_RECEIVE_LIMITS.advertised(),
                 SecurityLevel::NoAuthNoPriv,
                 UsmSecurityParams::new(engine_id.clone(), boots, time, username.clone()).unwrap(),
-                engine_id.clone(),
-                Bytes::new(),
+                &engine_id,
+                &[],
                 None,
                 None,
                 None,
@@ -3066,13 +3066,14 @@ mod tests {
 
             if rotated {
                 let expected = encode_v3_response(
-                    set.to_response(Version::V3).unwrap(),
+                    ResponsePdu::success(Version::V3, set.request_id, set.varbinds.clone())
+                        .unwrap(),
                     1,
                     capacity,
                     SecurityLevel::AuthPriv,
                     UsmSecurityParams::new(engine_id.clone(), 2, 0, username.clone()).unwrap(),
-                    engine_id.clone(),
-                    Bytes::new(),
+                    &engine_id,
+                    &[],
                     Some(&keys),
                     None,
                     Some(DesResponseSalt::State(

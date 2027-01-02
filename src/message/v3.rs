@@ -533,6 +533,7 @@ pub(crate) enum EncodedScopedPdu {
     Encrypted(Vec<u8>),
 }
 
+#[cfg(test)]
 impl EncodedScopedPdu {
     pub(crate) fn plaintext(scoped: &ScopedPdu) -> Result<Self> {
         Ok(Self::Plaintext(scoped.encode_to_buf()?))

@@ -285,8 +285,7 @@ pub(crate) fn encode_v3_report(
     let report_pdu = ResponsePdu::report(
         request_id.unwrap_or(0),
         vec![VarBind::new(report_oid, Value::Counter32(counter_value))],
-    )?
-    .into_raw();
+    )?;
 
     let security_level = if auth_key.is_some() {
         SecurityLevel::AuthNoPriv
@@ -299,7 +298,7 @@ pub(crate) fn encode_v3_report(
         MsgFlags::new(security_level, false),
     )?;
 
-    let scoped = ScopedPdu::new(usm.engine_id.clone(), Bytes::new(), report_pdu);
+    let scoped = encode_scoped_response(&report_pdu, &usm.engine_id, &[])?;
 
     let usm = match auth_key {
         Some(key) => usm.with_auth_placeholder(key.mac_len())?,
@@ -308,7 +307,7 @@ pub(crate) fn encode_v3_report(
     finish_reply(
         global,
         usm,
-        EncodedScopedPdu::plaintext(&scoped)?,
+        EncodedScopedPdu::Plaintext(scoped),
         auth_key,
         target,
     )
@@ -406,6 +405,18 @@ pub(crate) fn reserve_des_response_salt(
         .map_err(|error| Error::Privacy(error).boxed())
 }
 
+fn encode_scoped_response(
+    response: &ResponsePdu,
+    context_engine_id: &[u8],
+    context_name: &[u8],
+) -> Result<EncodeBuf> {
+    let mut buf = EncodeBuf::new();
+    response.encode(&mut buf)?;
+    ScopedPdu::encode_context(&mut buf, context_engine_id, context_name)?;
+    buf.wrap_sequence()?;
+    Ok(buf)
+}
+
 /// Build and encode a V3 Response message at the incoming security level.
 ///
 /// Shared by the agent and the notification receiver (Inform acks). `usm`
@@ -416,30 +427,38 @@ pub(crate) fn reserve_des_response_salt(
 /// the boots/time already present in `usm`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_v3_response(
-    response_pdu: Pdu,
+    response_pdu: ResponsePdu,
     msg_id: i32,
     msg_max_size: MessageSize,
     security_level: SecurityLevel,
     usm: UsmSecurityParams,
-    context_engine_id: Bytes,
-    context_name: Bytes,
+    context_engine_id: &[u8],
+    context_name: &[u8],
     derived_keys: Option<&DerivedKeys>,
     salt_counter: Option<&SaltCounter>,
     des_salt: Option<DesResponseSalt<'_>>,
     target: SocketAddr,
 ) -> Result<Bytes> {
-    response_pdu.validate_outbound(crate::Version::V3, crate::pdu::PduDirection::Response)?;
+    if response_pdu.version() != crate::Version::V3 {
+        return Err(
+            Error::InvalidMessage("SNMPv3 reply requires a V3 response PDU".into()).boxed(),
+        );
+    }
 
     // Same security level as the request, but reportable=false
     let global = MsgGlobalData::new(msg_id, msg_max_size, MsgFlags::new(security_level, false))?;
-    let scoped = ScopedPdu::new(context_engine_id, context_name, response_pdu);
+    let encode_scoped = || encode_scoped_response(&response_pdu, context_engine_id, context_name);
 
     let (usm, data, auth_key) = match security_level {
-        SecurityLevel::NoAuthNoPriv => (usm, EncodedScopedPdu::plaintext(&scoped)?, None),
+        SecurityLevel::NoAuthNoPriv => (usm, EncodedScopedPdu::Plaintext(encode_scoped()?), None),
         SecurityLevel::AuthNoPriv => {
             let (_, auth_key) = require_auth_key(derived_keys, target)?;
             let usm = usm.with_auth_placeholder(auth_key.mac_len())?;
-            (usm, EncodedScopedPdu::plaintext(&scoped)?, Some(auth_key))
+            (
+                usm,
+                EncodedScopedPdu::Plaintext(encode_scoped()?),
+                Some(auth_key),
+            )
         }
         SecurityLevel::AuthPriv => {
             let (keys, auth_key) = require_auth_key(derived_keys, target)?;
@@ -469,7 +488,7 @@ pub(crate) fn encode_v3_response(
             };
 
             // DES reservation deliberately precedes fallible scoped-PDU encoding.
-            let scoped = scoped.encode_to_buf()?;
+            let scoped = encode_scoped()?;
             let (data, priv_params) = encrypt_scoped(scoped, priv_key, privacy_context)
                 .inspect_err(
                     |_| tracing::trace!(target: "async_snmp::v3", "encryption failed for response"),
@@ -602,8 +621,8 @@ mod tests {
     }
 
     #[test]
-    fn shared_agent_response_encoder_rejects_invalid_response_fields() {
-        let pdu = Pdu::response(7, 0, 1, vec![VarBind::null(oid!(1, 3, 6, 1))]);
+    fn shared_response_encoder_rejects_community_response() {
+        let pdu = ResponsePdu::success(crate::Version::V2c, 7, vec![]).unwrap();
         let usm = UsmSecurityParams::new(
             Bytes::from_static(b"engine-id"),
             1,
@@ -619,8 +638,8 @@ mod tests {
             message_size(),
             SecurityLevel::NoAuthNoPriv,
             usm,
-            Bytes::from_static(b"engine-id"),
-            Bytes::new(),
+            b"engine-id",
+            &[],
             None,
             Some(&salt),
             None,
@@ -722,7 +741,9 @@ mod tests {
     #[cfg(feature = "crypto-rustcrypto")]
     #[test]
     fn authoritative_des_response_rejects_stale_sender_epoch_before_reservation() {
-        let response = Pdu::response(7, 0, 0, vec![VarBind::null(oid!(1, 3, 6, 1))]);
+        let response =
+            ResponsePdu::success(crate::Version::V3, 7, vec![VarBind::null(oid!(1, 3, 6, 1))])
+                .unwrap();
         let security = UsmConfig::new("user")
             .auth_priv(
                 crate::v3::AuthProtocol::Sha1,
@@ -747,8 +768,8 @@ mod tests {
             message_size(),
             SecurityLevel::AuthPriv,
             usm,
-            Bytes::from_static(b"local-engine-id"),
-            Bytes::new(),
+            b"local-engine-id",
+            &[],
             Some(&keys),
             None,
             Some(DesResponseSalt::State(&state)),

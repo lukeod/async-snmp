@@ -412,14 +412,14 @@ impl InformResponse {
     /// limit after admission, try the empty-varbind `tooBig` alternate.
     pub fn encode(self) -> Result<EncodedInformResponse> {
         let context = self.context;
-        let ordinary = self.pdu.into_raw();
+        let ordinary = self.pdu;
         match &context.envelope {
             InformEnvelope::Community(community) => context
                 .encode_community(community, ordinary)
                 .map(EncodedInformResponse::Response),
             InformEnvelope::V3(v3) => {
                 let usm = context.response_usm(v3)?;
-                match context.check_v3_size(v3, &ordinary, &usm)? {
+                match context.check_v3_size(v3, ordinary.as_raw(), &usm)? {
                     InformResponseSize::Fits(()) => context
                         .encode_v3(v3, ordinary, usm)
                         .map(EncodedInformResponse::Response),
@@ -516,15 +516,14 @@ impl InformReplyContext {
         version: Version,
         candidate: &Pdu,
         encoded_size: impl Fn(&Pdu) -> Result<usize>,
-        encode: impl FnOnce(Pdu) -> Result<Bytes>,
+        encode: impl FnOnce(ResponsePdu) -> Result<Bytes>,
     ) -> Result<InformResponseSize> {
         let limit = self.send_limit;
         if encoded_size(candidate)? <= limit {
             return Ok(InformResponseSize::Fits(()));
         }
-        let alternate =
-            ResponsePdu::too_big(version, candidate.request_id(), Vec::new())?.into_raw();
-        if encoded_size(&alternate)? <= limit {
+        let alternate = ResponsePdu::too_big(version, candidate.request_id(), Vec::new())?;
+        if encoded_size(alternate.as_raw())? <= limit {
             return Ok(InformResponseSize::Oversized(Some(encode(alternate)?)));
         }
         self.engine
@@ -534,7 +533,7 @@ impl InformReplyContext {
         Ok(InformResponseSize::Oversized(None))
     }
 
-    fn encode_community(&self, community: &Community, pdu: Pdu) -> Result<Bytes> {
+    fn encode_community(&self, community: &Community, pdu: ResponsePdu) -> Result<Bytes> {
         let bytes = CommunityMessage::v2c(community.clone(), pdu)?.encode()?;
         crate::message_size::enforce_outbound_size(bytes.len(), self.send_limit)?;
         Ok(bytes)
@@ -578,7 +577,7 @@ impl InformReplyContext {
     fn encode_v3(
         &self,
         v3: &V3InformEnvelope,
-        pdu: Pdu,
+        pdu: ResponsePdu,
         usm: crate::v3::UsmSecurityParams,
     ) -> Result<Bytes> {
         if v3.global_data.msg_flags.security_level.requires_priv()
@@ -597,8 +596,8 @@ impl InformReplyContext {
             self.advertised,
             v3.global_data.msg_flags.security_level,
             usm,
-            v3.context_engine_id.clone(),
-            v3.context_name.clone(),
+            &v3.context_engine_id,
+            &v3.context_name,
             Some(&v3.derived_keys),
             self.engine.salt_counter().as_deref(),
             self.engine

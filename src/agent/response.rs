@@ -2,7 +2,7 @@
 
 use crate::error::{Error, Result};
 use crate::message::MsgGlobalData;
-use crate::pdu::{Pdu, PduDirection};
+use crate::pdu::{Pdu, ResponsePdu};
 use crate::response_finalizer::{
     FinalizedResponse, effective_limit, finalize_response, finalize_too_big,
 };
@@ -145,9 +145,9 @@ impl V3Response<'_> {
     ) -> Result<Option<Bytes>> {
         // Size against the same clock and envelope used to encode the response.
         // Only the selected PDU consumes a privacy salt.
-        pdu.validate_outbound(Version::V3, PduDirection::Response)?;
+        let pdu = ResponsePdu::try_from_raw(Version::V3, pdu)?;
         let size = v3_response_encoded_size(
-            pdu.standard_encoded_size(),
+            pdu.as_raw().standard_encoded_size(),
             self.incoming,
             self.receive_capacity,
             usm,
@@ -173,8 +173,8 @@ impl V3Response<'_> {
             self.receive_capacity,
             self.incoming.msg_flags.security_level,
             usm.clone(),
-            self.context.0.clone(),
-            self.context.1.clone(),
+            self.context.0,
+            self.context.1,
             self.derived_keys,
             self.engine.salt_counter().as_deref(),
             des_salt,

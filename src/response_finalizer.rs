@@ -439,13 +439,13 @@ mod tests {
             };
             let encode = |pdu| {
                 encode_v3_response(
-                    pdu,
+                    ResponsePdu::try_from_raw(Version::V3, pdu).unwrap(),
                     incoming.msg_id(),
                     capacity,
                     level,
                     usm.clone(),
-                    engine_id.clone(),
-                    context_name.clone(),
+                    &engine_id,
+                    &context_name,
                     Some(&keys),
                     Some(&salt),
                     Some(DesResponseSalt::State(&des)),

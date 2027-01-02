@@ -4150,13 +4150,13 @@ mod tests {
             );
             let encode = |pdu| {
                 encode_v3_response(
-                    pdu,
+                    crate::ResponsePdu::try_from_raw(Version::V3, pdu).unwrap(),
                     1,
                     crate::UDP_RECEIVE_LIMITS.advertised(),
                     level,
                     UsmSecurityParams::new(engine_id.clone(), 1, 0, username.clone()).unwrap(),
-                    engine_id.clone(),
-                    Bytes::new(),
+                    &engine_id,
+                    &[],
                     Some(&keys),
                     Some(&SaltCounter::new().unwrap()),
                     None,

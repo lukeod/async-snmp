@@ -1475,8 +1475,7 @@ impl ResponsePdu {
 
     /// Encode the bare response-class PDU.
     pub fn encode(&self, buf: &mut EncodeBuf) -> Result<()> {
-        self.pdu
-            .encode_for(buf, self.version, PduDirection::Response)
+        self.pdu.encode_validated(buf)
     }
 
     /// Return the SNMP version against which this response was validated.

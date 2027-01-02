@@ -208,13 +208,13 @@ impl DispatchFailure {
             Self::UnknownPduHandler => (
                 &engine.inner.snmp_unknown_pdu_handlers,
                 super::report_oids::unknown_pdu_handlers(),
-                Bytes::new(),
+                &[][..],
             ),
             #[cfg(feature = "agent")]
             Self::UnknownContext => (
                 &engine.inner.snmp_unknown_contexts,
                 super::report_oids::unknown_contexts(),
-                inbound.scoped_pdu.context_name.clone(),
+                inbound.scoped_pdu.context_name.as_ref(),
             ),
         };
         let value = counter.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
@@ -234,7 +234,7 @@ impl DispatchFailure {
 
         // Explicit status overrides under §7.1 step 3d retain the validated
         // security level and place the Report in the reporting engine's scope.
-        let context_engine_id = engine.inner.engine_id.clone();
+        let context_engine_id = &engine.inner.engine_id;
         let usm = UsmSecurityParams::new(
             context_engine_id.clone(),
             boots,
@@ -244,18 +244,17 @@ impl DispatchFailure {
         let pdu = ResponsePdu::report(
             inbound.scoped_pdu.pdu.request_id(),
             vec![crate::VarBind::new(oid, crate::Value::Counter32(value))],
-        )?
-        .into_raw();
+        )?;
         let receive_capacity = limits.receive().advertised();
         let originator_limit = Some(inbound.global_data.msg_max_size.as_usize());
         let local_limit = local_limit.min(limits.send());
         let derived_keys = Some(&inbound.derived_keys);
         let size = v3_response_encoded_size(
-            pdu.standard_encoded_size(),
+            pdu.as_raw().standard_encoded_size(),
             &inbound.global_data,
             receive_capacity,
             &usm,
-            (&context_engine_id, &context_name),
+            (context_engine_id, context_name),
             derived_keys,
             source,
         )?;
