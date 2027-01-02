@@ -734,20 +734,12 @@ pub(super) fn prepare_application(mut config: ApplicationConfig) -> Result<Arc<A
         if config.disabled_builtins.contains(&mib) {
             continue;
         }
-        let handler: Arc<dyn MibHandler> = match mib {
-            BuiltinMib::SnmpEngine => Arc::new(builtins::SnmpEngineHandler {
-                state: Arc::clone(&state),
-            }),
-            BuiltinMib::UsmStats => Arc::new(builtins::UsmStatsHandler {
-                state: Arc::clone(&state),
-            }),
-            BuiltinMib::MpdStats => Arc::new(builtins::MpdStatsHandler {
-                state: Arc::clone(&state),
-            }),
-        };
         config.handlers.push(RegisteredHandler::new(
             Oid::from_slice(mib.prefix()),
-            handler,
+            Arc::new(builtins::BuiltinHandler {
+                mib,
+                state: Arc::clone(&state),
+            }),
         ));
     }
 
