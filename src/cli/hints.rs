@@ -45,10 +45,8 @@ pub fn parse_oid(s: &str) -> Result<Oid, String> {
         return numeric;
     }
 
-    // Try well-known names (case-insensitive)
-    let lower = s.to_ascii_lowercase();
     for (arcs, name) in WELL_KNOWN_OIDS {
-        if name.to_ascii_lowercase() == lower {
+        if name.eq_ignore_ascii_case(s) {
             return Ok(Oid::from_slice(arcs));
         }
     }
